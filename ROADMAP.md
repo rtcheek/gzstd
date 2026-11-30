@@ -111,8 +111,11 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
    v0.18.27 (owner): an explicit `--direct` adopts it at the file's end (a 20 GB append 20.3-23.2 s ->
    6.84-7.11 s); the default and `--no-direct` keep appending through the descriptor, because the
    O_DIRECT writer's positional writes overwrite what another appender adds during the run.
-2. **`--gds-only` peer-to-peer output declines a descriptor that already holds output**, so the second
-   archive of `{ gzstd --gds-only -c a; gzstd --gds-only -c b; } > f` is written device-to-host.
+2. ~~**`--gds-only` peer-to-peer output declines a descriptor that already holds output**, so the second
+   archive of `{ gzstd --gds-only -c a; gzstd --gds-only -c b; } > f` is written device-to-host.~~ **FIXED
+   v0.18.66**: it starts where the file ends, the block below read back and rewritten unchanged (as
+   DirectWriter::adopt_fd_detached does); `-c a b` and --no-direct too.  A file that goes on past that point
+   still declines, and so does an append (`>>`), which only an explicit --direct adopts.
 3. ~~**The `--tar` GPU decode pool has no stall guard.**~~ CLOSED v0.18.0: a watchdog hands a stuck
    batch back to the CPU decoders and retires the device, as GPU decompression does; the extraction
    finishes. cuInit and device ranking are still unwatched, as on every GPU path.
@@ -1165,16 +1168,17 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     alternative: the committed-write counters, decoder timing, and one bounded concurrency probe when the writers
     lack decoded input, kept only when end-to-end throughput improves and tried only while enough work remains
     -- never reading backlog behind a blocked parser as a slow pool; not free (settling, thread startup), so
-    measure before replacing the constant; the 1.25 margin and 0.90 ratio are heuristics, not guarantees; (g) an
-    explicit --gpu-only or --hybrid never reaches the extract pool's GPU decoders (only --adapt's lazy test and
-    the GZSTD_POOL_GPU hook do; --gpu-only only requires a usable GPU, v0.17.77, then decodes on the CPUs).  The
-    review's design: --gpu-only routes eligible frames to GPU decoders whatever the CPU heuristic, with the CPU
-    workers kept from racing them away and unsupported frames, rescue, a failed initialisation and the watchdog
-    handled as the plain decode handles them, and no-device, no-eligible-frame and all-devices-fail defined;
-    device and stream requests honoured; CUDA contexts and host buffers counted in memory as well as VRAM;
-    --hybrid permits a measured engagement (counting the parser's backpressure), not an eager CUDA start.
-    Test the backend x --adapt x hook matrix, mixed eligible and oversize frames, partial and total GPU failure,
-    and USE_NVCOMP=OFF.  Measured on this host the GPUs lost here, so this is about honouring the request.
+    measure before replacing the constant; the 1.25 margin and 0.90 ratio are heuristics, not guarantees; (g) ~~an
+    explicit --gpu-only or --hybrid never reaches the extract pool's GPU decoders~~ **DONE v0.18.66** (CHANGELOG
+    has the table): --gpu-only and --cpu-share X under 1 route the eligible frames of the parallel extract AND of
+    a seek through the pool's GPU streams (tarx::TarDecodePool, the pool lifted out of run_parallel), with the
+    failure, memory, device-count and tuning rules of the design settled with Codex first; --cpu-share 1 starts
+    no GPU on any route.  The default and --hybrid stay on the CPUs here, said at -v for a typed --hybrid: a
+    measured engagement for them is (a)'s sink-paced decline, still open, as is (b).  Left by its review, neither
+    a defect: a deterministic harness for a GPU worker returning late after its pool is gone (Codex's design:
+    a retained gate after the Init hook, the pool destroyed in an inner scope, the park acknowledged, under
+    ASan; the ownership boundary itself was reviewed and fixed), and the peak memory of several workers'
+    reclaims at once (the fit reserves one batch's copy).
     **v0.18.60: a member over half the stream is cut across partitions (c).**  The premise was wrong: the serial
     parser was not what held one member (dispatch-blocked 96% at 64 CPUs, the writers 97% busy).  Measured on the
     8-H100 server, cached 26 GB of base64 in 16 MiB frames to NVMe: the serial walk 9.8-10.1 s at 4 CPUs and

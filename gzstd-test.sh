@@ -633,8 +633,15 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=609
-$EXTENSIVE && EXPECTED_TESTS=958
+EXPECTED_TESTS=622
+$EXTENSIVE && EXPECTED_TESTS=971
+# v0.18.66: +13 cells after the tar GPU decode pool's (ROADMAP 45(g)): --gpu-only on the
+# parallel extract and a seek, --cpu-share splitting both, --cpu-share 1 starting no GPU,
+# an archive with no GPU-sized frame, a mixed one, a stuck batch, a stream start that never
+# answers (--gpu-only exit 5, --cpu-share finishes), a refused GPU worker thread, the
+# --stats-json record, a one-frame archive's note -- all GPU -- and the knobs an indexed
+# route does not read (both builds): 609 -> 622, -e 958 -> 971; no-GPU deltas +12, so the
+# CPU-only run 423 -> 424 passed (+12 skips).
 # v0.18.64: +11 GPU cells in a new default section after the GPU decompress reclaim
 # (a GPU driver that stops answering: -d and compress finish when the bringup never
 # returns, -d --gpu-only when freeing a GPU's buffers never returns; GPU-only runs
@@ -1071,8 +1078,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=186   # + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=271   # + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=198   # + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=283   # + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -7389,6 +7396,14 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
         && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" nearly:[$(bh_err)]"
     [[ "$(bh_ceil)" == 32 ]] || bh_why+=" nearly:ceiling-$(bh_ceil)"
     bh_run surplus GZSTD_DEBUG_GPU_SURPLUS_SHARE=0
+    # ONE RETRY when the reader had not moved by the window (v0.18.66): "reader 0
+    # frames/s" in the window line means the source stalled (host I/O), so the
+    # earlier nearly-keeps-up test decided instead of the surplus one this arm is
+    # for.  Seen once in a -e run on the shared server; 8 of 8 standalone runs
+    # decided by the surplus, v0.18.65 and v0.18.66 alike.
+    if tr '\r' '\n' < "$TMPDIR/bh.err" | grep -aq 'bringup window:.*reader 0 frames/s'; then
+      bh_run surplus-retry GZSTD_DEBUG_GPU_SURPLUS_SHARE=0
+    fi
     { grep -qa 'bringup window:.*a GPU could save 0.00 s of [0-9.]* (test override)' "$TMPDIR/bh.err" \
         && grep -qa 'bringup sample:.*the reader ends only 0.00 s before the CPU pool would.*does not clear the guard.*-> skip' \
              "$TMPDIR/bh.err" \
@@ -9048,8 +9063,8 @@ PYEOF_GM_MASK
     [[ -e "$TMPDIR/fl5s.dec" ]] && fl_why+=" [the refused sizeless file left an output]"
     rm -f "$TMPDIR/fl-sizeless.zst" "$TMPDIR/fl5s.dec"
   fi
-  # --tar's indexed routes decode on the CPU too: full extraction in parallel
-  # partitions, and a member by seeking.  Both refuse; with a GPU both run.
+  # --tar's indexed routes: full extraction in parallel partitions, and a member
+  # by seeking.  Both refuse; with a GPU both run (on it, since v0.18.66).
   # -l decodes nothing on an indexed archive, and refuses all the same.
   mkdir -p "$TMPDIR/fl-tree"
   for fl_i in $(seq 40); do head -c $(( fl_i * 50000 )) "$TMPDIR/large.bin" > "$TMPDIR/fl-tree/f$fl_i.bin"; done
@@ -10676,8 +10691,18 @@ PYEOF2
     HC="$TMPDIR/hpcal"; mkdir -p "$HC"; hc_why=""
     head -c 603979776 /dev/urandom 2>/dev/null | base64 -w0 2>/dev/null | head -c 805306368 > "$HC/f.b64"
     t0=$(now_ms); rc=0
-    env XDG_CACHE_HOME="$HC/x" $ACB GZSTD_DEBUG_CALIBRATE_HPRICE=1 timeout --foreground -k 10 600 \
-      "$GZSTD" --calibrate -T 1 -15 --chunk-size 1 --gpu-devices=1 "$HC/f.b64" 2>"$HC/c.err" || rc=$?
+    # ONE RETRY when a class was not measured because an engaged child's card came
+    # up too late (v0.18.66): on the shared 8-GPU server a context created just as
+    # the previous child's CUDA teardown runs sometimes waits 3-4 s in the driver
+    # (measured on v0.18.65 and v0.18.66 alike: 1 in 10 decline-then-engage pairs),
+    # past this fixture's ~3 s of CPU work.  A second such run is a real failure.
+    for hc_try in 1 2; do
+      rm -rf "$HC/x"; rc=0
+      env XDG_CACHE_HOME="$HC/x" $ACB GZSTD_DEBUG_CALIBRATE_HPRICE=1 timeout --foreground -k 10 600 \
+        "$GZSTD" --calibrate -T 1 -15 --chunk-size 1 --gpu-devices=1 "$HC/f.b64" 2>"$HC/c.err" || rc=$?
+      grep -qa "NOT MEASURED -- .*an engaged child's cards started after the CPU pool had finished" "$HC/c.err" \
+        || break
+    done
     LAST_TEST_MS=$(( $(now_ms) - t0 ))
     [[ $rc -eq 0 ]] || hc_why+=" [calibrate rc=$rc]"
     hc_keys=$(python3 - "$HC/x/gzstd/profile.json" <<'PYEOF' 2>/dev/null
@@ -13210,13 +13235,70 @@ fi
 # 6 + 7. --gds-only.  Its peer-to-peer output reopens the descriptor at offset
 # zero, so the second command above overwrote the first there too; and two of
 # its refusals exited 1 where --help promises a usage error (2).
+# SINCE v0.18.66 (ROADMAP 2) the second archive is written peer-to-peer too, from
+# where the first ends (it went device-to-host, with a warning): the block below
+# that point is read back and rewritten unchanged.  Two commands in one
+# redirection, then both inputs in one run, each with and without --no-direct
+# (the O_DIRECT writer adopted at that point, or stdio's own stream).
 if gds_testable; then
-  rc=0
-  { "$GZSTD" --gds-only -q -c "$so/a" || rc=$?; "$GZSTD" --gds-only -q -c "$so/b" || rc=$?; } > "$so/o11.zst" 2>/dev/null
-  if [[ $rc -eq 0 ]] && so_is "$so/o11.zst" "$so/ab"; then
-    pass "--gds-only -c appends to a redirected file"
+  so_why=""
+  for so_fl in "" --no-direct; do
+    rc=0
+    { "$GZSTD" --gds-only $so_fl -v -c "$so/a" || rc=$?; "$GZSTD" --gds-only $so_fl -v -c "$so/b" || rc=$?; } \
+      > "$so/o11.zst" 2> "$so/e11"
+    tr '\r' '\n' < "$so/e11" > "$so/e11.txt"
+    { [[ $rc -eq 0 ]] && so_is "$so/o11.zst" "$so/ab"; } || so_why+=" [${so_fl:-default} two commands: exit $rc; the archives differ]"
+    # From a byte past zero and inside the file: where the first archive ends
+    # (a GPU archive's size is not the CPU-made b.zst's, so not compared to it).
+    so_b1=$(grep -ao 'no host copy, from byte [0-9]*' "$so/e11.txt" | head -1 | awk '{print $NF}')
+    [[ "${so_b1:-0}" -gt 0 && "${so_b1:-0}" -lt $(stat -c %s "$so/o11.zst") ]] \
+      || so_why+=" [${so_fl:-default} two commands: the second archive did not go peer-to-peer from inside the file (${so_b1:-none})]"
+    grep -aq 'cannot use peer-to-peer output' "$so/e11.txt" && so_why+=" [${so_fl:-default} two commands: declined]"
+    rc=0
+    "$GZSTD" --gds-only $so_fl -v -c "$so/a" "$so/b" > "$so/o11.zst" 2> "$so/e11" || rc=$?
+    tr '\r' '\n' < "$so/e11" > "$so/e11.txt"
+    { [[ $rc -eq 0 ]] && so_is "$so/o11.zst" "$so/ab"; } || so_why+=" [${so_fl:-default} -c a b: exit $rc; the archives differ]"
+    [[ $(grep -ac 'no host copy, from byte' "$so/e11.txt") -eq 1 ]] || so_why+=" [${so_fl:-default} -c a b: the second input did not go peer-to-peer]"
+    # A GPU fault after packs were written from an unaligned base: the rebuild
+    # discards only this archive (from the base), so the prefix before it and a
+    # trailer after it survive.  GZSTD_DEBUG_FAIL_COMPRESS_LAUNCH_AFTER fails
+    # every primary launch past the 12th: 32 MiB in 1 MiB frames, two a batch,
+    # so packs have been flushed (non-final flushes of whole blocks) before it.
+    [[ -s "$so/big" ]] || (set +o pipefail; head -c $((24*1048576)) /dev/urandom | base64 -w 76 | head -c $((32*1048576)) > "$so/big")
+    rc=0
+    { printf 'a-15-byte-head\n'; GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_FAIL_COMPRESS_LAUNCH_AFTER=12 GZSTD_DEBUG_GDS_COUT=1 \
+        "$GZSTD" --gds-only $so_fl --chunk-size=1 --gpu-batch=2 --gpu-streams=1 -v -c "$so/big" || rc=$?; printf 'tail\n'; } \
+      > "$so/o11.zst" 2> "$so/e11"
+    tr '\r' '\n' < "$so/e11" > "$so/e11.txt"
+    [[ $rc -eq 0 ]] || so_why+=" [${so_fl:-default} fault: exit $rc]"
+    grep -aq 'rebuilding CPU-only' "$so/e11.txt" || so_why+=" [${so_fl:-default} fault: no rebuild]"
+    [[ $(grep -ac '\[COUT\] flush .* n=[1-9][0-9]* .*final=0' "$so/e11.txt") -ge 1 ]] \
+      || so_why+=" [${so_fl:-default} fault: no pack was written before it]"
+    [[ "$(head -c 15 "$so/o11.zst")" == a-15-byte-head ]] || so_why+=" [${so_fl:-default} fault: the prefix was lost]"
+    [[ "$(tail -c 5 "$so/o11.zst")" == tail ]] || so_why+=" [${so_fl:-default} fault: the trailer is not after the archive]"
+    head -c -5 "$so/o11.zst" | tail -c +16 | "$GZSTD" -d -q --cpu-only -c 2>/dev/null | cmp -s - "$so/big" \
+      || so_why+=" [${so_fl:-default} fault: the rebuilt archive does not decode to its input]"
+    # A GPU verification failure there (GZSTD_DEBUG_GPU_CORRUPT corrupts the
+    # first verified batch in VRAM, before its pack is published): the same
+    # rebuild, CPU-verified, the same prefix and trailer.
+    rc=0
+    { printf 'a-15-byte-head\n'; GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_GPU_CORRUPT=1 \
+        "$GZSTD" --gds-only $so_fl --verify --verify-engine=gpu --chunk-size=1 -v -c "$so/big" || rc=$?; printf 'tail\n'; } \
+      > "$so/o11.zst" 2> "$so/e11"
+    tr '\r' '\n' < "$so/e11" > "$so/e11.txt"
+    [[ $rc -eq 0 ]] || so_why+=" [${so_fl:-default} verify: exit $rc]"
+    grep -aq 'GPU verify: decompressed output != input' "$so/e11.txt" || so_why+=" [${so_fl:-default} verify: the corruption was not caught]"
+    grep -aq 'rebuilding CPU-only' "$so/e11.txt" || so_why+=" [${so_fl:-default} verify: no rebuild]"
+    grep -aq '\[VERIFY\] .* [1-9][0-9]* frames .* checked' "$so/e11.txt" || so_why+=" [${so_fl:-default} verify: the rebuild was not verified]"
+    [[ "$(head -c 15 "$so/o11.zst")" == a-15-byte-head && "$(tail -c 5 "$so/o11.zst")" == tail ]] \
+      || so_why+=" [${so_fl:-default} verify: the prefix or trailer was lost]"
+    head -c -5 "$so/o11.zst" | tail -c +16 | "$GZSTD" -d -q --cpu-only -c 2>/dev/null | cmp -s - "$so/big" \
+      || so_why+=" [${so_fl:-default} verify: the rebuilt archive does not decode to its input]"
+  done
+  if [[ -z "$so_why" ]]; then
+    pass "--gds-only -c appends to a redirected file, peer-to-peer from where it ends"
   else
-    fail "--gds-only -c appends to a redirected file" "exit $rc; the first archive was lost"
+    fail "--gds-only -c appends to a redirected file, peer-to-peer from where it ends" "$so_why"
   fi
   rc=0; "$GZSTD" -d --gds-only -q -c "$so/a.zst" >/dev/null 2>"$so/e12" || rc=$?
   if [[ $rc -eq 2 ]] && grep -aq "needs a real output file" "$so/e12"; then
@@ -13225,7 +13307,7 @@ if gds_testable; then
     fail "--gds-only -d to stdout is a usage error" "exit $rc; $(head -c 90 "$so/e12")"
   fi
 else
-  skip "--gds-only -c appends to a redirected file" "GDS unavailable ($(gds_host_status))"
+  skip "--gds-only -c appends to a redirected file, peer-to-peer from where it ends" "GDS unavailable ($(gds_host_status))"
   skip "--gds-only -d to stdout is a usage error" "GDS unavailable ($(gds_host_status))"
 fi
 rm -rf "$so"
@@ -13489,6 +13571,7 @@ else
   skip "a stuck tar GPU decode bringup does not hold up the end of the run" "no GPU"
 fi
 
+
 # A GPU BATCH PUBLISHED IN THE WRITER'S BLIND WINDOW STILL WAKES IT.  A GPU worker
 # publishes a batch to its slot under the slot's own mutex and then notifies the
 # writer -- which it did WITHOUT the writer's mutex.  The writer scans the slots
@@ -13526,6 +13609,245 @@ else
   skip "a GPU batch published in the writer's blind window still wakes it" "no GPU"
 fi
 fi  # $EXTENSIVE (GPU failure handling: moved to -e in v0.18.32 -- stable, untouched, and slow)
+
+# ────────────────────────────────────────────────────────────
+section "GPU requests on indexed -d --tar (v0.18.66)"
+
+# AN EXPLICIT --gpu-only OR --cpu-share REACHES THE INDEXED -d --tar ROUTES
+# (v0.18.66, ROADMAP 45(g)).  Until then `-d --tar --gpu-only` required a GPU to
+# exist and decoded every frame of the parallel extract and of a seek on the
+# CPUs, and `--cpu-share 0.2` decoded all of them there too -- exit 0, not a
+# word.  Now both routes take the decode pool (tarx::TarDecodePool): a frame a
+# GPU can decode (16 MiB or less) goes to the GPU streams, under --gpu-only
+# only there, under --cpu-share by count; a larger one, a GPU's failure and a
+# reclaimed batch go to the CPU decoders.  Each cell reads the pool's -v summary
+# ("N frame(s) GPU-decoded, R rescued to CPU, C on the CPU decoders"), not the
+# startup banner, which said "gpu-only" all along.
+if has_gpu 2>/dev/null; then
+  tg="$TMPDIR/tgroute"; rm -rf "$tg"; mkdir -p "$tg/src/d" "$tg/big" "$tg/mix"
+  (
+    set +o pipefail
+    for tg_i in 1 2 3; do head -c $((18*1048576)) /dev/urandom | base64 -w 76 > "$tg/src/m$tg_i.txt"; done
+    seq 1 50000 > "$tg/src/d/small.txt"
+    head -c $((38*1048576)) /dev/urandom | base64 -w0 | head -c $((50*1048576)) > "$tg/big/b"
+    head -c $((25*1048576)) /dev/urandom | base64 -w0 | head -c $((33*1048576)) > "$tg/mix/b"
+  )
+  "$GZSTD" -q -f --tar --cpu-only --chunk-size=1 -C "$tg/src" . -o "$tg/a.tzst" 2>/dev/null
+  # Every frame over 16 MiB: 32 MiB frames of a 50 MiB stream (32 + 18).
+  "$GZSTD" -q -f --tar --cpu-only --chunk-size=32 -C "$tg/big" . -o "$tg/big.tzst" 2>/dev/null
+  # Mixed: one 32 MiB frame, one under 1 MiB.
+  "$GZSTD" -q -f --tar --cpu-only --chunk-size=32 -C "$tg/mix" . -o "$tg/mix.tzst" 2>/dev/null
+  # tg_x ARCHIVE OUT [args...] [MEMBER...]: -d --tar -v into a fresh OUT; rc and
+  # the -v log.  The archive comes first: options may follow it, members must.
+  tg_x() {
+    local a=$1 o=$2; shift 2
+    rm -rf "$o"; mkdir -p "$o"
+    tg_rc=0
+    timeout --foreground -k 10 180 "$GZSTD" -d --tar -v "$a" -C "$o" "$@" >/dev/null 2>"$tg/err" || tg_rc=$?
+    tr '\r' '\n' < "$tg/err" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' > "$tg/log"
+    tg_gpu=$(grep -a -o '[0-9]* frame(s) GPU-decoded' "$tg/log" | tail -1 | awk '{print $1}')
+    tg_cpu=$(grep -a -o '[0-9]* on the CPU decoders' "$tg/log" | tail -1 | awk '{print $1}')
+  }
+  tg_tail() { grep -a 'WARNING\|warning\|ERROR\|GPU-decoded\|decode pool' "$tg/log" | tail -4 | tr '\n' ' ' | cut -c1-320; }
+
+  # The parallel extract: every eligible frame on the GPU, none on the CPU decoders.
+  tg_x "$tg/a.tzst" "$tg/o" --gpu-only
+  if [[ $tg_rc -eq 0 && "${tg_gpu:-0}" -ge 1 && "${tg_cpu:-x}" == 0 ]] && diff -r "$tg/src" "$tg/o" >/dev/null 2>&1; then
+    pass "-d --tar --gpu-only decodes the parallel extract on the GPU" "($tg_gpu frames)"
+  else fail "-d --tar --gpu-only decodes the parallel extract on the GPU" \
+       "rc=$tg_rc gpu=${tg_gpu:-none} cpu=${tg_cpu:-none} or differs: $(tg_tail)"; fi
+
+  # A seek extract: the selected frames on the GPU.
+  tg_x "$tg/a.tzst" "$tg/o" --gpu-only ./m2.txt
+  if [[ $tg_rc -eq 0 && "${tg_gpu:-0}" -ge 1 && "${tg_cpu:-x}" == 0 ]] && cmp -s "$tg/src/m2.txt" "$tg/o/m2.txt" \
+     && [[ ! -e "$tg/o/m1.txt" ]] && grep -aq 'seek-extract: .*GPU-decoded' "$tg/log"; then
+    pass "-d --tar --gpu-only decodes a seek extract on the GPU" "($tg_gpu frames)"
+  else fail "-d --tar --gpu-only decodes a seek extract on the GPU" \
+       "rc=$tg_rc gpu=${tg_gpu:-none} cpu=${tg_cpu:-none} or differs: $(tg_tail)"; fi
+
+  # --cpu-share: 0.5 splits the frames, 0 leaves none to the CPU decoders,
+  # both routes; byte-identical every time.
+  tg_why=""
+  # 0.5 lands near half (a GPU claim is bounded by the share, v0.18.66: one
+  # greedy batch took 14 of 15 frames at 0.3).
+  tg_x "$tg/a.tzst" "$tg/o" --cpu-share 0.5
+  { [[ $tg_rc -eq 0 && "${tg_gpu:-0}" -ge 1 && "${tg_cpu:-0}" -ge 1 ]] && diff -r "$tg/src" "$tg/o" >/dev/null 2>&1 \
+    && (( tg_cpu * 100 >= 25 * (tg_cpu + tg_gpu) && tg_cpu * 100 <= 75 * (tg_cpu + tg_gpu) )); } \
+    || tg_why+=" [0.5: rc=$tg_rc gpu=${tg_gpu:-none} cpu=${tg_cpu:-none}]"
+  tg_x "$tg/a.tzst" "$tg/o" --cpu-share 0
+  { [[ $tg_rc -eq 0 && "${tg_gpu:-0}" -ge 1 && "${tg_cpu:-x}" == 0 ]] && diff -r "$tg/src" "$tg/o" >/dev/null 2>&1; } \
+    || tg_why+=" [0: rc=$tg_rc gpu=${tg_gpu:-none} cpu=${tg_cpu:-none}]"
+  tg_x "$tg/a.tzst" "$tg/o" --cpu-share 0.5 ./m3.txt
+  { [[ $tg_rc -eq 0 && "${tg_gpu:-0}" -ge 1 && "${tg_cpu:-0}" -ge 1 ]] && cmp -s "$tg/src/m3.txt" "$tg/o/m3.txt"; } \
+    || tg_why+=" [seek 0.5: rc=$tg_rc gpu=${tg_gpu:-none} cpu=${tg_cpu:-none}]"
+  [[ -z "$tg_why" ]] && pass "--cpu-share splits an indexed -d --tar extract between the CPUs and the GPU" \
+    || fail "--cpu-share splits an indexed -d --tar extract between the CPUs and the GPU" "$tg_why $(tg_tail)"
+
+  # --cpu-share 1 is the CPU alone: no GPU stream, here or on a plain decode
+  # (which started CUDA, and let its GPUs take a few frames).
+  tg_why=""
+  tg_x "$tg/a.tzst" "$tg/o" --cpu-share 1
+  { [[ $tg_rc -eq 0 && -z "$tg_gpu" ]] && diff -r "$tg/src" "$tg/o" >/dev/null 2>&1; } || tg_why+=" [tar: rc=$tg_rc gpu=${tg_gpu:-none}]"
+  grep -aq 'cpu-share 1 puts every frame on the CPU' "$tg/log" || tg_why+=" [tar: no note]"
+  tg_rc=0
+  "$GZSTD" -d -vv --cpu-share 1 -c "$tg/a.tzst" 2>"$tg/err" >"$tg/plain.tar" || tg_rc=$?
+  tr '\r' '\n' < "$tg/err" > "$tg/log"
+  [[ $tg_rc -eq 0 ]] || tg_why+=" [plain rc=$tg_rc]"
+  grep -aq 'DECOMPRESS (cpu-only)' "$tg/log" || tg_why+=" [plain: not cpu-only]"
+  grep -aq '\[GPU[0-9]*/S[0-9]*\]' "$tg/log" && tg_why+=" [plain: a GPU stream ran]"
+  [[ -z "$tg_why" ]] && pass "--cpu-share 1 starts no GPU (indexed -d --tar and a plain decode)" \
+    || fail "--cpu-share 1 starts no GPU (indexed -d --tar and a plain decode)" "$tg_why"
+  rm -f "$tg/plain.tar"
+
+  # No frame a GPU can decode: said once, decoded on the CPU, both routes.
+  tg_why=""
+  tg_x "$tg/big.tzst" "$tg/o" --gpu-only
+  { [[ $tg_rc -eq 0 ]] && cmp -s "$tg/big/b" "$tg/o/b"; } || tg_why+=" [extract rc=$tg_rc or differs]"
+  [[ $(grep -ac 'gpu-only ignored for this archive' "$tg/log") -eq 1 ]] || tg_why+=" [extract: not said once]"
+  tg_x "$tg/big.tzst" "$tg/o" --gpu-only ./b
+  { [[ $tg_rc -eq 0 ]] && cmp -s "$tg/big/b" "$tg/o/b"; } || tg_why+=" [seek rc=$tg_rc or differs]"
+  grep -aq 'gpu-only ignored for this archive' "$tg/log" || tg_why+=" [seek: not said]"
+  [[ -z "$tg_why" ]] && pass "-d --tar --gpu-only with no GPU-sized frame says so and decodes on the CPU" \
+    || fail "-d --tar --gpu-only with no GPU-sized frame says so and decodes on the CPU" "$tg_why $(tg_tail)"
+
+  # Mixed: the small frame on the GPU, the 32 MiB one on the CPU decoders.
+  tg_x "$tg/mix.tzst" "$tg/o" --gpu-only
+  if [[ $tg_rc -eq 0 && "${tg_gpu:-0}" -ge 1 && "${tg_cpu:-0}" -ge 1 ]] && cmp -s "$tg/mix/b" "$tg/o/b"; then
+    pass "-d --tar --gpu-only sends an oversize frame to the CPU and the rest to the GPU" "(gpu $tg_gpu, cpu $tg_cpu)"
+  else fail "-d --tar --gpu-only sends an oversize frame to the CPU and the rest to the GPU" \
+       "rc=$tg_rc gpu=${tg_gpu:-none} cpu=${tg_cpu:-none}: $(tg_tail)"; fi
+
+  # A stuck GPU batch: reclaimed for the CPU decoders, said, exit 0.  One card,
+  # and the stall hook holds its first batch until the watchdog gives up (6 s).
+  tg_why=""
+  GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_POOL_GPU_STALL=batch tg_x "$tg/a.tzst" "$tg/o" --gpu-only --gpu-devices=1
+  if ! grep -aq '\[STALL\] tar decode pool GPU .*stalling in batch' "$tg/log"; then
+    skip_host "-d --tar --gpu-only finishes a stuck GPU batch on the CPU, and says so" \
+      "not exercised: no GPU came up to claim a batch (rc=$tg_rc; $(tg_tail))"
+  else
+    [[ $tg_rc -eq 0 ]] || tg_why+=" [exit $tg_rc, want 0]"
+    diff -r "$tg/src" "$tg/o" >/dev/null 2>&1 || tg_why+=" [extracted bytes differ]"
+    grep -aq 'tar decode batch wedged' "$tg/log" || tg_why+=" [no wedge warning]"
+    grep -aq 'all GPUs failed; finishing decompression on CPU' "$tg/log" || tg_why+=" [the CPU takeover was not said]"
+    [[ "${tg_cpu:-0}" -ge 1 ]] || tg_why+=" [the CPU decoders decoded nothing]"
+    [[ -z "$tg_why" ]] && pass "-d --tar --gpu-only finishes a stuck GPU batch on the CPU, and says so" \
+      || fail "-d --tar --gpu-only finishes a stuck GPU batch on the CPU, and says so" "$tg_why $(tg_tail)"
+  fi
+
+  # A GPU stream whose start never answers: --gpu-only stops, exit 5 (the GPU
+  # initialization timer, v0.18.64); --cpu-share gives the stream up at the same
+  # limit and the CPUs finish.  8 s: longer than CUDA's own start on one card.
+  GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_POOL_GPU_STALL=init GZSTD_DEBUG_GPU_INIT_SEC=8 \
+    tg_x "$tg/a.tzst" "$tg/o" --gpu-only --gpu-devices=1
+  if [[ $tg_rc -eq 5 ]] && grep -aq 'GPU initialization failed: .*starting a --tar decode stream' "$tg/log"; then
+    pass "-d --tar --gpu-only fails, exit 5, when a GPU stream's start never answers"
+  else fail "-d --tar --gpu-only fails, exit 5, when a GPU stream's start never answers" "rc=$tg_rc: $(tg_tail)"; fi
+  tg_why=""
+  GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_POOL_GPU_STALL=init GZSTD_DEBUG_GPU_INIT_SEC=8 \
+    tg_x "$tg/a.tzst" "$tg/o" --cpu-share 0.3 --gpu-devices=1
+  [[ $tg_rc -eq 0 ]] || tg_why+=" [exit $tg_rc, want 0]"
+  diff -r "$tg/src" "$tg/o" >/dev/null 2>&1 || tg_why+=" [extracted bytes differ]"
+  grep -aq 'GPU initialization failed: .*starting a --tar decode stream; the run goes on without' "$tg/log" \
+    || tg_why+=" [the stream was not given up on, in the plain decode's words]"
+  grep -aq 'all GPUs failed; finishing decompression on CPU' "$tg/log" || tg_why+=" [the CPU takeover was not said]"
+  [[ -z "$tg_why" ]] && pass "-d --tar --cpu-share finishes on the CPU when a GPU stream's start never answers" \
+    || fail "-d --tar --cpu-share finishes on the CPU when a GPU stream's start never answers" "$tg_why $(tg_tail)"
+
+  # A GPU worker the system refuses a thread: the CPUs decode, and say why.
+  # Three extract threads: a reader, a decoder and the watchdog; the worker is refused.
+  tg_why=""
+  GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_EXTRACT_THREADS=3 tg_x "$tg/a.tzst" "$tg/o" --gpu-only --gpu-devices=1
+  [[ $tg_rc -eq 0 ]] || tg_why+=" [exit $tg_rc, want 0]"
+  diff -r "$tg/src" "$tg/o" >/dev/null 2>&1 || tg_why+=" [extracted bytes differ]"
+  grep -aq 'could not start a --tar GPU decode worker' "$tg/log" || tg_why+=" [the refusal was not said]"
+  grep -aq 'no GPU decode stream could start for this archive' "$tg/log" || tg_why+=" [the CPU takeover was not said]"
+  grep -aq 'all GPUs failed' "$tg/log" && tg_why+=" [a refused thread reported as a failed GPU]"
+  [[ -z "$tg_why" ]] && pass "-d --tar --gpu-only decodes on the CPU when its GPU worker cannot start, and says why" \
+    || fail "-d --tar --gpu-only decodes on the CPU when its GPU worker cannot start, and says why" "$tg_why $(tg_tail)"
+
+  # The --stats-json record: the GPU's frames, its compressed bytes counted once
+  # (a frame two partitions share was counted twice), no CPU decode thread.
+  rm -f "$tg/st.json"
+  tg_x "$tg/a.tzst" "$tg/o" --gpu-only --stats-json "$tg/st.json"
+  tg_st=$(python3 - "$tg/st.json" <<'PYEOF' 2>&1
+import json, sys
+d = json.load(open(sys.argv[1]))
+dev = d.get("gpu", {}).get("devices", [])
+fr = sum(x["frames"] for x in dev); inb = sum(x["input_bytes"] for x in dev)
+outb = sum(x["output_bytes"] for x in dev)
+ok = fr > 0 and inb <= d["input_bytes"] and outb == d["output_bytes"] and d["cpu"]["threads"] == 0
+print("ok" if ok else "frames=%d gpu_in=%d in=%d gpu_out=%d out=%d cpu=%d" % (
+    fr, inb, d["input_bytes"], outb, d["output_bytes"], d["cpu"]["threads"]))
+PYEOF
+)
+  if [[ $tg_rc -eq 0 && "$tg_st" == ok ]]; then
+    pass "-d --tar --gpu-only --stats-json records the GPU's frames once"
+  else fail "-d --tar --gpu-only --stats-json records the GPU's frames once" "rc=$tg_rc: $tg_st"; fi
+
+  # A one-frame archive (tar | zstd) cannot be split for a GPU: the -d and -t
+  # --tar routes name the request they could not meet, as a plain decode does.
+  if command -v zstd >/dev/null 2>&1; then
+    tg_why=""
+    tar -cf - -C "$tg/src" . | zstd -q -T2 -c > "$tg/one.tar.zst"
+    tg_x "$tg/one.tar.zst" "$tg/o" --gpu-only
+    { [[ $tg_rc -eq 0 ]] && diff -r "$tg/src" "$tg/o" >/dev/null 2>&1; } || tg_why+=" [-d rc=$tg_rc or differs]"
+    grep -aq 'gpu-only ignored for this input' "$tg/log" || tg_why+=" [-d: not said]"
+    tg_rc=0
+    "$GZSTD" -t --tar --gpu-only "$tg/one.tar.zst" 2>"$tg/err" || tg_rc=$?
+    [[ $tg_rc -eq 0 ]] || tg_why+=" [-t rc=$tg_rc]"
+    grep -aq 'gpu-only ignored for this input' "$tg/err" || tg_why+=" [-t: not said]"
+    [[ -z "$tg_why" ]] && pass "-d/-t --tar --gpu-only on a one-frame archive says the GPU was not used" \
+      || fail "-d/-t --tar --gpu-only on a one-frame archive says the GPU was not used" "$tg_why"
+  else
+    skip "-d/-t --tar --gpu-only on a one-frame archive says the GPU was not used" "no zstd CLI"
+  fi
+  rm -rf "$tg"
+else
+  for tg_n in "-d --tar --gpu-only decodes the parallel extract on the GPU" \
+              "-d --tar --gpu-only decodes a seek extract on the GPU" \
+              "--cpu-share splits an indexed -d --tar extract between the CPUs and the GPU" \
+              "--cpu-share 1 starts no GPU (indexed -d --tar and a plain decode)" \
+              "-d --tar --gpu-only with no GPU-sized frame says so and decodes on the CPU" \
+              "-d --tar --gpu-only sends an oversize frame to the CPU and the rest to the GPU" \
+              "-d --tar --gpu-only finishes a stuck GPU batch on the CPU, and says so" \
+              "-d --tar --gpu-only fails, exit 5, when a GPU stream's start never answers" \
+              "-d --tar --cpu-share finishes on the CPU when a GPU stream's start never answers" \
+              "-d --tar --gpu-only decodes on the CPU when its GPU worker cannot start, and says why" \
+              "-d --tar --gpu-only --stats-json records the GPU's frames once" \
+              "-d/-t --tar --gpu-only on a one-frame archive says the GPU was not used"; do
+    skip "$tg_n" "no GPU"
+  done
+fi
+
+# THE KNOBS AN INDEXED -d --tar ROUTE DOES NOT READ ARE NAMED (v0.18.66).  Both
+# indexed routes decode through their own pool, which reads none of the plain
+# decode's reader, throttle or scheduler knobs: a typed one is named once, at
+# default verbosity, as --direct-read's is.  -t --tar and a --no-index archive
+# take the serial walk, which reads them: nothing to say there.  Both builds.
+tk="$TMPDIR/tgknob"; rm -rf "$tk"; mkdir -p "$tk/src"
+seq 1 300000 > "$tk/src/a.txt"; seq 1 200000 > "$tk/src/b.txt"
+"$GZSTD" -q -f --tar --cpu-only --chunk-size=1 -C "$tk/src" . -o "$tk/a.tzst" 2>/dev/null
+"$GZSTD" -q -f --tar --cpu-only --no-index --chunk-size=1 -C "$tk/src" . -o "$tk/n.tzst" 2>/dev/null
+tk_why=""
+rm -rf "$tk/o"; mkdir -p "$tk/o"
+"$GZSTD" -d --tar --throttle-frames=64 --read-threads=2 "$tk/a.tzst" -C "$tk/o" 2>"$tk/err" || tk_why+=" [rc=$?]"
+diff -r "$tk/src" "$tk/o" >/dev/null 2>&1 || tk_why+=" [extract differs]"
+[[ $(grep -ac 'warning: --read-threads, --throttle-frames do not reach indexed --tar extraction' "$tk/err") -eq 1 ]] \
+  || tk_why+=" [extract: not named once: $(tr '\r' '\n' < "$tk/err" | grep -a warning | head -2 | tr '\n' ' ')]"
+rm -rf "$tk/o"; mkdir -p "$tk/o"
+"$GZSTD" -d --tar --no-mmap "$tk/a.tzst" -C "$tk/o" ./b.txt 2>"$tk/err" || tk_why+=" [seek rc=$?]"
+grep -aq 'warning: --no-mmap does not reach indexed --tar extraction' "$tk/err" || tk_why+=" [seek: not named]"
+"$GZSTD" -t --tar --throttle-frames=64 "$tk/a.tzst" 2>"$tk/err" || tk_why+=" [-t rc=$?]"
+grep -aq 'do not reach\|does not reach' "$tk/err" && tk_why+=" [-t named a knob it reads]"
+rm -rf "$tk/o"; mkdir -p "$tk/o"
+"$GZSTD" -d --tar --throttle-frames=64 "$tk/n.tzst" -C "$tk/o" 2>"$tk/err" || tk_why+=" [--no-index rc=$?]"
+grep -aq 'do not reach\|does not reach' "$tk/err" && tk_why+=" [the serial walk named a knob it reads]"
+rm -rf "$tk/o"; mkdir -p "$tk/o"
+"$GZSTD" -d --tar -q --throttle-frames=64 "$tk/a.tzst" -C "$tk/o" 2>"$tk/err" || tk_why+=" [-q rc=$?]"
+[[ -s "$tk/err" ]] && tk_why+=" [-q printed: $(head -c 120 "$tk/err")]"
+[[ -z "$tk_why" ]] && pass "knobs an indexed -d --tar route does not read are named once" \
+  || fail "knobs an indexed -d --tar route does not read are named once" "$tk_why"
+rm -rf "$tk"
 
 # THE WRITER'S NEXT FRAME WAKES IT (v0.18.48).  A GPU frame published to a slot woke
 # the writer only at its batch's end; in a hybrid run the CPU pool's pushes woke it

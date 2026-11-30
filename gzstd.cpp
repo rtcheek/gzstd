@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.18.65";
+static constexpr const char * GZSTD_VERSION = "0.18.66";
 //
 // Architecture overview:
 //
@@ -1530,6 +1530,12 @@ static std::atomic<bool>     g_gds_cout_active{false};
 static std::mutex            g_gds_cout_m;            // serialises pack/flush + offset
 static uint64_t              g_gds_cout_off = 0;      // bytes COMMITTED (always 4 KiB multiple)
 static uint64_t              g_gds_cout_logical = 0;  // true file length, incl. the partial tail
+// An output that does not start at offset zero (v0.18.66, ROADMAP 2): where it
+// starts (g_gds_cout_base), and the bytes already in its first 4 KiB block
+// (g_gds_cout_head, from the block boundary below the base), which lead the
+// device pack so the first aligned write rewrites them unchanged.
+static uint64_t              g_gds_cout_base = 0;
+static std::vector<char>     g_gds_cout_head;
 static uint64_t              g_gds_cout_next_seq = 0; // sequence-order assertion
 static std::atomic<uint64_t> g_gds_cout_writes{0};    // aligned cuFileWrite count
 static std::atomic<uint64_t> g_gds_cout_bytes{0};
@@ -2898,6 +2904,7 @@ struct Options {
   bool cpu_only = false;
   bool gpu_only = false;
   bool hybrid = false;
+  bool hybrid_literal = false;   // --hybrid itself was typed (a tuning flag also implies hybrid)
   // --gds-only: read straight from NVMe into VRAM with GPUDirect Storage, so the
   // uncompressed bytes never enter host memory.  Implies gpu_only (there is no
   // host buffer for a CPU worker to compress) and is gated hard at startup —
@@ -3059,6 +3066,7 @@ struct Options {
   // copy only; caps the batch a GPU pre-allocates for (see gpu_worker).
   uint64_t input_frames_hint = 0;
   double gpu_mem_fraction = DEFAULT_GPU_MEM_FRACTION;
+  bool gpu_mem_frac_user_set = false;   // --gpu-mem-frac given (the --tar decode pool's own default is 0.85)
   size_t gpu_streams = 0;            // 0=auto (1 for compress, 2 for test/verify)
   bool gpu_streams_user_set = false; // --gpu-streams given: never re-defaulted
   bool gpu_streams_wide = false;     // the default chose DEFAULT_GPU_WIDE_STREAMS (guarded per stream)
@@ -5602,6 +5610,23 @@ static void print_help_long()
 "     decodes for all of them instead.  Automatic sizing uses up to 8\n"
 "     decoders; -T N (including -T0) keeps its allowance, subject to\n"
 "     frame count and memory.\n"
+"     The parsers and the pool decode on the CPUs, by default and with\n"
+"     --hybrid (--adapt may add GPU streams once its CPU decoders fall\n"
+"     behind).  --gpu-only decodes every frame of 16 MiB or less on the\n"
+"     GPUs (one card per 8 GiB of that work unless --gpu-devices says\n"
+"     otherwise; --gpu-streams, --gpu-batch and --gpu-mem-frac apply),\n"
+"     and --cpu-share X under 1 splits those frames by count: a share X\n"
+"     to the CPUs, the rest to at most two cards.  A seek extract (MEMBER\n"
+"     names, below) does the same with the frames its selection needs.\n"
+"     A larger frame, a frame a GPU fails or decodes wrongly, and the\n"
+"     planning of a foreign archive (its header hop decodes frames) are\n"
+"     CPU work in every mode, and the CPUs check each GPU frame's\n"
+"     checksum.  If every GPU fails, the CPUs finish, and say so.  The\n"
+"     plain decode's reader, throttle and scheduler knobs (--read-threads,\n"
+"     --throttle-*, --[no-]mmap, --cpu-batch, --hybrid-floor*, --pinned,\n"
+"     --watchdog) do not reach these routes; gzstd says so when one is\n"
+"     given.  Until v0.18.66 --gpu-only and --cpu-share decoded here on\n"
+"     the CPUs without a word.\n"
 "     Restores regular files, directories, symlinks, hardlinks, FIFOs and\n"
 "     device nodes with permissions and modification time; owners are\n"
 "     restored only when running as root — by NAME first, like GNU tar\n"
@@ -5726,8 +5751,10 @@ static void print_help_long()
 "     verification when --verify selects the CPU engine — \"no CPU\" is a\n"
 "     statement about the steady state, not a guarantee.\n"
 "     No usable CUDA device is a USAGE error, exit 2, on every route --\n"
-"     including those that decode on the CPU anyway (a single huge or\n"
-"     sizeless frame, --tar's indexed extraction).  A card older\n"
+"     including the one that decodes on the CPU anyway (a single huge or\n"
+"     sizeless frame, which says so at default verbosity).  An indexed\n"
+"     -d --tar extract or seek decodes on the GPUs (see -d --tar; until\n"
+"     v0.18.66 it decoded on the CPUs).  A card older\n"
 "     than this build supports counts as absent: the GPU code needs\n"
 "     compute capability 7.0 (Volta, e.g. V100) or newer (7.5 in a build\n"
 "     made with CUDA 13), so a GTX 10xx (Pascal) or older is never\n"
@@ -6011,7 +6038,9 @@ static void print_help_long()
 "     CPU pool falls far enough behind the reader that the time it\n"
 "     would run on after the reader ends clears the guard too (see\n"
 "     BACKEND SELECTION).  --gpu-only, or --hybrid with --cpu-share,\n"
-"     always starts them.\n"
+"     always starts them -- except --cpu-share 1, which is the CPU alone\n"
+"     and starts none.  An indexed -d --tar extract decodes on the CPUs\n"
+"     under --hybrid; see -d --tar.\n"
 "\n"
 "  --sliding-window\n"
 "     Compress the whole file as a single frame with zstd's built-in\n"
@@ -6095,7 +6124,12 @@ static void print_help_long()
 "\n"
 "  --cpu-share X  [hybrid only]\n"
 "     Fixed CPU share in [0..1].  Disables the EMA (exponential moving\n"
-"     average) adaptation.\n"
+"     average) adaptation.  Counted in frames as the workers take them,\n"
+"     so a GPU batch can overshoot it a little.  0 gives every frame a\n"
+"     live GPU can decode to the GPUs; 1 is the CPU alone and starts no\n"
+"     GPU (as --cpu-only; until v0.18.66 it started them, and they took\n"
+"     a few frames).  An indexed -d --tar extract or seek honours it\n"
+"     too (see -d --tar).\n"
 "\n"
 "  --throttle-factor N    [all modes]\n"
 "     Slack multiplier for the in-flight frame budget.  Default: 4.\n"
@@ -13645,9 +13679,16 @@ public:
   // logical_written_ is 0 here because nothing went through the writer, and the
   // trim would cut a complete archive back to ZERO BYTES and still exit 0.
   // Measured doing exactly that before this hook existed.
+  //
+  // `len` is the FILE's length, the external writer's end (v0.18.66): for a
+  // writer adopted at a base (adopt_fd_detached) writer space starts at
+  // file_base_, and the head of the base's block it held (pre_ bytes in its
+  // buffer) was rewritten by the external writer, so it is dropped here, not
+  // written again at the end.
   void adopt_external_write(uint64_t len) {
     std::lock_guard<std::timed_mutex> prod(prod_m_);
-    logical_written_ = len;
+    logical_written_ = len >= file_base_ ? len - file_base_ : 0;
+    buf_used_        = 0;
     preallocated_    = 0;      // the P2P path did its own trimming
   }
 
@@ -15963,8 +16004,18 @@ static std::atomic<int> g_debug_fail_decomp_alloc{0};
 // race can reach that path and there is no other way to reach this code.
 // 0 (unset) = disabled.
 static std::atomic<int> g_debug_fail_compress_launch{0};
+// ...and $GZSTD_DEBUG_FAIL_COMPRESS_LAUNCH_AFTER=N (v0.18.66): every launch after
+// the first N fails, so a fault lands after work has been written -- a
+// --gds-only pack flushed to its output, before the rebuild discards it.
+static std::atomic<int64_t> g_debug_fail_compress_launch_after{-1};
 static inline bool gz_debug_compress_launch_miss()
 {
+  if (g_debug_fail_compress_launch_after.load(std::memory_order_relaxed) >= 0) {
+    static std::atomic<int64_t> launches{0};
+    if (launches.fetch_add(1, std::memory_order_relaxed)
+        >= g_debug_fail_compress_launch_after.load(std::memory_order_relaxed))
+      return true;
+  }
   int cur = g_debug_fail_compress_launch.load(std::memory_order_relaxed);
   while (cur != 0) {
     if (cur < 0) return true;
@@ -21403,14 +21454,20 @@ static void gz_note_single_frame_stream(const Options & opt, uint64_t decomp)
   // -q asks for errors only.  Since v0.17.91 it also prints for piped input,
   // which -q scripts never saw before.
   if (!opt.cpu_only)
-    vlog(V_DEFAULT, opt, decomp > 0
+    vlog(V_DEFAULT, opt, (decomp > 0
          ? std::string("warning: first frame decompresses to ") + sz
            + " (GPU max: 16 MiB).\n"
            "  This file was likely compressed with --sliding-window or zstd.\n"
            "  Decompressing on CPU (a single frame can't use the GPU).\n"
          : std::string("warning: first frame has no content-size header "
            "(a piped zstd / tar --zstd stream).\n"
-           "  Streaming on CPU (a sizeless frame can't be split for the GPU).\n"));
+           "  Streaming on CPU (a sizeless frame can't be split for the GPU).\n"))
+         // An explicit request the stream cannot meet is named, as the plain
+         // decode's oversize first frame names it (v0.18.66: the -d, -t and -l
+         // --tar routes reach this too, and said nothing).
+         + (opt.gpu_only ? "  (--gpu-only ignored for this input)\n"
+            : opt.cpu_share >= 0.0 && opt.cpu_share < 1.0
+              ? "  (--cpu-share ignored for this input)\n" : ""));
 #endif
   vlog(V_VERBOSE, opt, decomp > 0
        ? std::string("[INIT] decompress: streaming single ") + sz + " frame on CPU\n"
@@ -22136,6 +22193,11 @@ public:
       // During a healthy run active_gpu_streams_ > 0, so this is a no-op there.
       if (active_gpu_streams_.load(std::memory_order_relaxed) == 0)
         return true;
+      // The endpoints are exact (v0.18.66): a share of 0 leaves every frame to
+      // a live GPU, 1 every frame to the CPU; the 2% band below is for the
+      // shares in between, where the split oscillates around the target.
+      if (fixed_cpu_share_ <= 0.0) return false;
+      if (fixed_cpu_share_ >= 1.0) return true;
       const uint64_t cpu = cpu_taken_.load(std::memory_order_relaxed);
       const uint64_t gpu = gpu_taken_.load(std::memory_order_relaxed);
       const uint64_t total = cpu + gpu + 1;
@@ -22211,6 +22273,8 @@ public:
   // --cpu-only by ~0.1 s there; that gap is not the tail.
   bool should_gpu_take(int device = -1) {
     if (fixed_mode_) {
+      if (fixed_cpu_share_ <= 0.0) return true;    // exact endpoints (v0.18.66)
+      if (fixed_cpu_share_ >= 1.0) return false;
       const uint64_t cpu = cpu_taken_.load(std::memory_order_relaxed);
       const uint64_t gpu = gpu_taken_.load(std::memory_order_relaxed);
       const uint64_t total = cpu + gpu + 1;
@@ -33735,10 +33799,11 @@ struct PoolGpuDecoder {
   std::string last_error;
 
   // Allocate device buffers for up to `batch` frames of the given strides,
-  // halving the batch until it fits in free VRAM.  Returns false on any CUDA
-  // failure (the caller then simply runs without this GPU — the CPU decoders
-  // still drain the queue).
-  bool init(int dev, size_t batch, size_t sc, size_t sd) {
+  // halving the batch until it fits in `frac` of the free VRAM (the pool divides
+  // a device's share among its streams).  Returns false on any CUDA failure (the
+  // caller then simply runs without this GPU — the CPU decoders still drain the
+  // queue).
+  bool init(int dev, size_t batch, size_t sc, size_t sd, double frac = 0.85) {
     device_id = dev; stride_comp = std::max<size_t>(1, sc); stride_decomp = std::max<size_t>(1, sd);
     // Each failure names its call, for the caller's "unavailable" line.
     auto ok = [&](cudaError_t st, const char * what) {
@@ -33755,7 +33820,7 @@ struct PoolGpuDecoder {
       size_t est = b * stride_comp + b * stride_decomp
                  + b * (sizeof(void*) * 2 + sizeof(size_t) * 3 + sizeof(nvcompStatus_t))
                  + (size_t)256 * ONE_MIB;   // nvCOMP temp headroom (queried per batch)
-      if ((double)est <= (double)free_b * 0.85) break;
+      if ((double)est <= (double)free_b * frac) break;
       if (b == 1) { last_error = "not enough free VRAM for one frame"; return false; }
     }
     cap_batch = b;
@@ -33918,6 +33983,1242 @@ struct PoolGpuDecoder {
   PoolGpuDecoder & operator=(const PoolGpuDecoder &) = delete;
 };
 #endif // HAVE_NVCOMP
+
+// =====================================================================
+// THE INDEXED -d --tar DECODE POOL (v0.18.66, ROADMAP 45(g)).
+//
+// The decode stages of Extractor::run_parallel -- a frame budget, readers that
+// pread each dispatched frame, CPU decoders and GPU streams that decode it, a
+// stall watchdog for the GPUs, and one in-order reorder buffer per consumer --
+// lifted out of that function so seek-extract (seek_feed) can run the same
+// GPU decoders.  Until v0.18.66 an explicit --gpu-only or --cpu-share reached
+// neither indexed route: `-d --tar --gpu-only` required a GPU to exist and then
+// decoded every frame on the CPUs, and `--cpu-share 0.2` decoded all of them
+// there too, at exit 0 and without a word (the --gpu-only help said so; the
+// --hybrid help said --cpu-share "always starts them").
+//
+// A CONSUMER ("destination") takes its frames in its own order: run_parallel's
+// partitions key them by archive frame number, seek_feed by its position in the
+// selection (plan ordinal), which is not the frame number -- so a task carries
+// both, and the frame number only ever indexes the archive.
+//
+// THE GPU MODES.  NONE, LAZY and HOOK are the pool as it was: any decoder takes
+// the frame at the front of the queue (a GPU stream takes up to its batch from
+// the front, an oversize frame among them decoded on the CPU in its own thread).
+// LAZY is --adapt's controller bringing the GPUs in once the CPU pool cannot
+// keep up; HOOK is the GZSTD_POOL_GPU test hook's eager start.  ONLY and SHARE
+// are the explicit requests, and they ROUTE: a GPU-eligible frame (it decodes to
+// at most GPU_SUBCHUNK_MAX, nvCOMP's limit) and any other frame are told apart
+// as they are read, and the CPU decoders take an ineligible or reclaimed frame
+// whenever there is one, but an eligible frame only when the mode lets them:
+//   ONLY  -- once no GPU stream is left (all failed, were retired, or none could
+//            start) and no more will start.  Until the eager start has settled,
+//            zero streams up is not "no GPU": the frames wait for them.
+//   SHARE -- by claims of eligible frames, the fixed hybrid's rule (within 2% of
+//            the requested CPU share at intake; a GPU batch can overshoot it),
+//            exactly 0 at X = 0, and not before one stream is up or the start
+//            has settled with none (the barrier: without it a short archive is
+//            decoded entirely by CPUs that were ready first).  X = 1 never gets
+//            here -- it starts no GPU at all.
+// Either way, all CPU from there on is announced at default verbosity, as the
+// plain decode's GPU-only CPU rescue is.
+// =====================================================================
+enum class TarGpuMode { NONE, LAZY, HOOK, ONLY, SHARE };
+
+static inline bool tar_gpu_routed(TarGpuMode m)
+{
+  return m == TarGpuMode::ONLY || m == TarGpuMode::SHARE;
+}
+
+// Frame k decodes on a GPU stream: nvCOMP's per-chunk ceiling, and not empty.
+static inline bool tar_gpu_eligible(const std::vector<uint64_t> & u_off, size_t k)
+{
+  const uint64_t usz = u_off[k + 1] - u_off[k];
+  return usz > 0 && usz <= GPU_SUBCHUNK_MAX;
+}
+
+// The GPU request a -d --tar indexed route honours (TarDecodePool): --gpu-only,
+// or a fixed --cpu-share under 1.  --cpu-share 1 is all CPU, and starts no GPU.
+static TarGpuMode tar_requested_gpu_mode(const Options & opt)
+{
+#ifdef HAVE_NVCOMP
+  if (opt.cpu_only) return TarGpuMode::NONE;
+  if (opt.gpu_only) return TarGpuMode::ONLY;
+  if (opt.cpu_share >= 0.0 && opt.cpu_share < 1.0) return TarGpuMode::SHARE;
+#else
+  (void)opt;
+#endif
+  return TarGpuMode::NONE;
+}
+// The request cannot be met: no frame this consumer needs fits nvCOMP.  Said at
+// default verbosity, as a plain decode's oversize first frame is.
+static void tar_note_no_gpu_frames(const Options & opt, TarGpuMode m)
+{
+  vlog(V_DEFAULT, opt, std::string("warning: no frame of this archive that the extract needs "
+       "decompresses to 16 MiB or less (GPU max: 16 MiB).\n  Decompressing on CPU (")
+       + (m == TarGpuMode::ONLY ? "--gpu-only" : "--cpu-share") + " ignored for this archive).\n");
+}
+
+class TarDecodePool {
+public:
+  struct Cfg {
+    int fd = -1;
+    const std::vector<uint64_t> * c_off = nullptr;
+    const std::vector<uint64_t> * u_off = nullptr;
+    const Options * dopt = nullptr;
+    Meter * meter = nullptr;        // read bytes, the reader counters, CPU decode threads
+    size_t n_dest = 1;
+    int n_dec_max = 1;              // readers and CPU decoders, started high
+    size_t ram_cap_frames = 2;      // frames in flight the memory holds
+    size_t budget_frames = 4;       // the frame budget at the start
+    size_t slot_bytes = 0;          // one frame in flight (ONLY / SHARE: its fit)
+    bool auto_pool = false;         // a default extract's: its threads are published once all start
+    TarGpuMode gpu = TarGpuMode::NONE;
+    double share = -1.0;            // SHARE: the CPU's share of eligible frames
+    std::vector<size_t> gpu_frames; // the frames this consumer needs; empty = every frame
+    // The tar bytes a delivery of frame k to a destination is worth (a
+    // partition clips a boundary frame to its range; a selection to its ranges).
+    std::function<uint64_t(int, size_t)> delivered;
+  };
+
+  // Global frame budget. A permit covers dispatch through take(), then the
+  // consumer's reservations cover the returned FrameBuf's lifetime.
+  // try_acquire (opportunistic prefetch) yields to any thread blocked in
+  // acquire, so a starved consumer always wins the next permit over another
+  // consumer's read-ahead -- fair and starvation-free.
+  struct Budget {
+    std::mutex mx; std::condition_variable cv; size_t permits; int waiters = 0;
+    explicit Budget(size_t p) : permits(p) {}
+    void acquire() {
+      std::unique_lock<std::mutex> lk(mx);
+      ++waiters; cv.wait(lk, [&] { return permits > 0; }); --waiters; --permits;
+    }
+    bool try_acquire() {
+      std::lock_guard<std::mutex> lk(mx);
+      if (waiters > 0 || permits == 0) return false;
+      --permits; return true;
+    }
+    void release() { { std::lock_guard<std::mutex> lk(mx); ++permits; } cv.notify_one(); }
+    // Raise the ceiling mid-run (called once when GPU decoders engage): add
+    // permits and wake any blocked acquirers.  Only ever grows, so it cannot
+    // break the deadlock-freedom argument -- more permits is strictly more
+    // concurrency, never less.
+    void grow(size_t delta) {
+      if (!delta) return;
+      { std::lock_guard<std::mutex> lk(mx); permits += delta; }
+      cv.notify_all();
+    }
+  };
+
+  struct DItem { int dest; size_t order; size_t k; bool count_read; };   // dispatch-queue item
+  // Read-done queue (the decouple): the reader pool preads each dispatched
+  // frame's compressed bytes into an owned buffer and hands it here; the
+  // decoder pool decompresses from it.  Splitting the fused pread+decompress
+  // into two stages lets reading and decoding scale INDEPENDENTLY -- a cold-
+  // read-bound extract feeds more readers, a decode-bound one more decoders.
+  // In flight frames stay bounded by the same permit budget (a permit spans
+  // dispatch->consume across BOTH queues), so ddq cannot grow past the budget.
+  // The compressed bytes are a FrameVec (v0.18.63, the pre-tag review's wasted
+  // work): default-initialised, and its blocks come from FrameMem, which hands
+  // a freed block to the next frame instead of faulting in a new one.
+  // `cpu`: only a CPU decoder may take it in a routed mode -- a frame no GPU
+  // can decode, or one reclaimed from a stalled GPU.
+  // `counted`: its compressed bytes count as read (false for a partition's
+  // leading boundary frame, which the previous partition read and counted too).
+  struct RItem { int dest; size_t order; size_t k; FrameVec comp; bool cpu; bool counted; };
+  struct Dest { std::mutex mx; std::condition_variable cv; std::map<size_t, FrameBuf> ready; };
+
+  Cfg cfg;
+  const std::vector<uint64_t> & c_off;
+  const std::vector<uint64_t> & u_off;
+  const Options & dopt;
+  Meter * const meter;
+  Budget budget;
+  const bool routed;
+
+  std::mutex qmx; std::condition_variable qcv;
+  std::deque<DItem> dq; bool qdone = false;
+  std::mutex ddmx; std::condition_variable ddcv;
+  std::deque<RItem> ddq; bool ddqdone = false;
+  size_t ddq_cpu = 0;                 // items in ddq with `cpu` set
+  // The GPU side as the routing sees it, under ddmx.
+  int  gpu_live = 0;                  // streams started and not gone (initializing or up)
+  int  gpu_ready = 0;                 // streams up and not gone
+  int  gpu_started = 0, gpu_lost = 0; // for the fallback warning
+  bool gpu_resolved = false;          // no further stream will start
+  bool fallback_said = false;
+  uint64_t cpu_claims = 0, gpu_claims = 0;   // eligible frames each side took
+  std::vector<Dest> dests;
+
+  // GZSTD_DEBUG_POOL_GPU_FIRST=1 (test-only, with GZSTD_POOL_GPU): the CPU
+  // decoders wait until a GPU worker has claimed its first batch, so a cell
+  // about the GPU's batches does not hang on GPU bringup beating the CPU
+  // decoders -- on a busy host it often lost, and the cells skipped as not
+  // exercised.  Opened by that claim, by every way the GPU can drop out (no
+  // device, a failed bringup, a worker given up on), and after 60 s regardless.
+  std::mutex gf_mx; std::condition_variable gf_cv; bool gf_open = true;
+
+  // START-HIGH / CONTRACT pools.  Spawned up front and touched ONLY by the
+  // controller thread (or up front), joined in stop() -- no concurrent
+  // access; reserved so the vectors never reallocate while a worker holds a
+  // retire-flag pointer.
+  std::vector<std::thread> readers, dworkers;
+  std::vector<std::unique_ptr<std::atomic<bool>>> r_retire, d_retire;
+  bool pool_failed = false;
+  std::atomic<int> cpu_used{0};          // CPU decoders that decoded a frame (routed modes)
+  std::atomic<uint64_t> cpu_dec_frames{0};
+
+  // GPU: the largest eligible frame (sizes the VRAM), how many there are, and
+  // what they decode to.
+  size_t g_usz = 0, g_csz = 0, n_elig = 0;
+  uint64_t g_work = 0;
+  bool gpu_capable = false;
+  std::vector<std::thread> gpu_dworkers;
+  std::atomic<uint64_t> gpu_dec_frames{0};   // frames decoded on a GPU stream
+  std::atomic<uint64_t> gpu_resc_frames{0};  // GPU-eligible frames CPU-rescued
+  std::atomic<int>      gpu_dev_up{0};        // GPU decoders that initialised
+#ifdef HAVE_NVCOMP
+  size_t gpu_batch = 0;
+  // Once only (the controller asks again and again).  Not a call_once: the
+  // first caller can sit for good in a call teardown gives up on
+  // (GzGpuCallWatch), and must not park inside a once_flag in this frame.
+  std::atomic<bool> gpu_spawn_started{false};
+  // The controller's calls into the driver when it brings the GPU in: teardown
+  // may give up on them, so they read a copy of the options.
+  GzGpuCallWatchP ctl_watch = std::make_shared<GzGpuCallWatch>();
+  // The eager start's own thread and watch (GZSTD_POOL_GPU, --gpu-only,
+  // --cpu-share).  A GPU-only run's is timed (gz_gpu_watch_new).
+  GzGpuCallWatchP eager_watch;
+  std::shared_ptr<const Options> sopt;
+  // THE STALL GUARD (v0.18.0).  A CUDA or nvCOMP call that never returns used to
+  // hang the whole extraction: the batch's frames never reached their consumers,
+  // so every parse thread waited in take() forever, and teardown joined the
+  // stuck thread.  The fix mirrors GPU decompression's (GzDecompInflight): the
+  // run is not ENDED but FINISHED.  Each GPU worker publishes what it is doing; a
+  // watchdog gives up on a worker that has sat in one batch past its deadline,
+  // COPIES the batch's compressed frames back onto the decode queue for the CPU
+  // decoders (at least one is always running while frames are outstanding), and
+  // retires the device.  The stuck call may still be reading those buffers, so
+  // they are copied, never moved.  Should the call ever return, the worker sees
+  // that it was given up on and PARKS for good without touching the run:
+  // returning would run the rest of its batch against state that may be gone.
+  // Teardown detaches it and main leaves by _Exit (g_gpu_thread_parked).
+  //
+  // A batch's deadline is that of GPU decompression's reclaim: 8x the device's
+  // EMA of healthy batch times, 6 s at least.  MEASURED here (H100s, a box at
+  // load ~150 with two cards busy with other tenants): pool batches of 1 MiB
+  // frames took 8-39 ms.  Bringup and the final release of a device's buffers
+  // hold no frames, so a worker stuck in either blocks nothing until teardown
+  // waits for it; only then is it given up on, 6 s after the phase began --
+  // except where frames wait for it: under --cpu-share a stream stuck starting
+  // is given up on after the GPU initialization timeout (60 s), and the CPUs
+  // take its share; under --gpu-only that timeout ends the run (exit 5,
+  // gz_gpu_init_timer_add).  MEASURED: bringup took 1.1-1.2 s on six devices at
+  // once, so a slow but healthy bringup still helps the run instead of being
+  // written off mid-way.  cuInit and device ranking (gz_cuda_usable_count,
+  // select_best_gpus) run before any worker exists; on the controller and the
+  // eager start they are watched calls that teardown can give up on
+  // (GzGpuCallWatch, v0.18.64).
+  //
+  // Giving up on a healthy-but-slow worker costs that device for the rest of the
+  // run, never correctness: its frames are decoded by the CPU like any other.
+  struct GpuWatch {
+    enum Phase { Idle, Init, Batch, Release, Done };
+    std::mutex m;
+    std::condition_variable cv;      // Done / abandoned, for teardown and the test hook
+    Phase phase = Idle;
+    uint64_t since = 0;              // when the current watched phase began
+    uint64_t ema = 0;                // EMA of healthy batch durations (ns)
+    std::vector<RItem> * batch = nullptr;   // the claimed frames while phase == Batch
+    int dev = -1;
+    bool abandoned = false;          // one-way, set by the watchdog
+    // Never returns.  Touches nothing but this object, which the parked
+    // worker's own shared_ptr keeps alive after the run is gone.
+    [[noreturn]] void park() {
+      std::unique_lock<std::mutex> lk(m);
+      for (;;) cv.wait(lk);
+    }
+  };
+  std::vector<std::shared_ptr<GpuWatch>> gpu_watch;   // paired with gpu_dworkers
+  std::atomic<uint64_t> gpu_recl_frames{0};           // frames taken from a stuck GPU
+  std::thread gpu_watch_thr;
+  std::mutex gw_mx; std::condition_variable gw_cv; bool gw_stop = false;
+  std::atomic<bool> gw_teardown{false};   // teardown is waiting on the GPU workers
+#endif
+
+  explicit TarDecodePool(Cfg c)
+    : cfg(std::move(c)), c_off(*cfg.c_off), u_off(*cfg.u_off), dopt(*cfg.dopt),
+      meter(cfg.meter), budget(cfg.budget_frames), routed(tar_gpu_routed(cfg.gpu)),
+      dests(cfg.n_dest)
+  {
+    auto note = [&](size_t k) {
+      if (!tar_gpu_eligible(u_off, k)) return;
+      ++n_elig;
+      g_work += u_off[k + 1] - u_off[k];
+      g_usz = std::max(g_usz, (size_t)(u_off[k + 1] - u_off[k]));
+      g_csz = std::max<size_t>(g_csz, (size_t)(c_off[k + 1] - c_off[k]));
+    };
+    if (cfg.gpu_frames.empty()) { for (size_t k = 0; k + 1 < u_off.size(); ++k) note(k); }
+    else                        { for (size_t k : cfg.gpu_frames) note(k); }
+    gpu_capable = cfg.gpu != TarGpuMode::NONE && !dopt.cpu_only && g_usz > 0;
+    // 2x: a keep-or-revert spawns a stage back after contracting it, so total
+    // spawns per stage can exceed n_dec_max (retire flags are heap-stable
+    // unique_ptrs + the vectors are controller-only, so this only avoids churn).
+    readers.reserve((size_t)cfg.n_dec_max * 2);  dworkers.reserve((size_t)cfg.n_dec_max * 2);
+    r_retire.reserve((size_t)cfg.n_dec_max * 2); d_retire.reserve((size_t)cfg.n_dec_max * 2);
+#ifdef HAVE_NVCOMP
+    sopt = std::make_shared<const Options>(dopt);
+    eager_watch = cfg.gpu == TarGpuMode::ONLY ? gz_gpu_watch_new(dopt)
+                                               : std::make_shared<GzGpuCallWatch>();
+    // Target GPU batch, capped by the host-RAM ceiling (no point buffering more
+    // frames than could ever be in flight); an explicit --gpu-batch is a
+    // ceiling too (spawn_gpu fits a routed mode's to the memory).
+    gpu_batch = std::min<size_t>(cfg.ram_cap_frames, 64);
+    if (dopt.gpu_batch_user_set && dopt.gpu_batch_cap > 0) gpu_batch = dopt.gpu_batch_cap;
+    gpu_batch = std::max<size_t>(1, gpu_batch);
+    if (cfg.gpu == TarGpuMode::HOOK && gpu_capable && std::getenv("GZSTD_DEBUG_POOL_GPU_FIRST"))
+      gf_open = false;   // no thread yet
+#endif
+    // Nothing for a GPU to do: route nothing to one.
+    if (routed && !gpu_capable) gpu_resolved = true;
+  }
+
+  TarDecodePool(const TarDecodePool &) = delete;
+  TarDecodePool & operator=(const TarDecodePool &) = delete;
+
+  void gf_release() {
+    { std::lock_guard<std::mutex> lk(gf_mx); gf_open = true; }
+    gf_cv.notify_all();
+  }
+
+  // ---- the routing (under ddmx) ----
+  // May a CPU decoder take an eligible frame now?
+  bool cpu_may_take_gpu_frame_locked() const {
+    if (!routed) return true;
+    if (gpu_resolved && gpu_live == 0) return true;      // no GPU left, none to come
+    if (cfg.gpu == TarGpuMode::ONLY) return false;
+    if (gpu_ready == 0) return false;                     // SHARE: the startup barrier
+    if (cfg.share <= 0.0) return false;
+    return double(cpu_claims) / double(cpu_claims + gpu_claims + 1) < cfg.share + 0.02;
+  }
+  // May a GPU stream take eligible frames now?
+  bool gpu_may_take_locked() const {
+    if (cfg.gpu != TarGpuMode::SHARE) return true;
+    if (cfg.share <= 0.0) return true;
+    return double(cpu_claims) / double(cpu_claims + gpu_claims + 1) >= cfg.share - 0.02;
+  }
+  // How many eligible frames one GPU claim may take: under --cpu-share, no more
+  // than keeps the CPU's claims within the band below its share once they are
+  // counted (at least one).  A greedy batch took every frame queued: 14 of 15
+  // frames at --cpu-share 0.3, where the plain decode's smaller batches land
+  // near it (26% of 39 frames at 0.3, 62% at 0.7).
+  size_t share_claim_cap_locked() const {
+    if (cfg.gpu != TarGpuMode::SHARE || cfg.share <= 0.02) return (size_t)-1;
+    const double room = double(cpu_claims) / (cfg.share - 0.02)
+                      - double(cpu_claims) - double(gpu_claims) - 1.0;
+    return room >= 1.0 ? (size_t)room : 1;
+  }
+  void push_locked(RItem && it, bool front) {
+    if (it.cpu) ++ddq_cpu;
+    if (front) ddq.push_front(std::move(it)); else ddq.push_back(std::move(it));
+  }
+  RItem take_at_locked(std::deque<RItem>::iterator i) {
+    RItem r = std::move(*i);
+    ddq.erase(i);
+    if (r.cpu) --ddq_cpu;
+    return r;
+  }
+
+  // Everything that decides whether the CPU decodes eligible frames from here on
+  // (a stream gone, the start settled) says so once, when it does.  Under ddmx.
+  // Not when no eligible frame is left to decode, and not under the legacy
+  // modes, which never told the GPUs' share apart.
+  void maybe_say_fallback_locked() {
+    if (!routed || fallback_said || !gpu_resolved || gpu_live > 0) return;
+    if (!gpu_capable) return;                       // the archive held nothing for a GPU
+    const bool eligible_left = !ddqdone || ddq.size() > ddq_cpu;
+    if (!eligible_left) return;
+    fallback_said = true;
+#ifdef HAVE_NVCOMP
+    g_gpu_cpu_rescue_runs.fetch_add(1, std::memory_order_relaxed);
+#endif
+    // The decoders the pool starts (the threads past its first are started
+    // beside this, and a thread limit may refuse some).
+    const int threads = cfg.n_dec_max;
+    std::string l;
+    const char * what = cfg.gpu == TarGpuMode::ONLY ? "--gpu-only" : "--cpu-share";
+    if (gpu_started == 0)
+      l = std::string("WARNING: ") + what + ": no GPU decode stream could start for this "
+          "archive (see above); decoding it on the CPU (up to " + std::to_string(threads) + " threads).\n";
+    else if (gpu_lost >= gpu_started)
+      l = std::string("WARNING: all GPUs failed; finishing decompression on CPU (up to ")
+          + std::to_string(threads) + " threads).\n"
+          "  The remaining frames are being processed on the CPU instead, "
+          "without GPU acceleration.\n";
+    else
+      l = "WARNING: " + std::to_string(gpu_lost) + " of " + std::to_string(gpu_started)
+          + " GPU decode streams were lost (failed or retired) and the others finished; "
+            "finishing the remaining frames on CPU (up to " + std::to_string(threads) + " threads).\n";
+    vlog(V_DEFAULT, dopt, l);
+  }
+  // A GPU stream is gone: `was_ready` if it had come up, `lost` unless it ran
+  // out of work.  Exactly once per stream (see GpuWatch: the watchdog accounts
+  // for one it gave up on, which then never returns into the run).
+  void gpu_gone(bool was_ready, bool lost) {
+    {
+      std::lock_guard<std::mutex> lk(ddmx);
+      --gpu_live;
+      if (was_ready) --gpu_ready;
+      if (lost) ++gpu_lost;
+      maybe_say_fallback_locked();
+    }
+    ddcv.notify_all();
+  }
+  void gpu_resolve() {
+    {
+      std::lock_guard<std::mutex> lk(ddmx);
+      gpu_resolved = true;
+      maybe_say_fallback_locked();
+    }
+    ddcv.notify_all();
+  }
+
+  // ---- readers and CPU decoders ----
+  // One reader: pop a dispatched frame, pread its compressed bytes, hand the
+  // owned buffer to the decode queue.  I/O only -- no decompress.
+  // A `retire` flag (per worker) lets the controller CONTRACT a stage: the
+  // worker observes it in the wait predicate and exits (a stage is never
+  // contracted below 1, so any leftover work is picked up by the survivors).
+  void reader_loop(std::atomic<bool> * retire) {
+    for (;;) {
+      DItem it;
+      {
+        std::unique_lock<std::mutex> lk(qmx);
+        qcv.wait(lk, [&] { return !dq.empty() || qdone
+                                  || retire->load(std::memory_order_relaxed); });
+        if (retire->load(std::memory_order_relaxed)) break;   // contracted
+        if (dq.empty()) break;                                 // qdone, nothing left
+        it = dq.front(); dq.pop_front();
+      }
+      FrameVec comp((size_t)(c_off[it.k + 1] - c_off[it.k]));
+      pread_seek_into(cfg.fd, c_off, it.k, comp.data(), meter, it.count_read);
+      {
+        std::lock_guard<std::mutex> lk(ddmx);
+        push_locked(RItem{ it.dest, it.order, it.k, std::move(comp),
+                           routed && !tar_gpu_eligible(u_off, it.k), it.count_read }, false);
+      }
+      // A routed frame may be one only a GPU, or only a CPU, may take: wake both.
+      if (routed) ddcv.notify_all(); else ddcv.notify_one();
+    }
+  }
+  void publish(int dest, size_t order, FrameBuf && fb) {
+    {
+      std::lock_guard<std::mutex> lk(dests[(size_t)dest].mx);
+      dests[(size_t)dest].ready.emplace(order, std::move(fb));
+    }
+    dests[(size_t)dest].cv.notify_one();
+  }
+  // One decoder: pop a read frame, decompress it (the verified seek path),
+  // deposit it in its consumer's reorder buffer.  Its context is made at its
+  // first frame: a routed mode's decoders mostly stand by for the GPUs.
+  void decoder_loop(std::atomic<bool> * retire) {
+    {
+      std::unique_lock<std::mutex> lk(gf_mx);
+      gf_cv.wait_for(lk, std::chrono::seconds(60), [&] { return gf_open; });
+    }
+    ZSTD_DCtx * dctx = nullptr;
+    bool used = false;
+    for (;;) {
+      RItem it;
+      bool share_claim = false;
+      {
+        std::unique_lock<std::mutex> lk(ddmx);
+        if (!routed) {
+          ddcv.wait(lk, [&] { return !ddq.empty() || ddqdone
+                                    || retire->load(std::memory_order_relaxed); });
+          if (retire->load(std::memory_order_relaxed)) break;   // contracted
+          if (ddq.empty()) break;                               // ddqdone, nothing left
+          it = take_at_locked(ddq.begin());
+        } else {
+          ddcv.wait(lk, [&] { return ddq_cpu > 0 || (ddq.empty() && ddqdone)
+                                    || (!ddq.empty() && cpu_may_take_gpu_frame_locked())
+                                    || retire->load(std::memory_order_relaxed); });
+          if (retire->load(std::memory_order_relaxed)) break;
+          if (ddq_cpu > 0) {
+            auto i = ddq.begin();
+            while (!i->cpu) ++i;
+            it = take_at_locked(i);
+          } else if (!ddq.empty()) {
+            it = take_at_locked(ddq.begin());
+            ++cpu_claims;
+            share_claim = cfg.gpu == TarGpuMode::SHARE;
+          } else {
+            break;                                              // ddqdone, nothing left
+          }
+        }
+      }
+      if (share_claim) ddcv.notify_all();   // the ratio moved: a stream may take now
+      if (!dctx) {
+        dctx = ZSTD_createDCtx();
+        if (!dctx) die("failed to create ZSTD_DCtx");
+        apply_decode_options(dctx, dopt);
+      }
+      if (!used && routed) {
+        used = true;
+        const int n = cpu_used.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (meter) meter->note_cpu_decode_threads(n);
+      }
+      const size_t usz = (size_t)(u_off[it.k + 1] - u_off[it.k]);
+      FrameBuf fb = decompress_seek_frame(it.comp.data(), it.comp.size(), usz, it.k, dctx);
+      cpu_dec_frames.fetch_add(1, std::memory_order_relaxed);
+      // take() may immediately release/reuse this slot after publication.
+      // Drop the compressed allocation first so a successor's buffers cannot
+      // overlap it.
+      FrameVec().swap(it.comp);
+      publish(it.dest, it.order, std::move(fb));
+    }
+    if (dctx) ZSTD_freeDCtx(dctx);
+  }
+
+  // Publish the LIVE active reader count.  The governor divides its
+  // source-busy fraction by Meter::reader_threads, which DEFAULTS TO 1 — so
+  // without this, ~15 concurrently preading pool readers would report ~15x
+  // busy and force a source-bound verdict regardless of the truth.  This pool
+  // starts high and contracts, so the count has to follow spawn/retire rather
+  // than be written once.
+  void publish_readers() {
+    if (!meter) return;
+    int active = 0;
+    for (auto & f : r_retire) if (!f->load(std::memory_order_relaxed)) ++active;
+    meter->reader_threads.store(std::max(1, active), std::memory_order_relaxed);
+  }
+  // A start that throws (ROADMAP 45e: a PID or task limit) leaves no flag
+  // without its thread behind it.
+  void spawn_reader() {
+    r_retire.push_back(std::make_unique<std::atomic<bool>>(false));
+    try {
+      gz_extract_thread_gate();
+      readers.emplace_back(&TarDecodePool::reader_loop, this, r_retire.back().get());
+    } catch (...) { r_retire.pop_back(); throw; }
+    publish_readers();
+  }
+  void spawn_decoder() {
+    d_retire.push_back(std::make_unique<std::atomic<bool>>(false));
+    try {
+      gz_extract_thread_gate();
+      dworkers.emplace_back(&TarDecodePool::decoder_loop, this, d_retire.back().get());
+    } catch (...) { d_retire.pop_back(); throw; }
+    // An automatic pool can fall back after partial startup. Publish its
+    // count only once the whole startup succeeds; idle threads decoded none.
+    // A routed mode's decoders count when they decode (decoder_loop).
+    if (!meter || cfg.auto_pool || routed) return;
+    int active = 0;
+    for (auto & f : d_retire) if (!f->load(std::memory_order_relaxed)) ++active;
+    meter->note_cpu_decode_threads(active);
+  }
+  // Retire the newest still-active worker of a stage and wake the queue so it
+  // observes the flag and exits.  Callers keep >= 1 active.
+  void retire_reader() {
+    for (auto it = r_retire.rbegin(); it != r_retire.rend(); ++it)
+      if (!(*it)->load(std::memory_order_relaxed)) { (*it)->store(true, std::memory_order_relaxed); break; }
+    publish_readers();
+    qcv.notify_all();
+  }
+  void retire_decoder() {
+    for (auto it = d_retire.rbegin(); it != d_retire.rend(); ++it)
+      if (!(*it)->load(std::memory_order_relaxed)) { (*it)->store(true, std::memory_order_relaxed); break; }
+    ddcv.notify_all();
+  }
+  // Bring both pools up to `target` (the start-high spawn).
+  void grow_pool(int target) {
+    target = std::min(target, cfg.n_dec_max);
+    while ((int)readers.size()  < target) spawn_reader();
+    while ((int)dworkers.size() < target) spawn_decoder();
+  }
+  // The controller's re-spawn after a contraction it reverts, and the routed
+  // modes' growth after their essential threads: as many of `n` as the thread
+  // allowance starts (ROADMAP 45e), never an exception out of the caller.
+  int try_spawn(bool reader, int n) {
+    int k = 0;
+    try { for (; k < n; ++k) { if (reader) spawn_reader(); else spawn_decoder(); } }
+    catch (const std::system_error &) {} catch (const std::bad_alloc &) {}
+    return k;
+  }
+  // A POOL IS OPTIONAL, so a thread it cannot start (a PID limit's EAGAIN, or
+  // no memory for a thread) leaves the consumer to decode inline, as the
+  // DirectWriter's drain thread falls back to synchronous writes (review).
+  // Nothing has been dispatched yet, so no frame is in the pool and no permit
+  // is held: join the idle workers now so the fallback keeps only its own
+  // threads.  False: no pool.
+  bool start(int target) {
+    bool failed = false;
+    try { grow_pool(target); }
+    catch (const std::system_error &) { failed = true; }
+    catch (const std::bad_alloc &)    { failed = true; }
+    if (failed) {
+      pool_failed = true;
+      gf_release();
+      { std::lock_guard<std::mutex> lk(qmx); qdone = true; }
+      qcv.notify_all();
+      for (auto & t : readers) t.join();
+      { std::lock_guard<std::mutex> lk(ddmx); ddqdone = true; }
+      ddcv.notify_all();
+      for (auto & t : dworkers) t.join();
+      readers.clear(); dworkers.clear(); r_retire.clear(); d_retire.clear();
+      if (meter) meter->reader_threads.store(1, std::memory_order_relaxed);
+      return false;
+    }
+    if (cfg.auto_pool && meter && !dworkers.empty())
+      meter->note_cpu_decode_threads((int)dworkers.size());
+    return true;
+  }
+
+  // ---- the consumer's side ----
+  void dispatch(int dest, size_t order, size_t k, bool count_read) {
+    { std::lock_guard<std::mutex> lk(qmx); dq.push_back(DItem{ dest, order, k, count_read }); }
+    qcv.notify_one();
+  }
+  FrameBuf take(int dest, size_t order) {
+    Dest & d = dests[(size_t)dest];
+    std::unique_lock<std::mutex> lk(d.mx);
+    d.cv.wait(lk, [&] { return d.ready.count(order) != 0; });
+    auto itr = d.ready.find(order);
+    FrameBuf f = std::move(itr->second); d.ready.erase(itr);
+    return f;
+  }
+  size_t dq_size()  { std::lock_guard<std::mutex> lk(qmx);  return dq.size(); }
+  size_t ddq_size() { std::lock_guard<std::mutex> lk(ddmx); return ddq.size(); }
+
+#ifdef HAVE_NVCOMP
+  // ---- the GPU streams ----
+  // `sw`: the watch of the thread it runs on (the controller's, or the eager
+  // start's own thread), whose driver calls teardown or the eager wait can give
+  // up on; null runs them plainly.
+  void spawn_gpu(GzGpuCallWatch * sw);
+  void gpu_worker(int dev, std::shared_ptr<GpuWatch> w, GzGpuCallWatchP iw, double frac);
+  void watchdog_loop();
+  // The eager start (HOOK, ONLY, SHARE): on a thread of its own, waited for at
+  // most the GPU initialization timeout (v0.18.64): a driver that never answers
+  // starting CUDA or ranking the devices is given up on, loudly -- the CPU
+  // decoders carry the extract under --cpu-share and GZSTD_POOL_GPU (the
+  // fixed-share hybrid's rule); a --gpu-only run stops, exit 5.  Given up on, it
+  // started no GPU worker, and the GZSTD_DEBUG_POOL_GPU_FIRST gate it would have
+  // opened is opened here.  No thread for it: here, as before.
+  void start_gpu_eager() {
+    std::thread eager;
+    if (gz_try_thread(eager, [this, w = eager_watch] {
+          spawn_gpu(w.get());
+          w->finish();
+        })) {
+      GzGiveUp g;
+      g.limit_s = gz_gpu_init_timeout_secs();
+      if (gz_gpu_watch_settle(*eager_watch, now_ns(), dopt.verbosity, g)) {
+        eager.join();
+      } else {
+        eager.detach();
+        if (cfg.gpu == TarGpuMode::ONLY) {
+          double secs = 0;
+          const char * what = "";
+          {
+            std::lock_guard<std::mutex> lk(eager_watch->m);
+            secs = double(now_ns() - eager_watch->since) / 1e9;
+            what = eager_watch->what;
+          }
+          die(gz_gpu_init_fail_msg(gz_gpu_only_flag(dopt), -1, secs, what), EXIT_GPU_FAIL);
+        }
+        gf_release();
+      }
+    } else {
+      spawn_gpu(nullptr);
+    }
+    gpu_resolve();
+  }
+#else
+  void spawn_gpu(void *) {}
+  void start_gpu_eager() { gpu_resolve(); }
+#endif
+
+  int active_readers() const {
+    int n = 0;
+    for (auto & f : r_retire) if (!f->load(std::memory_order_relaxed)) ++n;
+    return n;
+  }
+  int active_decoders() const {
+    int n = 0;
+    for (auto & f : d_retire) if (!f->load(std::memory_order_relaxed)) ++n;
+    return n;
+  }
+
+  // Drain the pipeline stage by stage, once every consumer has taken every
+  // frame it dispatched: readers finish first (draining dq into ddq), THEN
+  // close the decode queue so no reader pushes after ddqdone, THEN let the
+  // decoders AND GPU workers (both pop ddq) drain it and exit.  The caller
+  // stops anything else that spawns into the pool (its controller) first.
+  void stop() {
+    { std::lock_guard<std::mutex> lk(qmx); qdone = true; }
+    qcv.notify_all();
+    for (auto & t : readers) if (t.joinable()) t.join();
+    { std::lock_guard<std::mutex> lk(ddmx); ddqdone = true; }
+    ddcv.notify_all();
+    for (auto & t : dworkers) if (t.joinable()) t.join();
+#ifdef HAVE_NVCOMP
+    // A GPU worker either finishes or is given up on by the watchdog (see
+    // GpuWatch); one it gave up on may never return, so it is detached, never
+    // joined.  Wait for the verdict first: deciding join-or-detach before the
+    // watchdog has spoken would join a stuck worker.
+    gw_teardown.store(true, std::memory_order_relaxed);
+    for (size_t i = 0; i < gpu_dworkers.size(); ++i) {
+      GpuWatch & w = *gpu_watch[i];
+      bool gone;
+      {
+        std::unique_lock<std::mutex> lk(w.m);
+        w.cv.wait(lk, [&] { return w.phase == GpuWatch::Done || w.abandoned; });
+        gone = w.abandoned;
+      }
+      if (gone) gpu_dworkers[i].detach(); else gpu_dworkers[i].join();
+    }
+    if (gpu_watch_thr.joinable()) {
+      { std::lock_guard<std::mutex> lk(gw_mx); gw_stop = true; }
+      gw_cv.notify_all();
+      gpu_watch_thr.join();
+    }
+#endif
+  }
+  // The -v line on what the GPU streams did (after stop()).
+  void report_gpu(const char * who) {
+    if (dopt.verbosity < V_VERBOSE || gpu_dev_up.load(std::memory_order_relaxed) <= 0) return;
+    char b[208];
+    std::snprintf(b, sizeof b,
+      "%s: %d GPU stream(s), %llu frame(s) GPU-decoded, %llu rescued to CPU", who,
+      gpu_dev_up.load(std::memory_order_relaxed),
+      (unsigned long long)gpu_dec_frames.load(std::memory_order_relaxed),
+      (unsigned long long)gpu_resc_frames.load(std::memory_order_relaxed));
+    std::string l = b;
+    if (routed) l += ", " + std::to_string(cpu_dec_frames.load(std::memory_order_relaxed))
+                   + " on the CPU decoders";
+#ifdef HAVE_NVCOMP
+    if (const uint64_t r = gpu_recl_frames.load(std::memory_order_relaxed))
+      l += ", " + std::to_string(r) + " reclaimed from a stalled GPU";
+#endif
+    vlog(V_VERBOSE, dopt, l + "\n");
+  }
+};
+
+#ifdef HAVE_NVCOMP
+void TarDecodePool::spawn_gpu(GzGpuCallWatch * sw)
+{
+  if (!gpu_capable || gpu_spawn_started.exchange(true)) return;
+  const int dc = gz_gpu_watched(sw, "starting CUDA", "bringup", [o = sopt] {
+    return gz_cuda_usable_count(*o, "tar decode pool");
+  });
+  int ndev = dopt.gpu_devices > 0 ? std::min(dopt.gpu_devices, dc) : dc;
+  // AN EXPLICIT REQUEST STARTS THE CARDS A PLAIN DECODE OF THE SAME WORK WOULD
+  // (v0.18.39-48, gzstd_main): --gpu-only one per 8 GiB of what the eligible
+  // frames decode to, a fixed --cpu-share (a hybrid) two at most -- every card
+  // costs ~0.5 s to start and exit whether or not it gets a frame.  Not when
+  // --gpu-devices, --gpu-order=ranked or a CUDA_VISIBLE_DEVICES mask chose the set;
+  // --adapt's lazy engagement and the test hook keep every card, as before.
+  if (routed && dopt.gpu_devices <= 0 && !dopt.gpu_order_ranked
+      && !std::getenv("CUDA_VISIBLE_DEVICES")) {
+    const int cap = cfg.gpu == TarGpuMode::ONLY
+        ? (int)std::max<uint64_t>(1, (g_work + (8ull << 30) - 1) >> 33) : 2;
+    if (cap < ndev) {
+      vlog(V_VERBOSE, dopt, "[TAR] decode pool: " + std::to_string(cap) + " of "
+           + std::to_string(ndev) + " GPU(s) for " + std::to_string(g_work >> 20) + " MiB of "
+           + (cfg.gpu == TarGpuMode::ONLY ? "work (one per 8 GiB, as --gpu-only takes)"
+                                          : "work (two at most, as a hybrid decode takes)") + "\n");
+      ndev = cap;
+    }
+  }
+  if (ndev < 1) {   // no usable GPU (absent, or CUDA_VISIBLE_DEVICES-masked)
+    // --gpu-only refused this before the run (exit 2).  A fixed --cpu-share on a
+    // host with no usable GPU is the CPU alone, said at -v as a plain hybrid
+    // decode says it ("hybrid running CPU-only"), not a GPU that failed.
+    vlog(V_VERBOSE, dopt, "[TAR] decode pool: no GPU available; CPU decoders only\n");
+    if (routed) { std::lock_guard<std::mutex> lk(ddmx); fallback_said = true; }
+    gf_release();
+    return;
+  }
+  std::vector<int> pool_ids = gz_gpu_watched(sw, "ranking the devices", "bringup",
+                                             [o = sopt, dc, ndev] {
+                                               return select_best_gpus(dc, ndev, *o);
+                                             });
+  // A device an earlier reclaim gave up on (an earlier input in this
+  // invocation) still has a thread parked inside CUDA on it.
+  if (const uint64_t gone = g_decomp_abandoned.load(std::memory_order_relaxed))
+    pool_ids.erase(std::remove_if(pool_ids.begin(), pool_ids.end(),
+                     [gone](int d) { return d >= 0 && d < ADAPT_DL_MAX
+                                         && (gone & (1ull << d)); }),
+                   pool_ids.end());
+  if (pool_ids.empty()) {
+    vlog(routed ? V_DEFAULT : V_VERBOSE, dopt,
+         routed ? std::string("gzstd: warning: every GPU was retired earlier in this run; "
+                              "decoding this --tar archive on the CPU\n")
+                : std::string("[TAR] decode pool: every GPU was retired earlier in this run; CPU decoders only\n"));
+    gf_release();
+    return;
+  }
+  // --gpu-streams N: N independent streams a device (each its own worker,
+  // buffers and VRAM share); a decode's default is one.
+  const size_t streams = dopt.gpu_streams_user_set && dopt.gpu_streams > 0 ? dopt.gpu_streams : 1;
+  size_t target;
+  if (!routed) {
+    // VRAM dimension of the frame budget: the CPU-sized budget (2*n_dec_max)
+    // starves GPU batches on a CPU-poor box, so grow it to also cover
+    // ndev*gpu_batch frames in flight -- still capped by the host ceiling so
+    // RAM stays bounded.
+    target = std::min(cfg.ram_cap_frames,
+        (size_t)2 * (size_t)cfg.n_dec_max + pool_ids.size() * streams * gpu_batch);
+  } else {
+    // THE BATCHES THE MEMORY HOLDS, as gz_mem_fit_gpu_batch fits a plain decode's:
+    // the frames the pool's memory holds, less each device's CUDA context, each
+    // stream's rescue context and one batch of compressed frames that a stalled
+    // stream's reclaim copies, and less two frames a CPU decoder; then fewer
+    // frames a batch (down to GPU_MEM_MIN_BATCH), then fewer devices.  --gpu-only
+    // has no CPU route to fall back on for its eligible frames, so it runs one
+    // device at whatever batch fits, and says so.
+    const uint64_t slot = std::max<uint64_t>(1, cfg.slot_bytes);
+    auto room = [&](size_t d) -> uint64_t {
+      const uint64_t reserve = (uint64_t)d * GPU_CTX_HOST_BYTES
+                             + (uint64_t)d * streams * ZSTD_estimateDCtxSize()
+                             + (uint64_t)gpu_batch * g_csz;
+      const uint64_t res_frames = (reserve + slot - 1) / slot;
+      const uint64_t cpu = (uint64_t)2 * (uint64_t)cfg.n_dec_max;
+      const uint64_t have = cfg.ram_cap_frames;
+      return have > res_frames + cpu ? have - res_frames - cpu : 0;
+    };
+    const size_t want = pool_ids.size();
+    size_t fit_dev = 0, fit_batch = 0;
+    for (size_t d = want; d >= 1; --d) {
+      const uint64_t per = room(d) / ((uint64_t)d * streams);
+      if (per >= std::min<uint64_t>(gpu_batch, GPU_MEM_MIN_BATCH)) {
+        fit_dev = d; fit_batch = (size_t)std::min<uint64_t>(per, gpu_batch);
+        break;
+      }
+    }
+    if (!fit_dev && cfg.gpu == TarGpuMode::ONLY) {
+      fit_dev = 1;
+      fit_batch = (size_t)std::max<uint64_t>(1, std::min<uint64_t>(room(1) / streams, gpu_batch));
+      vlog(V_VERBOSE, dopt, "[TAR] memory: --gpu-only runs one GPU at " + std::to_string(fit_batch)
+           + " frame(s) a stream, more than the decode pool's memory share holds\n");
+    }
+    if (!fit_dev) {
+      vlog(V_DEFAULT, dopt, "gzstd: warning: --cpu-share: not one GPU's context and batches of "
+           + std::to_string(GPU_MEM_MIN_BATCH) + " frames fit the --tar decode pool's memory "
+           "share; decoding on the CPU\n");
+      { std::lock_guard<std::mutex> lk(ddmx); fallback_said = true; }   // said, once
+      gf_release();
+      return;
+    }
+    if (fit_dev < want || fit_batch < gpu_batch)
+      vlog(V_VERBOSE, dopt, "[TAR] memory: "
+           + (fit_dev < want ? std::to_string(fit_dev) + " of " + std::to_string(want) + " GPU(s), " : std::string())
+           + "batches of up to " + std::to_string(fit_batch) + " frame(s) a stream, not "
+           + std::to_string(gpu_batch) + ", fit the decode pool's memory share\n");
+    pool_ids.resize(fit_dev);
+    gpu_batch = fit_batch;
+    target = std::min<uint64_t>(std::max<uint64_t>(cfg.ram_cap_frames, 1),
+        (uint64_t)2 * (uint64_t)cfg.n_dec_max + (uint64_t)fit_dev * streams * fit_batch);
+    target = std::max(target, cfg.budget_frames);
+  }
+  if (target > cfg.budget_frames) budget.grow(target - cfg.budget_frames);
+  if (dopt.verbosity >= V_VERBOSE) {
+    char b[208];
+    std::snprintf(b, sizeof b,
+      "[TAR] decode pool: GPU decode on %zu device(s) x %zu stream(s), batch up to %zu frame(s), budget -> %zu\n",
+      pool_ids.size(), streams, gpu_batch, target);
+    vlog(V_VERBOSE, dopt, b);
+  }
+  // Each stream's share of its device's VRAM: --gpu-mem-frac when given, else
+  // the pool's own 0.85 of what is free, divided among the device's streams.
+  const double frac = std::max(0.05, std::min(0.95,
+      (dopt.gpu_mem_frac_user_set ? dopt.gpu_mem_fraction : 0.85) / double(streams)));
+  const size_t nworkers = pool_ids.size() * streams;
+  gpu_dworkers.reserve(gpu_dworkers.size() + nworkers);
+  gpu_watch.reserve(gpu_watch.size() + nworkers);
+  for (int d : pool_ids)
+    for (size_t s = 0; s < streams; ++s) {
+      gpu_watch.push_back(std::make_shared<GpuWatch>());
+      gpu_watch.back()->dev = d;
+    }
+  // The watchdog (see GpuWatch), started BEFORE any worker: a worker it does
+  // not guard could hold frames forever.  If it cannot start, no GPU worker
+  // is started either and the CPU decoders carry the run.  The list it scans
+  // is complete before it starts and never changes under it.
+  // Both this and each worker go through the extract's thread hook
+  // (GZSTD_DEBUG_EXTRACT_THREADS), so the suite can refuse them as a PID limit would.
+  try {
+    gz_extract_thread_gate();
+    gpu_watch_thr = std::thread(&TarDecodePool::watchdog_loop, this);
+  } catch (const std::system_error & e) {
+    if (dopt.verbosity >= V_NORMAL)
+      std::fprintf(stderr, "gzstd: warning: could not start the --tar GPU stall "
+                   "watchdog (%s); decoding on the CPU only\n", e.what());
+    gpu_watch.clear();
+    gf_release();
+    return;
+  }
+  for (size_t wi = 0; wi < gpu_watch.size(); ++wi) {
+    const std::shared_ptr<GpuWatch> w = gpu_watch[wi];
+    // A GPU-only run times each stream's start (exit 5 past the GPU
+    // initialization timeout, gz_gpu_init_timer_add): frames wait for it.
+    GzGpuCallWatchP iw = cfg.gpu == TarGpuMode::ONLY ? gz_gpu_watch_new(dopt, w->dev) : nullptr;
+    {
+      std::lock_guard<std::mutex> lk(ddmx);
+      ++gpu_live; ++gpu_started;
+    }
+    // Paired with gpu_watch by index; a watch whose thread never started
+    // stays Idle, which the watchdog ignores and teardown never reaches.
+    try {
+      gz_extract_thread_gate();
+      gpu_dworkers.emplace_back(&TarDecodePool::gpu_worker, this, w->dev, w, iw, frac);
+    } catch (const std::system_error & e) {
+      if (dopt.verbosity >= V_NORMAL)
+        std::fprintf(stderr, "gzstd: warning: could not start a --tar GPU decode "
+                     "worker (%s); the CPU decoders cover its share\n", e.what());
+      {   // never started: neither a stream that ran nor one that failed
+        std::lock_guard<std::mutex> lk(ddmx);
+        --gpu_live; --gpu_started;
+      }
+      gf_release();
+      break;
+    }
+  }
+}
+
+void TarDecodePool::watchdog_loop()
+{
+  // Its messages are built in fixed buffers: an allocation exception escaping
+  // a std::thread entry would call terminate.
+  const auto tick = std::chrono::milliseconds(250);
+  const uint64_t missed_ns = 3 * 250000000ull;
+  const uint64_t floor_ns = 6000000000ull;
+  // --cpu-share: a stream that has not started in the GPU initialization
+  // timeout holds the frames waiting at the share's barrier; give up on it.
+  const uint64_t init_ns = cfg.gpu == TarGpuMode::SHARE
+                         ? uint64_t(gz_gpu_init_timeout_secs()) * 1000000000ull : 0;
+  uint64_t last = now_ns();
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lk(gw_mx);
+      if (gw_cv.wait_for(lk, tick, [&] { return gw_stop; })) return;
+    }
+    const uint64_t now = now_ns();
+    // SIGSTOP, a debugger, or a starved scheduler can stop this thread
+    // along with the worker.  Nothing was observed during that gap, so
+    // it cannot show a call was stuck throughout it: restart the clocks.
+    const bool gap = now - last > missed_ns;
+    last = now;
+    for (const auto & wp : gpu_watch) {
+      GpuWatch & w = *wp;
+      std::vector<RItem> rescued;
+      GpuWatch::Phase ph;
+      uint64_t age = 0, lim = 0;
+      bool alloc_failed = false;
+      {
+        std::lock_guard<std::mutex> lk(w.m);
+        if (w.abandoned || w.phase == GpuWatch::Idle || w.phase == GpuWatch::Done) continue;
+        if (gap) { w.since = now; continue; }
+        ph  = w.phase;
+        const bool timed_init = ph == GpuWatch::Init && init_ns;
+        const bool teardown = gw_teardown.load(std::memory_order_relaxed);
+        if (ph != GpuWatch::Batch && !timed_init && !teardown) continue;
+        age = now - w.since;
+        // A frameless phase at teardown: 6 s; a --cpu-share stream starting:
+        // the GPU initialization timeout, or less once teardown waits on it.
+        lim = ph == GpuWatch::Batch ? std::max<uint64_t>(8 * w.ema, floor_ns)
+            : timed_init ? (teardown ? std::min(init_ns, floor_ns) : init_ns) : floor_ns;
+        if (age <= lim) continue;
+        if (ph == GpuWatch::Batch && w.batch) {
+          try {
+            rescued.reserve(w.batch->size());
+            for (const RItem & r : *w.batch)
+              rescued.push_back(RItem{ r.dest, r.order, r.k, r.comp, true, r.counted });
+          } catch (const std::bad_alloc &) { alloc_failed = true; }
+        }
+        if (!alloc_failed) w.abandoned = true;
+      }
+      if (alloc_failed)
+        die("a --tar GPU decode batch wedged, and there was not enough host "
+            "memory to copy its frames for the CPU decoders", EXIT_GPU_FAIL);
+      w.cv.notify_all();
+      gf_release();
+      if (w.dev >= 0 && w.dev < ADAPT_DL_MAX)
+        g_decomp_abandoned.fetch_or(1ull << w.dev, std::memory_order_relaxed);
+      g_gpu_thread_parked.store(true, std::memory_order_relaxed);
+      char l[320];
+      if (ph == GpuWatch::Batch)
+        std::snprintf(l, sizeof l,
+          "WARNING: [GPU%d] tar decode batch wedged %.1f s (limit %.1f s); "
+          "reclaiming %zu frame(s) for the CPU decoders and retiring the device\n",
+          w.dev, age / 1e9, lim / 1e9, rescued.size());
+      else if (ph == GpuWatch::Init && routed)
+        // An explicit request's stream that never came up is a failed GPU
+        // initialization, in the plain decode's words (gz_gpu_watch_give_up).
+        std::snprintf(l, sizeof l,
+          "WARNING: GPU initialization failed: [GPU%d] no answer from the GPU driver for "
+          "%.1f s while starting a --tar decode stream; the run goes on without that device.\n"
+          "  Check nvidia-smi and the kernel log (journalctl -k) for Xid errors.\n",
+          w.dev, age / 1e9);
+      else
+        std::snprintf(l, sizeof l,
+          "WARNING: [GPU%d] tar decode pool: %s stuck %.1f s (limit %.1f s); "
+          "leaving the device behind\n",
+          w.dev, ph == GpuWatch::Init ? "device bringup" : "freeing its buffers",
+          age / 1e9, lim / 1e9);
+      if (dopt.verbosity >= V_ERROR) {
+        if (g_progress_active.load(std::memory_order_relaxed))
+          std::fputs("\r\033[K", stderr);   // off the progress line, as vlog does
+        std::fputs(l, stderr);
+      }
+      if (!rescued.empty()) {
+        gpu_recl_frames.fetch_add(rescued.size(), std::memory_order_relaxed);
+        try {
+          std::lock_guard<std::mutex> lk(ddmx);
+          // To the FRONT: their consumers are already waiting for them.
+          for (auto it = rescued.rbegin(); it != rescued.rend(); ++it)
+            push_locked(std::move(*it), true);
+        } catch (const std::bad_alloc &) {
+          die("a --tar GPU decode batch was reclaimed, but there was not enough "
+              "host memory to queue its frames for the CPU decoders", EXIT_GPU_FAIL);
+        }
+        ddcv.notify_all();
+      }
+      // The worker it gave up on never returns into the run: account for it
+      // here.  In Batch it had come up; in Init it had not; in Release it had
+      // already gone.
+      if (ph == GpuWatch::Batch || ph == GpuWatch::Init)
+        gpu_gone(ph == GpuWatch::Batch, true);
+    }
+  }
+}
+
+void TarDecodePool::gpu_worker(int dev, std::shared_ptr<GpuWatch> w, GzGpuCallWatchP iw, double frac)
+{
+  // INSIDE A WATCHED PHASE THIS THREAD TOUCHES ONLY WHAT IT OWNS (Codex review,
+  // v0.18.66).  Once the watchdog has given up on it, stop() may return and the
+  // pool go; so what a phase's calls read -- the batch, the strides, the
+  // verbosity, whether the record wants a UUID -- is copied here, before any
+  // phase is entered, and the pool is touched again only after leave() says the
+  // worker was not given up on.
+  const size_t my_batch = gpu_batch, my_csz = g_csz, my_usz = g_usz;
+  const bool want_uuid = !dopt.stats_json.empty();
+  auto enter = [&](GpuWatch::Phase ph, std::vector<RItem> * b) {
+    std::lock_guard<std::mutex> lk(w->m);
+    w->phase = ph; w->batch = b; w->since = now_ns();
+  };
+  // Leave a watched phase.  False: the watchdog gave up on this worker
+  // meanwhile, and the caller must park without touching the run.
+  auto leave = [&](GpuWatch::Phase next, uint64_t batch_ns) -> bool {
+    {
+      std::lock_guard<std::mutex> lk(w->m);
+      if (w->abandoned) return false;
+      w->phase = next; w->batch = nullptr;
+      if (batch_ns) w->ema = w->ema ? (3 * w->ema + batch_ns) / 4 : batch_ns;
+    }
+    if (next == GpuWatch::Done) w->cv.notify_all();
+    return true;
+  };
+  // GZSTD_DEBUG_POOL_GPU_STALL=init|batch|release: the first worker to
+  // reach that phase stalls in it, as a call into a hung driver would,
+  // until the watchdog has given up on it (60 s at most), and then
+  // carries on as that call returning late would.  Test-only.  Armed
+  // (hook_take, which touches the pool) BEFORE the phase is entered; the wait
+  // inside it touches only the worker's own watch.
+  auto hook_take = [&](const char * ph) -> bool {
+    static const char * const want = ::getenv("GZSTD_DEBUG_POOL_GPU_STALL");
+    static std::atomic<bool> fired{false};
+    if (!want || std::strcmp(want, ph) != 0 || fired.exchange(true)) return false;
+    if (std::strcmp(ph, "batch") != 0) gf_release();   // holds no frames: let the CPU run
+    vlog(V_VERBOSE, dopt, "[STALL] tar decode pool GPU " + std::to_string(dev)
+         + ": stalling in " + ph + " until the watchdog gives up on it\n");
+    return true;
+  };
+  auto hook_wait = [&](bool armed) {
+    if (!armed) return;
+    std::unique_lock<std::mutex> lk(w->m);
+    w->cv.wait_for(lk, std::chrono::seconds(60), [&] { return w->abandoned; });
+  };
+  std::unique_ptr<PoolGpuDecoder> gd(new PoolGpuDecoder);
+  // Free the device's buffers inside a watched phase, then report done.
+  auto finish = [&] {
+    const bool hr = hook_take("release");
+    enter(GpuWatch::Release, nullptr);
+    hook_wait(hr);
+    gd.reset();
+    if (!leave(GpuWatch::Done, 0)) w->park();
+  };
+  const bool hi = hook_take("init");
+  const uint64_t init_t0 = now_ns();
+  enter(GpuWatch::Init, nullptr);
+  gz_gpu_watch_enter(iw.get(), "starting a --tar decode stream", "context");
+  hook_wait(hi);
+  const bool up = gd->init(dev, my_batch, my_csz, my_usz, frac);
+  // The --stats-json record's UUID, inside the same watched phase: a query that
+  // never returns is a stream that never came up (Codex review: after the
+  // phase, nothing watched it, and --gpu-only's frames waited on it for good).
+  std::string uuid;
+  if (up && want_uuid && gz_dpass_wants_uuid(dev)) {
+    cudaDeviceProp p {};
+    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) uuid = gz_cuda_uuid_str(p);
+    else (void)cudaGetLastError();
+  }
+  gz_gpu_watch_leave(iw.get());
+  if (!leave(GpuWatch::Idle, 0)) w->park();
+  if (!up) {
+    vlog(routed ? V_ERROR : V_VERBOSE, dopt,
+         routed ? "WARNING: [GPU" + std::to_string(dev) + "] tar decode stream unavailable ("
+                  + (gd->last_error.empty() ? std::string("bringup failed") : gd->last_error)
+                  + "); the run goes on without it\n"
+                : "[TAR] decode pool: GPU " + std::to_string(dev)
+                  + " unavailable (" + (gd->last_error.empty() ? std::string("bringup failed") : gd->last_error)
+                  + "); CPU decoders cover its share\n");
+    gf_release();
+    gpu_gone(false, true);
+    finish();
+    return;
+  }
+  if (dopt.verbosity >= V_DEBUG) {
+    char b[128];
+    std::snprintf(b, sizeof b, "[TAR] decode pool: GPU %d up in %.0f ms\n",
+                  dev, double(now_ns() - init_t0) / 1e6);
+    vlog(V_DEBUG, dopt, b);
+  }
+  gpu_dev_up.fetch_add(1, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lk(ddmx);
+    ++gpu_ready;
+  }
+  ddcv.notify_all();   // a share's barrier, and this stream's own first look
+  gz_dpass_up(dev, uuid);   // the extract's --stats-json record lists this device (gz_dpass_take)
+  // Per-worker CPU rescue context, used only when nvCOMP fails a frame
+  // or a claimed frame is too large for the GPU (> GPU_SUBCHUNK_MAX).
+  ZSTD_DCtx * rescue_dctx = nullptr;
+  auto rescue_ctx = [&]() -> ZSTD_DCtx * {
+    if (!rescue_dctx) {
+      rescue_dctx = ZSTD_createDCtx();
+      if (!rescue_dctx) die("failed to create ZSTD_DCtx");
+      apply_decode_options(rescue_dctx, dopt);
+    }
+    return rescue_dctx;
+  };
+  std::vector<RItem> claimed;        // pre-read buffers from the decode queue
+  std::vector<const char *> comps;   // eligible frames' host buffers
+  std::vector<size_t> cszs, uszs;
+  std::vector<size_t> pos;           // claimed[j] -> index in comps, or npos
+  std::vector<FrameBuf> out;
+  std::vector<char> resc;
+  const size_t npos = (size_t)-1;
+  bool retire = false, claimed_any = false, rescued_any = false;
+  for (;;) {
+    claimed.clear();
+    bool share_claim = false;
+    {
+      std::unique_lock<std::mutex> lk(ddmx);
+      if (!routed) {
+        ddcv.wait(lk, [&] { return !ddq.empty() || ddqdone; });
+        if (ddq.empty()) break;                       // ddqdone, nothing left
+        const size_t take = std::min(ddq.size(), gd->cap_batch);
+        for (size_t i = 0; i < take; ++i) claimed.push_back(take_at_locked(ddq.begin()));
+      } else {
+        // Eligible frames only (a CPU decoder takes the rest), never waiting
+        // for a full batch.
+        ddcv.wait(lk, [&] { return (ddq.size() > ddq_cpu && gpu_may_take_locked())
+                                   || (ddqdone && ddq.size() == ddq_cpu); });
+        if (ddq.size() == ddq_cpu) break;             // ddqdone, nothing eligible left
+        const size_t cap = std::min(gd->cap_batch, share_claim_cap_locked());
+        for (auto i = ddq.begin(); i != ddq.end() && claimed.size() < cap; ) {
+          if (i->cpu) { ++i; continue; }
+          RItem r = std::move(*i);
+          i = ddq.erase(i);
+          claimed.push_back(std::move(r));
+        }
+        gpu_claims += claimed.size();
+        share_claim = cfg.gpu == TarGpuMode::SHARE;
+      }
+    }
+    if (share_claim) ddcv.notify_all();   // the ratio moved: a CPU decoder may take now
+    if (!claimed_any) { claimed_any = true; gf_release(); }
+    comps.clear(); cszs.clear(); uszs.clear();
+    pos.assign(claimed.size(), npos);
+    for (size_t j = 0; j < claimed.size(); ++j) {
+      const size_t k = claimed[j].k;
+      if (tar_gpu_eligible(u_off, k)) {
+        pos[j] = comps.size();
+        comps.push_back(claimed[j].comp.data());
+        cszs.push_back(claimed[j].comp.size());
+        uszs.push_back((size_t)(u_off[k + 1] - u_off[k]));
+      }
+    }
+    // Published from here until the batch is delivered or handed back:
+    // every claimed frame, the CPU-routed ones included, is outstanding.
+    const bool hb = hook_take("batch");
+    enter(GpuWatch::Batch, &claimed);
+    hook_wait(hb);
+    const uint64_t b_t0 = now_ns();
+    const bool ok = gd->decode(comps, cszs, uszs, out, resc);
+    const uint64_t b_ns = now_ns() - b_t0;
+    if (!leave(GpuWatch::Idle, ok ? std::max<uint64_t>(1, b_ns) : 0)) w->park();
+    if (!ok) {
+      retire = true;   // stream fault: finish this batch on CPU, then stop
+      if (routed)
+        vlog(V_ERROR, dopt, "WARNING: [GPU" + std::to_string(dev) + "] tar decode stream failed ("
+             + (gd->last_error.empty() ? std::string("a CUDA error") : gd->last_error)
+             + "); its batch is decoded on the CPU and the stream retired\n");
+    } else if (dopt.verbosity >= V_DEBUG) {
+      char b[160];
+      std::snprintf(b, sizeof b, "[TAR] decode pool: GPU %d batch of %zu frame(s) in %.1f ms\n",
+                    dev, comps.size(), double(b_ns) / 1e6);
+      vlog(V_DEBUG, dopt, b);
+    }
+    bool dpass_counted = false;
+    for (size_t j = 0; j < claimed.size(); ++j) {
+      const size_t k = claimed[j].k;
+      FrameBuf fb;
+      if (pos[j] != npos && !resc[pos[j]] && out[pos[j]]) {
+        fb = std::move(out[pos[j]]);
+        gpu_dec_frames.fetch_add(1, std::memory_order_relaxed);
+        // A boundary frame is decoded by both owning partitions, and a
+        // selection uses only its ranges: charge the delivery's own tar bytes,
+        // as the consumer counts them; whole frames could exceed the record's
+        // logical output and conceal CPU work in a mixed decode.
+        const uint64_t delivered_bytes = cfg.delivered ? cfg.delivered(claimed[j].dest, k)
+                                                       : (u_off[k + 1] - u_off[k]);
+        // Its compressed bytes once, as the read counts them (a boundary frame
+        // the previous partition also read is not counted twice).
+        gz_dpass_frame(dev, claimed[j].counted ? claimed[j].comp.size() : 0, delivered_bytes,
+                       !dpass_counted);
+        dpass_counted = true;
+      } else {
+        // Ineligible (huge) or nvCOMP-failed frame: decompress the
+        // ALREADY-READ buffer on CPU (authoritative -- succeeds on a
+        // transient glitch, dies clean on real corruption).  No re-pread;
+        // the reader already did (and counted) the I/O.
+        const size_t usz = (size_t)(u_off[k + 1] - u_off[k]);
+        fb = decompress_seek_frame(claimed[j].comp.data(), claimed[j].comp.size(),
+                                   usz, k, rescue_ctx());
+        if (pos[j] != npos)
+          gpu_resc_frames.fetch_add(1, std::memory_order_relaxed);
+        // A routed mode counts the CPU threads that decoded (decoder_loop); this
+        // one did too.  The legacy modes count their decoders as they start.
+        if (routed && !rescued_any) {
+          rescued_any = true;
+          const int n = cpu_used.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (meter) meter->note_cpu_decode_threads(n);
+        }
+      }
+      // Before publication: the consumer may release this frame's permit at once.
+      FrameVec().swap(claimed[j].comp);
+      publish(claimed[j].dest, claimed[j].order, std::move(fb));
+    }
+    if (retire) break;
+  }
+  if (rescue_dctx) ZSTD_freeDCtx(rescue_dctx);
+  gpu_gone(true, retire);
+  finish();
+}
+#endif // HAVE_NVCOMP
+
 
 // Conservative filesystem-object aliases used by the READ-ONLY full-extract
 // planner.  A pathname is not an object identity across bind mounts:
@@ -34500,6 +35801,19 @@ public:
     constexpr double TAR_POOL_MIN_GAIN     = 1.25;
     const bool force_pool = std::getenv("GZSTD_FORCE_POOL") != nullptr;
     const bool legacy_pool = dopt.adapt || force_pool;
+    // AN EXPLICIT GPU REQUEST (v0.18.66, ROADMAP 45(g)): --gpu-only, or a fixed
+    // --cpu-share under 1, ROUTES the archive's GPU-eligible frames through the
+    // pool's GPU streams whatever the CPU heuristics below would choose (see
+    // TarDecodePool): the pool is on, a partition never decodes inline, and
+    // --adapt's lazy engagement, its prefer-inline rule and the flap hook do not
+    // apply.  --cpu-share 1 starts no GPU at all (tar_requested_gpu_mode).  An
+    // archive with no frame a GPU can decode is decoded on the CPUs, and says so.
+    const TarGpuMode req_gpu = tar_requested_gpu_mode(dopt);
+    bool routed = false;
+    if (req_gpu != TarGpuMode::NONE) {
+      for (size_t k = 0; k < nframes && !routed; ++k) routed = tar_gpu_eligible(u_off, k);
+      if (!routed) tar_note_no_gpu_frames(dopt, req_gpu);
+    }
     const double comp_ratio = tar_comp_ratio(c_off, u_off);
     double total_decode = 0.0, max_part_decode = 0.0;
     for (const PG & g : pg) {
@@ -34539,23 +35853,31 @@ public:
         (size_t)std::max<uint64_t>(2, frame_ram / (2 * max_usz));
     const uint64_t auto_slot_bytes = max_usz + std::max<uint64_t>(1, max_csz) + ZSTD_estimateDCtxSize();
     const size_t auto_ram_frames = (size_t)(frame_ram / auto_slot_bytes);
-    const size_t ram_cap_frames = legacy_pool ? legacy_ram_frames : auto_ram_frames;
+    // An explicit GPU request's slots are a default pool's (compressed + decoded +
+    // a context), at least two: its eligible frames have no other route than the
+    // pool, so it runs even where the memory holds less (-v says so).
+    const size_t ram_cap_frames = routed ? std::max<size_t>(2, auto_ram_frames)
+                                : legacy_pool ? legacy_ram_frames : auto_ram_frames;
+    if (routed && auto_ram_frames < 2)
+      vlog(V_VERBOSE, dopt, "[TAR] memory: the decode pool's share holds "
+           + std::to_string(auto_ram_frames) + " frame(s); the GPU request runs it at 2\n");
     // START HIGH at the cap. GZSTD_POOL_DECODERS overrides the requested count
     // for A/B measurement, subject to the same frame and memory ceilings.
-    int want_dec = legacy_pool ? allowance : sink_dec;
+    int want_dec = legacy_pool && !routed ? allowance : sink_dec;
     if (const char * e = std::getenv("GZSTD_POOL_DECODERS")) {
       int v = std::atoi(e);
       if (v > 0) want_dec = v;
     }
-    const size_t dec_items = legacy_pool ? total_items : nframes;
+    const size_t dec_items = legacy_pool && !routed ? total_items : nframes;
     const int n_dec_max = std::max<int>(1, (int)std::min<size_t>(
         (size_t)std::max(1, want_dec), std::min<size_t>(ram_cap_frames, dec_items)));
     // One whole-frame decode cannot be split across decoders. This floor on
     // pool time avoids claiming parallelism unavailable on a tiny archive.
     const double pool_par = std::min((double)n_dec_max, total_decode / (double)max_usz);
-    const bool auto_pool = !legacy_pool && auto_ram_frames > 0 && comp_ratio <= TAR_TRIVIAL_DECODE
+    const bool auto_pool = !legacy_pool && !routed && auto_ram_frames > 0
+                        && comp_ratio <= TAR_TRIVIAL_DECODE
                         && inline_par * TAR_POOL_MIN_GAIN <= pool_par;
-    const bool use_pool = legacy_pool || auto_pool;
+    const bool use_pool = legacy_pool || auto_pool || routed;
     // Buffered-ahead budget = ~2 frames of runway per decoder, capped by the RAM
     // ceiling.  Only consumed while OFFLOADING (decode-bound); when the pool is
     // idle (write-bound) no frames are dispatched so nothing is buffered.
@@ -34588,7 +35910,7 @@ public:
     // (auto_pool, above), so this is --adapt's.
     // Excludes the force/flap test hooks, which need the pool spawned (a flap toggle
     // dispatching to an unspawned pool would wedge on the budget).
-    const bool prefer_inline = dopt.adapt && !force_pool
+    const bool prefer_inline = dopt.adapt && !force_pool && !routed
         && std::getenv("GZSTD_DEBUG_OFFLOAD_FLAP") == nullptr
         && std::getenv("GZSTD_NO_PREFER_INLINE") == nullptr   // test: run the pool on trivial decode
         && comp_ratio > TAR_TRIVIAL_DECODE;
@@ -34615,14 +35937,16 @@ public:
       else
         std::snprintf(b, sizeof b,
           "[TAR] decode pool: %s, up to %d decoder(s), %zu-frame budget over %zu frames\n",
-          force_pool ? "forced on"
+          routed ? (req_gpu == TarGpuMode::ONLY ? "on for --gpu-only (eligible frames to the GPU streams)"
+                                                : "on for --cpu-share (eligible frames split with the GPU streams)")
+          : force_pool ? "forced on"
           : auto_pool ? "on (the partitions alone would decode on too few threads)"
           : "adaptive (start-high, contracts when idle)",
           n_dec_max, budget_frames, total_items);
       vlog(V_VERBOSE, dopt, b);
     }
     // Why a default extract took the pool or not, in the numbers the rule compares.
-    if (!dopt.adapt && !force_pool && dopt.verbosity >= V_VERBOSE) {
+    if (!dopt.adapt && !force_pool && !routed && dopt.verbosity >= V_VERBOSE) {
       char b[224];
       std::snprintf(b, sizeof b,
         "[TAR] decode: %s -- the partitions alone decode on about %.1f thread(s) (whole-frame "
@@ -34633,632 +35957,36 @@ public:
       vlog(V_VERBOSE, dopt, b);
     }
 
-    // Global frame budget. A permit covers dispatch through take_pool, then
-    // the partition/writer reservations cover the returned FrameBuf's lifetime.
-    // try_acquire (opportunistic prefetch) yields to any thread blocked in
-    // acquire, so a starved partition always wins the next permit over another
-    // partition's read-ahead -- fair and starvation-free.
-    struct Budget {
-      std::mutex mx; std::condition_variable cv; size_t permits; int waiters = 0;
-      explicit Budget(size_t p) : permits(p) {}
-      void acquire() {
-        std::unique_lock<std::mutex> lk(mx);
-        ++waiters; cv.wait(lk, [&] { return permits > 0; }); --waiters; --permits;
-      }
-      bool try_acquire() {
-        std::lock_guard<std::mutex> lk(mx);
-        if (waiters > 0 || permits == 0) return false;
-        --permits; return true;
-      }
-      void release() { { std::lock_guard<std::mutex> lk(mx); ++permits; } cv.notify_one(); }
-      // Raise the ceiling mid-run (called once when GPU decoders engage): add
-      // permits and wake any blocked acquirers.  Only ever grows, so it cannot
-      // break the deadlock-freedom argument -- more permits is strictly more
-      // concurrency, never less.
-      void grow(size_t delta) {
-        if (!delta) return;
-        { std::lock_guard<std::mutex> lk(mx); permits += delta; }
-        cv.notify_all();
-      }
-    } budget(budget_frames);
-
-    struct DItem { int pi; size_t k; bool count_read; };   // dispatch-queue item
-    std::mutex qmx; std::condition_variable qcv;
-    std::deque<DItem> dq; bool qdone = false;
-    // Read-done queue (the decouple): the reader pool preads each dispatched
-    // frame's compressed bytes into an owned buffer and hands it here; the
-    // decoder pool decompresses from it.  Splitting the fused pread+decompress
-    // into two stages lets reading and decoding scale INDEPENDENTLY -- a cold-
-    // read-bound extract feeds more readers, a decode-bound one more decoders --
-    // and mirrors how the rest of the codebase (decompress_cpu_mt, tar-create's
-    // assemble) already separates I/O from compute.  In flight frames stay
-    // bounded by the same permit budget (a permit spans dispatch->consume across
-    // BOTH queues), so ddq cannot grow past the budget.
-    // The compressed bytes are a FrameVec (v0.18.63, the pre-tag review's wasted
-    // work): a std::vector<char> per frame was allocated, ZERO-FILLED by resize
-    // and then overwritten by the pread, and freed after the decode -- 780 times
-    // for two 6 GiB members of base64, the whole 9.2 GiB archive zeroed once.  A
-    // FrameVec is default-initialised and its blocks come from FrameMem, which
-    // hands a freed block to the next frame instead of faulting in a new one.
-    struct RItem { int pi; size_t k; FrameVec comp; };
-    std::mutex ddmx; std::condition_variable ddcv;
-    std::deque<RItem> ddq; bool ddqdone = false;
-    struct PartSync { std::mutex mx; std::condition_variable cv; std::map<size_t, FrameBuf> ready; };
-    std::vector<PartSync> psync(parts.size());
-
-    // One reader: pop a dispatched frame, pread its compressed bytes, hand the
-    // owned buffer to the decode queue.  I/O only -- no decompress.
-    // A `retire` flag (per worker) lets the controller CONTRACT a stage: the
-    // worker observes it in the wait predicate and exits (a stage is never
-    // contracted below 1, so any leftover work is picked up by the survivors).
-    auto reader_loop = [&](std::atomic<bool> * retire) {
-      for (;;) {
-        DItem it;
-        {
-          std::unique_lock<std::mutex> lk(qmx);
-          qcv.wait(lk, [&] { return !dq.empty() || qdone
-                                    || retire->load(std::memory_order_relaxed); });
-          if (retire->load(std::memory_order_relaxed)) break;   // contracted
-          if (dq.empty()) break;                                 // qdone, nothing left
-          it = dq.front(); dq.pop_front();
-        }
-        FrameVec comp((size_t)(c_off[it.k + 1] - c_off[it.k]));
-        pread_seek_into(fd, c_off, it.k, comp.data(), feed_meter, it.count_read);
-        {
-          std::lock_guard<std::mutex> lk(ddmx);
-          ddq.push_back(RItem{ it.pi, it.k, std::move(comp) });
-        }
-        ddcv.notify_one();
-      }
-    };
-    // GZSTD_DEBUG_POOL_GPU_FIRST=1 (test-only, with GZSTD_POOL_GPU): the CPU
-    // decoders wait until a GPU worker has claimed its first batch, so a cell
-    // about the GPU's batches does not hang on GPU bringup beating the CPU
-    // decoders -- on a busy host it often lost, and the cells skipped as not
-    // exercised.  Opened by that claim, by every way the GPU can drop out (no
-    // device, a failed bringup, a worker given up on), and after 60 s regardless.
-    std::mutex gf_mx; std::condition_variable gf_cv; bool gf_open = true;
-    // One decoder: pop a read frame, decompress it (the verified seek path),
-    // deposit it in its partition's reorder buffer.
-    auto decoder_loop = [&](std::atomic<bool> * retire) {
-      {
-        std::unique_lock<std::mutex> lk(gf_mx);
-        gf_cv.wait_for(lk, std::chrono::seconds(60), [&] { return gf_open; });
-      }
-      ZSTD_DCtx * dctx = ZSTD_createDCtx();
-      if (!dctx) die("failed to create ZSTD_DCtx");
-      apply_decode_options(dctx, dopt);
-      for (;;) {
-        RItem it;
-        {
-          std::unique_lock<std::mutex> lk(ddmx);
-          ddcv.wait(lk, [&] { return !ddq.empty() || ddqdone
-                                    || retire->load(std::memory_order_relaxed); });
-          if (retire->load(std::memory_order_relaxed)) break;   // contracted
-          if (ddq.empty()) break;                               // ddqdone, nothing left
-          it = std::move(ddq.front()); ddq.pop_front();
-        }
-        const size_t usz = (size_t)(u_off[it.k + 1] - u_off[it.k]);
-        FrameBuf fb = decompress_seek_frame(it.comp.data(), it.comp.size(), usz, it.k, dctx);
-        // take_pool may immediately release/reuse this slot after publication.
-        // Drop its compressed allocation first so the new default's byte
-        // reservation cannot overlap a successor's compressed buffer.
-        if (auto_pool) FrameVec().swap(it.comp);
-        {
-          std::lock_guard<std::mutex> lk(psync[it.pi].mx);
-          psync[it.pi].ready.emplace(it.k, std::move(fb));
-        }
-        psync[it.pi].cv.notify_one();
-      }
-      ZSTD_freeDCtx(dctx);
-    };
-    // START-HIGH / CONTRACT pools.  Spawned up front and touched ONLY by the
-    // controller thread (or up front), joined after it stops -- no concurrent
-    // access; reserved so the vectors never reallocate while a worker holds a
-    // retire-flag pointer.
-    std::vector<std::thread> readers, dworkers;
-    std::vector<std::unique_ptr<std::atomic<bool>>> r_retire, d_retire;
-    if (pool_on) {
-      // 2x: a keep-or-revert spawns a stage back after contracting it, so total
-      // spawns per stage can exceed n_dec_max (retire flags are heap-stable
-      // unique_ptrs + the vectors are controller-only, so this only avoids churn).
-      readers.reserve((size_t)n_dec_max * 2);  dworkers.reserve((size_t)n_dec_max * 2);
-      r_retire.reserve((size_t)n_dec_max * 2); d_retire.reserve((size_t)n_dec_max * 2);
-    }
-    // Publish the LIVE active reader count.  The governor divides its
-    // source-busy fraction by Meter::reader_threads, which DEFAULTS TO 1 — so
-    // without this, ~15 concurrently preading pool readers would report ~15x
-    // busy and force a source-bound verdict regardless of the truth.  This pool
-    // starts high and contracts, so the count has to follow spawn/retire rather
-    // than be written once.  Same requirement ReaderPoolCtl::bind_live serves
-    // for the other reader pools; both are controller-only call sites, so the
-    // recount needs no extra synchronisation.
-    auto publish_readers = [&] {
-      if (!feed_meter) return;
-      int active = 0;
-      for (auto & f : r_retire) if (!f->load(std::memory_order_relaxed)) ++active;
-      feed_meter->reader_threads.store(std::max(1, active), std::memory_order_relaxed);
-    };
-    // A start that throws (ROADMAP 45e: a PID or task limit) leaves no flag
-    // without its thread behind it.
-    auto spawn_reader = [&] {
-      r_retire.push_back(std::make_unique<std::atomic<bool>>(false));
-      try {
-        gz_extract_thread_gate();
-        readers.emplace_back(reader_loop, r_retire.back().get());
-      } catch (...) { r_retire.pop_back(); throw; }
-      publish_readers();
-    };
-    auto spawn_decoder = [&] {
-      d_retire.push_back(std::make_unique<std::atomic<bool>>(false));
-      try {
-        gz_extract_thread_gate();
-        dworkers.emplace_back(decoder_loop, d_retire.back().get());
-      } catch (...) { d_retire.pop_back(); throw; }
-      // An automatic pool can fall back after partial startup. Publish its
-      // count only once the whole startup succeeds; idle threads decoded none.
-      if (!feed_meter || auto_pool) return;
-      int active = 0;
-      for (auto & f : d_retire) if (!f->load(std::memory_order_relaxed)) ++active;
-      feed_meter->note_cpu_decode_threads(active);
-    };
-    // Retire the newest still-active worker of a stage and wake the queue so it
-    // observes the flag and exits.  Callers keep >= 1 active.
-    auto retire_reader = [&] {
-      for (auto it = r_retire.rbegin(); it != r_retire.rend(); ++it)
-        if (!(*it)->load(std::memory_order_relaxed)) { (*it)->store(true, std::memory_order_relaxed); break; }
-      publish_readers();
-      qcv.notify_all();
-    };
-    auto retire_decoder = [&] {
-      for (auto it = d_retire.rbegin(); it != d_retire.rend(); ++it)
-        if (!(*it)->load(std::memory_order_relaxed)) { (*it)->store(true, std::memory_order_relaxed); break; }
-      ddcv.notify_all();
-    };
-    // Bring both pools up to `target` (the start-high spawn).
-    auto grow_pool = [&](int target) {
-      target = std::min(target, n_dec_max);
-      while ((int)readers.size()  < target) spawn_reader();
-      while ((int)dworkers.size() < target) spawn_decoder();
-    };
-    // The controller's re-spawn after a contraction it reverts: as many of `n`
-    // as the thread allowance starts (ROADMAP 45e), never an exception out of
-    // the controller thread, which would be std::terminate.
-    auto try_spawn = [&](bool reader, int n) {
-      int k = 0;
-      try { for (; k < n; ++k) { if (reader) spawn_reader(); else spawn_decoder(); } }
-      catch (const std::system_error &) {} catch (const std::bad_alloc &) {}
-      return k;
-    };
-
-    // ---- GPU-stream decoders in the pool (Phase 2: adaptive engagement) ----
-    // A GPU-rich box whose CPU decoders can't keep the writers fed adds GPU
-    // streams to the SAME shared queue: each batch-pops (partition,frame) items,
-    // nvCOMP-decodes on its own stream, and scatters into the same reorder
-    // buffers alongside the CPU decoders (the decode-side mirror of the compress
-    // hybrid scheduler).  Correctness never depends on the GPU -- oversize
-    // (> GPU_SUBCHUNK_MAX) and nvCOMP-failed frames fall back to
-    // decode_seek_frame in-thread; a whole-stream fault rescues its batch on CPU
-    // and retires the worker; and the CPU decoders are the guaranteed backstop
-    // (grown in the same controller branch that turns offload on).  Engagement:
-    //   * GZSTD_POOL_GPU -> EAGER (spawn up front; the force/test path).
-    //   * --adapt        -> LAZY: the controller spawns the streams only once the
-    //     CPU pool has grown to its cap AND writers are STILL decode-starved --
-    //     i.e. only on the CPU-poor/GPU-rich box where it helps, never
-    //     speculatively (cuInit + VRAM are paid only when needed; on a GPU-less
-    //     box the one deferred cudaGetDeviceCount just fails fast).
-    size_t g_usz = 0, g_csz = 0;   // largest GPU-eligible frame (sizes the VRAM)
-    for (size_t k = 0; k < nframes; ++k) {
-      const size_t usz = (size_t)(u_off[k + 1] - u_off[k]);
-      if (usz == 0 || usz > GPU_SUBCHUNK_MAX) continue;   // > 16 MiB -> CPU only
-      g_usz = std::max(g_usz, usz);
-      g_csz = std::max<size_t>(g_csz, (size_t)(c_off[k + 1] - c_off[k]));
-    }
-    const bool gpu_capable = pool_on && !dopt.cpu_only && g_usz > 0;
-    std::vector<std::thread> gpu_dworkers;
-    std::atomic<uint64_t> gpu_dec_frames{0};   // frames decoded on a GPU stream
-    std::atomic<uint64_t> gpu_resc_frames{0};  // GPU-eligible frames CPU-rescued
-    std::atomic<int>      gpu_dev_up{0};        // GPU decoders that initialised
+    // THE DECODE POOL'S STAGES (TarDecodePool, v0.18.66): one consumer per
+    // partition, keyed by archive frame number.
+    TarDecodePool::Cfg pcfg;
+    pcfg.fd = fd; pcfg.c_off = &c_off; pcfg.u_off = &u_off; pcfg.dopt = &dopt;
+    pcfg.meter = feed_meter;
+    pcfg.n_dest = parts.size();
+    pcfg.n_dec_max = n_dec_max;
+    pcfg.ram_cap_frames = ram_cap_frames;
+    pcfg.budget_frames = budget_frames;
+    pcfg.slot_bytes = auto_slot_bytes;
+    pcfg.auto_pool = auto_pool;
+    pcfg.share = dopt.cpu_share;
+    // The GPU modes: an explicit request; else the GZSTD_POOL_GPU hook's eager
+    // start; else --adapt's lazy engagement (the controller below); else none.
+    pcfg.gpu = !pool_on || dopt.cpu_only ? TarGpuMode::NONE
+             : routed ? req_gpu
 #ifdef HAVE_NVCOMP
-    const bool gpu_force = gpu_capable && std::getenv("GZSTD_POOL_GPU") != nullptr;
-    const bool gpu_lazy  = gpu_capable && dopt.adapt && !gpu_force;
-    if (gpu_force && std::getenv("GZSTD_DEBUG_POOL_GPU_FIRST")) gf_open = false;   // no thread yet
-    auto gf_release = [&] {
-      { std::lock_guard<std::mutex> lk(gf_mx); gf_open = true; }
-      gf_cv.notify_all();
+             : std::getenv("GZSTD_POOL_GPU") ? TarGpuMode::HOOK
+             : dopt.adapt ? TarGpuMode::LAZY
+#endif
+             : TarGpuMode::NONE;
+    // A boundary frame is decoded by both owning partitions: each delivery is
+    // worth only its own partition's tar bytes, as its producer counts them.
+    pcfg.delivered = [&parts, &u_off](int pi, size_t k) -> uint64_t {
+      const PG & part = parts[(size_t)pi];
+      const uint64_t a = std::max(u_off[k], part.start), b = std::min(u_off[k + 1], part.end);
+      return b > a ? b - a : 0;
     };
-    // Target GPU batch, capped by the host-RAM ceiling (no point buffering more
-    // frames than could ever be in flight).
-    const size_t gpu_batch = std::min<size_t>(ram_cap_frames, 64);
-    // Once only (the controller asks again and again).  Not a call_once: the
-    // first caller can sit for good in a call teardown gives up on
-    // (GzGpuCallWatch), and must not park inside a once_flag in this frame.
-    std::atomic<bool> gpu_spawn_started{false};
-    // The controller's calls into the driver when it brings the GPU in: teardown
-    // may give up on them, so they read a copy of the options.
-    const GzGpuCallWatchP ctl_watch = std::make_shared<GzGpuCallWatch>();
-    const std::shared_ptr<const Options> sopt = std::make_shared<const Options>(dopt);
-    // THE STALL GUARD (v0.18.0).  A CUDA or nvCOMP call that never returns used to
-    // hang the whole extraction: the batch's frames never reached their partitions,
-    // so every parse thread waited in take_pool forever, and teardown joined the
-    // stuck thread.  The fix mirrors GPU decompression's (GzDecompInflight): the
-    // run is not ENDED but FINISHED.  Each GPU worker publishes what it is doing; a
-    // watchdog gives up on a worker that has sat in one batch past its deadline,
-    // COPIES the batch's compressed frames back onto the decode queue for the CPU
-    // decoders (at least one is always running while frames are outstanding), and
-    // retires the device.  The stuck call may still be reading those buffers, so
-    // they are copied, never moved.  Should the call ever return, the worker sees
-    // that it was given up on and PARKS for good without touching the run:
-    // returning would run the rest of its batch against state that may be gone.
-    // Teardown detaches it and main leaves by _Exit (g_gpu_thread_parked).
-    //
-    // A batch's deadline is that of GPU decompression's reclaim: 8x the device's
-    // EMA of healthy batch times, 6 s at least.  MEASURED here (H100s, a box at
-    // load ~150 with two cards busy with other tenants): pool batches of 1 MiB
-    // frames took 8-39 ms.  Bringup and the final release of a device's buffers
-    // hold no frames, so a worker stuck in either blocks nothing until teardown
-    // waits for it; only then is it given up on, 6 s after the phase began.
-    // MEASURED: bringup took 1.1-1.2 s on six devices at once, so a slow but
-    // healthy bringup still helps the run instead of being written off mid-way.
-    // cuInit and device ranking (gz_cuda_usable_count, select_best_gpus) run
-    // before any worker exists; on the controller they are watched calls that
-    // teardown can give up on (GzGpuCallWatch, v0.18.64).
-    //
-    // Giving up on a healthy-but-slow worker costs that device for the rest of the
-    // run, never correctness: its frames are decoded by the CPU like any other.
-    struct GpuWatch {
-      enum Phase { Idle, Init, Batch, Release, Done };
-      std::mutex m;
-      std::condition_variable cv;      // Done / abandoned, for teardown and the test hook
-      Phase phase = Idle;
-      uint64_t since = 0;              // when the current watched phase began
-      uint64_t ema = 0;                // EMA of healthy batch durations (ns)
-      std::vector<RItem> * batch = nullptr;   // the claimed frames while phase == Batch
-      int dev = -1;
-      bool abandoned = false;          // one-way, set by the watchdog
-      // Never returns.  Touches nothing but this object, which the parked
-      // worker's own shared_ptr keeps alive after the run is gone.
-      [[noreturn]] void park() {
-        std::unique_lock<std::mutex> lk(m);
-        for (;;) cv.wait(lk);
-      }
-    };
-    std::vector<std::shared_ptr<GpuWatch>> gpu_watch;   // paired with gpu_dworkers
-    std::atomic<uint64_t> gpu_recl_frames{0};           // frames taken from a stuck GPU
-    std::thread gpu_watch_thr;
-    std::mutex gw_mx; std::condition_variable gw_cv; bool gw_stop = false;
-    std::atomic<bool> gw_teardown{false};   // teardown is waiting on the GPU workers
-    // `sw`: the watch of the thread it runs on (the controller's, or the eager
-    // start's own thread), whose driver calls teardown or the eager wait can give
-    // up on; null runs them plainly.
-    auto spawn_gpu_workers_on = [&](GzGpuCallWatch * sw) {
-      if (gpu_spawn_started.exchange(true)) return;
-      {
-        const int dc = gz_gpu_watched(sw, "starting CUDA", "bringup", [sopt] {
-          return gz_cuda_usable_count(*sopt, "tar decode pool");
-        });
-        const int ndev = dopt.gpu_devices > 0 ? std::min(dopt.gpu_devices, dc) : dc;
-        if (ndev < 1) {   // no usable GPU (absent, or CUDA_VISIBLE_DEVICES-masked)
-          vlog(V_VERBOSE, dopt, "[TAR] decode pool: no GPU available; CPU decoders only\n");
-          gf_release();
-          return;
-        }
-        std::vector<int> pool_ids = gz_gpu_watched(sw, "ranking the devices", "bringup",
-                                                   [sopt, dc, ndev] {
-                                                     return select_best_gpus(dc, ndev, *sopt);
-                                                   });
-        // A device an earlier reclaim gave up on (an earlier input in this
-        // invocation) still has a thread parked inside CUDA on it.
-        if (const uint64_t gone = g_decomp_abandoned.load(std::memory_order_relaxed))
-          pool_ids.erase(std::remove_if(pool_ids.begin(), pool_ids.end(),
-                           [gone](int d) { return d >= 0 && d < ADAPT_DL_MAX
-                                               && (gone & (1ull << d)); }),
-                         pool_ids.end());
-        if (pool_ids.empty()) {
-          vlog(V_VERBOSE, dopt, "[TAR] decode pool: every GPU was retired earlier in this run; CPU decoders only\n");
-          gf_release();
-          return;
-        }
-        // VRAM dimension of the frame budget: the CPU-sized budget (2*n_dec_max)
-        // starves GPU batches on a CPU-poor box, so grow it to also cover
-        // ndev*gpu_batch frames in flight -- still capped by the 4 GiB host
-        // ceiling so RAM stays bounded.
-        const size_t target = std::min(ram_cap_frames,
-            (size_t)2 * (size_t)n_dec_max + pool_ids.size() * gpu_batch);
-        if (target > budget_frames) budget.grow(target - budget_frames);
-        if (dopt.verbosity >= V_VERBOSE) {
-          char b[192];
-          std::snprintf(b, sizeof b,
-            "[TAR] decode pool: GPU decode on %zu device(s), batch up to %zu frame(s), budget -> %zu\n",
-            pool_ids.size(), gpu_batch, target);
-          vlog(V_VERBOSE, dopt, b);
-        }
-        gpu_dworkers.reserve(gpu_dworkers.size() + pool_ids.size());
-        gpu_watch.reserve(gpu_watch.size() + pool_ids.size());
-        for (int d : pool_ids) {
-          gpu_watch.push_back(std::make_shared<GpuWatch>());
-          gpu_watch.back()->dev = d;
-        }
-        // The watchdog (see GpuWatch), started BEFORE any worker: a worker it does
-        // not guard could hold frames forever.  If it cannot start, no GPU worker
-        // is started either and the CPU decoders carry the run.  The list it scans
-        // is complete before it starts and never changes under it.  Its messages
-        // are built in fixed buffers: an allocation exception escaping a
-        // std::thread entry would call terminate.
-        try {
-          gpu_watch_thr = std::thread([&] {
-            const auto tick = std::chrono::milliseconds(250);
-            const uint64_t missed_ns = 3 * 250000000ull;
-            const uint64_t floor_ns = 6000000000ull;
-            uint64_t last = now_ns();
-            for (;;) {
-              {
-                std::unique_lock<std::mutex> lk(gw_mx);
-                if (gw_cv.wait_for(lk, tick, [&] { return gw_stop; })) return;
-              }
-              const uint64_t now = now_ns();
-              // SIGSTOP, a debugger, or a starved scheduler can stop this thread
-              // along with the worker.  Nothing was observed during that gap, so
-              // it cannot show a call was stuck throughout it: restart the clocks.
-              const bool gap = now - last > missed_ns;
-              last = now;
-              for (const auto & wp : gpu_watch) {
-                GpuWatch & w = *wp;
-                std::vector<RItem> rescued;
-                GpuWatch::Phase ph;
-                uint64_t age = 0, lim = 0;
-                bool alloc_failed = false;
-                {
-                  std::lock_guard<std::mutex> lk(w.m);
-                  if (w.abandoned || w.phase == GpuWatch::Idle || w.phase == GpuWatch::Done) continue;
-                  if (gap) { w.since = now; continue; }
-                  ph  = w.phase;
-                  if (ph != GpuWatch::Batch && !gw_teardown.load(std::memory_order_relaxed)) continue;
-                  age = now - w.since;
-                  lim = ph == GpuWatch::Batch ? std::max<uint64_t>(8 * w.ema, floor_ns) : floor_ns;
-                  if (age <= lim) continue;
-                  if (ph == GpuWatch::Batch && w.batch) {
-                    try {
-                      rescued.reserve(w.batch->size());
-                      for (const RItem & r : *w.batch) rescued.push_back(RItem{ r.pi, r.k, r.comp });
-                    } catch (const std::bad_alloc &) { alloc_failed = true; }
-                  }
-                  if (!alloc_failed) w.abandoned = true;
-                }
-                if (alloc_failed)
-                  die("a --tar GPU decode batch wedged, and there was not enough host "
-                      "memory to copy its frames for the CPU decoders", EXIT_GPU_FAIL);
-                w.cv.notify_all();
-                gf_release();
-                if (w.dev >= 0 && w.dev < ADAPT_DL_MAX)
-                  g_decomp_abandoned.fetch_or(1ull << w.dev, std::memory_order_relaxed);
-                g_gpu_thread_parked.store(true, std::memory_order_relaxed);
-                char l[256];
-                if (ph == GpuWatch::Batch)
-                  std::snprintf(l, sizeof l,
-                    "WARNING: [GPU%d] tar decode batch wedged %.1f s (limit %.1f s); "
-                    "reclaiming %zu frame(s) for the CPU decoders and retiring the device\n",
-                    w.dev, age / 1e9, lim / 1e9, rescued.size());
-                else
-                  std::snprintf(l, sizeof l,
-                    "WARNING: [GPU%d] tar decode pool: %s stuck %.1f s (limit %.1f s); "
-                    "leaving the device behind\n",
-                    w.dev, ph == GpuWatch::Init ? "device bringup" : "freeing its buffers",
-                    age / 1e9, lim / 1e9);
-                if (dopt.verbosity >= V_ERROR) {
-                  if (g_progress_active.load(std::memory_order_relaxed))
-                    std::fputs("\r\033[K", stderr);   // off the progress line, as vlog does
-                  std::fputs(l, stderr);
-                }
-                if (!rescued.empty()) {
-                  gpu_recl_frames.fetch_add(rescued.size(), std::memory_order_relaxed);
-                  try {
-                    std::lock_guard<std::mutex> lk(ddmx);
-                    // To the FRONT: their partitions are already waiting for them.
-                    for (auto it = rescued.rbegin(); it != rescued.rend(); ++it)
-                      ddq.push_front(std::move(*it));
-                  } catch (const std::bad_alloc &) {
-                    die("a --tar GPU decode batch was reclaimed, but there was not enough "
-                        "host memory to queue its frames for the CPU decoders", EXIT_GPU_FAIL);
-                  }
-                  ddcv.notify_all();
-                }
-              }
-            }
-          });
-        } catch (const std::system_error & e) {
-          if (dopt.verbosity >= V_NORMAL)
-            std::fprintf(stderr, "gzstd: warning: could not start the --tar GPU stall "
-                         "watchdog (%s); decoding on the CPU only\n", e.what());
-          gpu_watch.clear();
-          gf_release();
-          return;
-        }
-        for (size_t wi = 0; wi < gpu_watch.size(); ++wi) {
-          const std::shared_ptr<GpuWatch> w = gpu_watch[wi];
-          const int d = w->dev;
-          // Paired with gpu_watch by index; a watch whose thread never started
-          // stays Idle, which the watchdog ignores and teardown never reaches.
-          try {
-            gpu_dworkers.emplace_back([&, dev = d, w] {
-              auto enter = [&](GpuWatch::Phase ph, std::vector<RItem> * b) {
-                std::lock_guard<std::mutex> lk(w->m);
-                w->phase = ph; w->batch = b; w->since = now_ns();
-              };
-              // Leave a watched phase.  False: the watchdog gave up on this worker
-              // meanwhile, and the caller must park without touching the run.
-              auto leave = [&](GpuWatch::Phase next, uint64_t batch_ns) -> bool {
-                {
-                  std::lock_guard<std::mutex> lk(w->m);
-                  if (w->abandoned) return false;
-                  w->phase = next; w->batch = nullptr;
-                  if (batch_ns) w->ema = w->ema ? (3 * w->ema + batch_ns) / 4 : batch_ns;
-                }
-                if (next == GpuWatch::Done) w->cv.notify_all();
-                return true;
-              };
-              // GZSTD_DEBUG_POOL_GPU_STALL=init|batch|release: the first worker to
-              // reach that phase stalls in it, as a call into a hung driver would,
-              // until the watchdog has given up on it (60 s at most), and then
-              // carries on as that call returning late would.  Test-only.
-              auto stall_hook = [&](const char * ph) {
-                static const char * const want = ::getenv("GZSTD_DEBUG_POOL_GPU_STALL");
-                static std::atomic<bool> fired{false};
-                if (!want || std::strcmp(want, ph) != 0 || fired.exchange(true)) return;
-                if (std::strcmp(ph, "batch") != 0) gf_release();   // holds no frames: let the CPU run
-                vlog(V_VERBOSE, dopt, "[STALL] tar decode pool GPU " + std::to_string(dev)
-                     + ": stalling in " + ph + " until the watchdog gives up on it\n");
-                std::unique_lock<std::mutex> lk(w->m);
-                w->cv.wait_for(lk, std::chrono::seconds(60), [&] { return w->abandoned; });
-              };
-              std::unique_ptr<PoolGpuDecoder> gd(new PoolGpuDecoder);
-              // Free the device's buffers inside a watched phase, then report done.
-              auto finish = [&] {
-                enter(GpuWatch::Release, nullptr);
-                stall_hook("release");
-                gd.reset();
-                if (!leave(GpuWatch::Done, 0)) w->park();
-              };
-              enter(GpuWatch::Init, nullptr);
-              stall_hook("init");
-              const uint64_t init_t0 = now_ns();
-              const bool up = gd->init(dev, gpu_batch, g_csz, g_usz);
-              if (!leave(GpuWatch::Idle, 0)) w->park();
-              if (!up) {
-                vlog(V_VERBOSE, dopt, "[TAR] decode pool: GPU " + std::to_string(dev)
-                     + " unavailable (" + (gd->last_error.empty() ? std::string("bringup failed") : gd->last_error)
-                     + "); CPU decoders cover its share\n");
-                gf_release();
-                finish();
-                return;
-              }
-              if (dopt.verbosity >= V_DEBUG) {
-                char b[128];
-                std::snprintf(b, sizeof b, "[TAR] decode pool: GPU %d up in %.0f ms\n",
-                              dev, double(now_ns() - init_t0) / 1e6);
-                vlog(V_DEBUG, dopt, b);
-              }
-              gpu_dev_up.fetch_add(1, std::memory_order_relaxed);
-              {   // the extract's --stats-json record lists this device (gz_dpass_take)
-                std::string uuid;
-                if (!dopt.stats_json.empty() && gz_dpass_wants_uuid(dev)) {
-                  cudaDeviceProp p {};
-                  if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) uuid = gz_cuda_uuid_str(p);
-                  else (void)cudaGetLastError();
-                }
-                gz_dpass_up(dev, uuid);
-              }
-              // Per-worker CPU rescue context, used only when nvCOMP fails a frame
-              // or a claimed frame is too large for the GPU (> GPU_SUBCHUNK_MAX).
-              ZSTD_DCtx * rescue_dctx = ZSTD_createDCtx();
-              if (!rescue_dctx) die("failed to create ZSTD_DCtx");
-              apply_decode_options(rescue_dctx, dopt);
-              std::vector<RItem> claimed;        // pre-read buffers from the decode queue
-              std::vector<const char *> comps;   // eligible frames' host buffers
-              std::vector<size_t> cszs, uszs;
-              std::vector<size_t> pos;           // claimed[j] -> index in comps, or npos
-              std::vector<FrameBuf> out;
-              std::vector<char> resc;
-              const size_t npos = (size_t)-1;
-              bool retire = false, claimed_any = false;
-              for (;;) {
-                claimed.clear();
-                {
-                  std::unique_lock<std::mutex> lk(ddmx);
-                  ddcv.wait(lk, [&] { return !ddq.empty() || ddqdone; });
-                  if (ddq.empty()) break;                       // ddqdone, nothing left
-                  const size_t take = std::min(ddq.size(), gd->cap_batch);
-                  for (size_t i = 0; i < take; ++i) { claimed.push_back(std::move(ddq.front())); ddq.pop_front(); }
-                }
-                if (!claimed_any) { claimed_any = true; gf_release(); }
-                comps.clear(); cszs.clear(); uszs.clear();
-                pos.assign(claimed.size(), npos);
-                for (size_t j = 0; j < claimed.size(); ++j) {
-                  const size_t k = claimed[j].k;
-                  const size_t usz = (size_t)(u_off[k + 1] - u_off[k]);
-                  if (usz > 0 && usz <= GPU_SUBCHUNK_MAX) {
-                    pos[j] = comps.size();
-                    comps.push_back(claimed[j].comp.data());
-                    cszs.push_back(claimed[j].comp.size());
-                    uszs.push_back(usz);
-                  }
-                }
-                // Published from here until the batch is delivered or handed back:
-                // every claimed frame, the CPU-routed ones included, is outstanding.
-                enter(GpuWatch::Batch, &claimed);
-                stall_hook("batch");
-                const uint64_t b_t0 = now_ns();
-                const bool ok = gd->decode(comps, cszs, uszs, out, resc);
-                const uint64_t b_ns = now_ns() - b_t0;
-                if (!leave(GpuWatch::Idle, ok ? std::max<uint64_t>(1, b_ns) : 0)) w->park();
-                if (!ok)
-                  retire = true;   // stream fault: finish this batch on CPU, then stop
-                else if (dopt.verbosity >= V_DEBUG) {
-                  char b[160];
-                  std::snprintf(b, sizeof b, "[TAR] decode pool: GPU %d batch of %zu frame(s) in %.1f ms\n",
-                                dev, comps.size(), double(b_ns) / 1e6);
-                  vlog(V_DEBUG, dopt, b);
-                }
-                bool dpass_counted = false;
-                for (size_t j = 0; j < claimed.size(); ++j) {
-                  const size_t k = claimed[j].k;
-                  FrameBuf fb;
-                  if (pos[j] != npos && !resc[pos[j]] && out[pos[j]]) {
-                    fb = std::move(out[pos[j]]);
-                    gpu_dec_frames.fetch_add(1, std::memory_order_relaxed);
-                    // A boundary frame is decoded by both owning partitions.
-                    // Charge only this partition's tar bytes, as its producer's
-                    // wrote_bytes does; full frames here could exceed the record's
-                    // logical output and conceal CPU work in a mixed decode.
-                    const PG & part = parts[(size_t)claimed[j].pi];
-                    const uint64_t delivered_begin = std::max(u_off[k], part.start);
-                    const uint64_t delivered_end = std::min(u_off[k + 1], part.end);
-                    const uint64_t delivered_bytes = delivered_end > delivered_begin
-                                                   ? delivered_end - delivered_begin : 0;
-                    gz_dpass_frame(dev, claimed[j].comp.size(), delivered_bytes, !dpass_counted);
-                    dpass_counted = true;
-                  } else {
-                    // Ineligible (huge) or nvCOMP-failed frame: decompress the
-                    // ALREADY-READ buffer on CPU (authoritative -- succeeds on a
-                    // transient glitch, dies clean on real corruption).  No re-pread;
-                    // the reader already did (and counted) the I/O.
-                    const size_t usz = (size_t)(u_off[k + 1] - u_off[k]);
-                    fb = decompress_seek_frame(claimed[j].comp.data(), claimed[j].comp.size(),
-                                               usz, k, rescue_dctx);
-                    if (pos[j] != npos)
-                      gpu_resc_frames.fetch_add(1, std::memory_order_relaxed);
-                  }
-                  {
-                    std::lock_guard<std::mutex> lk(psync[claimed[j].pi].mx);
-                    psync[claimed[j].pi].ready.emplace(k, std::move(fb));
-                  }
-                  psync[claimed[j].pi].cv.notify_one();
-                }
-                if (retire) break;
-              }
-              ZSTD_freeDCtx(rescue_dctx);
-              finish();
-            });
-          } catch (const std::system_error & e) {
-            if (dopt.verbosity >= V_NORMAL)
-              std::fprintf(stderr, "gzstd: warning: could not start a --tar GPU decode "
-                           "worker (%s); the CPU decoders cover its share\n", e.what());
-            gf_release();
-            break;
-          }
-        }
-      }
-    };
-    auto spawn_gpu_workers = [&](bool on_controller) {
-      spawn_gpu_workers_on(on_controller ? ctl_watch.get() : nullptr);
-    };
-    // The eager start's own thread and watch (GZSTD_POOL_GPU, below).
-    const GzGpuCallWatchP eager_watch = std::make_shared<GzGpuCallWatch>();
-#else
-    const bool gpu_force = false, gpu_lazy = false;
-    auto spawn_gpu_workers = [](bool) {};
-    (void)gpu_capable; (void)g_csz;
-#endif // HAVE_NVCOMP
+    TarDecodePool pool(std::move(pcfg));
+    const bool gpu_lazy = pool.cfg.gpu == TarGpuMode::LAZY && pool.gpu_capable;
 
     // Adaptive controller: sample the live writer busy/starved signal (fed into
     // sink_meter_ by the writer pool under --adapt) and, when writers are decode-
@@ -35274,8 +36002,8 @@ public:
         gz_extract_thread_gate();
 #ifdef HAVE_NVCOMP
         // Finished when its body returns: teardown joins it only then, or gives
-        // up on it in a driver call (spawn_gpu_workers).
-        controller = std::thread([b = std::move(body), w = ctl_watch] { b(); w->finish(); });
+        // up on it in a driver call (TarDecodePool::spawn_gpu).
+        controller = std::thread([b = std::move(body), w = pool.ctl_watch] { b(); w->finish(); });
 #else
         controller = std::thread(std::move(body));
 #endif
@@ -35289,41 +36017,32 @@ public:
     // no memory for a thread) leaves the extract inline, as the DirectWriter's
     // drain thread falls back to synchronous writes (review).  The default pool
     // since v0.18.59; --adapt's and GZSTD_FORCE_POOL's since v0.18.61 (ROADMAP
-    // 45e), which rethrew into std::terminate.
+    // 45e), which rethrew into std::terminate.  An explicit GPU request starts
+    // only a reader and a decoder here (the CPU decoders mostly stand by for its
+    // GPU streams, which start next and come first) and the rest after the parse
+    // threads and the writers; with not even those two, the extract decodes inline
+    // on the CPU, and says so: the GPU it asked for is not what failed.
     bool pool_failed = false;
-    auto start_decode_pool = [&] {
-      bool failed = false;
-      try { grow_pool(n_dec_max); }   // START HIGH: readers + decoders up front
-      catch (const std::system_error &) { failed = true; }
-      catch (const std::bad_alloc &)    { failed = true; }
-      if (failed) {
-        pool_failed = true;
-        // No parse producer has dispatched yet (an --adapt or forced pool starts
-        // before the parse threads, a default one while they wait at its gate),
-        // so no frame is in the pool and no permit is held. Join the idle workers
-        // now so fallback retains only the parse/writer threads and their stacks.
-        offload_active.store(false, std::memory_order_relaxed);
-        { std::lock_guard<std::mutex> lk(gf_mx); gf_open = true; }
-        gf_cv.notify_all();
-        { std::lock_guard<std::mutex> lk(qmx); qdone = true; }
-        qcv.notify_all();
-        for (auto & t : readers) t.join();
-        { std::lock_guard<std::mutex> lk(ddmx); ddqdone = true; }
-        ddcv.notify_all();
-        for (auto & t : dworkers) t.join();
-        readers.clear(); dworkers.clear(); r_retire.clear(); d_retire.clear();
-        if (feed_meter) feed_meter->reader_threads.store(1, std::memory_order_relaxed);
+    auto start_decode_pool = [&](int target) {
+      if (pool.start(target)) return;
+      pool_failed = true;
+      // No parse producer has dispatched yet (an --adapt, forced or routed pool
+      // starts before the parse threads, a default one while they wait at its
+      // gate), so no frame is in the pool and no permit is held.
+      offload_active.store(false, std::memory_order_relaxed);
+      if (routed)
+        vlog(V_DEFAULT, dopt, "gzstd: warning: the system refused the --tar decode pool's "
+             "threads (Resource temporarily unavailable -- a PID or task limit?); decoding "
+             "this archive inline on the CPU, without the GPU\n");
+      else
         vlog(V_VERBOSE, dopt, "[TAR] decode pool: thread allowance exhausted; using inline decode\n");
-      }
-      if (auto_pool && feed_meter && !dworkers.empty())
-        feed_meter->note_cpu_decode_threads((int)dworkers.size());
     };
-    if (pool_on && !auto_pool) start_decode_pool();
+    if (pool_on && !auto_pool) start_decode_pool(routed ? 1 : n_dec_max);
     if (pool_failed) {
       // No pool to drive: offload stays off, and the producers decode inline.
-    } else if (use_pool && (force_pool || auto_pool)) {
-      // A/B baseline, and a default extract's pool: fully provisioned, no
-      // contraction (offload on throughout).
+    } else if (use_pool && (force_pool || auto_pool || routed)) {
+      // A/B baseline, a default extract's pool and an explicit GPU request's:
+      // fully provisioned, no contraction (offload on throughout).
     } else if (use_pool && flap) {
       // Test hook: rapidly toggle offload so producers constantly switch
       // inline<->pool, exercising both transition directions + concurrent decode.
@@ -35348,8 +36067,11 @@ public:
       // start-high means the pipeline flows from t=0 (no bootstrap to stall).  A
       // trivial-decode archive never reaches here (prefer_inline routes it to the
       // fused inline path, where the pool's collapse-to-1+1 would starve writers).
+      // BY VALUE (v0.18.66): this block ends before the controller thread does, so
+      // a reference to it read a dead stack slot -- and printed these debug lines
+      // on ordinary --adapt extracts (seen on v0.18.65 too, with no hook set).
       const bool ctl_dbg = std::getenv("GZSTD_DEBUG_POOL_CTL") != nullptr;
-      start_controller([&] {
+      start_controller([&, ctl_dbg] {
         int ar = n_dec_max, ad = n_dec_max;          // active readers / decoders
         int r_floor = 1, d_floor = 1;                // locked minimums (raised on a revert)
         int r_empty = 0, d_empty = 0, ddq_back = 0, cooldown = 0;
@@ -35392,9 +36114,7 @@ public:
           rb_t[rb_n % RB] = now_ns();
           rb_b[rb_n % RB] = feed_meter ? feed_meter->wrote_bytes.load(std::memory_order_relaxed) : 0;
           ++rb_n;
-          size_t dq_sz, ddq_sz;
-          { std::lock_guard<std::mutex> lk(qmx);  dq_sz  = dq.size();  }
-          { std::lock_guard<std::mutex> lk(ddmx); ddq_sz = ddq.size(); }
+          const size_t dq_sz = pool.dq_size(), ddq_sz = pool.ddq_size();
           const char * act = "";
           if (settle > 0) { --settle; }
           else {
@@ -35404,8 +36124,8 @@ public:
               // ~2 windows (the re-balance transient a big retire kicks up).
               const double r_post = rate_back(6);
               if (r_post < r_pre * 0.85) {             // contraction dropped throughput -> undo + lock
-                if (pending == 1) { ar += try_spawn(true, pending_n);  r_floor = ar; act = "REVERT-R"; }
-                else              { ad += try_spawn(false, pending_n); d_floor = ad; act = "REVERT-D"; }
+                if (pending == 1) { ar += pool.try_spawn(true, pending_n);  r_floor = ar; act = "REVERT-R"; }
+                else              { ad += pool.try_spawn(false, pending_n); d_floor = ad; act = "REVERT-D"; }
                 cooldown = 3;
               } else act = "keep";
               pending = 0;
@@ -35416,12 +36136,12 @@ public:
               if (r_empty >= 3 && ar > r_floor) {
                 const int n = std::max(1, (ar - r_floor) / 3);
                 r_pre = rate_back(7);                  // integrated ~0.8 s before the contraction
-                for (int i = 0; i < n; ++i) retire_reader();
+                for (int i = 0; i < n; ++i) pool.retire_reader();
                 ar -= n; r_empty = 0; cooldown = 3; pending = 1; pending_n = n; verify_wait = 8; act = "contract-R";
               } else if (d_empty >= 3 && ad > d_floor) {
                 const int n = std::max(1, (ad - d_floor) / 3);
                 r_pre = rate_back(7);
-                for (int i = 0; i < n; ++i) retire_decoder();
+                for (int i = 0; i < n; ++i) pool.retire_decoder();
                 ad -= n; d_empty = 0; cooldown = 3; pending = 2; pending_n = n; verify_wait = 8; act = "contract-D";
               }
             }
@@ -35447,44 +36167,24 @@ public:
             uint64_t done = feed_meter ? feed_meter->wrote_bytes.load(std::memory_order_relaxed) : 0;
             double p = stream_total ? (double)done / (double)stream_total : 1.0;
             double remaining_s = (p > 0.02) ? (double)(now_ns() - t0) / 1e9 * (1.0 - p) / p : 1e9;
-            if (remaining_s > 4.0 || lazy_now) spawn_gpu_workers(/*on_controller=*/true);
+#ifdef HAVE_NVCOMP
+            if (remaining_s > 4.0 || lazy_now) pool.spawn_gpu(pool.ctl_watch.get());
+#else
+            (void)remaining_s;
+#endif
           }
         }
       });
     }
 
-    // Eager GPU engagement: GZSTD_POOL_GPU spawns the GPU streams up front (the
-    // force/test path).  Under plain --adapt they are spawned lazily instead, by
+    // Eager GPU engagement: an explicit request (--gpu-only, --cpu-share) and the
+    // GZSTD_POOL_GPU hook spawn the GPU streams up front (TarDecodePool::
+    // start_gpu_eager).  Under plain --adapt they are spawned lazily instead, by
     // the controller above, only once the CPU pool is maxed and still starved --
     // so a CPU-rich or write-bound run never pays cuInit or VRAM.
-#ifdef HAVE_NVCOMP
-    // On a thread of its own, waited for at most the GPU initialization timeout
-    // (v0.18.64): a driver that never answers starting CUDA or ranking the devices
-    // is given up on, loudly, and the CPU decoders carry the extract -- the
-    // fixed-share hybrid's rule.  Given up on, it started no GPU worker, and the
-    // GZSTD_DEBUG_POOL_GPU_FIRST gate it would have opened is opened here.  No
-    // thread for it: here, as before.
-    if (gpu_force) {
-      std::thread eager;
-      if (gz_try_thread(eager, [&spawn_gpu_workers_on, w = eager_watch] {
-            spawn_gpu_workers_on(w.get());
-            w->finish();
-          })) {
-        GzGiveUp g;
-        g.limit_s = gz_gpu_init_timeout_secs();
-        if (gz_gpu_watch_settle(*eager_watch, now_ns(), dopt.verbosity, g)) {
-          eager.join();
-        } else {
-          eager.detach();
-          gf_release();
-        }
-      } else {
-        spawn_gpu_workers_on(nullptr);
-      }
-    }
-#else
-    if (gpu_force) spawn_gpu_workers(/*on_controller=*/false);
-#endif
+    if (pool_on && !pool_failed && pool.gpu_capable
+        && (routed || pool.cfg.gpu == TarGpuMode::HOOK))
+      pool.start_gpu_eager();
 
     std::vector<ParCtx> pctx(parts.size());
     // Reserve the essential parse threads BEFORE the writers and an automatic
@@ -35537,13 +36237,7 @@ public:
         size_t next_dispatch = g.f0, next_consume = g.f0;
         // Hoisted to worker scope so the post-parse drain below can reclaim
         // frames this partition prefetched but never consumed.
-        auto take_pool = [&](size_t kk) -> FrameBuf {
-          std::unique_lock<std::mutex> lk(psync[pi].mx);
-          psync[pi].cv.wait(lk, [&] { return psync[pi].ready.count(kk) != 0; });
-          auto itr = psync[pi].ready.find(kk);
-          FrameBuf f = std::move(itr->second); psync[pi].ready.erase(itr);
-          return f;
-        };
+        auto take_pool = [&](size_t kk) -> FrameBuf { return pool.take((int)pi, kk); };
         std::function<FrameBuf()> producer = [&]() -> FrameBuf {
           if (next_consume > g.f1) return nullptr;
           const size_t k = next_consume;
@@ -35559,17 +36253,16 @@ public:
           } else {
             auto dispatch = [&](size_t j) {
               const bool cr = !(j == g.f0 && g.start > u_off[g.f0]);
-              { std::lock_guard<std::mutex> lk(qmx); dq.push_back(DItem{ (int)pi, j, cr }); }
-              qcv.notify_one();
+              pool.dispatch((int)pi, j, j, cr);
             };
             if (k < next_dispatch) {                    // already committed to the pool
-              fb = take_pool(k); budget.release();
+              fb = take_pool(k); pool.budget.release();
             } else if (offload_active.load(std::memory_order_relaxed)) {
               // Offload: guarantee k is queued (blocking acquire; holds no permits
               // here so it can't self-deadlock the budget) then prefetch ahead.
-              while (next_dispatch <= k) { budget.acquire(); dispatch(next_dispatch++); }
-              while (next_dispatch <= g.f1 && budget.try_acquire()) dispatch(next_dispatch++);
-              fb = take_pool(k); budget.release();
+              while (next_dispatch <= k) { pool.budget.acquire(); dispatch(next_dispatch++); }
+              while (next_dispatch <= g.f1 && pool.budget.try_acquire()) dispatch(next_dispatch++);
+              fb = take_pool(k); pool.budget.release();
             } else {                                    // inline (writers not decode-starved)
               fb = decode_seek_frame(fd, c_off, u_off, k, in_comp, in_dctx(), feed_meter, count_read);
               inline_decoded.store(true, std::memory_order_relaxed);
@@ -35628,8 +36321,8 @@ public:
         // budget.acquire(), so a corrupt archive HANGS instead of exiting 4.
         // Guaranteed to terminate: readers and decoders are still running (they
         // are only stopped after this join), so every dispatched frame lands in
-        // psync[pi].ready.  This also drains the reorder buffer before psync dies.
-        while (next_consume < next_dispatch) { take_pool(next_consume++); budget.release(); }
+        // its reorder buffer.  This also drains that buffer before the pool goes.
+        while (next_consume < next_dispatch) { take_pool(next_consume++); pool.budget.release(); }
     };
     auto parse_loop = [&] {
       {
@@ -35655,7 +36348,14 @@ public:
            + (workers.empty() ? std::string("this thread parses every partition\n")
                               : std::string("they take the partitions in turn\n")));
     spawn_writers();
-    if (auto_pool) start_decode_pool();
+    if (auto_pool) start_decode_pool(n_dec_max);
+    // An explicit GPU request's CPU decoders and readers past its first two, now
+    // that the parse threads, the writers and the GPU streams have their threads:
+    // as many as the allowance starts.
+    if (routed && pool_on && !pool_failed) {
+      pool.try_spawn(true,  n_dec_max - (int)pool.readers.size());
+      pool.try_spawn(false, n_dec_max - (int)pool.dworkers.size());
+    }
     { std::lock_guard<std::mutex> lk(auto_start_mx); auto_started = true; }
     auto_start_cv.notify_all();
     if (workers.empty()) parse_loop();
@@ -35666,7 +36366,7 @@ public:
       feed_meter->note_cpu_decode_threads(std::max(1, (int)workers.size()));
     if (pool_on) {
       // Stop the controller first (no more decoder spawning), then let the
-      // decoders drain the queue and exit.
+      // pool drain stage by stage (TarDecodePool::stop).
       if (controller.joinable()) {
         { std::lock_guard<std::mutex> lk(ctl_mx); ctl_stop = true; }
         ctl_cv.notify_all();
@@ -35674,69 +36374,23 @@ public:
         // It may sit in a call the driver never returns from, bringing the GPU
         // in (GzGpuCallWatch).  Left behind, it started no GPU worker; the CPU
         // decoders carry the extract.
-        if (gz_gpu_watch_settle(*ctl_watch, now_ns(), dopt.verbosity)) controller.join();
+        if (gz_gpu_watch_settle(*pool.ctl_watch, now_ns(), dopt.verbosity)) controller.join();
         else controller.detach();
 #else
         controller.join();
 #endif
       }
-      // Drain the pipeline stage by stage: readers finish first (draining dq into
-      // ddq), THEN close the decode queue so no reader pushes after ddqdone, THEN
-      // let the decoders AND GPU workers (both now pop ddq) drain it and exit.
-      { std::lock_guard<std::mutex> lk(qmx); qdone = true; }
-      qcv.notify_all();
-      for (auto & t : readers) t.join();
-      { std::lock_guard<std::mutex> lk(ddmx); ddqdone = true; }
-      ddcv.notify_all();
-      for (auto & t : dworkers) t.join();
-#ifdef HAVE_NVCOMP
-      // A GPU worker either finishes or is given up on by the watchdog (see
-      // GpuWatch); one it gave up on may never return, so it is detached, never
-      // joined.  Wait for the verdict first: deciding join-or-detach before the
-      // watchdog has spoken would join a stuck worker.
-      gw_teardown.store(true, std::memory_order_relaxed);
-      for (size_t i = 0; i < gpu_dworkers.size(); ++i) {
-        GpuWatch & w = *gpu_watch[i];
-        bool gone;
-        {
-          std::unique_lock<std::mutex> lk(w.m);
-          w.cv.wait(lk, [&] { return w.phase == GpuWatch::Done || w.abandoned; });
-          gone = w.abandoned;
-        }
-        if (gone) gpu_dworkers[i].detach(); else gpu_dworkers[i].join();
-      }
-      if (gpu_watch_thr.joinable()) {
-        { std::lock_guard<std::mutex> lk(gw_mx); gw_stop = true; }
-        gw_cv.notify_all();
-        gpu_watch_thr.join();
-      }
-#endif
-      if (!force_pool && !auto_pool && dopt.verbosity >= V_VERBOSE) {
+      pool.stop();
+      if (!force_pool && !auto_pool && !routed && !pool_failed && dopt.verbosity >= V_VERBOSE) {
         // Report the SETTLED (still-active, non-retired) pool -- start-high means
         // the peak is always n_dec_max, so the contracted size is the useful one.
-        int ar = 0, ad = 0;
-        for (auto & f : r_retire) if (!f->load(std::memory_order_relaxed)) ++ar;
-        for (auto & f : d_retire) if (!f->load(std::memory_order_relaxed)) ++ad;
         char b[176];
         std::snprintf(b, sizeof b,
                       "[TAR] decode pool: started %d, settled %d reader(s) + %d decoder(s)\n",
-                      n_dec_max, ar, ad);
+                      n_dec_max, pool.active_readers(), pool.active_decoders());
         vlog(V_VERBOSE, dopt, b);
       }
-      if (dopt.verbosity >= V_VERBOSE && gpu_dev_up.load(std::memory_order_relaxed) > 0) {
-        char b[176];
-        std::snprintf(b, sizeof b,
-          "[TAR] decode pool: %d GPU stream(s), %llu frame(s) GPU-decoded, %llu rescued to CPU",
-          gpu_dev_up.load(std::memory_order_relaxed),
-          (unsigned long long)gpu_dec_frames.load(std::memory_order_relaxed),
-          (unsigned long long)gpu_resc_frames.load(std::memory_order_relaxed));
-        std::string l = b;
-#ifdef HAVE_NVCOMP
-        if (const uint64_t r = gpu_recl_frames.load(std::memory_order_relaxed))
-          l += ", " + std::to_string(r) + " reclaimed from a stalled GPU";
-#endif
-        vlog(V_VERBOSE, dopt, l + "\n");
-      }
+      pool.report_gpu("[TAR] decode pool");
     }
 
     // Merge per-worker deferred lists in partition (archive) order, so
@@ -39098,10 +39752,117 @@ static FrameBuf decode_seek_frame(int fd,
                                (size_t)(u_off[k + 1] - u_off[k]), k, dctx);
 }
 
+// Slice frame i of the plan (decoded as `fb`) into the sink: each selected
+// range it overlaps, the whole frame moved without a copy when one range covers
+// it.  `ri` walks the ranges (both lists ascend).
+static void seek_slice(const SeekPlan & plan, size_t i, FrameBuf && fb, size_t & ri,
+                       FrameSink * sink, Meter * m) {
+  const uint64_t u0 = plan.u_off[plan.frames[i]];
+  const uint64_t u1 = u0 + fb->size();
+  while (ri < plan.ranges.size() && plan.ranges[ri].second <= u0) ++ri;
+  for (size_t rj = ri; rj < plan.ranges.size() && plan.ranges[rj].first < u1; ++rj) {
+    const uint64_t a = std::max(plan.ranges[rj].first, u0);
+    const uint64_t b = std::min(plan.ranges[rj].second, u1);
+    if (a >= b) continue;
+    if (m) m->wrote_bytes.fetch_add(b - a, std::memory_order_relaxed);
+    if (a == u0 && b == u1) { sink->push(std::move(fb)); break; }  // whole frame, no copy
+    sink->push(std::make_shared<FrameVec>(fb->data() + (a - u0), fb->data() + (b - u0)));
+  }
+}
+
+// SEEK-EXTRACT ON THE GPU (v0.18.66, ROADMAP 45(g)): an explicit --gpu-only or
+// --cpu-share under 1 decodes the selected frames through TarDecodePool's GPU
+// streams, one consumer keyed by the plan ordinal (i), its frame plan.frames[i].
+// The default and --cpu-only keep the fused CPU feeder below, unchanged.  False
+// when the pool cannot start its first threads (a PID or task limit): the caller
+// then runs that feeder, and says so.
+static bool seek_feed_pool(int fd, const SeekPlan & plan, FrameSink * sink,
+                           const Options & opt, Meter * m, TarGpuMode mode) {
+  const size_t nfr = plan.frames.size();
+  uint64_t max_usz = 1, max_csz = 1;
+  for (size_t f : plan.frames) {
+    max_usz = std::max<uint64_t>(max_usz, plan.u_off[f + 1] - plan.u_off[f]);
+    max_csz = std::max<uint64_t>(max_csz, plan.c_off[f + 1] - plan.c_off[f]);
+  }
+  // A slot as a default extract pool counts one: decoded + compressed + a
+  // context; at least two, as the parallel extract's GPU request runs.
+  const uint64_t slot = max_usz + max_csz + ZSTD_estimateDCtxSize();
+  const size_t ram_frames = std::max<size_t>(2, (size_t)(gz_frames_ram_budget() / slot));
+  const int allowance = resolve_cpu_threads(opt.cpu_threads);
+  const int want = opt.cpu_threads == 0 ? std::min(allowance, 8) : allowance;
+  const int n_dec = std::max(1, (int)std::min<size_t>({ (size_t)std::max(1, want), nfr, ram_frames,
+                                                        (size_t)16 }));
+  TarDecodePool::Cfg c;
+  c.fd = fd; c.c_off = &plan.c_off; c.u_off = &plan.u_off; c.dopt = &opt; c.meter = m;
+  c.n_dest = 1;
+  c.n_dec_max = n_dec;
+  c.ram_cap_frames = ram_frames;
+  c.budget_frames = std::min<size_t>(ram_frames, std::max<size_t>(4, (size_t)n_dec * 2));
+  c.slot_bytes = slot;
+  c.gpu = mode;
+  c.share = opt.cpu_share;
+  c.gpu_frames = plan.frames;
+  // A GPU delivery is worth what the selection takes of the frame.
+  c.delivered = [&plan](int, size_t k) -> uint64_t {
+    const uint64_t u0 = plan.u_off[k], u1 = plan.u_off[k + 1];
+    auto it = std::upper_bound(plan.ranges.begin(), plan.ranges.end(), u0,
+                               [](uint64_t v, const std::pair<uint64_t, uint64_t> & r) {
+                                 return v < r.second; });
+    uint64_t n = 0;
+    for (; it != plan.ranges.end() && it->first < u1; ++it) {
+      const uint64_t a = std::max(it->first, u0), b = std::min(it->second, u1);
+      if (b > a) n += b - a;
+    }
+    return n;
+  };
+  TarDecodePool pool(std::move(c));
+  if (!pool.start(1)) {
+    vlog(V_DEFAULT, opt, "gzstd: warning: the system refused the --tar seek-extract decode "
+         "pool's threads (Resource temporarily unavailable -- a PID or task limit?); decoding "
+         "the selection on the CPU, without the GPU\n");
+    return false;
+  }
+  if (pool.gpu_capable) pool.start_gpu_eager();
+  pool.try_spawn(true,  n_dec - (int)pool.readers.size());
+  pool.try_spawn(false, n_dec - (int)pool.dworkers.size());
+  if (opt.verbosity >= V_VERBOSE) {
+    char b[208];
+    std::snprintf(b, sizeof b, "[TAR] seek-extract: decode pool on for %s, %zu of %d reader(s) and "
+                  "decoder(s) started, %zu-frame budget\n",
+                  mode == TarGpuMode::ONLY ? "--gpu-only" : "--cpu-share", pool.dworkers.size(),
+                  n_dec, pool.cfg.budget_frames);
+    vlog(V_VERBOSE, opt, b);
+  }
+  size_t next = 0, ri = 0;
+  for (size_t i = 0; i < nfr; ++i) {
+    // Dispatch through frame i (blocking), then read ahead while permits last.
+    while (next <= i) { pool.budget.acquire(); pool.dispatch(0, next, plan.frames[next], true); ++next; }
+    while (next < nfr && pool.budget.try_acquire()) { pool.dispatch(0, next, plan.frames[next], true); ++next; }
+    FrameBuf fb = pool.take(0, i);
+    pool.budget.release();
+    seek_slice(plan, i, std::move(fb), ri, sink, m);
+  }
+  pool.stop();
+  pool.report_gpu("[TAR] seek-extract");
+  return true;
+}
+
 static void seek_feed(FILE * in, const SeekPlan & plan, FrameSink * sink,
                       const Options & opt, Meter * m) {
   const int fd = fileno(in);
   const size_t nfr = plan.frames.size();
+  // An explicit GPU request: the selected frames that a GPU can decode, there.
+  TarGpuMode req = nfr ? tar_requested_gpu_mode(opt) : TarGpuMode::NONE;
+  if (req != TarGpuMode::NONE) {
+    bool any = false;
+    for (size_t f : plan.frames) if (tar_gpu_eligible(plan.u_off, f)) { any = true; break; }
+    if (!any) { tar_note_no_gpu_frames(opt, req); req = TarGpuMode::NONE; }
+  }
+  if (req != TarGpuMode::NONE && seek_feed_pool(fd, plan, sink, opt, m, req)) {
+    // End-of-archive marker: two zero blocks, so parse() ends cleanly.
+    sink->push(std::make_shared<FrameVec>((size_t)(2 * TAR_BLK), (char)0));
+    return;
+  }
   if (nfr) {
     int nthreads = resolve_cpu_threads(opt.cpu_threads);
     nthreads = std::max(1, std::min(std::min(nthreads, (int)nfr), 16));
@@ -39182,17 +39943,7 @@ static void seek_feed(FILE * in, const SeekPlan & plan, FrameSink * sink,
         ++push_next;
       }
       cv.notify_all();
-      const uint64_t u0 = plan.u_off[plan.frames[i]];
-      const uint64_t u1 = u0 + fb->size();
-      while (ri < plan.ranges.size() && plan.ranges[ri].second <= u0) ++ri;
-      for (size_t rj = ri; rj < plan.ranges.size() && plan.ranges[rj].first < u1; ++rj) {
-        const uint64_t a = std::max(plan.ranges[rj].first, u0);
-        const uint64_t b = std::min(plan.ranges[rj].second, u1);
-        if (a >= b) continue;
-        if (m) m->wrote_bytes.fetch_add(b - a, std::memory_order_relaxed);
-        if (a == u0 && b == u1) { sink->push(std::move(fb)); break; }  // whole frame, no copy
-        sink->push(std::make_shared<FrameVec>(fb->data() + (a - u0), fb->data() + (b - u0)));
-      }
+      seek_slice(plan, i, std::move(fb), ri, sink, m);
     }
     for (auto & t : pool) t.join();
   }
@@ -41870,6 +42621,18 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
     if (!C.gds_pack_reg.reg(C.d_pack_base, C.d_pack_cap, &pwhy)) {
       std::cerr << "gzstd: --gds-only: cannot register the output pack buffer: " << pwhy << "\n";
       return false;
+    }
+    // An output that starts past offset zero (v0.18.66): the bytes already in
+    // its first block lead the pack, so the first aligned write rewrites them
+    // unchanged.  Again on every (re)allocation, which happens only before the
+    // first frame is packed (the stream-init retries); never once one has been.
+    if (!g_gds_cout_head.empty() && g_gds_cout_logical == g_gds_cout_base) {
+      if (cudaMemcpy(C.d_pack_base, g_gds_cout_head.data(), g_gds_cout_head.size(),
+                     cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+      }
+      C.d_pack_used = g_gds_cout_head.size();
     }
     // Write-behind's standby pack, the same size, registered too.  Best effort:
     // without it every flush is written on the drain thread, as before v0.18.34.
@@ -44690,7 +45453,8 @@ static void gpu_worker(
             C.stream);
         };
         nvcompStatus_t cst = launch_compress();
-        if (g_debug_fail_compress_launch.load(std::memory_order_relaxed) != 0
+        if ((g_debug_fail_compress_launch.load(std::memory_order_relaxed) != 0
+             || g_debug_fail_compress_launch_after.load(std::memory_order_relaxed) >= 0)
             && gz_debug_compress_launch_miss())
           cst = nvcompErrorCudaError;          // test-only, see the global
         if (cst != nvcompSuccess
@@ -46085,6 +46849,7 @@ static void compress_nvcomp(FILE * in, FILE * out, const Options & opt, Meter * 
   // writer, not to refuse the job.
   g_gds_cout_active.store(false, std::memory_order_relaxed);
   g_gds_cout_off = 0; g_gds_cout_logical = 0; g_gds_cout_next_seq = 0;
+  g_gds_cout_base = 0; g_gds_cout_head.clear();
   g_gds_cout_writes.store(0, std::memory_order_relaxed);
   g_gds_cout_bytes.store(0, std::memory_order_relaxed);
   g_gds_cout_drain_ns.store(0, std::memory_order_relaxed);
@@ -46134,21 +46899,67 @@ static void compress_nvcomp(FILE * in, FILE * out, const Options & opt, Meter * 
       // overwrite the old stream and then cut its tail off, despite exiting 0.
       vlog(V_ERROR, opt, "WARNING: --gds-only cannot use peer-to-peer output on "
            "an append-mode descriptor; using device-to-host transfers for writing.\n");
-    } else if (::lseek(base_fd, 0, SEEK_CUR) > 0
-               || (g_direct_writer && g_direct_writer->base_offset() > 0)) {
-      // (The second test is for an O_DIRECT writer adopted with a base: base_fd
-      // is then its PRIVATE description, whose own position is always zero.)
-      // THE SAME HAZARD WITHOUT O_APPEND (v0.17.87): a descriptor that is not at
-      // offset zero already carries someone's output -- an earlier input of this
-      // run, an earlier command in the same redirection.  The reopened
-      // description below starts at zero whatever this one's position is, so
-      // `gzstd --gds-only -c a b > f` and `{ gzstd --gds-only -c a; gzstd
-      // --gds-only -c b; } > f` each kept only the last archive, at exit 0.
-      // (A named output is always at zero here: it was just created.)
-      vlog(V_ERROR, opt, "WARNING: --gds-only cannot use peer-to-peer output on "
-           "a descriptor that already has output before this point (it is not "
-           "at offset zero); using device-to-host transfers for writing.\n");
     } else {
+      // WHERE THIS OUTPUT BEGINS (v0.18.66, ROADMAP 2).  A descriptor not at
+      // offset zero already carries someone's output -- an earlier input of this
+      // run, an earlier command in the same redirection -- and the reopened
+      // description below starts wherever it is told to.  v0.17.87 found it
+      // started at zero (`gzstd --gds-only -c a b > f` and `{ gzstd --gds-only -c
+      // a; gzstd --gds-only -c b; } > f` each kept only the last archive, at exit
+      // 0) and declined such a descriptor, so the second archive went
+      // device-to-host.  Now it starts at the base, as the O_DIRECT writer adopts
+      // one (DirectWriter::adopt_fd_detached): the block below the base is the
+      // first one written, and the bytes already in it are read back and lead the
+      // device pack, so that write rewrites them unchanged.  The file must END at
+      // the base: a positional write followed by the final ftruncate would cut
+      // off anything after it (`1<>` onto a longer file), so that still declines.
+      // An O_DIRECT writer adopted with a base gives it (base_fd is then its
+      // PRIVATE description, whose own position is always zero, and adoption
+      // checked that the file ends there); a stdio stream gives its position.
+      // (A named output is always at zero here: it was just created.)
+      uint64_t base = 0;
+      const char * base_why = nullptr;
+      if (g_direct_writer && !out) {
+        base = g_direct_writer->base_offset();
+      } else {
+        struct stat bst {};
+        const off_t cur = (out && std::fflush(out) != 0) ? (off_t)-1 : ::lseek(base_fd, 0, SEEK_CUR);
+        if (cur < 0 || ::fstat(base_fd, &bst) != 0)
+          base_why = "its position cannot be read";
+        else if (cur > 0 && (!S_ISREG(bst.st_mode) || bst.st_size != cur))
+          base_why = "the file goes on past this point, and the final trim would cut it off";
+        else
+          base = (uint64_t)cur;
+      }
+      std::vector<char> head;
+      const uint64_t abase = base & ~(uint64_t)4095;
+      if (!base_why && base > abase) {
+        // Through a description of its own, without O_DIRECT, so it sees what the
+        // last writer left whether that went through the page cache or around it.
+        char rlink[64];
+        std::snprintf(rlink, sizeof(rlink), "/proc/self/fd/%d", base_fd);
+        const int rfd = ::open(rlink, O_RDONLY | O_CLOEXEC);
+        head.resize((size_t)(base - abase));
+        size_t got = 0;
+        while (rfd >= 0 && got < head.size()) {
+          const ssize_t r = ::pread(rfd, head.data() + got, head.size() - got, (off_t)(abase + got));
+          if (r > 0) { got += (size_t)r; continue; }
+          if (r < 0 && errno == EINTR) continue;
+          break;
+        }
+        if (rfd >= 0) ::close(rfd);
+        if (got != head.size()) base_why = "the output before this point cannot be read back";
+      }
+      if (base_why) {
+        vlog(V_ERROR, opt, std::string("WARNING: --gds-only cannot use peer-to-peer output on "
+             "this descriptor, which already has output before this point (") + base_why
+             + "); using device-to-host transfers for writing.\n");
+        goto gds_cout_declined;
+      }
+      g_gds_cout_base = base;
+      g_gds_cout_off = abase;
+      g_gds_cout_logical = base;
+      g_gds_cout_head = std::move(head);
       char ofd_link[64];
       std::snprintf(ofd_link, sizeof(ofd_link), "/proc/self/fd/%d", base_fd);
       const int ofd = ::open(ofd_link, O_WRONLY | O_DIRECT | O_CLOEXEC);
@@ -46167,11 +46978,18 @@ static void compress_nvcomp(FILE * in, FILE * out, const Options & opt, Meter * 
           g_gds_cout_fd = ofd;
           g_gds_cout_active.store(true, std::memory_order_relaxed);
           if (opt.verbosity >= V_VERBOSE)
-            vlog(V_VERBOSE, opt, "[GDS] output registered with cuFile; frames go "
-                 "VRAM -> NVMe with no host copy\n");
+            vlog(V_VERBOSE, opt, std::string("[GDS] output registered with cuFile; frames go "
+                 "VRAM -> NVMe with no host copy")
+                 + (g_gds_cout_base ? ", from byte " + std::to_string(g_gds_cout_base)
+                                      + " (the output before it is kept)" : std::string())
+                 + "\n");
         }
       }
     }
+  }
+gds_cout_declined:
+  if (!g_gds_cout_active.load(std::memory_order_relaxed)) {
+    g_gds_cout_off = 0; g_gds_cout_logical = 0; g_gds_cout_base = 0; g_gds_cout_head.clear();
   }
 
   // Start progress bar and ordered-writer threads
@@ -54556,6 +55374,44 @@ static void gz_refuse_stdout_alias(const struct stat & out_st,
                                    const std::vector<std::string> & paths,
                                    const std::vector<std::string> * dirs);
 #endif
+// THE KNOBS AN INDEXED -d --tar ROUTE DOES NOT READ (v0.18.66).  Both indexed
+// routes decode through their own pool (tarx::TarDecodePool, or seek_feed's
+// fused feeder), which reads none of these: they belong to the plain decode's
+// reader, throttle, hybrid scheduler and diagnostic watchdog.  A flag the user
+// typed that has no effect on the route taken is named once per archive, at
+// default verbosity, as --direct-read's is (an accepted option must do what it
+// says or say plainly that it did not).  The GPU tuning flags are named only
+// where no GPU runs on the route; where one does, --gpu-devices, --gpu-streams,
+// --gpu-batch, --gpu-mem-frac and --gpu-order are honoured.  A CPU-only build
+// keeps its own policy for the GPU flags (one -v note, at parse time).
+static std::string tar_indexed_ignored_flags(const Options & opt, bool gpu_runs)
+{
+  std::vector<const char *> f;
+  if (opt.read_threads > 0)        f.push_back("--read-threads");
+  if (opt.throttle_factor > 0)     f.push_back("--throttle-factor");
+  if (opt.throttle_frames != -1)   f.push_back(opt.throttle_frames == 0 ? "--no-throttle" : "--throttle-frames");
+  if (opt.mmap_user_set)           f.push_back(opt.use_mmap ? "--mmap" : "--no-mmap");
+#ifdef HAVE_NVCOMP
+  if (opt.watchdog)                f.push_back("--watchdog");
+  if (opt.cpu_queue_min > 0)       f.push_back("--cpu-batch");
+  if (opt.hybrid_floor_mode != Options::HybridFloorMode::AUTO) f.push_back("--hybrid-floor");
+  if (opt.hybrid_floor_factor >= 0.0) f.push_back("--hybrid-floor-factor");
+  if (opt.pin_mode != PinMode::OFF) f.push_back("--pinned");
+  if (!gpu_runs) {
+    if (opt.gpu_batch_user_set)    f.push_back("--gpu-batch");
+    if (opt.gpu_streams_user_set)  f.push_back("--gpu-streams");
+    if (opt.gpu_mem_frac_user_set) f.push_back("--gpu-mem-frac");
+    if (opt.gpu_devices > 0)       f.push_back("--gpu-devices");
+    if (opt.gpu_order_ranked)      f.push_back("--gpu-order");
+  }
+#else
+  (void)gpu_runs;
+#endif
+  std::string l;
+  for (size_t i = 0; i < f.size(); ++i) l += (i ? ", " : "") + std::string(f[i]);
+  return l;
+}
+
 static int extract_tar(const Options & opt, Meter * m)
 {
 #ifndef _WIN32
@@ -54702,6 +55558,27 @@ static int extract_tar(const Options & opt, Meter * m)
            "readers pread individual frames at unaligned offsets, so this archive is read "
            "through the page cache.\n");
     };
+    // Once an indexed route is taken: the flags it does not read, and what a typed
+    // --hybrid means there (see tar_indexed_ignored_flags).
+    bool said_indexed = false;
+    auto note_indexed_route = [&](bool parallel) {
+      if (said_indexed) return;
+      said_indexed = true;
+      const tarx::TarGpuMode gm = tarx::tar_requested_gpu_mode(opt);
+      const bool gpu_runs = gm != tarx::TarGpuMode::NONE
+                         || (parallel && opt.adapt && !opt.cpu_only && !opt.gpu_only);
+      const std::string ig = tar_indexed_ignored_flags(opt, gpu_runs);
+      if (!ig.empty())
+        vlog(V_DEFAULT, opt, "gzstd: warning: " + ig + (ig.find(',') == std::string::npos
+             ? " does" : " do") + " not reach indexed --tar extraction (it decodes through its "
+             "own pool), so " + (ig.find(',') == std::string::npos ? "it has" : "they have")
+             + " no effect on this archive.\n");
+      if (opt.hybrid_literal && gm == tarx::TarGpuMode::NONE && !opt.cpu_only)
+        vlog(V_VERBOSE, opt, std::string("[TAR] --hybrid: indexed extraction decodes on the CPUs")
+             + (parallel && opt.adapt ? "; --adapt may start GPU streams if its CPU decoders fall behind"
+                                      : "")
+             + " (--gpu-only or --cpu-share X under 1 decodes on the GPUs)\n");
+    };
     if (members.empty() && arc != "-" && !opt.keep_going && !opt.tar_to_stdout) {
       tarx::TarSeekTable pst; std::vector<uint64_t> pbounds;
       std::vector<tarx::TarSplitCand> psplits;
@@ -54728,6 +55605,7 @@ static int extract_tar(const Options & opt, Meter * m)
                                 tarx::par_extract_mem_fit(pst.c_off, pst.u_off)});
         if (Np >= 2) {
           warn_indexed_direct_read();   // this route really is page-cached
+          note_indexed_route(true);
 #ifdef HAVE_NVCOMP
           gz_require_usable_gpu(opt, "--tar parallel extract");   // CPU route
 #endif
@@ -54770,7 +55648,7 @@ static int extract_tar(const Options & opt, Meter * m)
         plan = tarx::SeekPlan();
       if (decoded_cpu) m->note_cpu_decode_threads(1);
     }
-    if (plan.active) warn_indexed_direct_read();
+    if (plan.active) { warn_indexed_direct_read(); note_indexed_route(false); }
     if (plan.active && opt.verbosity >= V_VERBOSE) {
       uint64_t need = 0;
       for (size_t f : plan.frames) need += plan.c_off[f + 1] - plan.c_off[f];
@@ -54833,6 +55711,7 @@ static int extract_tar(const Options & opt, Meter * m)
       // streams, --sliding-window): decode it incrementally — see
       // needs_stream_decode.  Stdin keeps the sequential batch reader.
       if (arc != "-" && needs_stream_decode(ff)) {
+        gz_note_single_frame_stream(opt, ff > 0 ? (uint64_t)ff : 0);   // why the CPU, once
         decompress_stream_from_file(in, nullptr, dopt, m);
       } else {
 #ifdef HAVE_NVCOMP
@@ -55091,6 +55970,7 @@ static int verify_tar(const Options & opt, Meter * m)
     // streams, --sliding-window): decode it incrementally — see
     // needs_stream_decode.  Stdin keeps the sequential batch reader.
     if (arc != "-" && needs_stream_decode(ff)) {
+      gz_note_single_frame_stream(opt, ff > 0 ? (uint64_t)ff : 0);   // why the CPU, once
       decompress_stream_from_file(in, nullptr, dopt, m);
     } else {
 #ifdef HAVE_NVCOMP
@@ -55697,6 +56577,7 @@ static int list_tar(const Options & opt, Meter * m)
       // streams, --sliding-window): decode it incrementally — see
       // needs_stream_decode.  Stdin keeps the sequential batch reader.
       if (arc != "-" && needs_stream_decode(ff)) {
+        gz_note_single_frame_stream(opt, ff > 0 ? (uint64_t)ff : 0);   // why the CPU, once
         decompress_stream_from_file(in, nullptr, dopt, m);
       } else {
 #ifdef HAVE_NVCOMP
@@ -57500,6 +58381,8 @@ static int gzstd_main(int argc, char ** argv)
     g_debug_fail_decomp_alloc.store(int(std::atoll(fd)), std::memory_order_relaxed);
   if (const char * fc = std::getenv("GZSTD_DEBUG_FAIL_COMPRESS_LAUNCH"))
     g_debug_fail_compress_launch.store(int(std::atoll(fc)), std::memory_order_relaxed);
+  if (const char * fa = std::getenv("GZSTD_DEBUG_FAIL_COMPRESS_LAUNCH_AFTER"))
+    g_debug_fail_compress_launch_after.store(std::atoll(fa), std::memory_order_relaxed);
   if (const char * fb = std::getenv("GZSTD_DEBUG_FAIL_BRINGUP_ALLOC"))
     g_debug_fail_bringup_alloc.store(int(std::atoll(fb)), std::memory_order_relaxed);
   if (const char * ro = std::getenv("GZSTD_DEBUG_REAL_BRINGUP_OOM"))
@@ -61193,6 +62076,21 @@ static void apply_backend_defaults(Options & opt)
   // command line still records a rate, and that rate is only interpretable
   // alongside the core count that produced it.
   g_adapt_avail_cores.store(adapt_avail_cores(), std::memory_order_relaxed);
+#ifdef HAVE_NVCOMP
+  // --cpu-share 1 IS THE CPU ALONE (v0.18.66).  A fixed CPU share of every
+  // frame started CUDA and its devices anyway, and the scheduler's 2% band let
+  // the GPUs take a few frames (HybridSched), so the share was never what it
+  // said; and the -d --tar indexed routes (ROADMAP 45(g)) take this endpoint as
+  // starting no GPU.  Every route reads the backend from here, so it is set once,
+  // as --cpu-only, before any of them can start a device.
+  if (opt.cpu_share >= 1.0 && !opt.gpu_only && !opt.cpu_only) {
+    opt.cpu_only = true;
+    opt.hybrid = false;
+    opt.backend_user_set = true;
+    vlog(V_VERBOSE, opt, "[ASYMMETRIC] --cpu-share 1 puts every frame on the CPU: "
+                         "no GPU is started (as --cpu-only)\n");
+  }
+#endif
 #if defined(HAVE_NVCOMP) && !defined(_WIN32)
   // A SMALL CPU BUDGET STAGES THROUGH THE GPU (see gz_auto_stage_decline).
   // Decided HERE, before the device mask below: --direct-stage runs on one
@@ -63951,7 +64849,7 @@ static Options parse_args(int argc, char ** argv)
     else if (a == "--ultra") { opt.ultra = true; }
     else if (a == "--cpu-only") { opt.cpu_only = true; opt.backend_user_set = true; }
     else if (a == "--sliding-window") opt.sliding_window = true;
-    else if (a == "--hybrid") { opt.hybrid = true; opt.backend_user_set = true; }
+    else if (a == "--hybrid") { opt.hybrid = true; opt.backend_user_set = true; opt.hybrid_literal = true; }
     else if (a.rfind("-T", 0) == 0 && a.size() > 2) {
       thread_option_seen = true;
       std::string val = a.substr(2);
@@ -64059,6 +64957,7 @@ static Options parse_args(int argc, char ** argv)
     }
     else if (parse_num_arg("gpu-batch", i, argc, argv, opt.gpu_batch_cap)) { opt.gpu_batch_user_set = true; opt.gpu_hybrid_tuning_seen = true; }
     else if (parse_double_arg("gpu-mem-frac", i, argc, argv, opt.gpu_mem_fraction)) {
+      opt.gpu_mem_frac_user_set = true;
       // Reject obvious nonsense; warn-and-clamp the soft bounds so existing
       // scripts that pass slightly aggressive values still work but the user
       // learns why they didn't get what they asked for.

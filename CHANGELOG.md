@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.18.65  
+**Covers:** v0.9.50 → v0.18.66  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,146 @@
 
 ---
 
+
+## v0.18.66 — an explicit --gpu-only or --cpu-share reaches the indexed -d --tar routes: the parallel extract and a seek decode on the GPUs, as asked; --cpu-share 1 starts no GPU anywhere; and a --gds-only archive written after another goes peer-to-peer from where that one ends (ROADMAP 45(g), 2)
+
+**MEASURED 2026-11-25 on the 8-GPU server, v0.18.65.**  Three 200 MiB base64 members and a small file as one
+indexed archive (16 MiB frames):
+
+| command | did | said |
+|---|---|---|
+| `-d --tar --gpu-only a.tzst -C x` | 8 CPU decoders, no GPU | `[STARTUP] ... DECOMPRESS (gpu-only)`, nothing else |
+| `-d --tar --gpu-only a.tzst -C x ./m2.txt` (seek) | CPU decoders, no GPU | nothing |
+| `-d --tar --cpu-share 0.2 a.tzst -C x` | every frame on the CPUs | `(hybrid, CPU share 20.0%)` |
+| `-d`/`-t --tar --gpu-only` of `tar \| zstd -T8` (one frame) | CPU stream | nothing; a plain `-d --gpu-only` of a one-frame file says "(--gpu-only ignored for this file)" |
+
+The --gpu-only help said so ("including those that decode on the CPU anyway (... --tar's indexed
+extraction)"), and the --hybrid help said "--gpu-only, or --hybrid with --cpu-share, always starts them".  The
+owner asked for the request to be honoured.  The design was settled with Codex (gpt-6.1-sol, xhigh) before a
+line was written; its adjudication table is summarised below.
+
+**The decode pool is now a class (tarx::TarDecodePool), shared by both indexed routes.**  run_parallel's
+budget, queues, reorder buffers, reader and decoder loops, spawn/retire, GPU workers and stall watchdog moved
+out of the function, as they were, behind one interface: a consumer ("destination") dispatches frames under the
+budget and takes them back in its own order -- a partition by archive frame number, a seek by its position in
+the selection, which is not the frame number, so every task carries both.  The default, --cpu-only, --hybrid
+and --adapt routes run the same code as before (their modes NONE, LAZY and HOOK pop exactly as the lambdas
+did); seek-extract keeps its fused CPU feeder for them.
+
+**An explicit request ROUTES.**  Under --gpu-only, or a fixed --cpu-share under 1, both routes force the pool
+on (no inline decode, no --adapt prefer-inline, no flap hook, no contraction) and start the GPU streams
+eagerly.  Readers tell a GPU-eligible frame (16 MiB or less, nvCOMP's ceiling) from the rest as they read it:
+- --gpu-only: eligible frames go to the GPU streams only.  The CPU decoders take a larger frame, and a batch
+  the watchdog reclaims; an eligible frame only once no GPU stream is left and none is still to come -- zero
+  streams up while the start is pending is not "no GPU".  The GPU worker still rescues an nvCOMP failure or a
+  checksum mismatch on its own CPU context.
+- --cpu-share X: eligible frames split by CLAIMS, the fixed hybrid's rule, with a barrier: the CPUs take none
+  until a stream is up or the start has settled with none (without it a short archive is decoded entirely by
+  CPUs that were ready first).  X = 0 is exact (no CPU claim while a GPU lives).  A GPU claim is bounded so
+  the CPU's share stays within the band once it is counted: one greedy batch took 14 of 15 frames at 0.3;
+  now 0.1 / 0.3 / 0.5 / 0.7 / 0.95 land at 10 / 31 / 50 / 71 / 95% of 42 frames.
+- every GPU gone with eligible frames left: the CPUs finish, said at default verbosity in the plain decode's
+  words ("WARNING: all GPUs failed; finishing decompression on CPU (N threads)", or that none could start).
+- a stream whose start never answers: --gpu-only stops, exit 5, "GPU initialization failed: no answer from
+  the GPU driver for 60 s while starting a --tar decode stream on GPUn" (the stream's init is a watched call
+  registered with v0.18.64's timer); --cpu-share gives the stream up at the same limit and the CPUs take its
+  share.  The eager start's count and ranking: the same, through the existing settle.
+- the devices: --gpu-only one per 8 GiB of what the eligible frames decode to, --cpu-share two at most -- what
+  a plain decode of the same backend starts -- unless --gpu-devices, --gpu-order=ranked or a mask chose;
+  --gpu-streams N streams a device (one by default), --gpu-batch N a ceiling, --gpu-mem-frac each device's VRAM
+  share split among its streams.  The memory fit follows gz_mem_fit_gpu_batch: the pool's own quarter less
+  each device's context, each stream's rescue context and a reclaim's copy of a batch; fewer frames a batch,
+  then fewer devices; --gpu-only runs one at whatever fits and says so at -v.
+- no frame the GPU can take (every one over 16 MiB): "warning: no frame of this archive that the extract needs
+  decompresses to 16 MiB or less ... (--gpu-only ignored for this archive)", and the default's route.
+
+**Found and fixed on the way:**
+- **--cpu-share 1 started CUDA and let the GPUs take frames** (HybridSched's 2% band: ~2% of a plain decode at
+  1.0, and a share of 0 let the CPUs take ~2%).  1 is now --cpu-only (apply_backend_defaults, before any route
+  can start a device; `[STARTUP] ... (cpu-only)`), and the scheduler's endpoints are exact: plain -d at 0 ran
+  0 CPU / 39 GPU frames.
+- **The one-frame stream routes of -d, -t and -l --tar said nothing** where a plain decode explains why the CPU
+  streams the input.  They print the same note now, and it names an ignored --gpu-only or --cpu-share.
+- **The knobs an indexed route does not read were accepted in silence**: --read-threads, --throttle-*,
+  --[no-]mmap, --cpu-batch, --hybrid-floor*, --pinned, --watchdog, and the GPU tuning flags where no GPU runs
+  there.  Named once per archive at default verbosity, as --direct-read's is; -t --tar and a --no-index
+  archive take the serial walk, which reads them, and say nothing.  A typed --hybrid gets a -v line saying the
+  indexed extract decodes on the CPUs.
+- **The --stats-json record counted a boundary frame's compressed bytes twice** when a GPU decoded it for two
+  partitions (517 MB of GPU input for a 480 MB archive); counted once, as the read counts it.
+- **--adapt extracts printed the pool controller's debug lines with no hook set** (v0.18.65 too).  The
+  controller's thread captured its debug switch BY REFERENCE from a block that ends before the thread does, so
+  it read a dead stack slot: "[POOLCTL] w1 rate=..." on 3 of 3 --adapt extracts of a 2 GB two-member archive
+  (env -i as well), none on the smaller fixtures tried.  Captured by value.  Found by the speed A/B below, not
+  by either review; no cell, since no fixture small enough for the suite makes v0.18.65 print it.
+- In every pool mode a decoder makes its context at its first frame (a routed pool's decoders mostly stand by),
+  frees a frame's compressed bytes before publishing it (was the default pool's only), and the GPU threads go
+  through the extract's thread hook, so the suite can refuse them.  A stream's inputs are copied before any
+  watched phase is entered and the stall hook arms before it, so a worker given up on touches only its own
+  state until it parks (Codex review: a worker released from an Init stall read the pool's members after the
+  pool could be gone); the --stats-json UUID query moved inside the watched start (outside it, a query that
+  never returned left --gpu-only's frames waiting for good).
+
+**ROADMAP 2: --gds-only peer-to-peer output from where the output ends.**  `{ gzstd --gds-only -c a; gzstd
+--gds-only -c b; } > f` wrote the second archive device-to-host ("cannot use peer-to-peer output on a
+descriptor that already has output before this point"), as did the second input of `-c a b` -- v0.17.87's
+decline, which kept the reopened description from starting at zero and overwriting the first archive.  Now it
+starts where the file ends, as the O_DIRECT writer adopts such a descriptor (adopt_fd_detached): the 4 KiB block
+below the base is read back through /proc/self/fd and leads the device pack, so the first aligned write
+rewrites those bytes unchanged.  The base is the adopted writer's, or the stdio stream's position; a file that
+goes on past it still declines (the final trim would cut it off).  DirectWriter::adopt_external_write now takes
+the file's length and drops the head it held.  An append (`>>`) still declines: only an explicit --direct
+adopts one (v0.18.27).  MEASURED here: two commands, `-c a b` and --no-direct each go peer-to-peer from byte
+31,669,657 ("no host copy, from byte N (the output before it is kept)") and decode to a then b; a 6-byte text
+prefix survives.
+
+Recovery from a base was tried too: a new test-only hook, GZSTD_DEBUG_FAIL_COMPRESS_LAUNCH_AFTER=N (every
+compress launch after the first N fails; ..._LAUNCH=N fails the next N, which always faulted before a flush),
+faulted a 200 MiB compress after 6 and after 12 peer-to-peer pack flushes behind a 15-byte prefix: the CPU
+rebuild discarded only this archive, the prefix survived and a trailer written next landed right after it,
+both writers.  A GPU verification failure there (GZSTD_DEBUG_GPU_CORRUPT with --verify-engine=gpu) rebuilt
+and CPU-verified 200 frames the same way.  Both arms are in the --gds-only append cell.
+
+**The default paths did not move** (8-GPU server, cached archives extracted to /dev/shm, default verbosity,
+v0.18.65 and v0.18.66 interleaved with the order rotated, four rounds, seek ten; medians, s):
+
+| route | v0.18.65 | v0.18.66 |
+|---|---|---|
+| two 1.2 GB members (the default's pool) | 0.84 | 0.81 |
+| 48 members of 40 MB (inline) | 0.39 | 0.38 |
+| --adapt, two members | 1.01 | 0.92 |
+| --cpu-only, two members | 0.83 | 0.81 |
+| seek of one member | 0.82 | 0.80 |
+
+**Reviewed** by Codex (gpt-6.1-sol, max), three rounds after the design round.  Round 1: NOT SAFE, four
+blockers -- two fixed (the stale pool read after an Init stall; the unwatched UUID query), two withdrawn in
+round 2 against the released contract (a --gpu-only stream left starting at teardown when other GPUs did
+every frame is exit 0: v0.18.64's table) and the owner's intent (typed --gpu-streams/--gpu-batch/--gpu-mem-frac
+are honoured wherever GPU streams run, defaults unchanged).  Round 2: SAFE TO COMMIT, 0 blockers; its notes
+taken (the plain decode's wording for a routed stream's failed start; a non-final flush required by the fault
+arm; the verify arm).  Round 3, over the delta since round 2 and an audit of every thread capture in the pool, run_parallel and seek-extract for the ctl_dbg class: SAFE TO COMMIT, 0 blockers.
+
+**Verified** on the 8-H100 server, both builds: every backend on the parallel extract (pooled, balanced inline,
+trivial-decode), on a seek, with and without --adapt, byte-identical; mixed and all-oversize archives; the stall
+hooks (batch, init, release), GZSTD_DEBUG_GPU_HANG=bringup, the corrupt-frame hook, no device (exit 2), two
+devices x two streams, GZSTD_DEBUG_EXTRACT_THREADS 0-6.  13 new cells (622 / -e 971; no-GPU deltas +12) and the
+--gds-only append cell, which now requires the second archive to go peer-to-peer and survives the fault and
+verify arms.  17 mutants, each removing one behaviour, all caught by the cells (routing removed; CPU decoders
+racing eligible frames; --cpu-share 1 starting GPUs; the fallback warning; the boundary double count; --cpu-share's
+start untimed; a refused thread counted as failed; the knob warning; seek not routed; greedy share claims; the
+no-GPU-frame note; --gpu-only never falling back; the -t one-frame note; the base declining again; the adopted
+writer's base ignored; the head not uploaded; adopt_external_write keeping the head).
+
+**Suites** on the final binary: CPU-only 424 passed / 0 failed / 165 skipped of 589 (as expected); -e 968 / 2 / 1 of
+971 in 30m26s.  The two failures were host timing in cells this change does not reach, and both now retry once on
+exactly that condition: the bringup sampler's surplus arm, when the reader had not moved by the first window
+("reader 0 frames/s"; 8 of 8 standalone runs pass on v0.18.65 and v0.18.66 alike), and --calibrate FILE's --tar
+price, when an engaged child's card came up after its CPU pool had finished -- a context created as the previous
+child's CUDA teardown runs sometimes waits 3-4 s in the driver here (ctx=1704 ms against ~150-260), which v0.18.65
+showed too (one 3.49 s start in ten decline-then-engage pairs, against v0.18.66's none in that run).  Both cells
+pass standalone with the retry; the -e run was not repeated.
+
+---
 
 ## v0.18.65 — the release build is warning-free: the --gds-only degraded-run warning fits its buffer, and the release workflow runs on Node 24 actions
 
