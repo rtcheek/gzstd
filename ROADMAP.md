@@ -1246,6 +1246,14 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     block), so it wants fchmodat and fchownat through the parent fd, as symlinks' owner already is -- owner
     first, as for regular files.
 
+48. **--adapt explores the same GPU count again when the run is too short to rate it (found v0.18.67).**  A --gpu-only
+    run of 8 GiB or more that explores a count saves no rate if it ends under the 3 s save floor, or its GPUs are
+    busy for under 2 s (GPUC_RATE_MIN_S), so the next run explores that count again: 12 GiB on four H100s did, five
+    runs of five.  Healthy hosts too; it starts with every listed card, so it keeps paying for all of them.
+    Skipping a count whose run was too short is NOT the fix: it would leave the slower counts, which can be
+    rated, and choose them over a faster one that cannot.  Needs measurements with every card working: whether a
+    short run's wall time can stand in for its rate, or the 8 GiB floor should rise.
+
 ## FIXED v0.17.85: the GPU intake deadlocked behind the throttle when one read stalled
 
 Found by Codex while reviewing v0.17.84, reproduced in v0.17.85 with a stall hook

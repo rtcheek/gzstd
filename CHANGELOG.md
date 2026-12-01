@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.18.66  
+**Covers:** v0.9.50 → v0.18.67  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,104 @@
 
 ---
 
+
+## v0.18.67 — cards the driver lists but CUDA cannot use no longer hide the working ones: --gpu-only with some cards out of service uses every working card instead of exiting 2, --calibrate --gpu-devices=N measures, and --adapt stops asking for cards that are not there
+
+**MEASURED 2026-11-30 on the 8-GPU server, v0.18.66, four of its eight cards out of service** (Xid 95 or 109, "GPU
+Reset Required").  `/proc/driver/nvidia/gpus` still lists all eight, and neither it nor sysfs tells a faulted card
+from a healthy one; the driver probe, NVML and CUDA each see four.  A 64 MiB file:
+
+| command | runs | did |
+|---|---|---|
+| `--gpu-only --gpu-devices=5` | 6 | 3 exit 2, "no CUDA devices available"; 2 ran on one card; 1 on four |
+| `--gpu-only --gpu-devices=4`, and `=8` | 3 each | four cards every time |
+| `--calibrate --gpu-devices=5`, the guess starting with the faulted cards | 1 | every count NOT MEASURED, both directions |
+| `--adapt --gpu-only`, 12 GiB, fresh profile, save floor off | 5 | explored eight cards every time (four started), never two or one |
+
+Found by the pre-tag -e of v0.18.66 (965/5/1: five GPU count and ranking cells).  The two functions that choose the
+cards had not changed since v0.18.50.
+
+**The cards that answered go first.**  A subset of N cards starts as a random guess among the listed ones and is
+ranked just before CUDA starts, but only when the driver probe or NVML reads at least N usable cards.  Four answers
+for five wanted cards left the guess in place, and CUDA stops at the first entry it cannot use, so a faulted card
+hid every card after it.  The automatic count reaches this by reading (not run): one card per 8 GiB of the listed
+count asks for five on a cached --gpu-only input over 32 GiB.  So does a hybrid run's two-card ceiling when one card
+works.  Now (the table is at GzGpuMask):
+- neither source settles N: the cards that answered and are known to meet the compute-capability floor, best first,
+  then the guess, N entries.  Both samples count: the larger lead goes first, the other's extra cards after it.
+- a card of unknown generation never displaces a proven one, which may be the only one this build can use.  Only
+  when too few are proven, and so every card is offered, do the unknown ones that answered go before the rest.
+- a missing answer drops no card; it puts the card behind those that answered.
+- the warning says how many of the listed cards answered, how many were asked for, and which did not answer, instead
+  of "picked at random".  The whole mask is claimed against other gzstd runs (an expanded mask claims its leading
+  cards).
+- nothing answers at all: the guess stays, since nothing tells the cards apart.  If CUDA can use none of it, the
+  refusal (still exit 2) names those cards and CUDA_VISIBLE_DEVICES.
+
+When the probe or NVML settles the count, as on a host whose cards all work, the choice is made as before.  The
+count itself is still planned from the listed cards, before any driver query, so `[GPU] devices: N of 8` counts
+listed cards.
+
+**--calibrate's device-count children choose their own cards.**  Under --gpu-devices=N the parent places its guess
+and ranks it only after the children are done, so they start cold, and they inherited the guess as if the caller had
+set it.  They get the caller's own mask now, or none, as the hybrid-price children do.  So under --gpu-devices=N
+they also rank and claim their cards on a healthy host, as an ordinary run of that count does: the one deliberate
+exception to "no new driver query there".
+
+**--adapt plans for the cards a run was offered.**  It chose among counts up to the LISTED one, but a run is recorded
+under what it STARTED, so a count that could not be reached was never measured (or stayed stale) and was asked for
+on every run.  Cards below the floor do the same on a host of mixed generations.  Now, for unmasked runs:
+- a run that asked for ALL the cards saves how many CUDA offered (not how many started, which a memory limit can
+  lower) if that is fewer, and it stands in for the listed count: 7 of 8 working gives 1, 2, 4, 7.
+- a run that asked for SOME and was offered fewer says nothing about the cards its mask left out.  It saves only
+  that it happened, and the next run of 8 GiB or more asks for all of them, unless one already has within the hour.
+  That answer counts even when the run decodes on the CPU.
+- both are saved even under the 3 s save floor and last an hour by the clock.  Ageing them by the run counter, as
+  the other stamps are, would never have expired them on a machine whose runs are all short, and a repaired card
+  would never have been used again.
+
+**After** (the same host, before the review changes below): --gpu-devices 5, 6 and 7, and 4 and 8, start the four
+working cards and round-trip, as does a forced guess with all four faulted cards first, where v0.18.66 exits 2; the
+decompress and NVML-only arms start all four too, and the hybrid run exits 0.  --calibrate measures 1, 2 and 4 both
+ways and reports 5 NOT MEASURED.  --adapt asks for 8 (four start), 2 and 1, then takes four by prediction.
+
+**Left open (ROADMAP 48):** a run that explores a count but finishes too fast to record a rate explores it again.
+
+**Reviewed** by Codex (gpt-6.1-sol, xhigh): a design round before the code and nine code rounds.  The design round
+found the unknown-generation and two-sample cases, the --calibrate children and the --adapt loop.  Round 1 found
+that a bounded run's shortfall was saved as the whole host's count, and round 2 that a check's answer was dropped
+when the run decoded on the CPU; both are fixed.  From round 3 on every blocker was in the new cells: they could
+fail a healthy host (no load answer in time, too little host RAM, no claims file, a partial /proc list) or let a
+retry hide a failure.  Round 9: 0 blockers, SAFE TO COMMIT AFTER the GPU checks, which then passed (below).
+
+**Tests:** five new cells (627 / -e 976; no-GPU deltas +5).  Four run on GPUs: the cards that answered go first, a
+card of unknown generation never replaces a proven one, --calibrate's children choose their own cards (these need
+three listed cards), and --adapt saves the usable count.  The fifth drives --adapt's chooser and what it saves with
+no GPU.  Every attempt's exit status and bytes count; what a healthy host can miss is excused only by its own
+evidence (the sources' -vv row counts, "ranking the cards", the "[GPU] memory:" lines, "claims: none", each
+calibrate child's log and how it ended), and a cell that never had it is skipped, not passed.  The no-load-answer
+cell forces its guess to a working card and, where one is out, checks the refusal; the count cells compare gzstd's
+"of N" with the listed cards, and what starts with the working ones.  New, for the tests: `[GPU] NVML sample: N
+card(s)` at -vv, GZSTD_DEBUG_GPU_CC=?@GPU-<uuid> (hides a card's generation until CUDA starts),
+GZSTD_DEBUG_GPUC_OFFER and GZSTD_DEBUG_CALIBRATE_CHILD_LOG=DIR.
+
+Run so far: on GPUs, an early version of the cells, with the code as it was before Codex's code rounds: 28 of 28
+affected cells, where v0.18.66 fails six (the five new ones and the extended one).  A card failed (Xid 95) under that day's
+tests and another user's job, cause unknown, and GPU work stopped, so the mutants then running on GPUs do not
+count.  Since then, with no GPU: both builds without warnings; the chooser section 11 of 11; 15 of 15 mutants of
+the chooser and save code (before the last test-only changes); 75 of 75 scripted cases of the three retrying cells
+against a fake gzstd; and the real --calibrate with no GPU devices, each child with its own log, "exit 2" and its
+own choice of cards.
+
+On GPUs, the final code (2026-11-30, the same host, every card back in service, its kernel log watched for new
+Xids): the four new GPU cells pass, none skipped, in 23 s, and no Xid.  They ran in a sandbox where only three
+cards exist (two H100 NVL and one H100 PCIe, in /dev, /proc/driver/nvidia/gpus and NVML alike), three being the
+fewest that exercise every arm.
+
+Suites (the same evening, all eight cards, one of them also running another user's job): CPU-only 424/0/166 of 590
+in 3m18s; -e 974/0/2 of 976 in 30m41s, with the changed count and ranking cells and no Xid.  The two skips are
+existing timing cells that did not meet their condition: no trivial batch reached a GPU, and the CPU finished
+before a GPU reached intake.
 
 ## v0.18.66 — an explicit --gpu-only or --cpu-share reaches the indexed -d --tar routes: the parallel extract and a seek decode on the GPUs, as asked; --cpu-share 1 starts no GPU anywhere; and a --gds-only archive written after another goes peer-to-peer from where that one ends (ROADMAP 45(g), 2)
 

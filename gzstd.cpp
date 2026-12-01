@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.18.66";
+static constexpr const char * GZSTD_VERSION = "0.18.67";
 //
 // Architecture overview:
 //
@@ -231,6 +231,15 @@ static constexpr int kGzGpuMinCc =
 // the pre-CUDA check, the NVML sampler and the post-CUDA check alike, keyed by
 // UUID because CUDA and NVML do not share an index space.  Returns the
 // capability x10, or -1 when the hook does not cover this card.
+// "?@GPU-<uuid>" makes a card's capability UNREADABLE until CUDA starts instead
+// (gz_debug_gpu_cc_hidden: its PCI ID and NVML's answer; the check after CUDA
+// starts still reads the real one).
+static bool gz_debug_gpu_cc_hidden(const std::string & uuid)
+{
+  const char * e = std::getenv("GZSTD_DEBUG_GPU_CC");
+  return e && !uuid.empty()
+      && ("," + std::string(e) + ",").find(",?@" + uuid + ",") != std::string::npos;
+}
 static int gz_debug_gpu_cc(const std::string & uuid)
 {
   struct Hook { int all = -1; std::vector<std::pair<std::string, int>> per; };
@@ -771,6 +780,7 @@ private:
         r.cc = maj * 10 + mnr;
       const int forced = gz_debug_gpu_cc(r.uuid);
       if (forced >= 0) r.cc = forced;
+      else if (gz_debug_gpu_cc_hidden(r.uuid)) r.cc = -1;
       handles.push_back(h);
       rows.push_back(std::move(r));
     }
@@ -6302,7 +6312,9 @@ static void print_help_long()
 "     That ranking asks the NVIDIA kernel driver directly (about\n"
 "     0.04 s for 8 cards, drivers R515 and newer) and falls back to\n"
 "     NVML when the driver cannot answer; if neither can, the cards\n"
-"     are picked at random and gzstd warns.\n"
+"     are picked at random and gzstd warns.  When fewer cards answer\n"
+"     than were asked for (some may be out of service), gzstd puts the\n"
+"     usable ones that answered first, and warns (since v0.18.67).\n"
 "\n"
 "  --gpu-mem-frac X\n"
 "     Fraction of free VRAM per device to allocate (0.1..0.95,\n"
@@ -8834,6 +8846,14 @@ static std::atomic<uint64_t> g_gpuc_first_ns{0};
 static std::atomic<uint64_t> g_gpuc_last_ns{0};
 static std::atomic<uint64_t> g_gpuc_bytes{0};
 static std::atomic<int>      g_gpuc_devices{0};
+// What gpuc_choose asked for, of how many listed cards (an unmasked run only; 0 =
+// it did not choose), and the cards CUDA then offered this build
+// (gz_cuda_usable_count).  The offer, not the devices a run started: a memory
+// limit can start fewer than the host has.  See gpuc_usable_devices.
+static std::atomic<int>      g_gpuc_asked{0};
+static std::atomic<int>      g_gpuc_listed{0};
+static std::atomic<int>      g_gpuc_offered{0};
+static std::atomic<bool>     g_gpuc_check{false};   // asked for all to settle a shortfall
 // A busy window shorter than this measures the batch tuner's ramp, not the
 // devices, so it records overhead but no rate.
 static constexpr double GPUC_RATE_MIN_S = 2.0;
@@ -9850,6 +9870,13 @@ struct AdaptObs {
     bool no_rate = false;
   };
   std::vector<GpucSample> gpuc;
+  // Cards CUDA offered, of those listed, when the run asked for ALL of them: only
+  // then was none hidden by gzstd's own mask.  0 = not settled.  A shortfall inside
+  // a smaller mask says nothing about the cards outside it (Codex review), so it
+  // only records that one happened (gpuc_short_of: the listed count), and the next
+  // large run asks for every card (gpuc_check).  See gpuc_check_all.
+  int gpuc_usable = 0, gpuc_usable_of = 0, gpuc_short_of = 0;
+  bool gpuc_check = false;
   // --calibrate FILE's hybrid prices (v0.18.57), by key; empty for every other run.
   std::vector<std::pair<std::string, HpriceRec>> hprice;
 
@@ -9892,6 +9919,22 @@ struct AdaptObs {
       const uint64_t f  = g_gpuc_first_ns.exchange(0, std::memory_order_relaxed);
       const uint64_t l  = g_gpuc_last_ns.exchange(0, std::memory_order_relaxed);
       const uint64_t by = g_gpuc_bytes.exchange(0, std::memory_order_relaxed);
+      const int asked   = g_gpuc_asked.exchange(0, std::memory_order_relaxed);
+      const int listed  = g_gpuc_listed.load(std::memory_order_relaxed);
+      const int offered = g_gpuc_offered.load(std::memory_order_relaxed);
+      const bool check  = g_gpuc_check.exchange(false, std::memory_order_relaxed);
+      // Whatever the run then did with them (dv is not asked): a decode that streams
+      // a one-frame archive on the CPU has still counted the cards, and dropping its
+      // answer made every later one ask for all of them again (Codex review).
+      if (asked > 0 && offered > 0) {
+        if (asked == listed) {
+          gpuc_usable = offered;
+          gpuc_usable_of = listed;
+          gpuc_check = check;
+        } else if (offered < asked) {
+          gpuc_short_of = listed;
+        }
+      }
       if (dv > 0 && f > 0 && l > f && by > 0 && wall > l - f) {
         GpucSample * smp = nullptr;
         for (auto & g : gpuc) if (g.devices == dv) smp = &g;
@@ -9962,6 +10005,19 @@ static void adapt_merge_dir(AdaptJv & dir, const AdaptObs & obs)
                   + "_wide_run", dir.gnum("runs", 0));
   };
   dir.put_num("updated", (double)::time(nullptr));
+  // Fewer cards usable than listed, or all of them again (see gpuc_usable_devices),
+  // or a shortfall for a later run to settle (gpuc_check_all).  Before the returns
+  // below: a run that faulted or was too short for a rate still learned it.  A
+  // host that never fell short gets no keys.
+  if (obs.gpuc_usable > 0 && (obs.gpuc_usable < obs.gpuc_usable_of || obs.gpuc_check
+                              || dir.gnum("gpu_devices_usable", 0) > 0)) {
+    dir.put_num("gpu_devices_usable", obs.gpuc_usable);
+    dir.put_num("gpu_devices_usable_of", obs.gpuc_usable_of);
+    dir.put_num("gpu_devices_usable_time", (double)::time(nullptr));
+  } else if (obs.gpuc_short_of > 0) {
+    dir.put_num("gpu_devices_short_of", obs.gpuc_short_of);
+    dir.put_num("gpu_devices_short_time", (double)::time(nullptr));
+  }
   if (obs.fault) {
     // A FAULTED probe must still record its ATTEMPT, or a machine with a failing
     // GPU re-selects the same probe on every run and re-pays the fault + CPU
@@ -10315,6 +10371,8 @@ struct AdaptPriors {
     static constexpr int GPUC_MAX = 64;
     double gpuc_overhead_s[GPUC_MAX + 1] = {}, gpuc_gibs[GPUC_MAX + 1] = {},
            gpuc_run[GPUC_MAX + 1] = {}, gpuc_epoch[GPUC_MAX + 1] = {};
+    double gpuc_usable = 0, gpuc_usable_of = 0, gpuc_usable_time = 0;   // gpuc_usable_devices
+    double gpuc_short_of = 0, gpuc_short_time = 0;                      // gpuc_check_all
     // The stream lever (adapt_streams_choose): [slot][0 narrow, 1 wide], end-to-
     // end GiB/s and the run each was last measured or tried at.  GPU numbers,
     // dropped on a driver change.
@@ -10360,7 +10418,23 @@ struct AdaptPriors {
    all measured                        unknown size (stdin)  best rate; within
                                                              3%, fewer devices
 
- Every single-file choice is measurable by the run that makes it: whatever N
+ The device count is the cards the driver lists, EXCEPT (unmasked runs, v0.18.67;
+ both saved even under the save floor):
+   a run in the last hour asked for      any                   what it was offered stands in
+   ALL the cards and was offered fewer                         for the listed count in every
+                                                               row above
+   one asked for SOME and was offered    size >= EXPLORE_MIN   ALL devices, once: only that
+   fewer, and none has asked for all                           answer can become the count
+ A listed card can be unusable (out of service, or below this build's floor).  A
+ run then starts fewer than it asked for and is recorded under what it STARTED, so
+ the count asked for stayed unmeasured, or stale, and was asked for again on every
+ run: 8 listed and 4 working explored 8 for ever, and never tried 2 or 1.  The
+ stand-in replaces the count rather than skipping it, since 7 of 8 cards must
+ still be able to choose 7.  After an hour the listed count stands again (see
+ gpuc_usable_devices), which is how a repaired card comes back; a run offered
+ every card clears it.
+
+ With that, every single-file choice is measurable by the run that makes it: whatever N
  runs is recorded under N.  --calibrate fills the same keys for every candidate, so
  an --adapt run after it starts converged.
 ----------------------------------------------------------------------------*/
@@ -10373,6 +10447,40 @@ static std::vector<int> gpuc_candidates(int devices)
   for (int n = 1; n < devices; n *= 2) c.push_back(n);
   c.push_back(devices);
   return c;
+}
+
+// The device count gpuc_choose plans for on an unmasked run: the listed one, or
+// what a run in the last hour was offered instead (see the table above).  Aged by
+// the clock, not by the profile's run counter: a run under the save floor does not
+// advance that, so on a machine whose runs are all short the stand-in would never
+// expire, and a repaired card would never be used again.  A stamp in the future
+// (the clock was set back) does not count.
+static constexpr double GPUC_USABLE_S = 3600.0;
+static inline bool gpuc_fresh(double stamp, double now)
+{
+  return stamp > 0 && now >= stamp && now - stamp < GPUC_USABLE_S;
+}
+template <typename Dir>
+static int gpuc_usable_devices(int listed, const Dir & d, double now)
+{
+  return gpuc_fresh(d.gpuc_usable_time, now) && d.gpuc_usable_of == listed
+          && d.gpuc_usable >= 1 && d.gpuc_usable < listed
+      ? (int)d.gpuc_usable : listed;
+}
+
+// Ask for every card once: a run in the last hour asked for some and was offered
+// fewer, and no run in the last hour has asked for all of them.  Without it a
+// recheck of 4 with 3 cards working got 3, left 4 the stalest, and was chosen on
+// every run, so all 8 -- the one answer that settles it -- was never asked for.
+// The whole-fleet answer, either way, stands for an hour, so this costs one run in
+// that time, and only where the chooser explores (GPUC_EXPLORE_MIN_GIB): a small
+// run must not pay for starting every card.
+template <typename Dir>
+static bool gpuc_check_all(int listed, double size_gib, const Dir & d, double now)
+{
+  return size_gib >= GPUC_EXPLORE_MIN_GIB
+      && gpuc_fresh(d.gpuc_short_time, now) && d.gpuc_short_of == listed
+      && !(gpuc_fresh(d.gpuc_usable_time, now) && d.gpuc_usable_of == listed);
 }
 
 // unmeasured: gpuc_choose found no measured count and did not explore (the
@@ -10619,6 +10727,13 @@ static AdaptPriors adapt_load_priors()
         D.gpuc_epoch[n]      = dj->gnum(k + "_epoch", 0);
         clamp_stamp(D.gpuc_run[n]);
       }
+    if (P.gpu_valid) {
+      D.gpuc_usable      = dj->gnum("gpu_devices_usable", 0);
+      D.gpuc_usable_of   = dj->gnum("gpu_devices_usable_of", 0);
+      D.gpuc_usable_time = dj->gnum("gpu_devices_usable_time", 0);
+      D.gpuc_short_of    = dj->gnum("gpu_devices_short_of", 0);
+      D.gpuc_short_time  = dj->gnum("gpu_devices_short_time", 0);
+    }
     D.path_mmap     = dj->gnum("path_mmap_gibs", 0);
     D.path_pread    = dj->gnum("path_pread_gibs", 0);
     D.path_direct   = dj->gnum("path_direct_gibs", 0);
@@ -11043,9 +11158,12 @@ static void adapt_profile_save(const Options & opt, const AdaptObs & obs_in)
             + " probe stamped as tried";
   } else if (obs.stamp_only) {
     const char * attempt = probed ? bk[probed]
-                        : obs.streams_explore ? "two-stream" : "wide-stream no-fit";
-    filed = std::string("the ") + attempt
-          + " probe stamped as tried; the run was too short for a rate";
+                        : obs.streams_explore ? "two-stream"
+                        : obs.streams_wide_probe && obs.streams_asked >= 3
+                          && obs.streams_created > 0 && obs.streams_created <= 2
+                        ? "wide-stream no-fit" : nullptr;
+    if (attempt) filed = std::string("the ") + attempt + " probe stamped as tried; ";
+    filed += "the run was too short for a rate";
   } else {
     filed = "regime " + obs.regime;
     const double wall_s = obs.wall_ns / 1e9;
@@ -11082,6 +11200,12 @@ static void adapt_profile_save(const Options & opt, const AdaptObs & obs_in)
         filed += (i ? ", " : " ") + std::to_string(obs.gpuc[i].devices);
     }
   }
+  if (obs.gpuc_usable < obs.gpuc_usable_of)
+    filed += "; " + std::to_string(obs.gpuc_usable) + " of the "
+           + std::to_string(obs.gpuc_usable_of) + " listed GPUs usable";
+  else if (obs.gpuc_short_of > 0)
+    filed += "; offered fewer GPUs than it asked for, so a large run may ask for all "
+           + std::to_string(obs.gpuc_short_of) + " (at most once an hour)";
   vlog(V_VERBOSE, opt, std::string("[ADAPT] profile updated (") + dname + ", " + filed
        + "): " + path + "\n");
 }
@@ -30572,9 +30696,29 @@ static GzRmProbe gz_rm_probe(std::chrono::steady_clock::time_point deadline)
 //
 // A CUDA call before finalize would freeze the guessed set.  A later rewrite
 // could then make getenv disagree with CUDA, so every first-CUDA path must call
-// finalize.  An incomplete or mismatched NVML sample keeps a guess made from
-// known usable cards; if the PCI IDs cannot establish enough usable cards, it
-// expands the mask to all /proc candidates.  A replaced variable is left alone.
+// finalize.  A replaced variable is left alone.
+//
+// WHAT FINALIZE INSTALLS (v0.18.67).  /proc lists cards CUDA cannot use -- one
+// drained, or waiting for a reset, reads exactly as a healthy one there and in
+// sysfs -- and CUDA stops at the FIRST entry it cannot use, so such a card hides
+// every card after it.  MEASURED, 4 of 8 cards out of service, --gpu-only
+// --gpu-devices=5 six times on v0.18.66: three exit 2 with four cards working,
+// two runs on one card, one on four.  Until then a sample that could not settle
+// N cards (four answers, five wanted) kept the random guess.  "Proven" = known to
+// meet the compute-capability floor; N = the wanted count:
+//   the driver probe or NVML settles N    -> the best N of its sample
+//   neither does, some proven card answered
+//                                         -> the proven cards that answered, best
+//                                            first, then the guess, N entries
+//   the PCI IDs prove fewer than N usable and some are unreadable (expand)
+//                                         -> every candidate: proven cards that
+//                                            answered, unclassified ones that
+//                                            answered, then the rest
+//   nothing usable answered               -> the guess (expand: every candidate)
+// Outside the expand case an unclassified card never displaces a proven one, even
+// when only the unclassified one answered: the proven card may be the only one this
+// build can use (Codex review).  A missing answer proves nothing about a card; it
+// only puts it behind those that answered.
 struct GzGpuMask {
   std::mutex mx;
   bool   pending = false;           // guess placed, ranking not applied yet
@@ -30587,6 +30731,12 @@ struct GzGpuMask {
   std::vector<std::string> candidates; // /proc UUIDs this mask may name
 };
 static GzGpuMask & g_gpu_mask = *new GzGpuMask;   // leaked: read at any exit
+// The random guess finalize kept for want of any usable answer, for the refusal
+// when CUDA then finds no device (gz_no_gpu_usage_msg); empty otherwise.  Its own
+// mutex: finalize holds the mask's through driver queries, and a refusal must not
+// wait for those.
+static std::mutex g_gpu_blind_mx;
+static std::string g_gpu_blind_sel;
 
 // -1: PCI ID proves old; +1: proves usable; 0: no PCI classification.
 static int gz_pre_uuid_floor(const std::string & uuid);
@@ -30641,8 +30791,19 @@ static void finalize_gpu_mask(const Options & opt, const char * who)
     size_t too_old = 0;           // v0.17.77: complete sample, cards below the floor
     bool none_new_enough = false;
     bool rank_decided = false;
+    std::vector<std::string> lead;      // answered and proven usable, best first
+    std::vector<std::string> unsure;    // answered, generation unknown, best first
+    std::vector<std::string> old;       // answered, below the floor
   };
-  auto decide = [&m](const std::vector<GpuMonitor::Row> & rows) {
+  auto ranked = [](const std::vector<const GpuMonitor::Row *> & v) {
+    std::vector<GzDevRank> rin;
+    rin.reserve(v.size());
+    for (const auto * r : v) rin.push_back({r->util, r->free_bytes});
+    std::vector<std::string> out;
+    for (size_t i : gz_rank_devices(rin)) out.push_back(v[i]->uuid);
+    return out;
+  };
+  auto decide = [&m, &ranked](const std::vector<GpuMonitor::Row> & rows) {
     Decision d;
     if (rows.empty()) return d;
     // A sample can omit a card whose lookup failed (an NVML handle or UUID,
@@ -30660,45 +30821,44 @@ static void finalize_gpu_mask(const Options & opt, const char * who)
           })) continue;
       eligible.push_back(&r);
     }
-    if (eligible.size() >= (size_t)m.want) {
-      // A row can have a UUID but no capability: NVML's optional query may be
-      // unavailable or fail for this card, and the driver probe never asks.  Use the PCI classification in
-      // that case.  An unclassified card cannot justify narrowing the mask.
-      std::vector<const GpuMonitor::Row *> fit;
-      size_t unresolved = 0;
-      for (const auto * r : eligible) {
-        const int pci = gz_pre_uuid_floor(r->uuid);
-        if (pci < 0 || (r->cc >= 0 && r->cc < kGzGpuMinCc)) continue;
-        if (pci > 0 || r->cc >= kGzGpuMinCc) fit.push_back(r);
-        else ++unresolved;
+    // A row can have a UUID but no capability: NVML's optional query may be
+    // unavailable or fail for this card, and the driver probe never asks.  Use the PCI classification in
+    // that case.  An unclassified card cannot justify narrowing the mask.
+    std::vector<const GpuMonitor::Row *> fit, unresolved;
+    for (const auto * r : eligible) {
+      const int pci = gz_pre_uuid_floor(r->uuid);
+      if (pci < 0 || (r->cc >= 0 && r->cc < kGzGpuMinCc)) d.old.push_back(r->uuid);
+      else if (pci > 0 || r->cc >= kGzGpuMinCc) fit.push_back(r);
+      else unresolved.push_back(r);
+    }
+    d.lead = ranked(fit);
+    // A partial sample can contain N old cards while omitting a new one.
+    // Emptying the mask then hides the new card even when the startup guess
+    // selected it.  Fewer than N usable rows decide the mask only when the
+    // sample accounted for every /proc candidate; otherwise what answered only
+    // leads the guess (see GzGpuMask).
+    if (eligible.size() >= (size_t)m.want
+        && (fit.size() >= (size_t)m.want
+            || (eligible.size() == m.candidates.size() && unresolved.empty()))) {
+      d.rank_decided = true;
+      d.too_old = d.old.size();
+      d.none_new_enough = fit.empty();
+      for (size_t i = 0; i < d.lead.size() && i < (size_t)m.want; ++i) {
+        if (!d.sel.empty()) d.sel += ",";
+        d.sel += d.lead[i];
       }
-      // A partial sample can contain N old cards while omitting a new one.
-      // Emptying the mask then hides the new card even when the startup guess
-      // selected it.  Fewer than N usable rows decide the mask only when the
-      // sample accounted for every /proc candidate; otherwise keep the guess.
-      if (fit.size() >= (size_t)m.want
-          || (eligible.size() == m.candidates.size() && unresolved == 0)) {
-        d.rank_decided = true;
-        d.too_old = eligible.size() - fit.size() - unresolved;
-        d.none_new_enough = fit.empty();
-        std::vector<GzDevRank> rin;
-        rin.reserve(fit.size());
-        for (const auto * r : fit) rin.push_back({r->util, r->free_bytes});
-        const std::vector<size_t> order = gz_rank_devices(rin);
-        for (size_t i = 0; i < order.size() && i < (size_t)m.want; ++i) {
-          if (!d.sel.empty()) d.sel += ",";
-          d.sel += fit[order[i]]->uuid;
-        }
-      }
+    } else {
+      d.unsure = ranked(unresolved);
     }
     return d;
   };
   // The probe and NVML share the old startup wait budget.  In particular, a
   // probe stuck in the driver must not add another full NVML wait before CUDA.
   const auto rank_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-  Decision d;
+  Decision d;                                 // the decision that settled it, if one did
+  Decision from_probe, from_nvml;             // both, for a partial answer
   std::string source, probe_why, nvml_why;
-  std::vector<GpuMonitor::Row> ranked_rows;   // the sample that decided, for the claims pass
+  std::vector<GpuMonitor::Row> probe_rows, nvml_rows;   // kept for the claims pass
 #if defined(HAVE_NVML) && defined(__linux__)
   if (m.probe_unavailable) {
     // The startup check already chose NVML's head start.  Do not spend this
@@ -30707,8 +30867,8 @@ static void finalize_gpu_mask(const Options & opt, const char * who)
   } else {
     const GzRmProbe probe = gz_rm_probe(rank_deadline);
     if (!probe.rows.empty()) {
-      d = decide(probe.rows);
-      if (d.rank_decided) ranked_rows = probe.rows;
+      probe_rows = probe.rows;
+      d = from_probe = decide(probe_rows);
       char ms[32];
       std::snprintf(ms, sizeof ms, "%.1f", probe.ms);
       vlog(V_DEBUG, opt, "[GPU] driver probe: " + std::to_string(probe.rows.size()) + " card(s) in "
@@ -30743,28 +30903,37 @@ static void finalize_gpu_mask(const Options & opt, const char * who)
         && g_gpu_monitor.wait_ready((int)wait_left);
     // Read the snapshot even with the budget spent: a sampler started at
     // startup (a driver the probe cannot ask) may already hold a sample.
-    ranked_rows = g_gpu_monitor.snapshot();
-    d = decide(ranked_rows);
+    nvml_rows = g_gpu_monitor.snapshot();
+    // As the driver probe's line does, says whether this source answered at all.
+    vlog(V_DEBUG, opt, "[GPU] NVML sample: " + std::to_string(nvml_rows.size()) + " card(s)\n");
+    d = from_nvml = decide(nvml_rows);
     if (d.rank_decided) source = "NVML";
     else if (left <= 0) nvml_why = "the shared 500 ms budget expired before NVML could start";
     else nvml_why = ready ? "its sample does not settle the choice"
                           : "no usable sample within the shared 500 ms budget";
   }
+  // Nothing settled it, but cards answered: they go first (see GzGpuMask).
+  const bool partial = !d.rank_decided
+      && (!from_probe.lead.empty() || !from_nvml.lead.empty()
+          || (m.expand_on_unknown && (!from_probe.unsure.empty() || !from_nvml.unsure.empty())));
 #ifdef __linux__
   // v0.18.7: rank again with other gzstd processes' live claims counted (see
-  // GzClaims).  The same sample, so whether it decides cannot change; only
+  // GzClaims).  The same samples, so whether one decides cannot change; only
   // the order can.  Hold the file lock through the mask write, then release it
   // before the selected-card log can block on a slow stderr sink.
   std::unique_ptr<GzClaims> claims;
   std::string claims_note;
-  if (d.rank_decided) {
+  if (d.rank_decided || partial) {
     claims = gz_claims_open(GZ_CLAIMS_GPU, rank_deadline);
     if (!claims->live.empty()) {
-      for (auto & r : ranked_rows) {
-        const auto it = claims->live.find(r.uuid);
-        if (it != claims->live.end()) r.util += 100u * it->second;
-      }
-      d = decide(ranked_rows);
+      for (auto * rows : {&probe_rows, &nvml_rows})
+        for (auto & r : *rows) {
+          const auto it = claims->live.find(r.uuid);
+          if (it != claims->live.end()) r.util += 100u * it->second;
+        }
+      from_probe = decide(probe_rows);
+      from_nvml = decide(nvml_rows);
+      if (d.rank_decided) d = from_probe.rank_decided ? from_probe : from_nvml;
     }
     std::string seen;
     for (const auto & [uuid, n] : claims->live)
@@ -30779,6 +30948,7 @@ static void finalize_gpu_mask(const Options & opt, const char * who)
   const bool none_new_enough = d.none_new_enough;
   const bool rank_decided = d.rank_decided;
   std::string how = "no usable load sample; kept the startup guess";
+  std::string partial_warn;   // said once the claims lock is released
   if (none_new_enough && ::getenv("CUDA_VISIBLE_DEVICES") == m.value) {
     // Name no card: CUDA then enumerates none, and every path runs as it does on
     // a host without GPUs.  Normally the pre-CUDA check has already said so;
@@ -30786,6 +30956,59 @@ static void finalize_gpu_mask(const Options & opt, const char * who)
     m.value[0] = '\0';
     sel.clear();
     how = "no card is new enough for this build";
+  } else if (partial && ::getenv("CUDA_VISIBLE_DEVICES") == m.value) {
+    // The larger of the two leads first, the other's extra cards after it: the
+    // samples were taken at different moments, so their loads are not compared.
+    // A card one source knows is too old is in neither list.
+    const bool nvml_first = from_nvml.lead.size() > from_probe.lead.size();
+    const Decision & a = nvml_first ? from_nvml : from_probe;
+    const Decision & b = nvml_first ? from_probe : from_nvml;
+    auto has = [](const std::vector<std::string> & v, const std::string & u) {
+      return std::find(v.begin(), v.end(), u) != v.end();
+    };
+    std::vector<std::string> order, answered;
+    for (const Decision * x : {&a, &b})
+      for (const auto * v : {&x->lead, &x->unsure, &x->old})
+        for (const auto & u : *v) if (!has(answered, u)) answered.push_back(u);
+    auto add = [&](const std::string & u) { if (!has(order, u)) order.push_back(u); };
+    auto add_answered = [&](const std::vector<std::string> & v) {
+      for (const auto & u : v) if (!has(a.old, u) && !has(b.old, u)) add(u);
+    };
+    add_answered(a.lead);
+    add_answered(b.lead);
+    if (m.expand_on_unknown) {
+      add_answered(a.unsure);
+      add_answered(b.unsure);
+    }
+    const size_t first = order.size();       // the cards that lead
+    std::stringstream guess(m.value);
+    for (std::string u; std::getline(guess, u, ',');) add(u);
+    if (m.expand_on_unknown) for (const auto & u : m.candidates) add(u);
+    else if (order.size() > (size_t)m.want) order.resize((size_t)m.want);
+    std::string lead_sel, silent;
+    for (size_t i = 0; i < order.size(); ++i) {
+      sel += (sel.empty() ? "" : ",") + order[i];
+      if (i < first) lead_sel += (lead_sel.empty() ? "" : ",") + order[i];
+      if (!has(answered, order[i])) silent += (silent.empty() ? "" : ", ") + order[i];
+    }
+    if (sel.size() + 1 > m.cap) {
+      how = "the reordered set does not fit the placed mask; kept the startup guess";
+      sel = m.value;
+    } else {
+      std::memcpy(m.value, sel.c_str(), sel.size() + 1);
+      how = "the cards that answered first (combined rank: utilization + free VRAM), then "
+          + std::string(m.expand_on_unknown ? "every other card" : "the startup guess");
+#ifdef __linux__
+      // The whole mask: a card that did not answer may still be used.  An
+      // expanded mask offers every card, so it claims only the leading ones.
+      if (claims) gz_claims_write(*claims, GZ_CLAIMS_GPU, m.expand_on_unknown ? lead_sel : sel);
+#endif
+      if (!silent.empty())
+        partial_warn = "gzstd: warning: only " + std::to_string(answered.size()) + " of the "
+            + std::to_string(m.candidates.size()) + " GPUs the driver lists answered, and this run "
+              "asked for " + std::to_string(m.want) + ": trying the usable ones that answered first, "
+              "then " + silent + ", which may be out of service.  Set CUDA_VISIBLE_DEVICES to choose.\n";
+    }
   } else if (!rank_decided && m.expand_on_unknown
              && ::getenv("CUDA_VISIBLE_DEVICES") == m.value) {
     // /proc could not classify enough cards and neither the driver probe nor
@@ -30797,7 +31020,7 @@ static void finalize_gpu_mask(const Options & opt, const char * who)
     }
     std::memcpy(m.value, sel.c_str(), sel.size() + 1);
     how = "incomplete GPU inventory; checking all visible cards after CUDA starts";
-  } else if (sel.empty()) {
+  } else if (sel.empty() && ::getenv("CUDA_VISIBLE_DEVICES") == m.value) {
     sel = m.value;
     // v0.18.6: SAY SO.  The guess is random by design (two jobs must not pile
     // onto one card), so a run that keeps it chose its GPUs blind, and until
@@ -30805,6 +31028,8 @@ static void finalize_gpu_mask(const Options & opt, const char * who)
     vlog(V_DEFAULT, opt, "gzstd: warning: could not read GPU load before choosing (driver probe: "
                          + probe_why + "; NVML: " + nvml_why + "); using " + sel
                          + ", picked at random.  Set CUDA_VISIBLE_DEVICES to choose.\n");
+    std::lock_guard<std::mutex> blk(g_gpu_blind_mx);
+    g_gpu_blind_sel = sel;
   } else if (sel.size() + 1 > m.cap) {
     how = "ranked set does not fit the placed mask; kept the startup guess";
     sel = m.value;
@@ -30823,6 +31048,7 @@ static void finalize_gpu_mask(const Options & opt, const char * who)
   claims.reset();
   if (!claims_note.empty()) vlog(V_DEBUG, opt, claims_note);
 #endif
+  if (!partial_warn.empty()) vlog(V_DEFAULT, opt, partial_warn);
   if (opt.verbosity >= V_VERBOSE) {
     std::ostringstream os;
     os << "[GPU] selected " << sel << " (" << how
@@ -30911,7 +31137,7 @@ static const GzFloorPre & gz_floor_precuda()
         old = forced < kGzGpuMinCc;
       } else {
         unsigned vendor = 0, device = 0;
-        if (!first_ok
+        if (!first_ok || gz_debug_gpu_cc_hidden(uuid)
             || !read_hex("/sys/bus/pci/devices/" + b + "/vendor", vendor) || vendor != 0x10de
             || !read_hex("/sys/bus/pci/devices/" + b + "/device", device)) {
           r.uncertain = true;
@@ -31080,9 +31306,17 @@ static std::string gz_no_gpu_usage_msg(const Options & opt)
 {
   const char * flag = opt.gds_only ? "--gds-only" : opt.direct_stage ? "--direct-stage"
                                                                      : "--gpu-only";
-  const std::string why = g_gpu_call_abandoned.load(std::memory_order_relaxed)
+  std::string why = g_gpu_call_abandoned.load(std::memory_order_relaxed)
       ? std::string("the GPU driver stopped answering earlier in this run")
       : gz_gpu_floor_note();
+  // The blind guess's own cards, if CUDA read that guess (v0.18.67).
+  if (why.empty() && ::getenv("CUDA_VISIBLE_DEVICES") == g_gpu_mask.value && g_gpu_mask.value) {
+    std::lock_guard<std::mutex> lk(g_gpu_blind_mx);
+    if (!g_gpu_blind_sel.empty())
+      why = "CUDA can use none of the GPUs gzstd picked at random when it could not read their "
+            "load (" + g_gpu_blind_sel + "); they may be out of service.  Set "
+            "CUDA_VISIBLE_DEVICES to choose others";
+  }
   return std::string("GPU requested (") + flag + ") but "
          + (why.empty() ? std::string("no CUDA devices available") : why);
 }
@@ -31124,6 +31358,7 @@ static int gz_cuda_usable_count(const Options & opt, const char * who)
   }
   finalize_gpu_mask(opt, who);
   const GzFloorPost & post = gz_floor_postcuda();
+  g_gpuc_offered.store((int)post.ids.size(), std::memory_order_relaxed);
   std::call_once(said, [&]{
     for (const auto & sk : post.skipped)
       vlog(V_VERBOSE, opt, "[GPU] skipping " + sk + ": this build needs compute capability "
@@ -57481,6 +57716,15 @@ static int run_calibrate(Options opt)
       devices = (int)gz_proc_gpu_uuids().size();
     }
     cal_devices = devices;
+    // Each child chooses its cards as any run does, from the device set the CALLER
+    // asked for.  Until v0.18.67 it inherited this process's mask: under
+    // --gpu-devices=N an unranked random guess, kept unranked on purpose until the
+    // children are done, and to a child a caller's list, used as given -- so a
+    // guess naming a card CUDA cannot use first failed every count.  So under
+    // --gpu-devices=N each child now ranks (and claims) its cards on a healthy host
+    // too, as an ordinary run of its count does: the startup being measured.
+    gz_capture_caller_cvd();
+    const std::string cvd_env = "CUDA_VISIBLE_DEVICES=" + g_caller_cvd;
     // One direction's pass: a child per candidate count over in_path (cal_gib
     // of input), each sample appended to `out`.  The compress rows keep the
     // wording they have had since v0.17.73; the decompress rows say so.
@@ -57513,7 +57757,18 @@ static int run_calibrate(Options opt)
         // held at fork time).
         const std::string devs = "--gpu-devices=" + std::to_string(n);
         const std::string fdenv = "GZSTD_CALIBRATE_GPUC_FD=" + std::to_string(pfd[1]);
-        std::vector<const char *> cargv = { "gzstd", "--adapt", "--no-profile", "--gpu-only", "-q" };
+        // GZSTD_DEBUG_CALIBRATE_CHILD_LOG=DIR (test only): each child's own -vv stderr
+        // in DIR/c-N.log (d-N.log to decompress), and how it ended, "exit CODE" or
+        // "signal N", in DIR/c-N.status.  The results below are the same for a child
+        // that had no load answer, one that never chose its cards and one that
+        // crashed, and on a shared stderr one child's lines can precede its row.
+        const char * log_dir = std::getenv("GZSTD_DEBUG_CALIBRATE_CHILD_LOG");
+        const std::string log_base = log_dir
+            ? std::string(log_dir) + (decomp ? "/d-" : "/c-") + std::to_string(n) : std::string();
+        const int log_fd = log_dir
+            ? ::open((log_base + ".log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
+        std::vector<const char *> cargv = { "gzstd", "--adapt", "--no-profile", "--gpu-only",
+                                            log_dir ? "-vv" : "-q" };
         if (decomp) cargv.push_back("-d");
         for (const char * a : { "-k", "-f",
                                 opt.gpu_order_ranked ? "--gpu-order=ranked" : "--gpu-order=cuda",
@@ -57522,7 +57777,10 @@ static int run_calibrate(Options opt)
         cargv.push_back(nullptr);
         std::vector<char *> cenv;
         for (char ** e = environ; *e; ++e)
-          if (std::strncmp(*e, "GZSTD_CALIBRATE_GPUC_FD=", 24) != 0) cenv.push_back(*e);
+          if (std::strncmp(*e, "GZSTD_CALIBRATE_GPUC_FD=", 24) != 0
+              && std::strncmp(*e, "CUDA_VISIBLE_DEVICES=", 21) != 0)
+            cenv.push_back(*e);
+        if (g_caller_cvd_set == 1) cenv.push_back(const_cast<char *>(cvd_env.c_str()));
         cenv.push_back(const_cast<char *>(fdenv.c_str()));
         cenv.push_back(nullptr);
         const pid_t parent = ::getpid();
@@ -57530,10 +57788,12 @@ static int run_calibrate(Options opt)
         if (pid == 0) {
           gz_calibrate_child_dies_with(parent);
           ::close(pfd[0]);
+          if (log_fd >= 0) ::dup2(log_fd, STDERR_FILENO);
           ::execve("/proc/self/exe", const_cast<char * const *>(cargv.data()), cenv.data());
           ::_exit(127);
         }
         ::close(pfd[1]);
+        if (log_fd >= 0) ::close(log_fd);
         // The child writes "prog DONE TOTAL" (frames) every 250 ms from its progress
         // thread, then its "gpuc" sample at exit (see progress_loop).  On a terminal
         // the wait is a poll, so the status line moves even while nothing arrives
@@ -57587,8 +57847,15 @@ static int run_calibrate(Options opt)
         rep += pend;
         ::close(pfd[0]);
         int st = 0;
-        const bool ok = pid > 0 && ::waitpid(pid, &st, 0) == pid && WIFEXITED(st)
-                        && WEXITSTATUS(st) == 0;
+        const bool waited = pid > 0 && ::waitpid(pid, &st, 0) == pid;
+        const bool ok = waited && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        if (log_dir) {
+          std::ofstream(log_base + ".status")
+              << (!waited ? std::string("not waited for")
+                  : WIFEXITED(st) ? "exit " + std::to_string(WEXITSTATUS(st))
+                  : WIFSIGNALED(st) ? "signal " + std::to_string(WTERMSIG(st))
+                  : std::string("unknown")) << "\n";
+        }
         AdaptObs::GpucSample g;
         unsigned long long wl = 0, ac = 0, by = 0;
         int dv = 0;
@@ -58369,6 +58636,19 @@ static int gzstd_main(int argc, char ** argv)
   // device set the CALLER asked for (hprice_key).
   gz_capture_caller_cvd();
 #endif
+
+  // GZSTD_DEBUG_GPUC_OFFER=ASKED,LISTED,OFFERED,CHECK (test only): what the device
+  // chooser asked for and CUDA offered, so what --adapt saves from it can be
+  // tested without a GPU, on a run that starts none (see gpuc_check_all).
+  if (const char * of = std::getenv("GZSTD_DEBUG_GPUC_OFFER")) {
+    int a = 0, l = 0, o = 0, c = 0;
+    if (std::sscanf(of, "%d,%d,%d,%d", &a, &l, &o, &c) == 4) {
+      g_gpuc_asked.store(a, std::memory_order_relaxed);
+      g_gpuc_listed.store(l, std::memory_order_relaxed);
+      g_gpuc_offered.store(o, std::memory_order_relaxed);
+      g_gpuc_check.store(c != 0, std::memory_order_relaxed);
+    }
+  }
 
   // Test-only: deterministic GPU fault injection (see g_debug_fail_gpu_after).
   if (std::getenv("GZSTD_DEBUG_FAIL_GPU_DECOMP_LAST"))
@@ -61008,7 +61288,12 @@ static int gzstd_main(int argc, char ** argv)
        || adapt_obs.streams_explore
        || (adapt_obs.streams_wide_probe
            && adapt_obs.streams_slot >= 0 && adapt_obs.streams_asked >= 3
-           && adapt_obs.streams_created > 0 && adapt_obs.streams_created <= 2))
+           && adapt_obs.streams_created > 0 && adapt_obs.streams_created <= 2)
+       // Fewer cards usable than listed, a shortfall, or the check that settles one
+       // (v0.18.67): true however short the run, and unsaved, every short run asks
+       // for all the listed cards again.
+       || adapt_obs.gpuc_usable < adapt_obs.gpuc_usable_of
+       || adapt_obs.gpuc_short_of > 0 || adapt_obs.gpuc_check)
       && adapt_obs.wall_ns < adapt_save_min_ns()
       && !adapt_obs.fault;
   if (opt.adapt && !opt.no_profile && exit_code == EXIT_OK
@@ -62281,7 +62566,18 @@ static void apply_backend_defaults(Options & opt)
       }
       const AdaptPriors pr = adapt_load_priors();
       const int di = decode ? 1 : 0;
-      const GpucChoice ch = gpuc_choose(devices, size_gib, pr.dir[di], pr.dir[di].runs);
+      const bool unmasked = !::getenv("CUDA_VISIBLE_DEVICES");
+      const int plan = unmasked ? gpuc_usable_devices(devices, pr.dir[di], (double)::time(nullptr))
+                                : devices;
+      const bool check = unmasked
+          && gpuc_check_all(devices, size_gib, pr.dir[di], (double)::time(nullptr));
+      GpucChoice ch;
+      if (check) {
+        ch.n = devices;
+        ch.why = "a recent run was offered fewer cards than it asked for: asking for all of them";
+      } else {
+        ch = gpuc_choose(plan, size_gib, pr.dir[di], pr.dir[di].runs);
+      }
       // A valid caller mask can mix cards below and above this build's floor.
       // The model counts USABLE cards, but --gpu-devices below truncates the RAW
       // mask: choosing one can retain only an old first card and hide a usable
@@ -62301,6 +62597,13 @@ static void apply_backend_defaults(Options & opt)
         if (ch.n > 0 && ch.n < devices) opt.gpu_devices = ch.n;
         chose = true;
         why = ch.why;
+        if (plan < devices)
+          why += "; a recent run could use only " + std::to_string(plan);
+        if (unmasked) {
+          g_gpuc_asked.store(ch.n, std::memory_order_relaxed);
+          g_gpuc_listed.store(devices, std::memory_order_relaxed);
+          g_gpuc_check.store(check, std::memory_order_relaxed);
+        }
       }
     }
     // A count --adapt did not settle falls to the default's rule -- which itself

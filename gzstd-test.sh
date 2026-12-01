@@ -633,8 +633,13 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=622
-$EXTENSIVE && EXPECTED_TESTS=971
+EXPECTED_TESTS=627
+$EXTENSIVE && EXPECTED_TESTS=976
+# v0.18.67: +5 cells: a GPU subset gives CUDA the cards that answered first, a card of
+# unknown generation never replaces a proven one, --calibrate's count children choose
+# their own cards, --adapt remembers how many cards were usable (GPU), and its chooser
+# uses that count for an hour (any nvCOMP build): 622 -> 627, -e 971 -> 976; no-GPU
+# deltas +5 (a CPU-only build skips all five).
 # v0.18.66: +13 cells after the tar GPU decode pool's (ROADMAP 45(g)): --gpu-only on the
 # parallel extract and a seek, --cpu-share splitting both, --cpu-share 1 starting no GPU,
 # an archive with no GPU-sized frame, a mixed one, a stuck batch, a stream start that never
@@ -1078,8 +1083,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=198   # + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=283   # + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=203   # + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=288   # + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -8129,6 +8134,18 @@ if has_gpu 2>/dev/null; then
   # GZSTD_TEST_MGPU_MIN_FREE_MIB overrides it, which is how the skip is tested.
   # A caller-supplied INDEX mask is used as given: CUDA owns that numbering, and
   # this shell cannot tell which physical cards the indices name.
+  # TWO CARD COUNTS, AND THEY CAN DIFFER (v0.18.67).  gzstd plans from the cards
+  # the driver LISTS (/proc/driver/nvidia/gpus), which include one out of service
+  # (drained, or waiting for a reset); nvidia-smi, the driver probe and CUDA see
+  # only the cards that WORK.  With 4 of 8 cards out, the cells that took
+  # nvidia-smi's count for gzstd's "of N" all failed.  gpu_listed: the listed
+  # UUIDs, in the sorted order GZSTD_DEBUG_GPU_MASK_GUESS indexes.
+  gpu_listed=()
+  mapfile -t gpu_listed < <(sed -n 's/^GPU UUID:[ \t]*\(GPU-[0-9a-f-]*\).*/\1/p' \
+    /proc/driver/nvidia/gpus/*/information 2>/dev/null | LC_ALL=C sort)
+  gpu_working_n=$(tr ',' '\n' <<< "${GPU_HOST_UUIDS:-}" | grep -c 'GPU-' || true)
+  gpu_listed_n=${#gpu_listed[@]}
+  (( gpu_listed_n > 0 )) || gpu_listed_n=$gpu_working_n
   mg_min_mib=${GZSTD_TEST_MGPU_MIN_FREE_MIB:-4096}
   mg_cards=()
   if [[ -n "${GPU_ALL_DEVICES:-}" && "$GPU_ALL_DEVICES" == *,* ]]; then
@@ -8193,7 +8210,7 @@ if has_gpu 2>/dev/null; then
       "$GZSTD" --gpu-only -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/gdev.zst" 2>"$TMPDIR/gdev.err" \
       || gd_why+=" one:rc=$?"
     "$GZSTD" -d -q -c "$TMPDIR/gdev.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || gd_why+=" one:bytes"
-    gd_n=$(tr ',' '\n' <<< "$GPU_ALL_DEVICES" | wc -l)
+    gd_n=$gpu_listed_n
     grep -qaE "\[GPU\] devices: 1 of $gd_n for " "$TMPDIR/gdev.err" \
       && grep -qa '1 device worker online' "$TMPDIR/gdev.err" \
       || gd_why+=" one:[$(grep -ah 'GPU\] devices\|online' "$TMPDIR/gdev.err" | tr '\n' ' ')]"
@@ -8226,7 +8243,7 @@ if has_gpu 2>/dev/null; then
   if [[ "${GPU_ALL_DEVICES:-}" == *,* && "${GPU_ALL_DEVICES:-}" == "${GPU_HOST_UUIDS:-}" ]] \
      && (( ${#mg_cards[@]} >= 2 )) && command -v python3 >/dev/null 2>&1; then
     gm_why=""; gm_x="$TMPDIR/gmodel-xdg"; rm -rf "$gm_x"
-    gm_n=$(tr ',' '\n' <<< "$GPU_ALL_DEVICES" | wc -l)
+    gm_n=$gpu_listed_n
     env XDG_CACHE_HOME="$gm_x" GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=0 "$GZSTD" --adapt --cpu-only -q -k -f \
       "$TMPDIR/large.bin" -o /dev/null 2>/dev/null || gm_why+=" seed:rc=$?"
     gm_plant() {   # gm_plant MISSING EPOCH: two win; MISSING > 0 drops that count's compress rate
@@ -8337,7 +8354,7 @@ PYEOF_GM_MASK
   if [[ "${GPU_ALL_DEVICES:-}" == *,*,* && "${GPU_ALL_DEVICES:-}" == "${GPU_HOST_UUIDS:-}" ]] \
      && (( ${#mg_cards[@]} >= 3 )); then
     gp_why=""
-    gp_n=$(tr ',' '\n' <<< "$GPU_ALL_DEVICES" | wc -l)
+    gp_n=$gpu_listed_n
     gp_err() { tr '\r' '\n' < "$TMPDIR/gpd.err" | grep -ah 'GPU\] devices\|online' | tr '\n' ' '; }
     cat "$TMPDIR/large.bin" | env -u CUDA_VISIBLE_DEVICES timeout --foreground -k 10 120 "$GZSTD" \
       --gpu-only -v -c 2>"$TMPDIR/gpd.err" > "$TMPDIR/gpd.zst" || gp_why+=" pipe:rc=$?"
@@ -8348,7 +8365,7 @@ PYEOF_GM_MASK
       -d --gpu-only -v -c 2>"$TMPDIR/gpd.err" | cmp -s - "$TMPDIR/large.bin" || gp_why+=" pipe-d:bytes"
     grep -qaE "\[GPU\] devices: 2 of $gp_n for a pipe" "$TMPDIR/gpd.err" || gp_why+=" pipe-d:[$(gp_err)]"
     gp_pd=$(( $(stat -c %s "$TMPDIR/large.bin") / 4 ))
-    gp_want=$(( gp_n < 4 ? gp_n : 4 ))
+    gp_want=$(( gpu_working_n < 4 ? gpu_working_n : 4 ))   # what must START
     gp_run() {   # name, extra flag
       env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_GPU_BYTES_PER_DEVICE=$gp_pd timeout --foreground -k 10 120 \
         "$GZSTD" --gpu-only $2 -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/gpd.zst" 2>"$TMPDIR/gpd.err" \
@@ -8702,7 +8719,7 @@ PYEOF_GM_MASK
     # free VRAM (gz_rm_probe, ~40 ms) and starts the NVML sampler only when the
     # probe cannot decide.  Three arms, each one hybrid --gpu-devices=1 run with
     # bringup forced (the suite's GZSTD_DEBUG_GPU_GUARD_SEC=0):
-    #   default      every /proc card answers the probe, the rank says "from
+    #   default      every working card answers the probe, the rank says "from
     #                the driver", nothing waits for NVML, CUDA reads the mask;
     #   newest-last  the probe offers every size list OLDEST first, so this
     #                driver must REFUSE the other releases' sizes -- and the
@@ -8728,8 +8745,8 @@ PYEOF_GM_MASK
         if [[ $pr_arm == off ]]; then
           grep -q 'selected GPU-.*from NVML' <<< "$pr_log" || pr_why+=" [off: NVML did not rank]"
         else
-          pr_line=$(printf '%s' "$pr_log" | grep -o "driver probe: $dr_proc_n card(s) in [0-9.]* ms (.*)" | head -1)
-          [[ -n "$pr_line" ]] || pr_why+=" [$pr_arm: no probe line for all $dr_proc_n cards: $(printf '%s' "$pr_log" | grep -o 'driver probe: .*' | head -1 | cut -c1-90)]"
+          pr_line=$(printf '%s' "$pr_log" | grep -o "driver probe: $gpu_working_n card(s) in [0-9.]* ms (.*)" | head -1)
+          [[ -n "$pr_line" ]] || pr_why+=" [$pr_arm: no probe line for all $gpu_working_n cards: $(printf '%s' "$pr_log" | grep -o 'driver probe: .*' | head -1 | cut -c1-90)]"
           grep -q 'selected GPU-.*from the driver' <<< "$pr_log" || pr_why+=" [$pr_arm: the driver did not rank]"
           grep -q 'ms for the NVML sample' <<< "$pr_log" && pr_why+=" [$pr_arm: waited for NVML]"
           pr_sizes=${pr_line#* ms (}
@@ -8810,10 +8827,25 @@ PYEOF_GM_MASK
     # stands, as it did before, but now a default-verbosity warning says so
     # (until v0.18.6 only -v did).  -q silences it.  A stalled probe, below,
     # reaches the same warning without a second wait.
-    nl_why=""; nl_rc=0
+    # The guess is forced to a WORKING card: one out of service is listed too, and
+    # nothing but a load answer tells them apart.  Where this host has one, a guess
+    # of it must be refused by name, with the way out (v0.18.67).
+    nl_why=""; nl_rc=0; nl_good=0; nl_out=""
+    for nl_i in "${!gpu_listed[@]}"; do
+      [[ "${gpu_listed[$nl_i]}" == "${dr_cards[0]}" ]] && nl_good=$nl_i
+      [[ ",$GPU_HOST_UUIDS," == *",${gpu_listed[$nl_i]},"* ]] || nl_out=$nl_i
+    done
     nl_all=$(sed -n 's/^GPU UUID:[ \t]*//p' /proc/driver/nvidia/gpus/*/information 2>/dev/null | paste -sd, -)
+    if [[ -n "$nl_out" ]]; then
+      nl_err=$(env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_RM_PROBE=off GZSTD_DEBUG_NVML_DROP="$nl_all" \
+                 GZSTD_DEBUG_GPU_MASK_GUESS=$nl_out timeout --foreground -k 10 120 "$GZSTD" --gpu-only \
+                 --gpu-devices=1 -q -k -f "$TMPDIR/large.bin" -o "$TMPDIR/noload.zst" 2>&1 >/dev/null) || nl_rc=$?
+      [[ $nl_rc -eq 2 && "$nl_err" == *"picked at random"*"${gpu_listed[$nl_out]}"*"Set CUDA_VISIBLE_DEVICES"* ]] \
+        || nl_why+=" [a guess out of service: rc=$nl_rc, $(printf '%s' "$nl_err" | grep -o 'ERROR.*' | head -1 | cut -c1-120)]"
+      nl_rc=0
+    fi
     nl_err=$(env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_RM_PROBE=off GZSTD_DEBUG_NVML_DROP="$nl_all" \
-               timeout --foreground -k 10 120 "$GZSTD" --gpu-only --gpu-devices=1 -k -f \
+               GZSTD_DEBUG_GPU_MASK_GUESS=$nl_good timeout --foreground -k 10 120 "$GZSTD" --gpu-only --gpu-devices=1 -k -f \
                "$TMPDIR/large.bin" -o "$TMPDIR/noload.zst" 2>&1 >/dev/null) || nl_rc=$?
     [[ $nl_rc -eq 0 ]] || nl_why+=" [rc=$nl_rc]"
     grep -q 'warning: could not read GPU load before choosing .*picked at random' <<< "$nl_err" \
@@ -8821,6 +8853,7 @@ PYEOF_GM_MASK
     env -u CUDA_VISIBLE_DEVICES timeout --foreground -k 10 120 \
       "$GZSTD" -d -q -c "$TMPDIR/noload.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || nl_why+=" [round-trip]"
     nl_err=$(env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_RM_PROBE=off GZSTD_DEBUG_NVML_DROP="$nl_all" \
+               GZSTD_DEBUG_GPU_MASK_GUESS=$nl_good \
                timeout --foreground -k 10 120 "$GZSTD" --gpu-only --gpu-devices=1 -q -k -f \
                "$TMPDIR/large.bin" -o "$TMPDIR/noload.zst" 2>&1 >/dev/null) || nl_why+=" [-q rc=$?]"
     grep -q 'could not read GPU load' <<< "$nl_err" && nl_why+=" [-q did not silence it]"
@@ -8830,7 +8863,7 @@ PYEOF_GM_MASK
     # why, and the run still exits 0 with its probe thread detached.  The
     # DECISION is asserted, never the time; timeout catches a hang at exit.
     nl_rc=0
-    nl_err=$(env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_RM_PROBE=stall \
+    nl_err=$(env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_RM_PROBE=stall GZSTD_DEBUG_GPU_MASK_GUESS=$nl_good \
                timeout --foreground -k 10 120 "$GZSTD" --gpu-only --gpu-devices=1 -k -f \
                "$TMPDIR/large.bin" -o "$TMPDIR/noload.zst" 2>&1 >/dev/null) || nl_rc=$?
     [[ $nl_rc -eq 0 ]] || nl_why+=" [stalled probe: rc=$nl_rc]"
@@ -8891,6 +8924,379 @@ PYEOF_GM_MASK
     rm -rf "$cl_dir" "$TMPDIR/cl-in" "$TMPDIR/cl-err" "$TMPDIR/cl1.rc" "$TMPDIR/cl1.zst" "$TMPDIR/cl2.zst" "$TMPDIR/cl-src.bin"
     [[ -z "$cl_why" ]] && pass "simultaneous GPU subset jobs see each other's cards" \
       || fail "simultaneous GPU subset jobs see each other's cards" "$cl_why"
+
+    # THE CARDS THAT ANSWERED GO FIRST (v0.18.67).  /proc lists cards CUDA cannot
+    # use, and CUDA stops at the first mask entry it cannot use.  When too few
+    # cards answered to settle the count, gzstd kept its random guess: with 4 of 8
+    # cards out of service, --gpu-only --gpu-devices=5 exited 2 in 3 of 6 runs.
+    # Here every card but one (K) is dropped from both load sources, two are asked
+    # for, and the guess is FORCED to leave K out, so only the new order can name
+    # it: K, then the guess's first card, both of them claimed.  Once with the
+    # probe, once with NVML alone (retried: its sample can miss the budget, and so
+    # can the claims file, which is best effort: "claims: none (why)" says its
+    # content cannot be relied on.  An attempt like that still checks everything
+    # else; with no better one, the cell says it did not exercise the claims).
+    # Where cards really are out of service, the guess puts them all first and one
+    # more card is asked for than works: CUDA must see every working card, and
+    # --gpu-only must run.  ("CUDA sees" is the hybrid bringup's line; the suite's
+    # GZSTD_DEBUG_GPU_GUARD_SEC=0 forces that bringup.)  GZSTD_DEBUG_GPU_CC=99.0
+    # proves every card before CUDA starts: a build for sm_90 and up has no PCI-ID
+    # rule, so its cards are unproven there and the mask offers all of them (the
+    # next cell's case), not N.
+    pa_t="a GPU subset gives CUDA the cards that answered first"
+    pu_t="a card of unknown generation never replaces a proven one"
+    cc_t="--calibrate's device-count children choose their own cards"
+    au_t="--adapt remembers how many GPUs were usable, however short the run"
+    # All of these need every working card named in /proc, the list gzstd chooses
+    # from: a container can show some of them there and the rest only to CUDA and
+    # NVML, and a card gzstd cannot choose must not be the one a cell wants first.
+    pa_named=true
+    for pa_u in ${GPU_HOST_UUIDS//,/ }; do
+      [[ " ${gpu_listed[*]} " == *" $pa_u "* ]] || pa_named=false
+    done
+    if $pa_named && (( ${#gpu_listed[@]} >= 3 )) && [[ " ${gpu_listed[*]} " == *" ${dr_cards[0]} "* ]]; then
+      pa_why=""; pa_unex=""; pa_k=${dr_cards[0]}; pa_drop=""; pa_out=(); pa_in=()
+      for pa_i in "${!gpu_listed[@]}"; do
+        [[ "${gpu_listed[$pa_i]}" == "$pa_k" ]] && { pa_ki=$pa_i; continue; }
+        pa_drop+="${pa_drop:+,}${gpu_listed[$pa_i]}"
+        if [[ ",$GPU_HOST_UUIDS," == *",${gpu_listed[$pa_i]},"* ]]; then pa_in+=("$pa_i")
+        else pa_out+=("$pa_i"); fi
+      done
+      pa_order=("${pa_out[@]}" "${pa_in[@]}")
+      pa_g0=${gpu_listed[${pa_order[0]}]}
+      # Whether a -vv run got any load answer, from either source's own line and not
+      # from the order it chose: a run with none rightly keeps its fallback (the
+      # driver, or NVML, can take the whole budget on a healthy host), but the bug
+      # under test also kept the guess, and it had an answer.
+      pa_rows() {   # the most cards either source's line reports, 0 for none
+        local n best=0
+        for n in $(grep -aoE '(driver probe|NVML sample): [0-9]+ card\(s\)' <<< "$1" | grep -oE '[0-9]+'); do
+          (( n > best )) && best=$n
+        done
+        echo "$best"
+      }
+      pa_sampled() { (( $(pa_rows "$1") > 0 )); }
+      # The VRAM check above says nothing about host RAM: too little keeps a hybrid
+      # run on the CPUs before it ever chooses cards, or cuts a --gpu-only count,
+      # and gzstd says so.  Once it HAS chosen, nothing excuses a wrong choice; and
+      # a run that never chose, with no such line, is a failure.
+      pa_ramlimited() {
+        grep -qaE '\[GPU\] memory: ([0-9]+ of [0-9]+ GPUs|not one GPU|--gpu-only runs one GPU)' <<< "$1"
+      }
+      pa_ranked() { [[ "$1" == *"ranking the cards before CUDA starts"* ]]; }
+      pa_sel() { command tr '\r' '\n' <<< "$1" | sed -n 's/.*\[GPU\] selected \(GPU-[^ ]*\) .*/\1/p' | head -1; }
+      pa_sees() { command tr '\r' '\n' <<< "$1" | sed -n 's/.*CUDA sees \(GPU-[^ ]*\).*/\1/p' | head -1; }
+      # EVERY attempt's checks count (a retry must not hide an earlier failure;
+      # Codex review): only the claims check waits for a later attempt, and only an
+      # attempt with no load answer (pa_sampled) is not held to the order.  Three of
+      # those in a row can happen on a healthy host: that skips the cell, and a bad
+      # exit or bad bytes in any of them still fails it.
+      for pa_arm in probe nvml; do
+        pa_claimed=false; pa_reason=""
+        for pa_try in 1 2 3; do
+          rm -rf "$TMPDIR/pa-claims"; pa_rc=0; pa_at="$pa_arm, try $pa_try"
+          pa_log=$(env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_GPU_CLAIMS_DIR="$TMPDIR/pa-claims" \
+                     GZSTD_DEBUG_GPU_CC=99.0 \
+                     GZSTD_DEBUG_NVML_DROP="$pa_drop" GZSTD_DEBUG_GPU_MASK_GUESS="${pa_order[0]},${pa_order[1]}" \
+                     GZSTD_DEBUG_RM_PROBE=$([[ $pa_arm == probe ]] || echo off) GZSTD_DEBUG_GPU_GUARD_SEC=0 \
+                     timeout --foreground -k 10 120 "$GZSTD" --gpu-devices=2 -vv -k -f \
+                     "$TMPDIR/large.bin" -o "$TMPDIR/pa.zst" 2>&1) || pa_rc=$?
+          [[ $pa_rc -eq 0 ]] || pa_why+=" [$pa_at: rc=$pa_rc]"
+          "$GZSTD" -d -q -c "$TMPDIR/pa.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" \
+            || pa_why+=" [$pa_at: round-trip]"
+          if ! pa_ranked "$pa_log"; then
+            pa_ramlimited "$pa_log" || pa_why+=" [$pa_at: never chose its cards]"
+            pa_reason="too little host RAM for a GPU"; continue
+          fi
+          pa_sampled "$pa_log" || { pa_reason="no load answer"; continue; }
+          pa_s=$(pa_sel "$pa_log"); pa_c=$(pa_sees "$pa_log")
+          [[ "$pa_s" == "$pa_k,$pa_g0" ]] || pa_why+=" [$pa_at: selected '$pa_s', want '$pa_k,$pa_g0']"
+          [[ "$pa_c" == "$pa_k"* ]] || pa_why+=" [$pa_at: CUDA saw '$pa_c', not ${pa_k:0:12} first]"
+          [[ "$pa_log" == *"warning: only 1 of the $gpu_listed_n GPUs the driver lists answered, and this run asked for 2:"*"$pa_g0, which may be out of service"* ]] \
+            || pa_why+=" [$pa_at: no warning naming ${pa_g0:0:12}]"
+          [[ "$pa_log" == *"picked at random"* ]] && pa_why+=" [$pa_at: still says picked at random]"
+          [[ "$pa_log" == *"[GPU] claims: none ("* ]] && { pa_reason="no claims file"; continue; }
+          pa_claimed=true
+          cat "$TMPDIR"/pa-claims/* 2>/dev/null > "$TMPDIR/pa-cl.txt" || true
+          { grep -q "^$pa_k " "$TMPDIR/pa-cl.txt" && grep -q "^$pa_g0 " "$TMPDIR/pa-cl.txt"; } \
+            || pa_why+=" [$pa_at: did not claim both cards]"
+          break
+        done
+        $pa_claimed || pa_unex+="${pa_unex:+; }$pa_arm: $pa_reason"
+      done
+      # -q silences the warning.  K leads this guess, so with no answer it still works.
+      pa_log=$(env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_NVML_DROP="$pa_drop" GZSTD_DEBUG_GPU_CC=99.0 \
+                 GZSTD_DEBUG_GPU_MASK_GUESS="$pa_ki,${pa_order[0]}" timeout --foreground -k 10 120 \
+                 "$GZSTD" --gpu-only --gpu-devices=2 -q -k -f "$TMPDIR/large.bin" -o "$TMPDIR/pa.zst" 2>&1) \
+        || pa_why+=" [-q: rc]"
+      [[ "$pa_log" == *"GPUs the driver lists"* ]] && pa_why+=" [-q did not silence the warning]"
+      "$GZSTD" -d -q -c "$TMPDIR/pa.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || pa_why+=" [-q: round-trip]"
+      if (( ${#pa_out[@]} > 0 && gpu_working_n + 1 < gpu_listed_n )); then
+        pa_guess=$(IFS=,; echo "${pa_order[*]:0:gpu_working_n + 1}")
+        for pa_mode in hybrid gpu-only; do
+          pa_done=false; pa_reason=""
+          for pa_try in 1 2 3; do
+            pa_rc=0; pa_at="out of service, $pa_mode, try $pa_try"
+            pa_log=$(env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_GPU_MASK_GUESS="$pa_guess" GZSTD_DEBUG_GPU_GUARD_SEC=0 \
+                       GZSTD_DEBUG_GPU_CC=99.0 timeout --foreground -k 10 120 "$GZSTD" "--$pa_mode" \
+                       --gpu-devices=$(( gpu_working_n + 1 )) -vv -k -f \
+                       "$TMPDIR/large.bin" -o "$TMPDIR/pa.zst" 2>&1) || pa_rc=$?
+            # With no answer the guess stays, cards out of service first: --gpu-only
+            # may then refuse (exit 2).  Any other failure counts.
+            if [[ $pa_rc -eq 0 ]]; then
+              "$GZSTD" -d -q -c "$TMPDIR/pa.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" \
+                || pa_why+=" [$pa_at: round-trip]"
+            elif pa_sampled "$pa_log" || [[ $pa_mode != gpu-only || $pa_rc -ne 2 ]]; then
+              pa_why+=" [$pa_at: rc=$pa_rc]"
+            fi
+            if ! pa_ranked "$pa_log"; then
+              pa_ramlimited "$pa_log" || pa_why+=" [$pa_at: never chose its cards]"
+              pa_reason="too little host RAM for a GPU"; continue
+            fi
+            # Only cards that answered are promised a place ahead of the others.
+            if (( $(pa_rows "$pa_log") < gpu_working_n )); then
+              pa_reason="not every working card answered"; continue
+            fi
+            pa_done=true
+            if [[ $pa_mode == hybrid ]]; then
+              pa_c=$(pa_sees "$pa_log")
+              for pa_u in ${GPU_HOST_UUIDS//,/ }; do
+                [[ ",$pa_c," == *",$pa_u,"* ]] || pa_why+=" [$pa_at: CUDA did not see working ${pa_u:0:12}]"
+              done
+            fi
+            break
+          done
+          $pa_done || pa_unex+="${pa_unex:+; }out of service, $pa_mode: $pa_reason"
+        done
+      fi
+      if [[ -n "$pa_why" ]]; then fail "$pa_t" "$pa_why"
+      elif [[ -n "$pa_unex" ]]; then
+        skip_host "$pa_t" "not fully exercised: in 3 tries within the budget, $pa_unex (what ran passed)"
+      else pass "$pa_t"; fi
+
+      # ...BUT A CARD OF UNKNOWN GENERATION DOES NOT REPLACE A PROVEN ONE.  The
+      # proven card may be the only one this build can use, so an answer from a
+      # card whose PCI ID cannot be read must not take its place in a one-card
+      # mask (GZSTD_DEBUG_GPU_CC=?@<uuid> makes it unreadable before CUDA).  Only
+      # when too few are proven, and every card is offered, does it go first.
+      pu_why=""; pu_unex=""; pu_n=$pa_k; pu_u=""; pu_hide="99.0@$pu_n"; pu_rc=0
+      for pa_u in "${gpu_listed[@]}"; do
+        [[ "$pa_u" == "$pu_n" ]] || pu_hide+=",?@$pa_u"
+      done
+      pu_done=false; pu_reason=""
+      for pa_try in 1 2 3; do   # with no answer nothing could displace N, so try again
+        pu_rc=0; pu_at="one card, try $pa_try"
+        pu_log=$(env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_GPU_CC="$pu_hide" GZSTD_DEBUG_NVML_DROP="$pu_n" \
+                   GZSTD_DEBUG_GPU_GUARD_SEC=0 timeout --foreground -k 10 120 "$GZSTD" --gpu-devices=1 -vv -k -f \
+                   "$TMPDIR/large.bin" -o "$TMPDIR/pu.zst" 2>&1) || pu_rc=$?
+        [[ $pu_rc -eq 0 ]] || pu_why+=" [$pu_at: rc=$pu_rc]"
+        "$GZSTD" -d -q -c "$TMPDIR/pu.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" \
+          || pu_why+=" [$pu_at: round-trip]"
+        if ! pa_ranked "$pu_log"; then
+          pa_ramlimited "$pu_log" || pu_why+=" [$pu_at: never chose its cards]"
+          pu_reason="too little host RAM for a GPU"; continue
+        fi
+        [[ "$(pa_sees "$pu_log")" == "$pu_n" ]] \
+          || pu_why+=" [$pu_at: CUDA saw '$(pa_sees "$pu_log")', not the proven ${pu_n:0:12}]"
+        pa_sampled "$pu_log" && { pu_done=true; break; }
+        pu_reason="no load answer"
+      done
+      $pu_done || pu_unex="one card: $pu_reason"
+      # U: a working card other than N and not first in /proc's sorted order,
+      # which is the order an expanded mask had until v0.18.67.
+      for pa_u in "${dr_cards[@]}"; do
+        [[ "$pa_u" != "$pu_n" && "$pa_u" != "${gpu_listed[0]}" && " ${gpu_listed[*]} " == *" $pa_u "* ]] \
+          && { pu_u=$pa_u; break; }
+      done
+      if [[ -n "$pu_u" ]]; then
+        pu_drop=$(printf '%s\n' "${gpu_listed[@]}" | grep -vx -- "$pu_u" | paste -sd, -); pu_rc=0
+        pu_done=false; pu_reason=""
+        for pa_try in 1 2 3; do   # every attempt counts (as above)
+          rm -rf "$TMPDIR/pa-claims"; pu_rc=0; pu_at="every card, try $pa_try"
+          pu_log=$(env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_GPU_CC="$pu_hide" GZSTD_DEBUG_NVML_DROP="$pu_drop" \
+                     GZSTD_DEBUG_GPU_CLAIMS_DIR="$TMPDIR/pa-claims" \
+                     GZSTD_DEBUG_GPU_GUARD_SEC=0 timeout --foreground -k 10 120 "$GZSTD" --gpu-devices=2 -vv -k -f \
+                     "$TMPDIR/large.bin" -o "$TMPDIR/pu.zst" 2>&1) || pu_rc=$?
+          pu_s=$(pa_sel "$pu_log")
+          [[ $pu_rc -eq 0 ]] || pu_why+=" [$pu_at: rc=$pu_rc]"
+          "$GZSTD" -d -q -c "$TMPDIR/pu.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" \
+            || pu_why+=" [$pu_at: round-trip]"
+          if ! pa_ranked "$pu_log"; then
+            pa_ramlimited "$pu_log" || pu_why+=" [$pu_at: never chose its cards]"
+            pu_reason="too little host RAM for a GPU"; continue
+          fi
+          [[ "$(tr ',' '\n' <<< "$pu_s" | LC_ALL=C sort | paste -sd, -)" == "$(IFS=,; echo "${gpu_listed[*]}")" ]] \
+            || pu_why+=" [$pu_at: offered '$pu_s', not every listed card once]"
+          pa_sampled "$pu_log" || { pu_reason="no load answer"; continue; }
+          [[ "$pu_s" == "$pu_u,"* && "$(pa_sees "$pu_log")" == "$pu_u"* ]] \
+            || pu_why+=" [$pu_at: selected '${pu_s:0:12}...', not the one that answered, ${pu_u:0:12}]"
+          [[ "$pu_log" == *"[GPU] claims: none ("* ]] && { pu_reason="no claims file"; continue; }
+          pu_done=true
+          # Every card is offered, so only the one leading it is claimed.
+          cat "$TMPDIR"/pa-claims/* 2>/dev/null > "$TMPDIR/pa-cl.txt" || true
+          { [[ $(grep -c '^GPU-' "$TMPDIR/pa-cl.txt") -eq 1 ]] && grep -q "^$pu_u " "$TMPDIR/pa-cl.txt"; } \
+            || pu_why+=" [$pu_at: claimed '$(cut -c1-12 "$TMPDIR/pa-cl.txt" | tr '\n' ' ')', want ${pu_u:0:12} alone]"
+          break
+        done
+        $pu_done || pu_unex+="${pu_unex:+; }every card: $pu_reason"
+      else
+        pu_unex+="${pu_unex:+; }every card: no second working card to lead with"
+      fi
+      "$GZSTD" -d -q -c "$TMPDIR/pu.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || pu_why+=" [round-trip]"
+      if [[ -n "$pu_why" ]]; then fail "$pu_t" "$pu_why"
+      elif [[ -n "$pu_unex" ]]; then
+        skip_host "$pu_t" "not fully exercised: in 3 tries within the budget, $pu_unex (what ran passed)"
+      else pass "$pu_t"; fi
+
+      # --calibrate --gpu-devices=N PLACES ITS GUESS AND RANKS IT ONLY AFTER THE
+      # COUNT CHILDREN ARE DONE, and they inherited that guess as the CALLER's
+      # list: the first N of it, unranked.  Here the guess's first card is below
+      # the floor, so a child that takes it finds no card it can use (every count
+      # NOT MEASURED until v0.18.67); one that chooses for itself measures both.
+      # Only the two cards with the most free VRAM are above the floor, so a child
+      # can only choose those.  A child can miss its load answer, or be cut to one
+      # card for host RAM, on a healthy host, and NOT MEASURED is then right; but
+      # one that never CHOSE its cards is the bug, and one that crashed is another.
+      # The results are the same, so each child's own log and how it ended
+      # (GZSTD_DEBUG_CALIBRATE_CHILD_LOG) decide.  A try starts all four children
+      # again, so all four are checked every time; a row is needed only once.
+      cc_why=""; cc_unex=""; cc_x=""; cc_cc=""
+      for cc_i in "${!gpu_listed[@]}"; do
+        if [[ "${gpu_listed[$cc_i]}" == "${dr_cards[0]}" || "${gpu_listed[$cc_i]}" == "${dr_cards[1]}" ]]; then
+          cc_cc+="${cc_cc:+,}99.0@${gpu_listed[$cc_i]}"
+        else
+          cc_x=${cc_x:-$cc_i}; cc_cc+="${cc_cc:+,}6.1@${gpu_listed[$cc_i]}"
+        fi
+      done
+      cc_measured=" "
+      for cc_try in 1 2 3; do
+        cc_rc=0; cc_unex=""; cc_dir="$TMPDIR/cc-log-$cc_try"; mkdir -p "$cc_dir"
+        cc_log=$(env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$TMPDIR/cc-xdg-$cc_try" \
+                   GZSTD_DEBUG_CALIBRATE_BYTES=8388608 GZSTD_DEBUG_CALIBRATE_GPUC=1 \
+                   GZSTD_DEBUG_CALIBRATE_CHILD_LOG="$cc_dir" \
+                   GZSTD_DEBUG_GPU_CC="$cc_cc" GZSTD_DEBUG_GPU_MASK_GUESS="$cc_x,$pa_ki" \
+                   timeout --foreground -k 10 300 "$GZSTD" --calibrate --gpu-devices=2 2>&1 >/dev/null \
+                 | command tr '\r' '\n') || cc_rc=$?
+        [[ $cc_rc -eq 0 ]] || cc_why+=" [try $cc_try: rc=$cc_rc]"
+        for cc_key in c-1 c-2 d-1 d-2; do
+          cc_row=${cc_key#*-}; [[ $cc_key == d-* ]] && cc_row+=", decompress"
+          cc_at="try $cc_try, $cc_row"
+          cc_end=$(cat "$cc_dir/$cc_key.status" 2>/dev/null); cc_child=$(cat "$cc_dir/$cc_key.log" 2>/dev/null)
+          cc_got=$(grep -E "gpu devices +$cc_row: (overhead|NOT MEASURED)" <<< "$cc_log" | tail -1)
+          cc_rows=$(pa_rows "$cc_child")
+          if [[ -z "$cc_got" ]]; then cc_why+=" [$cc_at: no result]"
+          elif [[ "$cc_end" != "exit 0" && "$cc_end" != "exit 2" ]]; then
+            cc_why+=" [$cc_at: the child ended with '$cc_end']"
+          elif ! pa_ranked "$cc_child"; then
+            cc_why+=" [$cc_at: the child never chose its own cards ($cc_end)]"
+          elif [[ "$cc_end" == "exit 2" ]] && (( cc_rows >= gpu_working_n )); then
+            cc_why+=" [$cc_at: every working card answered, but the child refused (exit 2)]"
+          elif [[ "$cc_got" == *": overhead"* ]]; then
+            if [[ "$cc_end" == "exit 0" ]]; then cc_measured+="$cc_key "
+            else cc_why+=" [$cc_at: measured, but the child ended with '$cc_end']"; fi
+          elif (( cc_rows < gpu_working_n )); then
+            [[ "$cc_measured" == *" $cc_key "* ]] || cc_unex+="${cc_unex:+; }$cc_row: not every working card answered"
+          elif pa_ramlimited "$cc_child"; then
+            [[ "$cc_measured" == *" $cc_key "* ]] || cc_unex+="${cc_unex:+; }$cc_row: too little host RAM"
+          else
+            cc_why+=" [$cc_at: ${cc_got#*gpu devices} ($cc_end)]"
+          fi
+        done
+        [[ -n "$cc_unex" && -z "$cc_why" ]] || break
+      done
+      rm -rf "$TMPDIR"/cc-log-[123]
+      rm -rf "$TMPDIR"/cc-xdg-[123]
+      if [[ -n "$cc_why" ]]; then fail "$cc_t" "$cc_why"
+      elif [[ -n "$cc_unex" ]]; then
+        skip_host "$cc_t" "not fully exercised: in 3 tries, $cc_unex (what ran passed)"
+      else pass "$cc_t"; fi
+      rm -rf "$TMPDIR/pa.zst" "$TMPDIR/pu.zst" "$TMPDIR/pa-claims" "$TMPDIR/pa-cl.txt"
+    else
+      skip_host "$pa_t" "/proc names fewer than 3 GPUs, or not every working one"
+      skip_host "$pu_t" "/proc names fewer than 3 GPUs, or not every working one"
+      skip_host "$cc_t" "/proc names fewer than 3 GPUs, or not every working one"
+    fi
+
+    # --adapt PLANS FOR THE LISTED CARDS, BUT A RUN RECORDS WHAT IT STARTED, so a
+    # count it cannot reach was never measured and was asked for on every run:
+    # 8 listed and 4 working explored 8 for ever.  A run that asks for ALL the
+    # cards and is offered fewer now saves that, even under the 3 s save floor
+    # (here 600 s), and the next run plans for it.  One that asks for SOME says
+    # nothing about the cards its mask left out, so it must only note the
+    # shortfall: saved as the host's count, it hid working cards for an hour
+    # (Codex review).  Every card but one is put below the floor, and a planted
+    # model asks for all of them, then for two.  It needs EVERY working card in
+    # /proc (pa_named): the chooser counts that list, and a card missing from it
+    # would not get the hook.
+    if $pa_named && (( ${#gpu_listed[@]} >= 2 )) && [[ " ${gpu_listed[*]} " == *" ${dr_cards[0]} "* ]] \
+       && command -v python3 >/dev/null 2>&1; then
+      au_why=""; au_x="$TMPDIR/au-xdg"; au_n=${#gpu_listed[@]}; au_cc="99.0@${dr_cards[0]}"
+      for pa_u in "${gpu_listed[@]}"; do
+        [[ "$pa_u" == "${dr_cards[0]}" ]] || au_cc+=",6.1@$pa_u"
+      done
+      au_plant() {   # au_plant WIN: a fresh profile whose model asks for WIN cards
+        rm -rf "$au_x"
+        env XDG_CACHE_HOME="$au_x" GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=0 "$GZSTD" --adapt --cpu-only -q -k -f \
+          "$TMPDIR/large.bin" -o /dev/null 2>/dev/null || au_why+=" [seed]"
+        python3 -I - "$au_x/gzstd/profile.json" "$au_n" "$1" <<'PYEOF_AU' || au_why+=" [plant]"
+import json, sys
+path, devices, win = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+j = json.load(open(path))
+cand, n = [], 1
+while n < devices:
+    cand.append(n); n *= 2
+cand.append(devices)
+for e in j['entries'].values():
+    D = e.setdefault('compress', {})
+    for c in cand:
+        D['gpu_devices_%d_overhead_s' % c] = 0.1
+        D['gpu_devices_%d_gibs' % c] = 1000.0 if c == win else 0.001
+        D['gpu_devices_%d_epoch' % c] = 1
+json.dump(j, open(path, 'w'))
+PYEOF_AU
+      }
+      au_bytes() {   # every run's own archive, before the next one replaces it
+        "$GZSTD" -d -q -c "$TMPDIR/au.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || au_why+=" [$1: round-trip]"
+      }
+      au_run() {
+        env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$au_x" GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=600000 \
+          GZSTD_DEBUG_GPU_CC="$au_cc" timeout --foreground -k 10 120 "$GZSTD" --adapt --gpu-only -v -k -f \
+          "$TMPDIR/large.bin" -o "$TMPDIR/au.zst" 2>&1 | command tr '\r' '\n'
+      }
+      au_chose() {   # au_chose ARM WANT: the run in au_log chose WANT
+        grep -qF "[ADAPT] GPU devices: $2" <<< "$au_log" \
+          || au_why+=" [$1 chose: $(grep -o 'GPU devices: .*' <<< "$au_log" | head -1 | cut -c1-80)]"
+      }
+      au_plant "$au_n"
+      au_log=$(au_run) || au_why+=" [all, run 1 rc]"
+      au_bytes "all, run 1"
+      au_chose "all, run 1" "$au_n of $au_n (predicted"
+      grep -qF "too short for a rate; 1 of the $au_n listed GPUs usable" <<< "$au_log" \
+        || au_why+=" [all saved: $(grep -o 'profile .*' <<< "$au_log" | head -1 | cut -c1-120)]"
+      au_log=$(au_run) || au_why+=" [all, run 2 rc]"
+      au_bytes "all, run 2"
+      au_chose "all, run 2" "1 of $au_n (one device; a recent run could use only 1)"
+      if (( au_n >= 3 )); then
+        au_plant 2
+        au_log=$(au_run) || au_why+=" [some, run 1 rc]"
+        au_bytes "some, run 1"
+        au_chose "some, run 1" "2 of $au_n (predicted"
+        grep -qF "so a large run may ask for all $au_n" <<< "$au_log" \
+          || au_why+=" [some saved: $(grep -o 'profile .*' <<< "$au_log" | head -1 | cut -c1-120)]"
+        grep -q 'gpu_devices_usable' "$au_x/gzstd/profile.json" \
+          && au_why+=" [a two-card run set the host's count]"
+        { grep -q '"gpu_devices_short_of"' "$au_x/gzstd/profile.json" \
+            && grep -q '"gpu_devices_short_time"' "$au_x/gzstd/profile.json"; } \
+          || au_why+=" [a two-card run did not save its shortfall]"
+        au_log=$(au_run) || au_why+=" [some, run 2 rc]"
+        au_bytes "some, run 2"
+        au_chose "some, run 2" "2 of $au_n (predicted"
+      fi
+      rm -rf "$au_x" "$TMPDIR/au.zst"
+      [[ -z "$au_why" ]] && pass "$au_t" || fail "$au_t" "$au_why"
+    else
+      skip_host "$au_t" "/proc names fewer than 2 GPUs or not every working one, or no python3"
+    fi
   elif [[ "${GPU_ALL_DEVICES:-}" == *,* ]]; then
     skip_host "--gpu-order=ranked ranks every device after CUDA startup" \
          "fewer than 2 GPUs with ${dr_min_mib} MiB free, or an index mask"
@@ -8908,6 +9314,14 @@ PYEOF_GM_MASK
          "fewer than 2 GPUs with ${dr_min_mib} MiB free, or an index mask"
     skip_host "simultaneous GPU subset jobs see each other's cards" \
          "fewer than 2 GPUs with ${dr_min_mib} MiB free, or an index mask"
+    skip_host "a GPU subset gives CUDA the cards that answered first" \
+         "fewer than 2 GPUs with ${dr_min_mib} MiB free, or an index mask"
+    skip_host "a card of unknown generation never replaces a proven one" \
+         "fewer than 2 GPUs with ${dr_min_mib} MiB free, or an index mask"
+    skip_host "--calibrate's device-count children choose their own cards" \
+         "fewer than 2 GPUs with ${dr_min_mib} MiB free, or an index mask"
+    skip_host "--adapt remembers how many GPUs were usable, however short the run" \
+         "fewer than 2 GPUs with ${dr_min_mib} MiB free, or an index mask"
   else
     skip_host "--gpu-order=ranked ranks every device after CUDA startup" "single GPU host"
     skip_host "a caller's CUDA_VISIBLE_DEVICES is never re-ranked" "single GPU host"
@@ -8917,6 +9331,10 @@ PYEOF_GM_MASK
     skip_host "the driver probe ranks a GPU subset without NVML, and NVML still ranks without it" "single GPU host"
     skip_host "a GPU subset chosen without any load reading says so" "single GPU host"
     skip_host "simultaneous GPU subset jobs see each other's cards" "single GPU host"
+    skip_host "a GPU subset gives CUDA the cards that answered first" "single GPU host"
+    skip_host "a card of unknown generation never replaces a proven one" "single GPU host"
+    skip_host "--calibrate's device-count children choose their own cards" "single GPU host"
+    skip_host "--adapt remembers how many GPUs were usable, however short the run" "single GPU host"
   fi
 
   # THE COMPUTE-CAPABILITY FLOOR (v0.17.77).  gzstd's GPU code runs on compute
@@ -10536,9 +10954,108 @@ PYEOF2
   LAST_TEST_MS=$(( $(now_ms) - t0 ))
   [[ -z "$why" ]] && pass "device count: -d and -t choose from their own model; what --adapt cannot settle takes the rule" \
     || fail "device count: -d and -t choose from their own model; what --adapt cannot settle takes the rule" "$why"
+
+  # A RECENT RUN'S USABLE COUNT STANDS IN FOR THE LISTED ONE, for an hour by the
+  # clock (v0.18.67): runs under the save floor never advance the run counter, so
+  # a run-counted age would never expire there.  It replaces the count rather than
+  # skipping it (7 of 8 cards can still choose 7).  A stamp from the future, one
+  # for another listed count, and a caller's mask leave the listed count alone.
+  gpuc_usable() {   # gpuc_usable USABLE OF AGE_S: after gpuc_set
+    python3 -I - "$GCP" "$@" <<'PYEOF2'
+import json, sys, time
+p, usable, of, age = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+j = json.load(open(p))
+for e in j['entries'].values():
+    c = e.setdefault('compress', {})
+    c['gpu_devices_usable'], c['gpu_devices_usable_of'] = usable, of
+    c['gpu_devices_usable_time'] = time.time() - age
+json.dump(j, open(p, 'w'))
+PYEOF2
+  }
+  t0=$(now_ms); why=""
+  gpuc_set 1;                       gpuc_usable 4 8 60
+  gpuc_rwant usable-4      "4 of 8: exploring 4 (never measured); a recent run could use only 4" "$GC/in200" -o /dev/null
+  gpuc_set 1 4:6:29:1;              gpuc_usable 4 8 60
+  gpuc_rwant then-2        "2 of 8: exploring 2"   "$GC/in200" -o /dev/null
+  gpuc_set 3 4:6:29:1 2:3.6:23:2 1:2.7:14.6:3; gpuc_usable 7 8 60
+  gpuc_rwant seven         "7 of 8: exploring 7"   "$GC/in200" -o /dev/null
+  gpuc_set 1;                       gpuc_usable 1 8 60
+  gpuc_rwant one           "1 of 8: one device"    "$GC/in200" -o /dev/null
+  gpuc_set 1;                       gpuc_usable 4 8 3700
+  gpuc_rwant expired       "8 of 8: exploring 8"   "$GC/in200" -o /dev/null
+  gpuc_set 1;                       gpuc_usable 4 8 -600
+  gpuc_rwant future        "8 of 8: exploring 8"   "$GC/in200" -o /dev/null
+  gpuc_set 1;                       gpuc_usable 2 4 60
+  gpuc_rwant another-count "8 of 8: exploring 8"   "$GC/in200" -o /dev/null
+  gpuc_set 1;                       gpuc_usable 4 8 60
+  gpuc_want  caller-mask   "$GC/in200" 8 "exploring 8"
+  # A run offered fewer than the SOME it asked for makes the next large run ask for
+  # all of them, unless a run in the last hour already has (whatever it found).
+  gpuc_short() {   # gpuc_short OF AGE_S: after gpuc_set / gpuc_usable
+    python3 -I - "$GCP" "$@" <<'PYEOF2'
+import json, sys, time
+p, of, age = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+j = json.load(open(p))
+for e in j['entries'].values():
+    c = e.setdefault('compress', {})
+    c['gpu_devices_short_of'], c['gpu_devices_short_time'] = of, time.time() - age
+json.dump(j, open(p, 'w'))
+PYEOF2
+  }
+  gpuc_full() { gpuc_set 5 8:9:30:2 4:6:29:3 2:3.6:23:4 1:2.7:14.6:5; }
+  gpuc_full;                        gpuc_short 8 60
+  gpuc_rwant short         "8 of 8: a recent run was offered fewer cards" "$GC/in200" -o /dev/null
+  gpuc_rwant short-small   "1 of 8: predicted"     "$GC/in1" -o /dev/null
+  gpuc_want  short-mask    "$GC/in200" 2 "predicted"
+  gpuc_full;                        gpuc_short 8 3700
+  gpuc_rwant short-expired "2 of 8: predicted"     "$GC/in200" -o /dev/null
+  gpuc_full;                        gpuc_short 4 60
+  gpuc_rwant short-other   "2 of 8: predicted"     "$GC/in200" -o /dev/null
+  gpuc_full; gpuc_usable 8 8 30;    gpuc_short 8 60
+  gpuc_rwant short-settled "2 of 8: predicted"     "$GC/in200" -o /dev/null
+  # What a run SAVES, without a GPU: GZSTD_DEBUG_GPUC_OFFER plants what it asked
+  # for, of how many listed, what CUDA offered and whether it was that check.  No
+  # GPU worker runs and the save floor is 600 s, so only the count admits the save.
+  gpuc_save() {   # gpuc_save LABEL OFFER
+    env XDG_CACHE_HOME="$GC/xdg" GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=600000 GZSTD_DEBUG_GPUC_OFFER="$2" \
+      "$GZSTD" --adapt --cpu-only -q -k -f "$GC/small.txt" -o /dev/null 2>/dev/null || why+=" [$1: rc=$?]"
+  }
+  gpuc_offer() {   # gpuc_offer LABEL OFFER "KEY=VALUE ..." (the count keys expected, exactly)
+    gpuc_save "$1" "$2"
+    local got
+    got=$(python3 -I - "$GCP" <<'PYEOF2'
+import json, sys, time
+out = set()
+for e in json.load(open(sys.argv[1]))['entries'].values():
+    for k, v in e.get('compress', {}).items():
+        if k.startswith(('gpu_devices_usable', 'gpu_devices_short')):
+            t = 'now' if 0 <= time.time() - v < 120 else 'stale'
+            out.add('%s=%s' % (k[12:], t if k.endswith('_time') else int(v)))
+        elif k.startswith('gpu_devices_'):
+            out.add(k)
+print(' '.join(sorted(out)))
+PYEOF2
+)
+    [[ "$got" == "$3" ]] || why+=" [$1: saved '$got', want '$3']"
+  }
+  gpuc_set 1; gpuc_offer check-full "8,8,8,1" "usable=8 usable_of=8 usable_time=now"
+  gpuc_rwant check-full-used "8 of 8: exploring 8"  "$GC/in200" -o /dev/null
+  gpuc_set 1; gpuc_offer all-4      "8,8,4,0" "usable=4 usable_of=8 usable_time=now"
+  gpuc_set 1; gpuc_offer some       "2,8,1,0" "short_of=8 short_time=now"
+  gpuc_set 1; gpuc_offer all-8      "8,8,8,0" ""
+  gpuc_set 1; gpuc_offer some-met   "2,8,2,0" ""
+  # A pending check asks for all 8; its own answer, all 8 offered, settles it.
+  gpuc_full; gpuc_short 8 60
+  gpuc_rwant pending       "8 of 8: a recent run was offered fewer cards" "$GC/in200" -o /dev/null
+  gpuc_save  pending "8,8,8,1"
+  gpuc_rwant pending-done  "2 of 8: predicted"     "$GC/in200" -o /dev/null
+  LAST_TEST_MS=$(( $(now_ms) - t0 ))
+  [[ -z "$why" ]] && pass "device count: a recent run's usable count stands in for the listed one, for an hour" \
+    || fail "device count: a recent run's usable count stands in for the listed one, for an hour" "$why"
   rm -rf "$GC"
 else
-  for c in "device count: explores all devices first, then halving" \
+  for c in "device count: a recent run's usable count stands in for the listed one, for an hour" \
+           "device count: explores all devices first, then halving" \
            "device count: least predicted time for the input size; stdin takes the best rate" \
            "device count: within 3% of the best, the fewer devices" \
            "device count: short inputs never explore; stale counts are rechecked" \
