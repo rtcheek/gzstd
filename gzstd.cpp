@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.18.67";
+static constexpr const char * GZSTD_VERSION = "0.18.68";
 //
 // Architecture overview:
 //
@@ -5140,10 +5140,10 @@ static void print_help_long()
 "     pipe is still sending; --cpu-batch N raises the bar by its N.  A pipe\n"
 "     the CPUs keep up with runs without CUDA's start-up and exit cost.\n"
 "     (--cpu-share's fixed split starts the GPUs at once, with or without\n"
-"     --adapt.)  Without --adapt, hybrid starts the GPUs once a\n"
-"     batch's worth of input has arrived, or after 4 s if it is still\n"
-"     arriving.  -v prints the decision, -vv each time the backlog\n"
-"     crosses a batch, -vvv every sample.\n"
+"     --adapt.)  Since v0.18.68 the default takes the same gate, and a\n"
+"     decode's backlog must also grow through the window by half what the\n"
+"     pool took (less on more than six CPUs).  -v prints the decision, -vv\n"
+"     each time the backlog crosses a batch, -vvv every sample.\n"
 "     GPU DEVICE COUNT: a single-file --gpu-only compress, -d or -t runs on as\n"
 "     many GPUs as the profile predicts will finish THIS input soonest (a\n"
 "     decode from its own model, sized by the archive).  More devices are\n"
@@ -5738,12 +5738,14 @@ static void print_help_long()
 "that, not the time left, must clear the startup guard.  -v says\n"
 "which happened.  So a short job, or one the CPU pool decodes at\n"
 "memory speed, costs no GPU bringup and no VRAM under the default.\n"
-"An input of unknown size (a pipe) is held to the one-batch bound as\n"
-"it arrives: CUDA starts once a batch's worth of work has come in, or\n"
-"after a few seconds if it is still coming; a pipe that ends first\n"
-"never touches a GPU.  Through v0.18.4 every piped run started CUDA\n"
-"at once and waited for it -- about 2 s on an 8-GPU machine, even for\n"
-"1 MiB.\n"
+"An input of unknown size (a pipe) starts CUDA only once the CPU pool\n"
+"falls behind it: a GPU batch's worth of frames waiting through a\n"
+"0.15 s window and, for a decode, the backlog grown by a share of what\n"
+"the pool took meanwhile.  A pipe the CPUs keep up with, or one that\n"
+"ends first, never touches a GPU: the job cannot end before the pipe\n"
+"has delivered it.  Through v0.18.4 every piped run started CUDA at\n"
+"once (about 2 s on an 8-GPU machine, even for 1 MiB), and through\n"
+"v0.18.67 once a batch's worth had arrived.\n"
 "\n"
 "Through v0.17.85, decompressing (or testing) an input that was\n"
 "already in the page cache switched to --cpu-only on its own.  That\n"
@@ -5979,8 +5981,9 @@ static void print_help_long()
 "     THE DEFAULT ON A SMALL CPU BUDGET (v0.18.33).  When this process may\n"
 "     use few CPUs (a container's cpuset or quota, a taskset) and a GPU\n"
 "     is available, a COMPRESS of named files takes this path WITHOUT the\n"
-"     flag: up to 4 CPUs, 16 GiB or more in EVERY input (below that the\n"
-"     staged path's fixed start, about 2 s, outweighs its gain) -- or, for\n"
+"     flag: up to 2 CPUs (4 until v0.18.68), 16 GiB or more in EVERY\n"
+"     input (below that the staged path's fixed start, about 2 s,\n"
+"     outweighs its gain) -- or, for\n"
 "     --tar (v0.18.34), sources that reach 16 GiB between them within the\n"
 "     first 4,096 entries -- PCIe Gen4 or newer, and no option that names a\n"
 "     backend, tunes the GPU or hybrid, or sets a compression level or zstd\n"
@@ -5997,6 +6000,10 @@ static void print_help_long()
 "       4 CPUs  19.3-19.8   / 16.7      8 CPUs  15.6-16.0 / 16.8\n"
 "     at a fifth of the host CPU; from a warm page cache hybrid ties at 4\n"
 "     CPUs (this path reads the drive even when the cache holds the file).\n"
+"     WITH A FILE FOR OUTPUT 4 CPUs DO NOT STAGE (v0.18.68): re-measured,\n"
+"     24 GiB at 4 CPUs, staging lost to --cpu-only on every real file\n"
+"     (11.3-13.7 s against 9.6-10.5) and to hybrid in five cases of six;\n"
+"     at 2 CPUs it still won four of six.\n"
 "     ITS CPUs COMPRESS TOO (v0.18.38): the default's staging -- never an\n"
 "     explicit --direct-stage -- keeps a CPU pool whose workers compress\n"
 "     frames straight out of the pinned slots while the GPU takes the\n"
@@ -7078,6 +7085,15 @@ struct Meter {
   std::atomic< uint64_t > writer_hol_ns     { 0 }; // head-of-line: waiting while later frames sit buffered
   std::atomic< uint64_t > writer_hol_depth_ns { 0 }; // ∑ wait_ns × frames buffered behind the gap (ns·frames)
   std::atomic< uint64_t > writer_starved_ns { 0 }; // waiting with nothing buffered
+  // The output's pace (v0.18.68, ROADMAP 45a; see gpu_sink_headroom): the start of
+  // the in-order writer's current wait (0: none), so a sample window sees a wait
+  // still in progress; and the CPU workers' time inside frames, with the bytes they
+  // took in and gave out (compressed and decoded, either way round).  CPU time, not
+  // wall: at the sample's decision the reader's threads still share the CPUs.
+  std::atomic< uint64_t > writer_wait_since_ns { 0 };
+  std::atomic< uint64_t > cpu_pool_cpu_ns      { 0 };
+  std::atomic< uint64_t > cpu_pool_in_bytes    { 0 };
+  std::atomic< uint64_t > cpu_pool_out_bytes   { 0 };
   // Extract writer-pool sink accounting (-d --tar).  The parallel file-writer
   // pool keeps its OWN busy/starved time: writer_disk_ns above stays ~0 on
   // extract (the untar pool doesn't go through write_sparse), so it can't tell
@@ -7124,6 +7140,7 @@ struct Meter {
     total_out = 0; total_out_final = false; read_elapsed_ms = 0;
     writer_disk_ns = 0; writer_iowrite_ns = 0; writer_hol_ns = 0;
     writer_hol_depth_ns = 0; writer_starved_ns = 0;
+    writer_wait_since_ns = 0; cpu_pool_cpu_ns = 0; cpu_pool_in_bytes = 0; cpu_pool_out_bytes = 0;
     extract_busy_ns = 0; extract_starved_ns = 0; writer_pool_threads = 1;
     reader_io_ns = 0; reader_parse_ns = 0; reader_copy_ns = 0;
     reader_blocked_ns = 0; reader_threads = 1; reader_serial_consumer = false;
@@ -7938,6 +7955,46 @@ static std::atomic<int> g_adapt_tar_wclass{-1};        // class of this extract 
 // poison the seed for every later run of that shape.  Mixed runs keep the flat
 // key (documented as "most recent, whatever the shape") and skip the class key.
 static std::atomic<bool> g_adapt_tar_wclass_mixed{false};
+
+// --ADAPT'S VERDICT ON THE -d --tar DECODE POOL'S GPU STREAMS (v0.18.68, ROADMAP
+// 45b).  The pool controller starts them only while the extract runs near what
+// its CPU decoders could make, and then MEASURES what they did: the extract's
+// rate over ~2 s with the streams up against ~2 s before they started.  Short of
+// ADAPT_POOL_GPU_KEEP_GAIN it retires them, and the verdict is filed under the
+// CPU allowance and the output class, so the next runs in that situation skip
+// the start -- cuInit, the device bringup and the measuring -- until
+// ADAPT_BACKEND_RECHECK_RUNS runs later, when one measures again.  Nothing about
+// the cards is assumed: a host whose cards out-decode its CPUs measures a gain
+// and keeps them, the profile entry is per hardware fingerprint (the GPU names
+// are in it), and a driver change drops the verdicts.
+// MEASURED, 8-H100 server, the rate of a CPU-only extract over two disjoint
+// spans of ~2 s: 95th percentile 1.06-1.16x (one 0.7 s span: up to 1.35x), so a
+// gain under 1.10x is not told from noise -- and cards that add less than that
+// are not worth the CPU their path costs the writers.
+static constexpr int ADAPT_POOL_GPU_CPU_CLASSES = 7;     // <= 2, 4, 8, 16, 32, 64 CPUs, more
+static constexpr int ADAPT_POOL_GPU_SLOTS = ADAPT_POOL_GPU_CPU_CLASSES * 2;  // x {file, nofile}
+static constexpr double ADAPT_POOL_GPU_KEEP_GAIN = 1.10;
+static std::atomic<int> g_adapt_pool_gpu_slot{-1};        // this run's slot (-1 = none)
+static std::atomic<int> g_adapt_pool_gpu_verdict{0};      // +1 kept, -1 retired, 0 not measured
+static std::atomic<double> g_adapt_pool_gpu_gain{0.0};    // the measured rate ratio
+// From the profile: runs left before a slot's "no gain" verdict is measured
+// again (0 = none), and the gain it measured.
+static std::atomic<int> g_adapt_pool_gpu_hold[ADAPT_POOL_GPU_SLOTS];
+static std::atomic<double> g_adapt_pool_gpu_hold_gain[ADAPT_POOL_GPU_SLOTS];
+static int adapt_pool_gpu_slot(unsigned cpus, int sink_regular)
+{
+  if (cpus == 0 || sink_regular < 0) return -1;
+  int c = 0;
+  while (c < ADAPT_POOL_GPU_CPU_CLASSES - 1 && cpus > (2u << c)) ++c;
+  return c * 2 + (sink_regular ? 0 : 1);
+}
+static std::string adapt_pool_gpu_slot_name(int slot)
+{
+  static const char * const cls[ADAPT_POOL_GPU_CPU_CLASSES] =
+      { "c2", "c4", "c8", "c16", "c32", "c64", "cmax" };
+  if (slot < 0 || slot >= ADAPT_POOL_GPU_SLOTS) return "none";
+  return std::string(cls[slot / 2]) + (slot % 2 ? "_nofile" : "_file");
+}
 
 // Mean bytes per entry is the physically meaningful ratio here: it IS the
 // bytes-of-work per open/close, which is exactly the metadata-versus-bandwidth
@@ -8854,6 +8911,9 @@ static std::atomic<int>      g_gpuc_asked{0};
 static std::atomic<int>      g_gpuc_listed{0};
 static std::atomic<int>      g_gpuc_offered{0};
 static std::atomic<bool>     g_gpuc_check{false};   // asked for all to settle a shortfall
+// The count was chosen to explore or recheck it (gpuc_choose): a run under the save
+// floor still files what it measured (ROADMAP 48), or the next run explores it again.
+static std::atomic<bool>     g_gpuc_explore{false};
 // A busy window shorter than this measures the batch tuner's ramp, not the
 // devices, so it records overhead but no rate.
 static constexpr double GPUC_RATE_MIN_S = 2.0;
@@ -9854,7 +9914,10 @@ struct AdaptObs {
   // path (--direct-stage's), which only the budget-keyed prior consumes.
   int backend_used = 0;                          // 1 = cpu-only, 2 = hybrid, 3 = staged
   bool tar_wt_converged = false;                 // -d --tar: probe found no further gain
-  bool fault = false;                            // a GPU fault/rebuild happened this process
+  // -d --tar: the decode pool's GPU streams, measured (see g_adapt_pool_gpu_slot).
+  int pool_gpu_slot = -1, pool_gpu_verdict = 0;
+  double pool_gpu_gain = 0.0;
+  bool fault = false;                           // a GPU fault/rebuild happened this process
   // GPU-count model (--gpu-only, either direction): per device count, the summed wall
   // clock and busy window of the operations that ran on that many devices, and
   // the bytes they took.  A normal run carries at most one sample; --calibrate
@@ -9877,6 +9940,7 @@ struct AdaptObs {
   // large run asks for every card (gpuc_check).  See gpuc_check_all.
   int gpuc_usable = 0, gpuc_usable_of = 0, gpuc_short_of = 0;
   bool gpuc_check = false;
+  bool gpuc_explore = false;   // the count was explored or rechecked (g_gpuc_explore)
   // --calibrate FILE's hybrid prices (v0.18.57), by key; empty for every other run.
   std::vector<std::pair<std::string, HpriceRec>> hprice;
 
@@ -9914,6 +9978,13 @@ struct AdaptObs {
     }
     if (g_adapt_ewgrow_converged.load(std::memory_order_relaxed))
       tar_wt_converged = true;
+    if (!compress_dir) {
+      if (const int v = g_adapt_pool_gpu_verdict.exchange(0, std::memory_order_relaxed)) {
+        pool_gpu_verdict = v;
+        pool_gpu_slot = g_adapt_pool_gpu_slot.load(std::memory_order_relaxed);
+        pool_gpu_gain = g_adapt_pool_gpu_gain.load(std::memory_order_relaxed);
+      }
+    }
     {   // both directions: decompress_nvcomp arms the taps too (v0.18.43)
       const int      dv = g_gpuc_devices.exchange(0, std::memory_order_relaxed);
       const uint64_t f  = g_gpuc_first_ns.exchange(0, std::memory_order_relaxed);
@@ -9923,6 +9994,7 @@ struct AdaptObs {
       const int listed  = g_gpuc_listed.load(std::memory_order_relaxed);
       const int offered = g_gpuc_offered.load(std::memory_order_relaxed);
       const bool check  = g_gpuc_check.exchange(false, std::memory_order_relaxed);
+      if (g_gpuc_explore.exchange(false, std::memory_order_relaxed)) gpuc_explore = true;
       // Whatever the run then did with them (dv is not asked): a decode that streams
       // a one-frame archive on the CPU has still counted the cards, and dropping its
       // answer made every later one ask for all of them again (Codex review).
@@ -10037,10 +10109,72 @@ static void adapt_merge_dir(AdaptJv & dir, const AdaptObs & obs)
     return;
   }
 
+  // The -d --tar decode pool's GPU verdict (g_adapt_pool_gpu_slot): latest wins,
+  // stamped with this run, whatever else the run measured -- the pool measured it
+  // in the run, before and after, on its own clock.  A GPU fault returned above.
+  if (obs.pool_gpu_verdict != 0 && obs.pool_gpu_slot >= 0
+      && obs.pool_gpu_slot < ADAPT_POOL_GPU_SLOTS) {
+    const std::string k = "tar_pool_gpu_" + adapt_pool_gpu_slot_name(obs.pool_gpu_slot);
+    dir.put_num(k, obs.pool_gpu_verdict > 0 ? 1 : -1);
+    dir.put_num(k + "_gain", obs.pool_gpu_gain);
+    dir.put_num(k + "_run", dir.gnum("runs", 0));
+  }
+
+  // The GPU-count model's samples (see below, where a full run files them).  A
+  // lambda since v0.18.68: a run under the save floor that explored a count files
+  // them too (ROADMAP 48).
+  auto file_gpuc = [&] {
+    const double GiB = 1024.0 * 1024.0 * 1024.0;
+    for (const AdaptObs::GpucSample & g : obs.gpuc) {
+      if (obs.streams_explore) break;
+      if (g.devices <= 0 || g.active_ns == 0 || g.wall_ns <= g.active_ns) continue;
+      const std::string k = "gpu_devices_" + std::to_string(g.devices);
+      const double active_s = g.active_ns / 1e9;
+      const bool current = dir.gnum(k + "_epoch", 0) >= GPUC_EPOCH;
+      auto merge = [&](const std::string & key, double v) {
+        dir.put_num(key, current ? ema(dir.gnum(key, 0), v) : v);
+      };
+      merge(k + "_overhead_s", (g.wall_ns - g.active_ns) / 1e9);
+      const std::string fk = k + "_gibs_floor";
+      auto erase_key = [&](const std::string & key) {
+        dir.obj.erase(std::remove_if(dir.obj.begin(), dir.obj.end(),
+                                     [&](const std::pair<std::string, AdaptJv> & kv) {
+                                       return kv.first == key; }),
+                      dir.obj.end());
+      };
+      // An older epoch's floor goes with its rate (Codex review): an overhead-only
+      // --calibrate sample would otherwise stamp this epoch onto it.  A short sample
+      // below may file a floor of this epoch in its place.
+      if (!current) erase_key(fk);
+      const bool rated = (active_s >= GPUC_RATE_MIN_S || g.force_rate) && !g.no_rate;
+      if (rated) {
+        merge(k + "_gibs", g.bytes / GiB / active_s);
+        erase_key(fk);   // a rate replaces the floor (gpuc_rate)
+      } else if (!g.no_rate && g.bytes > 0
+                 && !(current && dir.gnum(k + "_gibs", 0) > 0)) {
+        // Too short to rate, and no rate of this epoch: its floor (ROADMAP 48).
+        dir.put_num(fk, current ? ema(dir.gnum(fk, 0), g.bytes / GiB / active_s)
+                                : g.bytes / GiB / active_s);
+      }
+      if (!rated && !current) {
+        // An older epoch's rate cannot stand beside this overhead: drop it, so the
+        // count has this run's floor, if it filed one, or no rate at all.
+        const std::string rk = k + "_gibs";
+        dir.obj.erase(std::remove_if(dir.obj.begin(), dir.obj.end(),
+                                     [&](const std::pair<std::string, AdaptJv> & kv) {
+                                       return kv.first == rk; }),
+                      dir.obj.end());
+      }
+      dir.put_num(k + "_epoch", GPUC_EPOCH);
+      dir.put_num(k + "_run", dir.gnum("runs", 0));
+    }
+  };
+
   // Sub-floor exploration: stamp the attempt so the predictor holds off, and
   // record nothing else.  The run was too short for any rate it produced to be
   // meaningful, which is exactly why the floor exists.
   if (obs.stamp_only) {
+    if (obs.gpuc_explore) file_gpuc();   // ROADMAP 48: see gpuc_rate
     if (obs.explored) {
       const char * nm = obs.explored == 1 ? "cpu" : "hybrid";
       dir.put_num(std::string("overall_gibs_") + nm + "_run", dir.gnum("runs", 0));
@@ -10101,30 +10235,7 @@ static void adapt_merge_dir(AdaptJv & dir, const AdaptObs & obs)
       e.put_num("updated", (double)::time(nullptr));
     }
   }
-  for (const AdaptObs::GpucSample & g : obs.gpuc) {
-    if (obs.streams_explore) break;
-    if (g.devices <= 0 || g.active_ns == 0 || g.wall_ns <= g.active_ns) continue;
-    const std::string k = "gpu_devices_" + std::to_string(g.devices);
-    const double active_s = g.active_ns / 1e9;
-    const bool current = dir.gnum(k + "_epoch", 0) >= GPUC_EPOCH;
-    auto merge = [&](const std::string & key, double v) {
-      dir.put_num(key, current ? ema(dir.gnum(key, 0), v) : v);
-    };
-    merge(k + "_overhead_s", (g.wall_ns - g.active_ns) / 1e9);
-    if ((active_s >= GPUC_RATE_MIN_S || g.force_rate) && !g.no_rate)
-      merge(k + "_gibs", g.bytes / GiB / active_s);
-    else if (!current) {
-      // An older epoch's rate cannot stand beside this overhead: drop it, so the
-      // count reads as having no rate at all, exactly as one never measured.
-      const std::string rk = k + "_gibs";
-      dir.obj.erase(std::remove_if(dir.obj.begin(), dir.obj.end(),
-                                   [&](const std::pair<std::string, AdaptJv> & kv) {
-                                     return kv.first == rk; }),
-                    dir.obj.end());
-    }
-    dir.put_num(k + "_epoch", GPUC_EPOCH);
-    dir.put_num(k + "_run", dir.gnum("runs", 0));
-  }
+  file_gpuc();
   if (wall_s > 0 && obs.payload_bytes > 0) {
     const double rate = obs.payload_bytes / GiB / wall_s;
     dir.put_num("overall_gibs", ema(dir.gnum("overall_gibs", 0), rate));
@@ -10328,6 +10439,62 @@ static void adapt_merge_dir(AdaptJv & dir, const AdaptObs & obs)
   }
 }
 
+// GZSTD_DEBUG_GPUC_FILE_SELFTEST (v0.18.68, Codex review): the profile merger's GPU-count
+// filing on synthetic observations -- a floor, its epoch, a rate replacing it, the
+// stamp-only path, the stream lever's exclusion -- which the chooser's planted-profile
+// cells cannot reach (the choice hook exits before any observation is saved).
+static int gz_gpuc_filing_selftest()
+{
+  bool ok = true;
+  auto require = [&](bool pass, const char * what) {
+    if (!pass) { std::fprintf(stderr, "GPU-count filing selftest: %s\n", what); ok = false; }
+  };
+  const std::string k = "gpu_devices_2", fk = k + "_gibs_floor", rk = k + "_gibs";
+  AdaptJv dir;
+  AdaptObs obs;
+  obs.stamp_only = true;
+  obs.gpuc_explore = true;
+  AdaptObs::GpucSample sample;
+  sample.devices = 2;
+  sample.wall_ns = 1500000000ull;
+  sample.active_ns = 500000000ull;
+  sample.bytes = 4ull << 30;
+  obs.gpuc.push_back(sample);
+  adapt_merge_dir(dir, obs);
+  require(dir.gnum(fk, 0) == 8 && !dir.get(rk)
+          && dir.gnum(k + "_overhead_s", 0) == 1
+          && dir.gnum(k + "_epoch", 0) == GPUC_EPOCH
+          && dir.gnum(k + "_run", 0) == 1,
+          "a sub-floor exploration must file its floor, overhead, epoch and run");
+  obs.stamp_only = false;
+  obs.gpuc[0].force_rate = true;   // --calibrate FILE rates a short busy window
+  obs.gpuc[0].bytes = 6ull << 30;
+  adapt_merge_dir(dir, obs);
+  require(dir.gnum(rk, 0) == 12 && !dir.get(fk), "a forced rate must replace the floor");
+  obs.gpuc[0] = sample;
+  adapt_merge_dir(dir, obs);
+  require(dir.gnum(rk, 0) == 12 && !dir.get(fk), "a short sample must keep a current rate");
+  dir.put_num(k + "_epoch", GPUC_EPOCH - 1);
+  dir.put_num(fk, 100);
+  obs.gpuc[0].no_rate = true;      // synthetic --calibrate: overhead only
+  adapt_merge_dir(dir, obs);
+  require(!dir.get(fk) && !dir.get(rk) && dir.gnum(k + "_epoch", 0) == GPUC_EPOCH,
+          "an overhead-only calibration must drop both of an older epoch's rates");
+  dir.put_num(k + "_epoch", GPUC_EPOCH - 1);
+  dir.put_num(fk, 100);
+  obs.gpuc[0] = sample;
+  obs.stamp_only = true;
+  adapt_merge_dir(dir, obs);
+  require(dir.gnum(fk, 0) == 8, "a floor of this epoch must replace an older one");
+  AdaptJv skipped;
+  obs.streams_explore = true;
+  adapt_merge_dir(skipped, obs);
+  require(!skipped.get(fk) && !skipped.get(k + "_overhead_s"),
+          "a stream-count exploration must not file a device-count sample");
+  if (ok) std::puts("gpuc-filing-ok");
+  return ok ? 0 : 1;
+}
+
 // This machine's priors, read from the profile at startup (v0.15 M3).
 // Consumed by apply_backend_defaults under --adapt: initial backend,
 // GPU batch start point, scheduler EMA seeds, verify-engine choice.
@@ -10360,6 +10527,11 @@ struct AdaptPriors {
     double tar_write_threads = 0;                           // -d --tar settled pool size (flat fallback)
     double tar_wt_class[ADAPT_TAR_WCLASSES] = {0, 0, 0};    // -d --tar settled size per workload class
     double tar_wt_converged = 0;                            // -d --tar probe converged
+    // -d --tar decode pool GPU verdicts (+1 kept, -1 retired, 0 none), the gain
+    // each measured and the run that measured it.  GPU numbers: dropped on a
+    // driver change.
+    double pool_gpu[ADAPT_POOL_GPU_SLOTS] = {}, pool_gpu_gain[ADAPT_POOL_GPU_SLOTS] = {};
+    double pool_gpu_run[ADAPT_POOL_GPU_SLOTS] = {};
     // The budget-keyed prior (g_adapt_budget_slot): [arm 1..3][slot], 0 = never
     // measured.  Hybrid and staged are GPU numbers, dropped on a driver change.
     double budget_rate[4][ADAPT_BUDGET_SLOTS] = {}, budget_run[4][ADAPT_BUDGET_SLOTS] = {};
@@ -10371,6 +10543,9 @@ struct AdaptPriors {
     static constexpr int GPUC_MAX = 64;
     double gpuc_overhead_s[GPUC_MAX + 1] = {}, gpuc_gibs[GPUC_MAX + 1] = {},
            gpuc_run[GPUC_MAX + 1] = {}, gpuc_epoch[GPUC_MAX + 1] = {};
+    // A count's FLOOR (v0.18.68, ROADMAP 48): the rate of runs too short to rate it
+    // (gpuc_rate).  0 = none.
+    double gpuc_floor[GPUC_MAX + 1] = {};
     double gpuc_usable = 0, gpuc_usable_of = 0, gpuc_usable_time = 0;   // gpuc_usable_devices
     double gpuc_short_of = 0, gpuc_short_time = 0;                      // gpuc_check_all
     // The stream lever (adapt_streams_choose): [slot][0 narrow, 1 wide], end-to-
@@ -10486,13 +10661,29 @@ static bool gpuc_check_all(int listed, double size_gib, const Dir & d, double no
 // unmeasured: gpuc_choose found no measured count and did not explore (the
 // input is too small, or of unknown size), so n = every device is a default,
 // not a finding -- -d and -t under --adapt hand that case to the default's rule.
-struct GpucChoice { int n = 0; std::string why; bool unmeasured = false; };
+struct GpucChoice { int n = 0; std::string why; bool unmeasured = false; bool explore = false; };
+
+// A COUNT'S RATE, OR ITS FLOOR (v0.18.68, ROADMAP 48).  A run whose devices were busy
+// under GPUC_RATE_MIN_S files no rate (its window is the batch tuner's ramp), and the
+// count stayed unmeasured: --adapt explored it again on the next run, and the next --
+// 12 GiB on four H100s did, five runs of five, each paying for every card.  Such a run
+// files its bytes per busy second as the count's FLOOR instead: a ramp only slows a
+// window, so the floor is at most the rate, and a prediction from it is the
+// pessimistic one.  The count is then measured enough that the explorer moves on;
+// an input that would keep it busy long enough to rate it explores it again
+// (gpuc_choose), and a rate replaces the floor (adapt_merge_dir).  Skipping the count
+// instead would have left the slower counts, which can be rated, chosen over it.
+template <typename Dir>
+static double gpuc_rate(const Dir & d, int n)
+{
+  return d.gpuc_gibs[n] > 0 ? d.gpuc_gibs[n] : d.gpuc_floor[n];
+}
 
 // A count is MEASURED when the profile holds both halves of its prediction.
 template <typename Dir>
 static bool gpuc_known(const Dir & d, int n)
 {
-  return n >= 1 && n <= Dir::GPUC_MAX && d.gpuc_overhead_s[n] > 0 && d.gpuc_gibs[n] > 0;
+  return n >= 1 && n <= Dir::GPUC_MAX && d.gpuc_overhead_s[n] > 0 && gpuc_rate(d, n) > 0;
 }
 
 // The best MEASURED count among `cand`: the least predicted overhead + size /
@@ -10507,8 +10698,8 @@ static GpucChoice gpuc_best_measured(const std::vector<int> & cand, double size_
   double best = 0;
   for (int n : cand) {
     if (!gpuc_known(d, n)) continue;
-    const double score = size_gib >= 0 ? d.gpuc_overhead_s[n] + size_gib / d.gpuc_gibs[n]
-                                       : 1.0 / d.gpuc_gibs[n];
+    const double score = size_gib >= 0 ? d.gpuc_overhead_s[n] + size_gib / gpuc_rate(d, n)
+                                       : 1.0 / gpuc_rate(d, n);
     if (!ch.n || score < best) { best = score; ch.n = n; }
   }
   if (!ch.n) return ch;
@@ -10519,20 +10710,21 @@ static GpucChoice gpuc_best_measured(const std::vector<int> & cand, double size_
     if (size_gib < 0) {
       // Compare rates directly: 29.11 versus 30 GiB/s is within 3% in rate,
       // although its inverse-rate score is more than 3% above the best.
-      if (d.gpuc_gibs[n] >= (1.0 - GPUC_TIE) / best) { ch.n = n; break; }
+      if (gpuc_rate(d, n) >= (1.0 - GPUC_TIE) / best) { ch.n = n; break; }
     } else {
-      const double score = d.gpuc_overhead_s[n] + size_gib / d.gpuc_gibs[n];
+      const double score = d.gpuc_overhead_s[n] + size_gib / gpuc_rate(d, n);
       if (score <= best * (1.0 + GPUC_TIE)) { ch.n = n; break; }
     }
   }
-  char buf[160];
+  char buf[200];
+  const char * fl = d.gpuc_gibs[ch.n] > 0 ? "" : ", a floor: its runs were too short to rate it";
   if (size_gib >= 0)
-    std::snprintf(buf, sizeof buf, "predicted %.1f s for %.1f GiB (overhead %.2f s, %.2f GiB/s)",
-                  d.gpuc_overhead_s[ch.n] + size_gib / d.gpuc_gibs[ch.n], size_gib,
-                  d.gpuc_overhead_s[ch.n], d.gpuc_gibs[ch.n]);
+    std::snprintf(buf, sizeof buf, "predicted %.1f s for %.1f GiB (overhead %.2f s, %.2f GiB/s%s)",
+                  d.gpuc_overhead_s[ch.n] + size_gib / gpuc_rate(d, ch.n), size_gib,
+                  d.gpuc_overhead_s[ch.n], gpuc_rate(d, ch.n), fl);
   else
-    std::snprintf(buf, sizeof buf, "best measured rate %.2f GiB/s (input size unknown)",
-                  d.gpuc_gibs[ch.n]);
+    std::snprintf(buf, sizeof buf, "best measured rate %.2f GiB/s (input size unknown%s)",
+                  gpuc_rate(d, ch.n), fl);
   ch.why = buf;
   return ch;
 }
@@ -10579,6 +10771,19 @@ static GpucChoice gpuc_choose(int devices, double size_gib, const Dir & d, doubl
       if (!known(*it)) {
         ch.n = *it;
         ch.why = "exploring " + std::to_string(*it) + " (never measured)";
+        ch.explore = true;
+        return ch;
+      }
+    // A count known only by its floor, on an input that would keep it busy for
+    // twice what a rate needs at that floor (the floor can read half the rate).
+    for (auto it = cand.rbegin(); it != cand.rend(); ++it)
+      if (!(d.gpuc_gibs[*it] > 0) && size_gib / d.gpuc_floor[*it] >= 2.0 * GPUC_RATE_MIN_S) {
+        char b[160];
+        std::snprintf(b, sizeof b, "exploring %d (only a floor of %.2f GiB/s; %.1f GiB can rate it)",
+                      *it, d.gpuc_floor[*it], size_gib);
+        ch.n = *it;
+        ch.why = b;
+        ch.explore = true;
         return ch;
       }
     int stalest = 0;
@@ -10591,6 +10796,7 @@ static GpucChoice gpuc_choose(int devices, double size_gib, const Dir & d, doubl
       ch.n = stalest;
       ch.why = "rechecking " + std::to_string(stalest) + " (measured "
              + std::to_string((long long)(runs - oldest)) + " runs ago)";
+      ch.explore = true;
       return ch;
     }
   }
@@ -10723,6 +10929,8 @@ static AdaptPriors adapt_load_priors()
         const std::string k = "gpu_devices_" + std::to_string(n);
         D.gpuc_overhead_s[n] = dj->gnum(k + "_overhead_s", 0);
         D.gpuc_gibs[n]       = dj->gnum(k + "_gibs", 0);
+        D.gpuc_floor[n]      = dj->gnum(k + "_gibs_floor", 0);
+        if (!(D.gpuc_floor[n] > 0.0) || !std::isfinite(D.gpuc_floor[n])) D.gpuc_floor[n] = 0;
         D.gpuc_run[n]        = dj->gnum(k + "_run", 0);
         D.gpuc_epoch[n]      = dj->gnum(k + "_epoch", 0);
         clamp_stamp(D.gpuc_run[n]);
@@ -10757,6 +10965,16 @@ static AdaptPriors adapt_load_priors()
     for (int c = 0; c < ADAPT_TAR_WCLASSES; ++c)
       D.tar_wt_class[c] = dj->gnum(std::string("tar_write_threads_")
                                      + adapt_tar_wclass_name(c), 0);
+    if (P.gpu_valid)
+      for (int s = 0; s < ADAPT_POOL_GPU_SLOTS; ++s) {
+        const std::string k = "tar_pool_gpu_" + adapt_pool_gpu_slot_name(s);
+        const double v = dj->gnum(k, 0);
+        if (v != 1.0 && v != -1.0) continue;              // not a verdict we wrote
+        D.pool_gpu[s] = v;
+        D.pool_gpu_gain[s] = dj->gnum(k + "_gain", 0);
+        D.pool_gpu_run[s] = dj->gnum(k + "_run", 0);
+        clamp_stamp(D.pool_gpu_run[s]);
+      }
   }
   return P;
 }
@@ -11067,7 +11285,8 @@ static void adapt_profile_save(const Options & opt, const AdaptObs & obs_in)
         // the older keys would stamp the new driver above their stale rates;
         // the next load would then accept them as measurements of that driver.
         for (auto & kv : d2.obj)
-          if (kv.first.rfind("gpu_devices_", 0) == 0 || kv.first.rfind("streams_", 0) == 0) {
+          if (kv.first.rfind("gpu_devices_", 0) == 0 || kv.first.rfind("streams_", 0) == 0
+              || kv.first.rfind("tar_pool_gpu_", 0) == 0) {
             kv.second.t = AdaptJv::NUM;
             kv.second.num = 0;
           }
@@ -11914,6 +12133,82 @@ static double gpu_reader_headroom(double remaining, double share, double waiting
   return std::min(remaining, share * remaining + lead);
 }
 
+// THE OUTPUT'S PACE (v0.18.68, ROADMAP 45a).  A job cannot end before its output
+// side has taken every byte, however fast the cards: with the CPU pool making
+// output at P bytes per second of its workers' busy time and the output side
+// taking it at C per second of its own (the in-order writer, or a --tar parser),
+// the rest of the job, rem bytes of output, takes rem / P on the pool and at least
+// rem / C whatever decodes it -- so the most instant, unlimited cards could save
+// is rem / P - rem / C, and nothing once the pool alone outruns the output (P >= C).
+// P is the workers' output per second of their CPU time, times the pool: what it
+// makes once the reader's threads stop sharing its CPUs, which at the decision they
+// still do (4 CPUs: 1.5-2.1 GiB/s by wall time at 0.4 s, 3.4 over the run).  C is the
+// slower of the output thread's pace -- its bytes per second not spent waiting for
+// frames -- and the writes' own, timed around each write: a write pool that takes
+// every batch while the pool is slow hides the device behind it until later (an
+// NVMe file read 6.6-25 GiB/s at the decision by the thread's pace, and wrote 3.0).
+// rem is in GiB, P and C in GiB/s; -1 when any is unknown.  Pure, so the suite can
+// check the arithmetic without a timing (GZSTD_DEBUG_GPU_SINK_BOUND=rem,P,C).
+// The reader's bound (gpu_reader_headroom) had no such term, so a pool held back by
+// its OUTPUT read as a pool behind its reader: the decoders block on the frame
+// throttle behind a writer or a --tar parser that cannot go faster, the reader runs
+// on, the backlog grows, and the growth and bound tests engaged.  MEASURED, 8-H100
+// server, two idle cards, node-1 CPUs, cached inputs, three rotated rounds, wall s:
+//   job (24 GiB of output)                   CPUs   --cpu-only     engaged
+//   -d --tar -O one member, to a /dev/shm file  4   10.85-11.01    12.91-13.22
+//                                               6   10.88-11.20    12.65-12.76
+//   -d to one /dev/shm file                     4   10.39-10.44    12.51-13.06
+//                                              12   10.12-10.20    11.64-11.73
+//   compress to one /dev/shm file (2 rounds)    6    7.42-7.43      8.71-8.79
+//                                              12    7.53-7.56      8.03-8.08
+//   -d to /dev/null (the cards' own case)       4    6.95-7.00      4.57-4.96
+// At the window that engaged, P against C (GiB/s): the -O decode 1.7 against its
+// parser's 0.92 at 4 CPUs and 2.8 against 0.91 at 6; the file 1.47 against the
+// writer's 1.28, and 8.5 against 2.3; /dev/null 2.2 against 216, which engages as
+// before.  Both read low that early -- the reader's threads share the CPUs, and a
+// new tmpfs file starts slow -- and their ratio held on the right side in every case.
+static double gpu_sink_headroom(double rem, double pool_rate, double sink_rate)
+{
+  if (!(rem >= 0.0) || !(pool_rate > 0.0) || !(sink_rate > 0.0)) return -1.0;
+  return std::max(0.0, rem / pool_rate - rem / sink_rate);
+}
+
+// What the sample reads of the output side, all cumulative (see gpu_sink_headroom).
+struct GpuSinkSample {
+  uint64_t pool_cpu_ns = 0;        // the CPU workers' CPU time inside frames
+  uint64_t pool_in_bytes = 0;      // ... the bytes they took in
+  uint64_t pool_out_bytes = 0;     // ... and gave out
+  uint64_t consumer_idle_ns = 0;   // the output side waiting for frames, a wait in progress included
+  uint64_t consumed_bytes = 0;     // the bytes it has taken
+  uint64_t io_ns = 0;              // time inside the writes themselves (0: not timed)
+  uint64_t job_in_bytes = 0;       // the whole job's input (what `progress` is a share of)
+  int pool_workers = 0;
+  const char * consumer = "writer";
+};
+
+// The pool's and the output side's capacities between two samples, in GiB/s, on
+// enough evidence or not at all (-1): 32 MiB made by workers that spent 20 ms of CPU
+// on it, and 32 MiB taken by an output side busy 5 ms.  An output side that has taken
+// that much while busy less than 5 ms -- one that waits for frames, as /dev/null
+// does -- has no measured pace, only a floor (taken / 5 ms) in `c_floor`.
+static void gpu_sink_rates(const GpuSinkSample & a, const GpuSinkSample & b, double span_s,
+                           double & pool, double & out, double & c_floor)
+{
+  constexpr double GIB = double(1ULL << 30), MIN_BYTES = double(32ULL << 20), MIN_BUSY = 0.005;
+  pool = out = c_floor = -1.0;
+  const double cpu = double(b.pool_cpu_ns - a.pool_cpu_ns) / 1e9;
+  const double made = double(b.pool_out_bytes - a.pool_out_bytes);
+  const double taken = double(b.consumed_bytes - a.consumed_bytes);
+  const double cbusy = span_s - double(b.consumer_idle_ns - a.consumer_idle_ns) / 1e9;
+  const double io = double(b.io_ns - a.io_ns) / 1e9;
+  if (cpu >= 0.02 && made >= MIN_BYTES && b.pool_workers > 0)
+    pool = made / cpu * double(b.pool_workers) / GIB;
+  if (taken < MIN_BYTES) return;
+  if (cbusy >= MIN_BUSY) out = taken / cbusy / GIB;
+  if (io >= 0.002 && (out < 0.0 || taken / io / GIB < out)) out = taken / io / GIB;
+  if (out < 0.0) c_floor = taken / MIN_BUSY / GIB;
+}
+
 // Is bringing the GPU up still worth it?  Called from the background bringup
 // thread BEFORE the first CUDA call, so a "no" costs nothing at all.
 //
@@ -12065,7 +12360,8 @@ static bool gpu_bringup_worth_it(const Options & opt,
                                  size_t behind_frames = 0, int * pool_keeps_up = nullptr,
                                  const std::function<size_t()> & pushed = {},
                                  GpuSamplerTestClock * test_clock = nullptr,
-                                 const std::function<double(std::string &, bool &)> & price = {})
+                                 const std::function<double(std::string &, bool &)> & price = {},
+                                 const std::function<GpuSinkSample()> & sink = {})
 {
   if (opt.gpu_only) return true;
   // GZSTD_DEBUG_GPU_GUARD_SEC overrides the guard; 0 disables the check so the
@@ -12097,12 +12393,90 @@ static bool gpu_bringup_worth_it(const Options & opt,
   // if the input ends below it or the run stops, and engage at the guard if work
   // is still arriving -- a slow pipe, as the sampler engages when it cannot
   // conclude.  The waits are the sampler's own timed CV waits (see `hold`).
+  // Since v0.18.68 a caller with a backlog signal (every production call) takes the
+  // backlog gate below instead, the default as --adapt; the gate's size still sets
+  // how many frames it holds for.  The batch gate is left for a caller without one.
   if (progress() < 0.0) {
     const uint64_t gate = gpu_min_useful_bytes(opt);   // 0: the suite's override
     if (!work || gate == 0) {
       vlog(V_DEBUG, opt, "[GPU] bringup sample: no progress signal -> engage\n");
       return true;
     }
+    // THE OUTPUT'S PACE, FOR A PIPE TOO (v0.18.68; see gpu_sink_headroom).  With no
+    // size there is no time to save to weigh, only the ratio: an output the CPU pool
+    // alone outruns (C <= P) leaves the cards nothing to save however long the input.
+    // So where a pipe would engage, it first waits -- at most PIPE_SINK_WAIT -- until
+    // the output side is known: measured slower than the pool declines; measured
+    // faster, or a floor above the pool (it waits for frames), or still unknown at the
+    // limit, engages as before.  MEASURED, 8-H100 server, 4 CPUs: `cat one.tzst |
+    // gzstd -d --tar -O -` into a /dev/shm file, 11.0-11.3 s --cpu-only against
+    // 12.7-14.1 engaged.  GZSTD_DEBUG_GPU_SINK_RATES=P,C decides it on any host.
+    constexpr double PIPE_SINK_WAIT = 1.0;
+    const GpuSinkSample pk0 = sink ? sink() : GpuSinkSample{};
+    const auto pt0 = std::chrono::steady_clock::now();
+    double pipe_pool = -1.0, pipe_out = -1.0;
+    const char * pipe_consumer = "writer";
+    // 1 = engage as before, -1 = the output sets the pace, 0 = not known yet.
+    auto pipe_sink = [&]() -> int {
+      if (!sink) return 1;
+      double floor = -1.0;
+      double hp = -1.0, hc = -1.0;
+      if (const char * e = ::getenv("GZSTD_DEBUG_GPU_SINK_RATES"))
+        if (std::sscanf(e, "%lf,%lf", &hp, &hc) == 2 && hp > 0.0 && hc > 0.0) {
+          pipe_pool = hp; pipe_out = hc;
+          return hc <= hp ? -1 : 1;
+        }
+      const GpuSinkSample k = sink();
+      pipe_consumer = k.consumer;
+      gpu_sink_rates(pk0, k, std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - pt0).count(), pipe_pool, pipe_out, floor);
+      if (pipe_pool <= 0.0) return 0;
+      if (pipe_out > 0.0) return pipe_out <= pipe_pool ? -1 : 1;
+      return floor > pipe_pool ? 1 : 0;
+    };
+    const char * pipe_stopped_why = nullptr;
+    // Waits for pipe_sink to answer (at most PIPE_SINK_WAIT from `since`, or until the
+    // run stops or its input ends): true = engage, false = the output sets the pace,
+    // or nothing is left for a GPU (Codex review: the CPU pool can drain the queue
+    // while the output side is still under its evidence floor, and the run's end, or
+    // that, then started CUDA).
+    auto pipe_sink_allows = [&](double since_s) -> bool {
+      for (;;) {
+        const bool ended = no_more && no_more();
+        if (stop() || (ended && backlog && backlog() == 0)) {
+          pipe_stopped_why = "the run stopped, or the input ended with no frame left for a GPU";
+          return false;
+        }
+        const int v = pipe_sink();
+        if (v != 0) {
+          if (opt.verbosity >= V_DEBUG && sink) {
+            char b[240];
+            std::snprintf(b, sizeof b,
+              "[GPU] bringup sink: a pipe; the CPU pool makes %.2f GiB/s, the %s takes %.2f%s\n",
+              pipe_pool, pipe_consumer, pipe_out,
+              pipe_out < 0.0 ? " (not timed: it waits for frames)" : "");
+            vlog(V_DEBUG, opt, b);
+          }
+          if (v < 0 && pool_keeps_up) *pool_keeps_up = 4;
+          return v > 0;
+        }
+        const double el = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_start).count();
+        if (el - since_s >= PIPE_SINK_WAIT || ended) {
+          vlog(V_DEBUG, opt, "[GPU] bringup sink: a pipe; the output side not measured in time\n");
+          return true;
+        }
+        std::unique_lock<std::mutex> lk(mx);
+        cv.wait_for(lk, std::chrono::milliseconds(10), [&] { return stop(); });
+      }
+    };
+    auto pipe_sink_why = [&]() {
+      if (pipe_stopped_why) return pipe_stopped_why;
+      static thread_local char b[200];
+      std::snprintf(b, sizeof b, "the output sets the pace: the %s takes %.2f GiB/s and the CPU "
+                    "pool makes %.2f", pipe_consumer, pipe_out, pipe_pool);
+      return (const char *)b;
+    };
     // --ADAPT: A PIPE STARTS ITS GPUS ONLY WHEN THE CPUS FALL BEHIND (v0.18.13,
     // ROADMAP 17).  That a batch's worth has ARRIVED says nothing about whether
     // the CPU pool needs help, and a pipe the pool keeps up with cannot go faster
@@ -12118,9 +12492,22 @@ static bool gpu_bringup_worth_it(const Options & opt,
     // There is no guard
     // either: a pipe the CPU pool keeps up with never starts CUDA, however long
     // it runs, and one that falls behind starts it whenever it does.  The
-    // backend prior still picks --cpu-only outright where it measured that, and
-    // the default (no --adapt) is unchanged below.
-    if (opt.adapt && backlog) {
+    // backend prior still picks --cpu-only outright where it measured that.
+    // THE DEFAULT TOO, AND BEHIND BY ENOUGH (v0.18.68).  The default engaged once a
+    // batch's worth had arrived, so every pipe its CPUs keep up with paid for the
+    // cards' start; and a pool behind by a little is not one the cards can help
+    // much: the job cannot end before the pipe has delivered it, and they cost the
+    // CPUs their start.  So both take this gate, and where the reader's count is
+    // known (decode), a backlog held through the window must also have grown by
+    // the share the named-input sample asks (v0.18.44: three workers' share of
+    // what the pool took, at most half), or the queue stayed at its cap; else the
+    // hold starts over.  MEASURED, 8-H100 server, 4 CPUs, `cat` of a cached 24 GiB
+    // archive into `gzstd -d - > /dev/null`: --cpu-only 7.00 s, the default 7.37,
+    // --adapt 7.62 ("21 frames waiting at 2127 ms ... fell behind").  A compress
+    // has no reader count here (`pushed`), so the backlog alone decides it.
+    if (backlog) {
+      const char * const pipe_tag = opt.adapt ? "[ADAPT] pipe" : "[GPU] pipe";
+      const int pipe_level = opt.adapt ? V_VERBOSE : V_DEBUG;
       const uint64_t fb = gpu_gate_frame_bytes(opt);
       // --cpu-batch N usually keeps CPU workers off the queue until N frames
       // wait, so N waiting frames are that setting, not a pool that fell behind.
@@ -12132,15 +12519,15 @@ static bool gpu_bringup_worth_it(const Options & opt,
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
       };
       auto adapt_verdict = [&](bool engage, const char * why, size_t seen) {
-        if (opt.verbosity >= V_VERBOSE) {
-          char q[32], b[240];
+        if (opt.verbosity >= pipe_level) {
+          char q[32], b[320];
           if (seen == SIZE_MAX) std::snprintf(q, sizeof q, "a full queue");
           else std::snprintf(q, sizeof q, "%zu frame%s", seen, seen == 1 ? "" : "s");
           std::snprintf(b, sizeof b,
-            "[ADAPT] pipe: %s waiting at %.0f ms (behind at %zu: one GPU batch%s), %s -> %s\n",
-            q, el_now() * 1000.0, want, opt.cpu_queue_min ? " + --cpu-batch" : "",
+            "%s: %s waiting at %.0f ms (behind at %zu: one GPU batch%s), %s -> %s\n",
+            pipe_tag, q, el_now() * 1000.0, want, opt.cpu_queue_min ? " + --cpu-batch" : "",
             why, engage ? "start the GPUs" : "no GPUs");
-          vlog(V_VERBOSE, opt, b);
+          vlog(pipe_level, opt, b);
         }
         return engage;
       };
@@ -12148,15 +12535,27 @@ static bool gpu_bringup_worth_it(const Options & opt,
       // crosses a batch or falls back under it; -vvv every sample.
       auto adapt_note = [&](int level, const char * what, size_t q, double el) {
         if (opt.verbosity < level) return;
-        char b[200];
+        char b[320];
         if (q == SIZE_MAX)
-          std::snprintf(b, sizeof b, "[ADAPT] pipe gate %.0f ms: queue full, %s\n", el * 1000.0, what);
+          std::snprintf(b, sizeof b, "%s gate %.0f ms: queue full, %s\n", pipe_tag, el * 1000.0, what);
         else
-          std::snprintf(b, sizeof b, "[ADAPT] pipe gate %.0f ms: %zu of %zu frames waiting, %s\n",
-                        el * 1000.0, q, want, what);
+          std::snprintf(b, sizeof b, "%s gate %.0f ms: %zu of %zu frames waiting, %s\n",
+                        pipe_tag, el * 1000.0, q, want, what);
         vlog(level, opt, b);
       };
       double held_since = -1.0;
+      size_t held_q0 = 0, held_p0 = 0;   // the backlog and the reader's count at the hold's start
+      bool held_capped = false;          // the queue at its cap at any sample of the hold
+      bool said_nearly = false;
+      // GZSTD_DEBUG_GPU_BEHIND_SHARE: the share, as for a named input (a cell's way to
+      // make a pool that is behind "nearly keep up" on any host).
+      const double pipe_share = [&] {
+        const char * e = ::getenv("GZSTD_DEBUG_GPU_BEHIND_SHARE");
+        char * end = nullptr;
+        const double v = e ? std::strtod(e, &end) : -1.0;
+        return e && end != e && v >= 0.0 ? v
+             : std::min(0.5, 3.0 / double(std::max<size_t>(1, behind_frames)));
+      }();
       for (;;) {
         if (stop()) return adapt_verdict(false, "run ended", 0);
         const double el = el_now();
@@ -12165,10 +12564,39 @@ static bool gpu_bringup_worth_it(const Options & opt,
         if (el >= GPU_SAMPLE_WARMUP_SEC && q >= want) {
           if (held_since < 0.0) {
             held_since = el;
+            held_q0 = q;
+            held_p0 = pushed ? pushed() : 0;
+            held_capped = false;
             adapt_note(V_DEBUG, "a batch is waiting; holding for the sample window", q, el);
           }
-          if (el - held_since >= GPU_SAMPLE_WINDOW_SEC)
-            return adapt_verdict(true, "the CPU pool fell behind", q);
+          held_capped = held_capped || q == SIZE_MAX;
+          if (el - held_since >= GPU_SAMPLE_WINDOW_SEC) {
+            // Behind by enough: grown by its share of what the pool took meanwhile, or
+            // full at any sample of the window (a reader the cap held back, whose
+            // growth the cap censors -- as the named-input sample counts it; Codex
+            // review: a cap between the ends read as no growth).
+            bool enough = true;
+            double grew = 0.0, took = 0.0;
+            if (pushed && !held_capped) {
+              const size_t p1 = pushed();
+              grew = double(q) - double(held_q0);
+              took = double(p1 - held_p0) - grew;
+              enough = grew > 0.0 && grew >= took * pipe_share;
+            }
+            if (enough)
+              return pipe_sink_allows(el) ? adapt_verdict(true, "the CPU pool fell behind", q)
+                                          : adapt_verdict(false, pipe_sink_why(), q);
+            if (!said_nearly || opt.verbosity >= V_TRACE) {
+              said_nearly = true;
+              char w[200];
+              std::snprintf(w, sizeof w, "behind, but not by enough: the queue grew %.0f while the "
+                            "pool took %.0f (a GPU must find %.0f); holding again", grew, took,
+                            took * pipe_share);
+              adapt_note(V_DEBUG, w, q, el);
+            }
+            if (pool_keeps_up) *pool_keeps_up = 2;
+            held_since = -1.0;
+          }
         } else {
           if (held_since >= 0.0)
             adapt_note(V_DEBUG, "the CPU pool caught up; not behind after all", q, el);
@@ -12176,8 +12604,12 @@ static bool gpu_bringup_worth_it(const Options & opt,
           // The input has ended and less than a batch is waiting: the pool kept up.
           // Read in this order -- producer done, then the queue -- so no frame
           // queued before the end can be missed.
-          if (no_more && no_more() && backlog() < want)
-            return adapt_verdict(false, "the input ended with the CPU pool keeping up", q);
+          if (no_more && no_more() && backlog() < want) {
+            if (pool_keeps_up && *pool_keeps_up == 0) *pool_keeps_up = 1;
+            return adapt_verdict(false, said_nearly
+                                 ? "the input ended with the CPU pool never behind by enough"
+                                 : "the input ended with the CPU pool keeping up", q);
+          }
         }
         // The sampler's 10 ms cadence while a start would still matter most, then
         // 100 ms: this can now wait out a whole run, and the decision only has to
@@ -12200,20 +12632,26 @@ static bool gpu_bringup_worth_it(const Options & opt,
       }
       return engage;
     };
+    auto pipe_el = [&] {
+      return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    };
     for (;;) {
       if (stop()) return verdict(false, "run ended");
-      if (work() >= (double)gate) return verdict(true, "a batch's worth arrived");
+      if (work() >= (double)gate)
+        return pipe_sink_allows(pipe_el()) ? verdict(true, "a batch's worth arrived")
+                                           : verdict(false, pipe_sink_why());
       if (no_more && no_more()) {
         // Work can cross the gate between the first load and producer_done.
         // The completion callback takes the producer's results.m, so a load
         // after it sees all work published before the producer finished.
         if (work() >= (double)gate)
-          return verdict(true, "a batch's worth arrived");
+          return pipe_sink_allows(pipe_el()) ? verdict(true, "a batch's worth arrived")
+                                             : verdict(false, pipe_sink_why());
         return verdict(false, "input ended below one batch");
       }
-      if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count()
-          >= guard_sec)
-        return verdict(true, "still arriving at the guard");
+      if (pipe_el() >= guard_sec)
+        return pipe_sink_allows(pipe_el()) ? verdict(true, "still arriving at the guard")
+                                           : verdict(false, pipe_sink_why());
       std::unique_lock<std::mutex> lk(mx);
       cv.wait_for(lk, std::chrono::milliseconds(10), [&] { return stop(); });
     }
@@ -12386,6 +12824,17 @@ static bool gpu_bringup_worth_it(const Options & opt,
   const size_t b_first = test_growth ? queued_backlog() : 0;
   const size_t p_first = test_growth ? pushed() : 0;
   const double t_first = secs_in();
+  // The output's pace (gpu_sink_headroom) is measured from here, both sides over
+  // the same span.  Test-only (GZSTD_DEBUG_GPU_SINK_RATES=P,C, GiB/s): the pool's and
+  // the output side's capacities in place of the run's, the rest of the job being R
+  // at P, so a cell can decide either way on any host and on the synthetic signal.
+  const GpuSinkSample sk_first = sink && !test_signal ? sink() : GpuSinkSample{};
+  double hook_pool = -1.0, hook_sink = -1.0;
+  if (const char * e = ::getenv("GZSTD_DEBUG_GPU_SINK_RATES")) {
+    if (std::sscanf(e, "%lf,%lf", &hook_pool, &hook_sink) != 2 || !(hook_pool > 0.0)
+        || !(hook_sink > 0.0))
+      hook_pool = hook_sink = -1.0;
+  }
   double uncensored_save = -1.0;   // the bound from the last window no cap censored
   bool capped = test_growth && b_first == SIZE_MAX;
   surplus_capped = capped;   // discard warm-up observations
@@ -12482,14 +12931,56 @@ static bool gpu_bringup_worth_it(const Options & opt,
         if (reader_fps > 0.0) uncensored_save = could_save;
       }
     }
+    // THE OUTPUT'S PACE (v0.18.68; see gpu_sink_headroom), on enough evidence or not
+    // at all: 32 MiB made by workers busy 20 ms, and 32 MiB taken by an output side
+    // busy 5 ms.  An output side that waits for frames all the time (/dev/null, or a
+    // pool far behind) never shows a capacity, so this test stays out, as it does for
+    // -t, which writes nothing, and on the synthetic signal without the rates hook.
+    double sink_save = -1.0, pool_gibs = -1.0, sink_gibs = -1.0, rem_gib = -1.0;
+    const char * consumer = "writer";
+    if (sink && rate > 0.0) {
+      if (hook_pool > 0.0) {
+        pool_gibs = hook_pool;
+        sink_gibs = hook_sink;
+        rem_gib = remaining * hook_pool;
+      } else if (!test_signal && p > 0.0) {
+        const GpuSinkSample k = sink();
+        consumer = k.consumer;
+        double floor_unused = -1.0;
+        gpu_sink_rates(sk_first, k, t - t_first, pool_gibs, sink_gibs, floor_unused);
+        // The job's whole output, at the pool's ratio so far, and the share not done.
+        if (k.job_in_bytes > 0 && k.pool_in_bytes > 0)
+          rem_gib = (1.0 - p) * double(k.job_in_bytes) * double(k.pool_out_bytes)
+                  / double(k.pool_in_bytes) / double(1ULL << 30);
+      }
+      sink_save = gpu_sink_headroom(rem_gib, pool_gibs, sink_gibs);
+      if (opt.verbosity >= V_DEBUG) {
+        char w[320];
+        if (sink_save >= 0.0)
+          std::snprintf(w, sizeof w,
+            "[GPU] bringup sink: ends %.0f ms, the CPU pool makes %.2f GiB/s, the %s takes %.2f, "
+            "%.2f GiB to go: a GPU could save at most %.2f s%s\n",
+            t * 1000.0, pool_gibs, consumer, sink_gibs, rem_gib, sink_save,
+            hook_pool > 0.0 ? " (test override)" : "");
+        else
+          std::snprintf(w, sizeof w,
+            "[GPU] bringup sink: ends %.0f ms, the CPU pool %s, the %s %s\n", t * 1000.0,
+            pool_gibs > 0.0 ? "measured" : "not measured yet", consumer,
+            sink_gibs > 0.0 ? "measured" : "waits for frames or has not taken enough to measure");
+        vlog(V_DEBUG, opt, w);
+      }
+    }
+    const bool sink_short = sink_save >= 0.0 && sink_save <= guard_sec;
     // No rate means no remaining-time estimate: preserve the budget fallback.
     // A DECODE PRICE AS MEASURED (v0.18.58; see HPRICE_MIN_R) replaces this bound test
     // and the growth test below: the calibration measured what engaging saves at this
     // key, where the bound's model -- a reader whose rate the cards do not change --
     // was wrong under -t.  So such a run asks what compress asks: the waiting test,
     // then R above the price (the windowed-rate test above).
-    const bool enough_time = !test_growth || priced_as_measured || rate <= 0.0
-                          || could_save > guard_sec;
+    // The output's pace applies whatever else decided (a compress, a measured price):
+    // no price measured to /dev/null knows this run's output side.
+    const bool enough_time = (!test_growth || priced_as_measured || rate <= 0.0
+                              || could_save > guard_sec) && !sink_short;
     // What each window saw (-vv), so the burst a reader makes while it fills its
     // queue can be told from a surplus that lasts: the backlog and the frames the
     // reader has queued at the window's end, and the fewest waiting within it.
@@ -12557,12 +13048,25 @@ static bool gpu_bringup_worth_it(const Options & opt,
                     could_save, surplus, remaining, waiting_frames);
       return say(false, behind_why, remaining, p);
     };
+    // ...and so does an output side the pool alone outruns, or nearly (v0.18.68).
+    auto sink_bound = [&] {
+      if (pool_keeps_up) *pool_keeps_up = 4;
+      std::snprintf(behind_why, sizeof behind_why,
+                    "the output sets the pace: the %s takes %.2f GiB/s and the CPU pool makes "
+                    "%.2f, so with %.2f GiB to go a GPU could save at most %.2f s: it does not "
+                    "clear the guard", consumer, sink_gibs, pool_gibs, rem_gib, sink_save);
+      return say(false, behind_why, remaining, p);
+    };
     // A POOL THAT KEEPS UP SAMPLES ON TO THE BUDGET, WHATEVER ITS BOUND (v0.18.48,
     // ROADMAP 42e, kept on purpose).  STATE TABLE:
     //   behind     + settled        -> engage, or short_bound (v0.18.47)
     //   behind     + at the budget  -> engage, or short_bound
     //   not behind + before budget  -> keep sampling, even with a short bound
     //   not behind + at the budget  -> the keeps-up / nearly-keeps-up decline
+    // Where an engage would happen, an output side measured slower than the pool,
+    // or so little faster that the cards could not clear the guard, declines first
+    // (sink_bound, v0.18.68), for compress too; one not yet measured leaves the rows
+    // above as they were.  A pool that is not behind is untouched: it never engages.
     // The bound reads short for a pool that keeps up (s = 0: (B + I) / U, 0.20 s in
     // every window of a 32 GiB archive read cold at 64 CPUs), and declining at the
     // settled window was tried.  But a settled POOL does not mean a settled READER:
@@ -12573,7 +13077,7 @@ static bool gpu_bringup_worth_it(const Options & opt,
     // the cost of sampling on BEHIND a reader, which it already stopped.
     if (behind && rate > 0.0 && prev_rate > 0.0 && rate <= prev_rate * GPU_SAMPLE_SETTLED)
       return enough_time ? say(true, (std::string("settled rate") + behind_why).c_str(), remaining, p)
-                         : short_bound();
+                         : sink_short ? sink_bound() : short_bound();
     if (t >= budget) {
       if (!behind) {
         if (pool_keeps_up) *pool_keeps_up = waiting ? 2 : 1;
@@ -12590,7 +13094,7 @@ static bool gpu_bringup_worth_it(const Options & opt,
                         grew, behind_frames, took, took * share);
         return say(false, behind_why, remaining, p);
       }
-      if (!enough_time) return short_bound();
+      if (!enough_time) return sink_short ? sink_bound() : short_bound();
       return (rate > 0.0) ? say(true, (std::string("rate at sampling budget") + behind_why).c_str(),
                                 remaining, p)
                           : say(true, "no measurable progress", -1.0, p);
@@ -12657,6 +13161,9 @@ static const char * gpu_decline_message(int pool_keeps_up)
          "than its own threads cost; skipping GPU bringup\n"
        : pool_keeps_up == 3
        ? "[GPU] the reader ends too little before the CPU pool for a GPU to repay its "
+         "bringup; skipping GPU bringup\n"
+       : pool_keeps_up == 4
+       ? "[GPU] the output, not the CPU pool, sets the pace, so a GPU could not repay its "
          "bringup; skipping GPU bringup\n"
        : "[GPU] CPU pool will finish before GPU init could; skipping GPU bringup\n";
 }
@@ -15713,6 +16220,17 @@ static inline uint64_t now_ns() {
   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count());
 }
+// This thread's CPU time (user and system), ns; 0 where the clock is unavailable.
+// What a CPU worker spends on a frame, without the time other threads take its CPU
+// from it (the bringup sample's pool capacity, gpu_sink_headroom).
+static inline uint64_t thread_cpu_ns() {
+#ifndef _WIN32
+  struct timespec ts;
+  if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+    return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+#endif
+  return 0;
+}
 
 /*======================================================================
  Performance counters for -vvv timing diagnosis
@@ -18627,18 +19145,31 @@ public:
 
   // Consumer (validator/extractor): next frame in order, or null at EOF.
   FrameBuf pop() {
+    // GZSTD_DEBUG_SINK_POP_US=N (test-only, v0.18.68): the consumer takes N
+    // microseconds more per frame, so a suite-sized --tar decode is paced by it.
+    {
+      static const long pop_us = [] {
+        const char * e = std::getenv("GZSTD_DEBUG_SINK_POP_US");
+        const long v = e ? std::strtol(e, nullptr, 10) : 0L;
+        return v > 0 && v <= 1000000 ? v : 0L;
+      }();
+      if (pop_us) std::this_thread::sleep_for(std::chrono::microseconds(pop_us));
+    }
     std::unique_lock<std::mutex> lk(m_);
     // Consumer blocked here == the producer (decompress) is the bottleneck:
     // the tar parser is ready but no decompressed frame is available yet.
     if (q_.empty() && !closed_) {
       uint64_t t0 = now_ns();
+      cons_since_.store(t0, std::memory_order_relaxed);
       cv_cons_.wait(lk, [&] { return !q_.empty() || closed_; });
+      cons_since_.store(0, std::memory_order_relaxed);
       cons_wait_ns_.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     }
     if (q_.empty()) return nullptr;               // closed and drained
     FrameBuf f = std::move(q_.front());
     q_.pop_front();
     bytes_ -= f->size();
+    popped_.fetch_add(f->size(), std::memory_order_relaxed);
     cv_prod_.notify_one();
     return f;
   }
@@ -18648,9 +19179,20 @@ public:
   // (producer/decompress is the bottleneck).
   uint64_t producer_wait_ns() const { return prod_wait_ns_.load(std::memory_order_relaxed); }
   uint64_t consumer_wait_ns() const { return cons_wait_ns_.load(std::memory_order_relaxed); }
+  // The bringup sample's view of the consumer (gpu_sink_headroom, v0.18.68): its
+  // waits including one in progress, and the bytes it has taken.
+  uint64_t consumer_wait_now_ns() const {
+    // pop() moves a finished wait into cons_wait_ns_ under m_: read both under it, or
+    // a wait ending between the two loads counts twice, or not at all (Codex review).
+    std::lock_guard<std::mutex> lk(m_);
+    const uint64_t since = cons_since_.load(std::memory_order_relaxed);
+    return cons_wait_ns_.load(std::memory_order_relaxed) + (since ? now_ns() - since : 0);
+  }
+  uint64_t popped_bytes() const { return popped_.load(std::memory_order_relaxed); }
 
 private:
-  std::mutex m_;
+  std::atomic<uint64_t> cons_since_{0}, popped_{0};
+  mutable std::mutex m_;
   std::condition_variable cv_prod_, cv_cons_;
   std::deque<FrameBuf> q_;
   size_t bytes_ = 0;
@@ -19425,12 +19967,14 @@ static void writer_run(FILE * out, ResultStore & results,
       // upstream simply hasn't produced (starved).  Snapshot at sleep time.
       const bool seg_hol = !results.data.empty();
       const uint64_t seg_t0 = m ? now_ns() : 0;
+      if (m) m->writer_wait_since_ns.store(seg_t0, std::memory_order_relaxed);
       // Use timed wait to detect potential deadlocks: if all workers are done
       // but the next expected frame never arrives, something is wrong.
       if (results.workers_done) {
         results.cv.wait_for(lk, std::chrono::seconds(5));
         if (m) {
           const uint64_t seg = now_ns() - seg_t0;
+          m->writer_wait_since_ns.store(0, std::memory_order_relaxed);
           (seg_hol ? m->writer_hol_ns : m->writer_starved_ns)
               .fetch_add(seg, std::memory_order_relaxed);
           // Depth at wake: frames buffered behind the gap while we waited.
@@ -19473,6 +20017,7 @@ static void writer_run(FILE * out, ResultStore & results,
         results.cv.wait(lk);
         if (m) {
           const uint64_t seg = now_ns() - seg_t0;
+          m->writer_wait_since_ns.store(0, std::memory_order_relaxed);
           (seg_hol ? m->writer_hol_ns : m->writer_starved_ns)
               .fetch_add(seg, std::memory_order_relaxed);
           // Depth at wake: frames buffered behind the gap while we waited.
@@ -19527,6 +20072,17 @@ static void writer_run(FILE * out, ResultStore & results,
     // Count frames handed to writer for progress tracking.
     if (m) m->tasks_done.fetch_add(batch.size(), std::memory_order_relaxed);
     lk.unlock();
+    // GZSTD_DEBUG_WRITE_US=N (test-only, v0.18.68): N microseconds more per frame
+    // written, so a suite-sized output is slower than its CPU pool (gpu_sink_headroom).
+    {
+      static const long write_us = [] {
+        const char * e = std::getenv("GZSTD_DEBUG_WRITE_US");
+        const long v = e ? std::strtol(e, nullptr, 10) : 0L;
+        return v > 0 && v <= 1000000 ? v : 0L;
+      }();
+      if (write_us)
+        std::this_thread::sleep_for(std::chrono::microseconds(write_us * (long)batch.size()));
+    }
 
     // --verify (v0.14.66): capture a shared_ptr to each finished frame now, but
     // submit to the decompress-verify pool AFTER handing the batch to the write
@@ -22713,11 +23269,44 @@ public:
     return gpu_queue_floor_.load(std::memory_order_relaxed);
   }
 
+  // A GPU BRINGUP ON A SMALL CPU BUDGET LEAVES ITS SETUP A CPU (v0.18.68).  From the
+  // bringup's decision until a stream registers, CPU workers from `keep` up wait, so
+  // CUDA's start and each device's setup (its context, its buffers) are not
+  // time-sliced against a full pool.  MEASURED, 8-H100 server, 4 node-1 CPUs, two idle
+  // cards, a cached 24 GiB archive, -d --hybrid -vv timestamped, 8 runs each:
+  //   decoders     engage -> devices up   devices up -> first batch   wall
+  //   3 (default)  0.64-2.12 s            0.14-2.77 s                 3.9-7.6, mean 5.25
+  //   2 (-T 2)     0.55-1.56 s            0.17-0.22 s                 4.1-6.0, mean 4.53
+  // The setup's 2.77 s is the "slow GPU start in one run of five" that compress had
+  // too.  Worker 0 is never held; a stream that registers ends the hold, the
+  // bringup's own end ends it when it started no worker, and it lapses after
+  // BRINGUP_HOLD_NS in case every started worker fails.  The caller wakes every
+  // waiter on a push meanwhile (TaskQueue::set_cpu_wake_all).
+  static constexpr uint64_t BRINGUP_HOLD_NS = 5000000000ull;
+  void hold_cpus_for_bringup(int keep) {
+    hold_keep_.store(std::max(1, keep), std::memory_order_relaxed);
+    hold_until_.store(now_ns() + BRINGUP_HOLD_NS, std::memory_order_release);
+    // A push may already have chosen notify_one before the caller set wake-all, and
+    // wake only a worker now held, leaving worker 0 asleep beside queued work while
+    // the bringup goes on (Codex review): wake them all, fenced, once the hold is set.
+    if (queue_) queue_->notify_cpu_waiters_fenced();
+  }
+  void release_bringup_hold() {
+    if (hold_until_.exchange(0, std::memory_order_acq_rel) && queue_)
+      queue_->notify_cpu_waiters_fenced();
+  }
+  bool bringup_holds(int worker_id) const {
+    const uint64_t u = hold_until_.load(std::memory_order_acquire);
+    return u && worker_id >= hold_keep_.load(std::memory_order_relaxed)
+        && active_gpu_streams_.load(std::memory_order_relaxed) == 0 && now_ns() < u;
+  }
+
   // GPU workers call this once per stream after init
   void register_gpu_stream(int device = -1) {
     if (dev_valid_(device))
       dev_[device].streams.fetch_add(1, std::memory_order_relaxed);
     int n = active_gpu_streams_.fetch_add(1, std::memory_order_relaxed) + 1;
+    release_bringup_hold();
     update_queue_floor(n, gpu_batch_size_.load(std::memory_order_relaxed));
     {   // the first usable stream: a calibration child's bringup ends here (v0.18.57)
       uint64_t zero = 0;
@@ -22957,6 +23546,8 @@ private:
   // Nominal floor = active_gpu_streams * gpu_batch_size.
   // In AUTO mode, scaled by GPU/CPU throughput ratio (see compute_factor_).
   std::atomic<int> active_gpu_streams_{0};
+  std::atomic<uint64_t> hold_until_{0};   // bringup_holds: 0 = no hold
+  std::atomic<int> hold_keep_{1};
   std::atomic<size_t> gpu_batch_size_{8};   // initial, updated by auto-tuner
   std::atomic<size_t> gpu_queue_floor_{0};  // computed floor in effect
 
@@ -23363,6 +23954,8 @@ static void cpu_worker(
         // streams have unregistered (failure or normal exit), CPU drains.
         if (qs.done && !sched->any_gpu_active()) return true;
         if (!sched->should_cpu_take()) return false;
+        // A GPU bringup on a small budget keeps a CPU for itself (bringup_holds).
+        if (sched->bringup_holds(worker_id)) return false;
         // Floor applies only in adaptive (non-fixed) mode.  Fixed-share
         // mode is the user's explicit intent and would deadlock here:
         // should_gpu_take requires cpu_share >= target - 2%, so locking
@@ -23440,6 +24033,7 @@ static void cpu_worker(
 
     {
     const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t c0 = thread_cpu_ns();
     // Unreachable by design (see gpu_only_cpu_fallback), so if it happens it is a
     // bug and must say so.  t.len() is the frame length but t.ptr() is an empty
     // vector for a GDS Task: reading it is undefined behaviour that only failed
@@ -23468,6 +24062,12 @@ static void cpu_worker(
     const auto t1 = std::chrono::steady_clock::now();
     const double ms = std::chrono::duration_cast< std::chrono::duration<double, std::milli> >(t1 - t0).count();
     const size_t in_size = t.len();
+    if (m) {   // the pool's capacity (gpu_sink_headroom)
+      const uint64_t c1 = thread_cpu_ns();
+      if (c0 && c1 >= c0) m->cpu_pool_cpu_ns.fetch_add(c1 - c0, std::memory_order_relaxed);
+      m->cpu_pool_in_bytes.fetch_add(in_size, std::memory_order_relaxed);
+      m->cpu_pool_out_bytes.fetch_add(csz, std::memory_order_relaxed);
+    }
     t.release_input();
     if (g_perf) {
       g_perf->cpu_compute_ns.fetch_add(uint64_t(ms * 1e6));
@@ -23739,6 +24339,8 @@ static void cpu_decomp_worker(
         if (qs.done && !sched->any_gpu_active()) return true;
         // Normal scheduling: respect GPU priority and queue depth threshold
         if (!sched->should_cpu_take()) return false;
+        // A GPU bringup on a small budget keeps a CPU for itself (bringup_holds).
+        if (sched->bringup_holds(worker_id)) return false;
         // A small budget's cached archive: decoders past the cap wait while a
         // GPU stream is active (g_hyb_decomp_cpu_cap).
         if (const int cap = g_hyb_decomp_cpu_cap.load(std::memory_order_relaxed);
@@ -23915,6 +24517,7 @@ static void cpu_decomp_worker(
     }
 
     const auto t0_w = std::chrono::steady_clock::now();
+    const uint64_t c0_w = thread_cpu_ns();
     const size_t comp_size = t.len();
     size_t actual;
 
@@ -24132,6 +24735,12 @@ static void cpu_decomp_worker(
       g_perf->cpu_compute_count.fetch_add(1);
       g_perf->cpu_compute_bytes.fetch_add(actual);
       g_perf->sched_cpu_tasks.fetch_add(1);
+    }
+    if (m) {   // the pool's capacity (gpu_sink_headroom)
+      const uint64_t c1_w = thread_cpu_ns();
+      if (c0_w && c1_w >= c0_w) m->cpu_pool_cpu_ns.fetch_add(c1_w - c0_w, std::memory_order_relaxed);
+      m->cpu_pool_in_bytes.fetch_add(comp_size, std::memory_order_relaxed);
+      m->cpu_pool_out_bytes.fetch_add(actual, std::memory_order_relaxed);
     }
 #ifdef HAVE_NVCOMP
 #endif
@@ -34402,6 +35011,9 @@ public:
   bool pool_failed = false;
   std::atomic<int> cpu_used{0};          // CPU decoders that decoded a frame (routed modes)
   std::atomic<uint64_t> cpu_dec_frames{0};
+  // The CPU decoders' CPU time inside frames and what they decoded: their capacity,
+  // which --adapt's lazy GPU start compares with the extract's rate (v0.18.68).
+  std::atomic<uint64_t> cpu_dec_cpu_ns{0}, cpu_dec_out{0};
 
   // GPU: the largest eligible frame (sizes the VRAM), how many there are, and
   // what they decode to.
@@ -34617,6 +35229,19 @@ public:
     }
     ddcv.notify_all();
   }
+  // --adapt's keep-or-revert retires the lazily started GPU streams (v0.18.68,
+  // ROADMAP 45b): each finishes the batch it holds, frees its device's buffers
+  // and exits; the CPU decoders take every frame from then on.  Not under a
+  // routed mode, whose streams were asked for.  Under ddmx, as the workers'
+  // waits read it.
+  bool gpu_retired = false;
+  void retire_gpu() {
+    if (routed) return;
+    { std::lock_guard<std::mutex> lk(ddmx); gpu_retired = true; }
+    ddcv.notify_all();
+  }
+  // Streams started and not gone, and frames they decoded (the controller's view).
+  int gpu_live_now() { std::lock_guard<std::mutex> lk(ddmx); return gpu_live; }
 
   // ---- readers and CPU decoders ----
   // One reader: pop a dispatched frame, pread its compressed bytes, hand the
@@ -34704,8 +35329,20 @@ public:
         if (meter) meter->note_cpu_decode_threads(n);
       }
       const size_t usz = (size_t)(u_off[it.k + 1] - u_off[it.k]);
+      const uint64_t c0 = thread_cpu_ns();
       FrameBuf fb = decompress_seek_frame(it.comp.data(), it.comp.size(), usz, it.k, dctx);
+      const uint64_t c1 = thread_cpu_ns();
+      if (c0 && c1 >= c0) cpu_dec_cpu_ns.fetch_add(c1 - c0, std::memory_order_relaxed);
+      cpu_dec_out.fetch_add(usz, std::memory_order_relaxed);
       cpu_dec_frames.fetch_add(1, std::memory_order_relaxed);
+      // Test-only: GZSTD_DEBUG_POOL_DEC_US=N stretches each CPU decode by N us of
+      // sleep, outside the CPU time measured above: an extract that lasts past a
+      // GPU's bringup, and decoders that are not what limits it (v0.18.68).
+      static const long dec_us = [] {
+        const char * e = ::getenv("GZSTD_DEBUG_POOL_DEC_US");
+        return e ? std::max(0L, std::atol(e)) : 0L;
+      }();
+      if (dec_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(dec_us));
       // take() may immediately release/reuse this slot after publication.
       // Drop the compressed allocation first so a successor's buffers cannot
       // overlap it.
@@ -35344,14 +35981,15 @@ void TarDecodePool::gpu_worker(int dev, std::shared_ptr<GpuWatch> w, GzGpuCallWa
   std::vector<FrameBuf> out;
   std::vector<char> resc;
   const size_t npos = (size_t)-1;
-  bool retire = false, claimed_any = false, rescued_any = false;
+  bool retire = false, claimed_any = false, rescued_any = false, stopped_retired = false;
   for (;;) {
     claimed.clear();
     bool share_claim = false;
     {
       std::unique_lock<std::mutex> lk(ddmx);
       if (!routed) {
-        ddcv.wait(lk, [&] { return !ddq.empty() || ddqdone; });
+        ddcv.wait(lk, [&] { return !ddq.empty() || ddqdone || gpu_retired; });
+        if (gpu_retired) { stopped_retired = true; break; }   // keep-or-revert: no gain
         if (ddq.empty()) break;                       // ddqdone, nothing left
         const size_t take = std::min(ddq.size(), gd->cap_batch);
         for (size_t i = 0; i < take; ++i) claimed.push_back(take_at_locked(ddq.begin()));
@@ -35449,6 +36087,9 @@ void TarDecodePool::gpu_worker(int dev, std::shared_ptr<GpuWatch> w, GzGpuCallWa
     if (retire) break;
   }
   if (rescue_dctx) ZSTD_freeDCtx(rescue_dctx);
+  if (stopped_retired)
+    vlog(V_VERBOSE, dopt, "[TAR] decode pool: GPU " + std::to_string(dev)
+         + " stream stopped: retired by the keep-or-revert\n");
   gpu_gone(true, retire);
   finish();
 }
@@ -36332,12 +36973,79 @@ public:
         // recent (time, wrote_bytes).  rate_back(k) = GiB/s over the last k windows.
         constexpr int RB = 24;
         uint64_t rb_t[RB] = {0}, rb_b[RB] = {0}; int rb_n = 0;
+        uint64_t rb_c[RB] = {0}, rb_d[RB] = {0};   // the CPU decoders' CPU ns and output
+        bool gpu_said = false;
+        // KEEP-OR-REVERT OF THE GPU STREAMS (v0.18.68, ROADMAP 45b; see
+        // g_adapt_pool_gpu_slot).  gk: 0 not started, 1 started and coming up,
+        // 2 up and being measured, 3 decided (or none came up).  The rate before
+        // the start is taken over up to GK_SPAN windows (the first three left out:
+        // the pool's ramp), the rate with them over GK_SPAN windows from the second
+        // after every started stream is up (the hand-over's transient left out).
+        constexpr int GK_SPAN = 16, GK_MIN_PRE = 6, GK_MIN_POST = 8;
+        int gk = 0, gk_up = -1;
+        double gk_pre = 0.0;
+        const int gk_slot = adapt_pool_gpu_slot(gz_cpu_allowance().allowed(),
+                                                g_adapt_sink_regular.load(std::memory_order_relaxed));
+        const int gk_hold = gk_slot >= 0
+                          ? g_adapt_pool_gpu_hold[gk_slot].load(std::memory_order_relaxed) : 0;
+        // Test-only: GZSTD_DEBUG_POOL_GPU_GAIN=X decides as soon as the streams are
+        // up, as though the extract had run X times faster with them.
+        static const char * const gk_force_s = ::getenv("GZSTD_DEBUG_POOL_GPU_GAIN");
+        const double gk_force = gk_force_s ? std::atof(gk_force_s) : -1.0;
+        // The extract's rate between two windows (absolute numbers), GiB/s; 0 when
+        // either has left the ring.
+        auto rate_between = [&](int a, int b) -> double {
+          if (a < 0 || b <= a || b > rb_n - 1 || rb_n - 1 - a >= RB) return 0.0;
+          const double dt = (double)(rb_t[b % RB] - rb_t[a % RB]) / 1e9;
+          return dt > 0 ? (double)(rb_b[b % RB] - rb_b[a % RB]) / dt / (double)(1u << 30) : 0.0;
+        };
+        // `live`: the extract goes on, so a stream that did not help can still be
+        // retired; at its end the verdict is only recorded.
+        auto gk_decide = [&](double post, double gain, bool live) {
+          gk = 3;
+          const bool keep = gain >= ADAPT_POOL_GPU_KEEP_GAIN;
+          if (!keep && live) pool.retire_gpu();
+          if (gk_slot >= 0) {
+            g_adapt_pool_gpu_slot.store(gk_slot, std::memory_order_relaxed);
+            g_adapt_pool_gpu_gain.store(gain, std::memory_order_relaxed);
+            g_adapt_pool_gpu_verdict.store(keep ? 1 : -1, std::memory_order_relaxed);
+          }
+          if (dopt.verbosity >= V_VERBOSE) {
+            char b[320];
+            if (gk_force >= 0.0)
+              std::snprintf(b, sizeof b, "[TAR] decode pool: GPU streams %s: %.2fx, as "
+                            "GZSTD_DEBUG_POOL_GPU_GAIN says\n",
+                            keep ? "kept" : live ? "retired" : "did not help", gain);
+            else if (keep)
+              std::snprintf(b, sizeof b, "[TAR] decode pool: GPU streams kept: the extract ran "
+                            "%.2f GiB/s with them against %.2f before they started (%.2fx)\n",
+                            post, gk_pre, gain);
+            else
+              std::snprintf(b, sizeof b, "[TAR] decode pool: GPU streams %s: the extract ran "
+                            "%.2f GiB/s with them against %.2f before they started (%.2fx, under "
+                            "the %.2fx they must add)%s\n", live ? "retired" : "did not help",
+                            post, gk_pre, gain, ADAPT_POOL_GPU_KEEP_GAIN,
+                            live ? "; the CPU decoders take every frame" : "");
+            vlog(V_VERBOSE, dopt, b);
+          }
+        };
         auto rate_back = [&](int k) -> double {
           const int span = std::min(k, std::min(rb_n - 1, RB - 1));
           if (span < 1) return 0.0;
           const int newest = (rb_n - 1) % RB, older = (rb_n - 1 - span) % RB;
           const double dt = (double)(rb_t[newest] - rb_t[older]) / 1e9;
           return dt > 0 ? (double)(rb_b[newest] - rb_b[older]) / dt / (double)(1u << 30) : 0.0;
+        };
+        // What `n` CPU decoders could decode over the same span, GiB/s: their output
+        // per second of their CPU time, times n.  -1 below 32 MiB or 20 ms of CPU.
+        auto dec_capacity = [&](int k, int n) -> double {
+          const int span = std::min(k, std::min(rb_n - 1, RB - 1));
+          if (span < 1) return -1.0;
+          const int newest = (rb_n - 1) % RB, older = (rb_n - 1 - span) % RB;
+          const double cpu = (double)(rb_c[newest] - rb_c[older]) / 1e9;
+          const double out = (double)(rb_d[newest] - rb_d[older]);
+          return cpu >= 0.02 && out >= double(32u << 20)
+               ? out / cpu * double(std::max(1, n)) / (double)(1u << 30) : -1.0;
         };
         for (;;) {
           {
@@ -36348,6 +37056,8 @@ public:
           ++win;
           rb_t[rb_n % RB] = now_ns();
           rb_b[rb_n % RB] = feed_meter ? feed_meter->wrote_bytes.load(std::memory_order_relaxed) : 0;
+          rb_c[rb_n % RB] = pool.cpu_dec_cpu_ns.load(std::memory_order_relaxed);
+          rb_d[rb_n % RB] = pool.cpu_dec_out.load(std::memory_order_relaxed);
           ++rb_n;
           const size_t dq_sz = pool.dq_size(), ddq_sz = pool.ddq_size();
           const char * act = "";
@@ -36367,7 +37077,9 @@ public:
             }
             r_empty = (dq_sz  == 0) ? r_empty + 1 : 0;
             d_empty = (ddq_sz == 0) ? d_empty + 1 : 0;
-            if (!pending && cooldown == 0) {
+            // No contraction while the GPU streams are measured: its effect on
+            // the rate would be put down to them.
+            if (!pending && cooldown == 0 && (gk == 0 || gk == 3)) {
               if (r_empty >= 3 && ar > r_floor) {
                 const int n = std::max(1, (ar - r_floor) / 3);
                 r_pre = rate_back(7);                  // integrated ~0.8 s before the contraction
@@ -36397,17 +37109,111 @@ public:
           ddq_back = (ddq_sz > 0 && ad >= n_dec_max) ? ddq_back + 1 : 0;
           // Test-only (GZSTD_DEBUG_POOL_GPU_LAZY): bring the GPU in at the first
           // window, so a cell reaches the controller's own bringup (v0.18.64).
-          static const bool lazy_now = ::getenv("GZSTD_DEBUG_POOL_GPU_LAZY") != nullptr;
-          if ((ddq_back >= 3 || lazy_now) && gpu_lazy) {
+          // =bound: only the decode-bound test below is taken as passed, so the
+          // start comes when the controller's other tests would bring it, and its
+          // keep-or-revert measures (v0.18.68).
+          // =ask: the start is asked for at the first window, as =1 does, and the
+          // decode-bound test is left to decide.
+          static const char * const lazy_env = ::getenv("GZSTD_DEBUG_POOL_GPU_LAZY");
+          static const bool lazy_bound = lazy_env && std::strcmp(lazy_env, "bound") == 0;
+          static const bool lazy_ask = lazy_env && std::strcmp(lazy_env, "ask") == 0;
+          static const bool lazy_now = lazy_env && !lazy_bound && !lazy_ask;
+          // THE DECODERS MUST BE WHAT LIMITS IT (v0.18.68, ROADMAP 45b).  A backed-up
+          // decode queue at full decoders also means a pool held back by its OUTPUT:
+          // writers busy, or a host whose CPUs the writers and parse threads take --
+          // the decoders wait or get less CPU, the readers run on, and the queue
+          // fills, as the hybrid sampler's backlog did (gpu_sink_headroom).  So the
+          // GPUs come in only while the extract runs at no less than 80% of what the
+          // CPU decoders could make (their output per second of CPU time, times the
+          // decoders): below that the decoders have room, and no card, however fast,
+          // can move what holds the extract.  Not the writers' starved share, which
+          // over-provisioned writers pin high whatever decodes (see above).
+          // MEASURED, 8-H100 server, --adapt, two cards: 4 x 24 GiB members into
+          // /dev/shm, 8 CPUs 23.7-25.2 s engaged against 22.2-22.8 --cpu-only (the
+          // six writers 99% busy; the cards cost the writers 41 s of system time);
+          // 16 CPUs 17.9-18.3 against 17.1-18.7; two 12 GiB members, 4 CPUs 10.1-11.4
+          // against 9.4-11.0, engaged in every run.
+          // Test-only: GZSTD_DEBUG_POOL_DEC_CAP=X takes the decoders' capacity as X
+          // GiB/s, whatever they measured.
+          static const double dec_cap_hook = [] {
+            const char * e = ::getenv("GZSTD_DEBUG_POOL_DEC_CAP");
+            return e ? std::atof(e) : -1.0;
+          }();
+          const double dec_cap = dec_cap_hook > 0.0 ? dec_cap_hook : dec_capacity(7, ad);
+          const double got = rate_back(7);
+          const bool decode_bound = lazy_now || lazy_bound
+                                 || (dec_cap > 0.0 && got >= 0.8 * dec_cap);
+          const bool gpu_asks = (ddq_back >= 3 || lazy_now || lazy_ask) && gpu_lazy && gk == 0;
+          if (gpu_asks && gk_hold > 0) {
+            // This host measured no gain from them in this situation (the profile).
+            if (!gpu_said && dopt.verbosity >= V_VERBOSE) {
+              gpu_said = true;
+              char b[320];
+              std::snprintf(b, sizeof b,
+                "[TAR] decode pool: no GPU: when last measured on this host at this CPU "
+                "allowance and output (%s), the GPU streams did not speed the extract up "
+                "(%.2fx); measuring again in %d run(s)\n",
+                adapt_pool_gpu_slot_name(gk_slot).c_str(),
+                g_adapt_pool_gpu_hold_gain[gk_slot].load(std::memory_order_relaxed), gk_hold);
+              vlog(V_VERBOSE, dopt, b);
+            }
+          } else if (gpu_asks && !decode_bound) {
+            // Unmeasured (under 32 MiB or 20 ms of decoding, or nothing written yet):
+            // no verdict yet.
+            if (!gpu_said && dec_cap > 0.0 && got > 0.0 && dopt.verbosity >= V_VERBOSE) {
+              gpu_said = true;
+              char b[240];
+              std::snprintf(b, sizeof b,
+                "[TAR] decode pool: no GPU: the extract runs at %.2f GiB/s and its %d CPU decoder(s) "
+                "could make %.2f, so they are not what limits it\n", got, ad, dec_cap);
+              vlog(V_VERBOSE, dopt, b);
+            }
+          } else if (gpu_asks && !pending && (rb_n - 1 - 3 >= GK_MIN_PRE || lazy_now || lazy_ask)) {
+            // Not while a contraction is being verified: its effect would be
+            // put down to the GPU streams, or theirs to it.
             uint64_t done = feed_meter ? feed_meter->wrote_bytes.load(std::memory_order_relaxed) : 0;
             double p = stream_total ? (double)done / (double)stream_total : 1.0;
             double remaining_s = (p > 0.02) ? (double)(now_ns() - t0) / 1e9 * (1.0 - p) / p : 1e9;
 #ifdef HAVE_NVCOMP
-            if (remaining_s > 4.0 || lazy_now) pool.spawn_gpu(pool.ctl_watch.get());
+            if (remaining_s > 4.0 || lazy_now || lazy_ask) {
+              gk_pre = rate_between(std::max(3, rb_n - 1 - GK_SPAN), rb_n - 1);
+              gk = 1;
+              pool.spawn_gpu(pool.ctl_watch.get());
+            }
 #else
             (void)remaining_s;
 #endif
           }
+          if (gk == 1) {
+            // Every started stream up, or gone; none left: nothing to measure.
+            int live = 0, ready = 0;
+            {
+              std::lock_guard<std::mutex> lk(pool.ddmx);
+              live = pool.gpu_live; ready = pool.gpu_ready;
+            }
+            if (live == 0) gk = 3;
+            // Every live stream up: one still starting costs CPU and could join
+            // partway through the measuring (Codex review).  One that never comes up
+            // leaves no verdict; teardown deals with it.
+            else if (ready == live) {
+              gk = 2; gk_up = rb_n - 1;
+              if (gk_force >= 0.0) gk_decide(0.0, gk_force, true);
+            }
+          } else if (gk == 2) {
+            if (pool.gpu_live_now() == 0) gk = 3;      // lost: a fault, not a verdict
+            else if (rb_n - 1 >= gk_up + 2 + GK_SPAN) {
+              const double post = rate_between(gk_up + 2, gk_up + 2 + GK_SPAN);
+              if (gk_pre > 0.0 && post > 0.0) gk_decide(post, post / gk_pre, true);
+              else gk = 3;
+            }
+          }
+        }
+        // The extract ended while the streams were measured: at least GK_MIN_POST
+        // windows, the last two (its drain) left out, are recorded, not acted on.
+        if (gk == 2 && gk_pre > 0.0 && rb_n - 1 - 2 - (gk_up + 2) >= GK_MIN_POST
+            && pool.gpu_live_now() > 0) {
+          const double post = rate_between(gk_up + 2, rb_n - 1 - 2);
+          if (post > 0.0) gk_decide(post, post / gk_pre, false);
         }
       });
     }
@@ -42936,6 +43742,7 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
   const size_t pin_h2d_bytes = C.per_stream_batch * pin_slot_bytes;
   C.h_io_slot_bytes = pin_slot_bytes;
   if (try_reserve_pinned(pin_h2d_bytes, opt)) {
+    const uint64_t pin_t0 = now_ns();
     if (cudaHostAlloc(&C.h2d_pinned_base, pin_h2d_bytes,
                       cudaHostAllocDefault) != cudaSuccess) {
       C.h2d_pinned_base = nullptr;
@@ -42949,8 +43756,10 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
       C.h2d_pinned_bytes = pin_h2d_bytes;
       if (opt.verbosity >= V_VERBOSE) {
         char sz[32]; human_bytes(double(pin_h2d_bytes), sz, sizeof(sz));
+        char ms[48];
+        std::snprintf(ms, sizeof ms, " in %.0f ms", double(now_ns() - pin_t0) / 1e6);
         vlog(V_VERBOSE, opt, std::string("[PINNED] H2D+D2H ") + sz
-             + " reserved (shared per slot)\n");
+             + " reserved (shared per slot)" + ms + "\n");
       }
     }
   } else if (opt.pin_mode == PinMode::AUTO) {
@@ -47503,6 +48312,13 @@ gds_cout_declined:
   GzGpuCallWatch * const bw = bringup_watch.get();
   const std::shared_ptr<const Options> bopt = std::make_shared<const Options>(opt);
   auto gpu_bringup = [&]() {
+    // Released when this thread ends unless a GPU worker started: then the first
+    // stream to register releases it, or it lapses (HybridSched::bringup_holds).
+    struct BringupHold {
+      HybridSched * s = nullptr;
+      bool keep = false;
+      ~BringupHold() { if (s && !keep) s->release_bringup_hold(); }
+    } bringup_hold;
     if (defer_detect) {
       // Is the GPU still worth starting?  Asked BEFORE the first CUDA call, so a
       // "no" costs nothing — the point of the exercise.  Deferring alone would
@@ -47637,12 +48453,50 @@ gds_cout_declined:
                                 },
                                 [&] { return queue.backlog_frames(); },
                                 gpu_behind_frames(cpu_threads), &pool_keeps_up,
-                                {}, nullptr, hprice_for_run)) {
+                                {}, nullptr, hprice_for_run,
+                                [&] {
+                                  GpuSinkSample k;   // the output side: the in-order writer
+                                  k.pool_workers = cpu_threads;
+                                  k.job_in_bytes = total_in;
+                                  if (m) {
+                                    k.pool_cpu_ns = m->cpu_pool_cpu_ns.load(std::memory_order_relaxed);
+                                    k.pool_in_bytes = m->cpu_pool_in_bytes.load(std::memory_order_relaxed);
+                                    k.pool_out_bytes = m->cpu_pool_out_bytes.load(std::memory_order_relaxed);
+                                    {
+                                      // writer_run ends a wait under results.m: read the
+                                      // wait in progress and the total under it (Codex review).
+                                      std::lock_guard<std::mutex> lk(results.m);
+                                      const uint64_t since = m->writer_wait_since_ns.load(std::memory_order_relaxed);
+                                      k.consumer_idle_ns = m->writer_starved_ns.load(std::memory_order_relaxed)
+                                                         + m->writer_hol_ns.load(std::memory_order_relaxed)
+                                                         + (since ? now_ns() - since : 0);
+                                    }
+                                    k.consumed_bytes = m->wrote_bytes.load(std::memory_order_relaxed);
+                                    k.io_ns = m->writer_disk_ns.load(std::memory_order_relaxed);
+                                  }
+                                  return k;
+                                })) {
         // --adapt's pipe gate has said why already ("[ADAPT] pipe: ...").
         if (!opt.adapt || comp_progress() >= 0.0)
           vlog(V_VERBOSE, opt, gpu_decline_message(pool_keeps_up));
         g_adapt_gpu_declined.store(true, std::memory_order_relaxed);
         return;
+      }
+      // A GPU bringup on a small budget keeps a CPU for itself until a stream is up
+      // (v0.18.68; see HybridSched::bringup_holds and bringup_hold above).
+      if (sched && !sched->is_fixed_mode() && opt.cpu_threads == 0 && cpu_threads >= 2
+          && gz_cpu_allowance().allowed() <= 4) {
+        queue.set_cpu_wake_all();
+        sched->hold_cpus_for_bringup(cpu_threads - 1);
+        bringup_hold.s = sched;
+        vlog(V_DEBUG, opt, "[GPU] bringup: " + std::to_string(cpu_threads - 1) + " of "
+             + std::to_string(cpu_threads) + " CPU workers run until a GPU stream is up "
+             "(a small CPU budget leaves the bringup a CPU)\n");
+      } else if (opt.verbosity >= V_DEBUG) {
+        vlog(V_DEBUG, opt, std::string("[GPU] bringup: no CPU held (") + (sched ? "" : "no scheduler; ")
+             + (sched && sched->is_fixed_mode() ? "fixed share; " : "")
+             + (opt.cpu_threads ? "-T; " : "") + "workers " + std::to_string(cpu_threads)
+             + ", CPUs " + std::to_string(gz_cpu_allowance().allowed()) + ")\n");
       }
       // Before any CUDA call: the memory must hold one GPU's batches at least
       // (v0.18.30).  A pool cut to the memory compresses slower, so the sample
@@ -47812,6 +48666,7 @@ gds_cout_declined:
         workers.push_back(std::move(t));
         worker_watch.push_back(std::move(wch));
         ++gpu_threads_ok;
+        bringup_hold.keep = true;   // its stream registering releases the hold
         continue;
       }
       // NO THREAD FOR THIS DEVICE: what gpu_worker does when its bringup fails
@@ -51043,6 +51898,7 @@ static void gpu_decomp_worker(
             if (try_reserve_pinned(want, opt)) {
               const size_t ask = gz_debug_count_down(g_debug_real_pinned_oom)
                                ? GZ_DEBUG_IMPOSSIBLE_BYTES : want;
+              const uint64_t pin_t0 = now_ns();
               if (cudaHostAlloc(&C.h_decomp_pinned, ask, cudaHostAllocDefault)
                   != cudaSuccess) {
                 // Handled -- pageable D2H instead -- so consume the error; see
@@ -51057,8 +51913,10 @@ static void gpu_decomp_worker(
                 C.h_decomp_pinned_bytes = want;
                 if (opt.verbosity >= V_VERBOSE) {
                   char sz[32]; human_bytes(double(want), sz, sizeof(sz));
+                  char ms[48];
+                  std::snprintf(ms, sizeof ms, " in %.0f ms", double(now_ns() - pin_t0) / 1e6);
                   vlog(V_VERBOSE, opt, std::string("[PINNED] D2H ") + sz
-                       + " reserved (decompress)\n");
+                       + " reserved (decompress)" + ms + "\n");
                 }
               }
             }
@@ -54021,6 +54879,13 @@ gds_out_declined:
   const std::shared_ptr<const Options> bopt = std::make_shared<const Options>(opt);
 
   auto gpu_bringup = [&]() {
+    // Released when this thread ends unless a GPU worker started: then the first
+    // stream to register releases it, or it lapses (HybridSched::bringup_holds).
+    struct BringupHold {
+      HybridSched * s = nullptr;
+      bool keep = false;
+      ~BringupHold() { if (s && !keep) s->release_bringup_hold(); }
+    } bringup_hold;
     if (defer_detect) {
       // Is there still enough work left to outlast cuInit?  Asked BEFORE the
       // first CUDA call, so a "no" costs nothing — which is the whole point:
@@ -54060,13 +54925,59 @@ gds_out_declined:
                                 // gpu_bringup_worth_it): no pool, no test.
                                 gpu_behind_frames(cpu_threads), &pool_keeps_up,
                                 [&] { return queue.total_tasks(); }, nullptr,
-                                decode_price)) {
+                                decode_price,
+                                [&] {
+                                  // The output side: the in-order writer, or the --tar
+                                  // parser behind it (the FrameSink's consumer).
+                                  GpuSinkSample k;
+                                  k.pool_workers = cpu_threads;
+                                  k.job_in_bytes = decomp_src_bytes;
+                                  if (m) {
+                                    k.pool_cpu_ns = m->cpu_pool_cpu_ns.load(std::memory_order_relaxed);
+                                    k.pool_in_bytes = m->cpu_pool_in_bytes.load(std::memory_order_relaxed);
+                                    k.pool_out_bytes = m->cpu_pool_out_bytes.load(std::memory_order_relaxed);
+                                    {
+                                      // writer_run ends a wait under results.m: read the
+                                      // wait in progress and the total under it (Codex review).
+                                      std::lock_guard<std::mutex> lk(results.m);
+                                      const uint64_t since = m->writer_wait_since_ns.load(std::memory_order_relaxed);
+                                      k.consumer_idle_ns = m->writer_starved_ns.load(std::memory_order_relaxed)
+                                                         + m->writer_hol_ns.load(std::memory_order_relaxed)
+                                                         + (since ? now_ns() - since : 0);
+                                    }
+                                    k.consumed_bytes = m->wrote_bytes.load(std::memory_order_relaxed);
+                                    k.io_ns = m->writer_disk_ns.load(std::memory_order_relaxed);
+                                  }
+                                  if (FrameSink * fs = g_tar_decomp_sink) {
+                                    k.consumer = "tar parser";
+                                    k.consumer_idle_ns = fs->consumer_wait_now_ns();
+                                    k.consumed_bytes = fs->popped_bytes();
+                                    k.io_ns = 0;   // its writes are inside its own pace
+                                  }
+                                  return k;
+                                })) {
         // --adapt's pipe gate has said why already ("[ADAPT] pipe: ...").
         if (!opt.adapt || decomp_progress() >= 0.0)
           vlog(V_VERBOSE, opt, gpu_decline_message(pool_keeps_up));
         g_adapt_gpu_declined.store(true, std::memory_order_relaxed);
         cpu_queue_ceiling();
         return;
+      }
+      // A GPU bringup on a small budget keeps a CPU for itself until a stream is up
+      // (v0.18.68; see HybridSched::bringup_holds and bringup_hold above).
+      if (sched && !sched->is_fixed_mode() && opt.cpu_threads == 0 && cpu_threads >= 2
+          && gz_cpu_allowance().allowed() <= 4) {
+        queue.set_cpu_wake_all();
+        sched->hold_cpus_for_bringup(cpu_threads - 1);
+        bringup_hold.s = sched;
+        vlog(V_DEBUG, opt, "[GPU] bringup: " + std::to_string(cpu_threads - 1) + " of "
+             + std::to_string(cpu_threads) + " CPU workers run until a GPU stream is up "
+             "(a small CPU budget leaves the bringup a CPU)\n");
+      } else if (opt.verbosity >= V_DEBUG) {
+        vlog(V_DEBUG, opt, std::string("[GPU] bringup: no CPU held (") + (sched ? "" : "no scheduler; ")
+             + (sched && sched->is_fixed_mode() ? "fixed share; " : "")
+             + (opt.cpu_threads ? "-T; " : "") + "workers " + std::to_string(cpu_threads)
+             + ", CPUs " + std::to_string(gz_cpu_allowance().allowed()) + ")\n");
       }
       gpu_queue_ceiling(device_count, decomp_per_stream_budget);   // the provisional count
       // Before any CUDA call: one GPU's context and smallest batches must fit
@@ -54260,6 +55171,7 @@ gds_out_declined:
                         abandoned_at_start,
                         discard_results, worker_watch[size_t(i)])) {
         ++gpu_threads_ok;
+        bringup_hold.keep = true;   // its stream registering releases the hold
         continue;
       }
       // NO THREAD FOR THIS DEVICE: what gpu_decomp_worker does when its bringup
@@ -61293,9 +62205,25 @@ static int gzstd_main(int argc, char ** argv)
        // (v0.18.67): true however short the run, and unsaved, every short run asks
        // for all the listed cards again.
        || adapt_obs.gpuc_usable < adapt_obs.gpuc_usable_of
-       || adapt_obs.gpuc_short_of > 0 || adapt_obs.gpuc_check)
+       || adapt_obs.gpuc_short_of > 0 || adapt_obs.gpuc_check
+       // A count explored or rechecked (v0.18.68, ROADMAP 48): its overhead and its
+       // floor, or the next run explores it again.
+       || (adapt_obs.gpuc_explore && !adapt_obs.gpuc.empty()))
       && adapt_obs.wall_ns < adapt_save_min_ns()
       && !adapt_obs.fault;
+  // What the GPU-count model gets from this run (v0.18.68, ROADMAP 48), at -v.
+  if (opt.adapt && !opt.no_profile && opt.verbosity >= V_VERBOSE)
+    for (const AdaptObs::GpucSample & g : adapt_obs.gpuc)
+      if (g.devices > 0 && g.active_ns > 0 && g.wall_ns > g.active_ns) {
+        const double act = g.active_ns / 1e9, wall = g.wall_ns / 1e9;
+        char b[240];
+        std::snprintf(b, sizeof b, "[ADAPT] GPU count model: %d device(s) busy %.2f s of the "
+                      "run's %.2f s, %.2f GiB/s%s\n", g.devices, act, wall,
+                      g.bytes / double(1ull << 30) / act,
+                      act >= GPUC_RATE_MIN_S || g.force_rate ? ""
+                        : " (busy under 2 s: filed as the count's floor, not its rate)");
+        vlog(V_VERBOSE, opt, b);
+      }
   if (opt.adapt && !opt.no_profile && exit_code == EXIT_OK
       && opt.deferred_exit == EXIT_OK
       && (adapt_obs.wall_ns >= adapt_save_min_ns() || adapt_obs.fault
@@ -61413,6 +62341,9 @@ int main(int argc, char ** argv)
     // Hidden hook: push_to_slot wakes the writer for its next frame (both builds).
     if (::getenv("GZSTD_DEBUG_SLOT_NOTIFY_SELFTEST")) return gz_slot_notify_selftest();
     if (::getenv("GZSTD_DEBUG_FRAMEMEM_SELFTEST")) return gz_framemem_selftest();
+#ifndef _WIN32
+    if (::getenv("GZSTD_DEBUG_GPUC_FILE_SELFTEST")) return gz_gpuc_filing_selftest();
+#endif
 #ifdef HAVE_NVCOMP
     // Hidden hook: verify the --gds-only content-checksum kernel against the CPU
     // hash and exit.  Kept out of parse_args deliberately — it runs before any
@@ -61435,6 +62366,16 @@ int main(int argc, char ** argv)
         return 2;
       }
       std::printf("%.3f\n", gpu_reader_headroom(v[0], v[1], v[2], v[3], v[4]));
+      return 0;
+    }
+    // GZSTD_DEBUG_GPU_SINK_BOUND=rem,P,C (v0.18.68): gpu_sink_headroom's arithmetic.
+    if (const char * e = ::getenv("GZSTD_DEBUG_GPU_SINK_BOUND")) {
+      double v[3] = {0, 0, 0};
+      if (std::sscanf(e, "%lf,%lf,%lf", &v[0], &v[1], &v[2]) != 3) {
+        std::fprintf(stderr, "gzstd: GZSTD_DEBUG_GPU_SINK_BOUND wants rem,P,C\n");
+        return 2;
+      }
+      std::printf("%.3f\n", gpu_sink_headroom(v[0], v[1], v[2]));
       return 0;
     }
 #endif
@@ -61829,6 +62770,12 @@ static int adapt_inputs_resid_class(const Options & opt, double first)
 static bool adapt_output_is_regular(const Options & opt)
 {
   if (opt.mode == Mode::TEST) return true;         // writes nothing
+  // -d --tar writes its members' files under -C, whatever fd 1 is: only -O sends
+  // their contents to stdout.  But to_stdout is set for every --tar run (its
+  // archives follow --tar, so the inputs hold stdin's "-" placeholder), and
+  // through v0.18.67 a directory extract run at a terminal was filed as a
+  // non-file output, the same one run under a log redirect as a file output.
+  if (opt.tar_mode && opt.mode == Mode::DECOMPRESS && !opt.tar_to_stdout) return true;
   if (!opt.to_stdout) {                            // -o FILE or derived name
     // An explicit -o naming an EXISTING non-regular sink (FIFO, device) is
     // exactly the slow-consumer case this guard exists for; a target that
@@ -61878,7 +62825,8 @@ static bool adapt_output_is_regular(const Options & opt)
  while hybrid's time grows as they are taken away.  Warm (page-cache)
  input ties at 4 CPUs (hybrid 16.6-19.4, staged 17.0-20.7) and favours
  hybrid at 6.  A 4-CPU cgroup quota behaves like the mask (16.7-17.2
- against 18.6).  So: up to 4 CPUs, and 16 GiB or more (below).
+ against 18.6).  So: up to 4 CPUs, and 16 GiB or more (below) -- until
+ v0.18.68, which re-measured it with files for output: up to 2 (below).
 
  NOT DECOMPRESSION.  Decoding stages too and was 1.7x faster at 4 CPUs
  against v0.18.32's hybrid (13.6-13.8 s against 22.7-24.7), but most of
@@ -61916,8 +62864,29 @@ static bool adapt_output_is_regular(const Options & opt)
  is set by its drive and its GPU, and the CPU pool's by its cores, so the
  crossover moves; --adapt measures it per machine (the staged arm of the
  backend prior).  --hybrid or --cpu-only keeps the old behaviour.
+
+ UP TO 2 CPUs, NOT 4 (v0.18.68).  The table above is one output, /dev/null,
+ and hybrid has caught up since (its sampler and readers, v0.18.44-48).
+ Re-measured, same server, one H100, 24 GiB of base64, two rounds, wall s,
+ staged / --hybrid / --cpu-only:
+   4 CPUs (four cores)  warm             cold
+     /dev/null          6.8 / 5.9-9.0 / 9.4     6.8-8.4 / 6.7 / 9.1
+     a /dev/shm file    11.3-11.5 / 10.7-11.2 / 9.8-9.9
+                                         12.0-13.6 / 10.4 / 10.5
+     an NVMe file       11.5-11.6 / 7.9-8.7 / 9.6
+                                         11.6-13.7 / 10.0 / 10.1
+   2 CPUs               staged wins four of six: cold /dev/null 7.2-7.6 against
+                        8.3, a cold /dev/shm file 13.8-13.9 against 16.5-16.8,
+                        a cold NVMe file 11.7 against 12.6-12.7; a warm NVMe
+                        file loses, 12.8-13.1 against 10.7-11.0.
+ 97 GiB cold, 4 CPUs: /dev/null staged 21.5 against hybrid 22.5 (four cores)
+ and 22.4 against 23.2 (two sibling pairs, v0.18.33's shape); an NVMe file
+ 41.1 against 40.5 (the drive holds both).  So at 4 CPUs staging loses to
+ --cpu-only on every real file and to hybrid in five of six cases, and wins
+ only the largest cold input to /dev/null, by 4%; at 2 it still wins.  The
+ compressed output is the same size either way (19.70 against 19.68 GB).
 ======================================================================*/
-static constexpr unsigned AUTO_STAGE_MAX_CPUS_COMPRESS   = 4;
+static constexpr unsigned AUTO_STAGE_MAX_CPUS_COMPRESS   = 2;
 
 // THE SIZE FLOOR, in the input's bytes.  The staged path pays a fixed start the
 // CPU paths do not -- CUDA on its device, the pinned pool, the read-ahead
@@ -62604,6 +63573,7 @@ static void apply_backend_defaults(Options & opt)
           g_gpuc_listed.store(devices, std::memory_order_relaxed);
           g_gpuc_check.store(check, std::memory_order_relaxed);
         }
+        g_gpuc_explore.store(ch.explore, std::memory_order_relaxed);
       }
     }
     // A count --adapt did not settle falls to the default's rule -- which itself
@@ -63620,6 +64590,20 @@ static void apply_backend_defaults(Options & opt)
     // sink optimum is media- and workload-dependent, and the probe is cheap and
     // self-limiting (a step that does not pay reverts in ~0.5 s).  It stays in
     // the profile for diagnostics only.
+    // The decode pool's GPU verdicts (g_adapt_pool_gpu_slot): a "no gain" holds
+    // the controller's GPU start off for ADAPT_BACKEND_RECHECK_RUNS runs after the
+    // run that measured it; then a run measures again.  A "kept" holds nothing:
+    // the controller's own tests still decide when the streams start.
+    for (int s = 0; s < ADAPT_POOL_GPU_SLOTS; ++s) {
+      if (prior_dir.pool_gpu[s] >= 0) continue;
+      const double age = prior_dir.runs - prior_dir.pool_gpu_run[s];
+      if (age >= 0 && age < ADAPT_BACKEND_RECHECK_RUNS) {
+        g_adapt_pool_gpu_hold[s].store((int)(ADAPT_BACKEND_RECHECK_RUNS - age),
+                                       std::memory_order_relaxed);
+        g_adapt_pool_gpu_hold_gain[s].store(prior_dir.pool_gpu_gain[s],
+                                            std::memory_order_relaxed);
+      }
+    }
   }
 #endif   // !_WIN32 — backend-agnostic priors end here
 

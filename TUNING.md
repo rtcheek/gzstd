@@ -347,8 +347,8 @@ cost is absent from the prediction. If startup cost changes, a later re-measurem
 
 ## Few CPUs beside a GPU (containers): the default stages compression (v0.18.33-34)
 
-A process allowed only a few CPUs — a container's cpuset or CPU quota, a `taskset` — compresses
-large named files through `--direct-stage`'s path by default when a GPU is present: since v0.18.34
+A process allowed only a few CPUs (2 or fewer since v0.18.68) — a container's cpuset or CPU quota,
+a `taskset` — compresses large named files through `--direct-stage`'s path by default when a GPU is present: since v0.18.34
 several of them (each 16 GiB or more) and a `--tar` whose sources reach 16 GiB (thresholds and
 conditions: `--help`, under `--direct-stage`). Nothing needs tuning for it, and `-v` reports it.
 Decompression is not staged by default: a cold archive's readers (O_DIRECT on 8 CPUs or fewer,
@@ -356,9 +356,11 @@ at most three buffered above) make hybrid decode as fast on a small budget, and 
 cached archive on 4 CPUs or fewer decodes on one CPU worker while the GPU runs (median 15.8 ->
 13.85 s on 48.87 GiB; every worker returns if the GPU does not run). Two things are worth knowing:
 
-- **The thresholds were measured on one host** (64 GiB on NVMe, one H100): staging wins or ties at
-  every cell up to 4 CPUs, at 16 GiB of input or more: below about 14 GiB the staged path's fixed
-  start (about 2 s: CUDA, the pinned pool) outweighs what it saves. A host
+- **The thresholds were measured on one host** (64 GiB on NVMe, one H100): staging won or tied at
+  every cell up to 4 CPUs written to /dev/null, at 16 GiB of input or more: below about 14 GiB the
+  staged path's fixed start (about 2 s: CUDA, the pinned pool) outweighs what it saves. Since
+  v0.18.68 the default stages up to 2 CPUs: re-measured with files for output, 4 CPUs staged slower
+  than `--cpu-only` on every real file and slower than hybrid in five cases of six. A host
   whose drive or GPU is slower crosses over at fewer CPUs, one with more GPU per CPU at more.
   `--adapt` measures cpu-only, hybrid and the staged path at your budget and switches when another
   is more than 5% faster.

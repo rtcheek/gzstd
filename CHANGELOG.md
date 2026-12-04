@@ -1,12 +1,186 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.18.67  
+**Covers:** v0.9.50 → v0.18.68  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
 - **Workstation 2 (from v0.18.36):** 61 GiB RAM, 16-core / 32-thread CPU, 1× NVIDIA RTX 5090 (32 GiB VRAM, PCIe Gen5), Gen4 NVMe ~5.9 GiB/s O_DIRECT read
 
 ---
+
+
+## v0.18.68 — the GPUs start only where they can repay their start: the output's pace caps a GPU's saving, a pipe needs the CPUs behind by enough, --adapt's extract pool keeps its GPU streams only when they help, a small CPU budget stages only up to 2 CPUs, and a count too short to rate keeps a floor
+
+**A GPU's possible saving is capped by the output's pace, not only the reader's (ROADMAP 45a).**  The hybrid
+bringup sampler bounded what a GPU could save by the READER alone.  Behind a slow output -- one /dev/shm file
+(~2.3 GiB/s, the kernel serialises buffered writes to one inode), the -O serial walk's tar parser (~2.2), an
+NVMe file (3.0) -- the CPU decoders block on the frame throttle, the reader runs on, the backlog grows, and the
+growth and bound tests read that as a pool behind its reader and engaged.  MEASURED, 8-H100 server, two idle
+cards, node-1 CPUs, cached inputs, three rotated rounds, wall s:
+
+| job (24 GiB of output) | CPUs | --cpu-only | v0.18.67 | v0.18.68 |
+|---|---|---|---|---|
+| -d to one /dev/shm file | 4 | 10.1-10.5 | 12.2-13.1 | 10.3-10.4 |
+| -d to an NVMe file | 4 | 8.0-8.2 | 9.4-9.8 | 8.1 |
+| compress to one /dev/shm file | 6 | 7.5-7.6 | 8.5-8.8 | 7.5-7.6 |
+| `cat one.tzst \| gzstd -d --tar -O -` to /dev/shm | 4 | 11.7-11.8 | 13.2-15.3 | 11.9-12.4 |
+| -d to /dev/null (the cards win) | 4 | 6.9-7.0 | 4.5-4.8 | 4.4-4.6 |
+| -d to an NVMe file (the cards win) | 2 | 20.6-20.8 | 12.4-13.5 | 12.3-13.7 |
+
+gpu_sink_headroom(rem, P, C) = max(0, rem / P - rem / C) now caps the reader's bound: the rest of the job takes
+rem / P on the CPU pool and at least rem / C whatever decodes it.  P is the pool's output per second of its
+workers' THREAD CPU time, times the pool (at the 0.4 s decision wall-time busy read 1.5-2.1 GiB/s at 4 CPUs
+against 3.4 over the run: the reader's threads share the CPUs then).  C is the slower of the output thread's
+pace (bytes per second not spent waiting for frames, a wait in progress included) and the writes' own (bytes per
+second of writer_disk_ns: the async write pool hid an NVMe file at 6.6-25 GiB/s by the thread's pace).  For -d
+--tar the consumer is the FrameSink's (the parser's).  Evidence floor: 32 MiB made with 20 ms of CPU; 32 MiB
+taken by an output busy 5 ms.  Unknown -> the test stays out (/dev/null never measures and engages as before).
+Decline code 4: "[GPU] the output, not the CPU pool, sets the pace, so a GPU could not repay its bringup".
+A PIPE has no size, so no time to save: the ratio alone decides -- an output the pool outruns (C <= P)
+declines; it waits at most 1 s for the output side, and still unknown, or a floor above P, engages as before.
+Nothing in it is a constant of this host: P and C are measured in each run, so faster cards change nothing where
+the output is the limit and engage where it is not.
+
+**A pipe starts the GPUs only when the CPUs fall behind it by enough, by default too.**  Without --adapt a piped
+input started CUDA once one GPU batch's worth had ARRIVED (or at the 4 s guard if it was still arriving), whatever
+the CPU pool was doing; --adapt has asked since v0.18.13 for a batch's worth WAITING through the 0.15 s sample
+window.  A pipe the CPUs keep up with cannot finish faster than the pipe, so the cards only add their start; and
+a pool behind by a little gains little, since the job cannot end before the pipe has delivered it.  MEASURED,
+8-H100 server, two idle cards, 4 node-1 CPUs, `cat` of a cached 24 GiB archive into `gzstd -d -`, three rounds:
+
+| output | --cpu-only | default, v0.18.67 | --adapt, v0.18.67 |
+|---|---|---|---|
+| /dev/null | 7.00-7.02 | 7.37-7.93 | 7.62-7.99 ("21 frames waiting at 2.1-2.3 s ... fell behind") |
+
+| /dev/null, v0.18.68 | 6.99-7.46 | 7.07-7.17 ("the input ended with the CPU pool keeping up -> no GPUs") | |
+
+Now the default takes --adapt's gate, and where the reader's count is known (decode) the backlog must also have
+GROWN through the window by the share the named-input sample asks since v0.18.44 -- three workers' share of what
+the pool took, at most half -- or the queue sat at its cap.  Behind but not by enough, the hold starts over; the
+input ending says why at -v ("the CPU pool nearly keeps up ... skipping GPU bringup").  A compress pipe has no
+reader count there, so its backlog alone decides, as under --adapt.
+
+**--adapt's extract pool keeps its GPU streams only when they speed the extract up, and remembers (ROADMAP 45b).**
+Under --adapt the parallel -d --tar extract starts its GPU streams lazily, once the CPU decoders are at full count and
+their queue stays backed up.  A backed-up queue also means a pool held back by its output, and on this host the
+extract is writer-bound: the cards' path costs the writers CPU (8 CPUs, 97 GiB: 92 user / 71 system CPU-s ->
+64 / 112, pwrite64 160 -> 249 s, minor faults 0.7M -> 1.34M per 24 GiB).  MEASURED, 8-H100 server, two idle
+cards, node-1 CPUs, cached archives into /dev/shm, --adapt against --adapt --cpu-only, wall s:
+
+| archive | CPUs | --adapt --cpu-only | --adapt, v0.18.67 | cards took |
+|---|---|---|---|---|
+| 4 x 24 GiB members | 4 | 38.9-40.1 | 38.6-40.2 | 71-75% of frames |
+| | 8 | 22.2-22.8 | 23.7-25.2 | |
+| | 16 | 17.1-18.7 | 17.9-18.3 | |
+| 2 x 12 GiB members | 4 | 9.4-11.0 | 10.1-11.4 | engaged every run |
+
+Taking the GPU's frames from the back of the queue instead of the front (to spare the partitions' in-order reads)
+did not help, so head-of-line blocking was not the cause.
+
+Now:
+- **the start needs the decoders to be what limits the extract**: the extract must run at 80% or more of what the
+  CPU decoders could make (their output per second of their CPU time, times the decoders).  This alone fixed four
+  of five measured cells (4 CPUs: 2.43 GiB/s extract against 3.06 capacity; 8: 4.15 against 5.60).
+- **keep-or-revert**: once every stream is up, the extract's rate over ~2 s with them is compared with ~2 s before
+  they started.  Under 1.10x they are retired (each finishes the batch it holds and frees its device's buffers;
+  the CPU decoders take every frame), and no contraction of the CPU pool runs while they are measured.  The
+  rate between two disjoint ~2 s spans of a CPU-only extract varied 1.06-1.26x at the 95th percentile, so less
+  than 1.10x is not told from noise -- and cards adding less are not worth the CPU they cost the writers.
+- **the verdict is filed per host**: decompress.tar_pool_gpu_<CPU class>_<file|nofile> in the profile (+1 kept,
+  -1 retired, the gain and the run).  A -1 skips the start (cuInit, the bringup, the measuring) for the next 20
+  runs in that situation, then a run measures again; a driver change drops it.  The profile entry is per hardware
+  fingerprint, which names the GPUs, so a host whose cards out-decode its CPUs measures its own gain and keeps
+  them.  Measured: the 2 x 12 GiB archive at 4 CPUs, cards started late in the run: 0.70x, retired, 12.07 s; the
+  next run skipped them, 9.85 s.  4 x 24 GiB at 8 CPUs: 0.88x, retired.
+
+**FOUND: --adapt filed a -d --tar extract into a directory by its STDOUT.**  Every --tar run has to_stdout set (its
+archives follow --tar, so the inputs hold stdin's "-" placeholder), and adapt_output_is_regular then asked fd 1:
+a directory extract at a terminal was a non-file output, the same one under a log redirect a file output.  It
+keys the residency probe and the read-path buckets, and now the pool's verdict.  A -d --tar without -O is a file
+output now.
+
+**A small CPU budget stages through the GPU only up to 2 CPUs, not 4.**  v0.18.33 made the --direct-stage path the
+default compress for up to 4 CPUs, from cold input written to /dev/null (64.84 GiB, 4 CPUs as two sibling pairs:
+staged 16.7 s against hybrid's 19.3-19.8).  Re-measured on the 8-H100 server, one H100, 24 GiB of base64, two
+rounds, wall s (--cpu-only for scale):
+
+| 4 CPUs (four cores) | staged (the default) | --hybrid | --cpu-only |
+|---|---|---|---|
+| warm, /dev/null | 6.79-6.81 | 5.89-8.95 | 9.36-9.42 |
+| warm, a /dev/shm file | 11.32-11.53 | 10.69-11.18 | 9.81-9.88 |
+| warm, an NVMe file | 11.52-11.63 | 7.93-8.66 | 9.58-9.63 |
+| cold, /dev/null | 6.81-8.41 | 6.65-6.67 | 9.10-9.18 |
+| cold, a /dev/shm file | 12.02-13.57 | 10.37-10.42 | 10.49-10.53 |
+| cold, an NVMe file | 11.59-13.70 | 10.01-10.06 | 10.11-10.13 |
+
+| 2 CPUs | staged (the default) | --hybrid | --cpu-only |
+|---|---|---|---|
+| warm, /dev/null | 7.07-7.26 | 7.01-7.28 | 28.00-28.10 |
+| warm, a /dev/shm file | 12.40-12.47 | 14.60-15.19 | 29.70-29.86 |
+| warm, an NVMe file | 12.77-13.07 | 10.71-11.02 | 29.28-29.30 |
+| cold, /dev/null | 7.24-7.63 | 8.29-8.33 | 36.00-36.03 |
+| cold, a /dev/shm file | 13.75-13.88 | 16.54-16.77 | 37.29-37.46 |
+| cold, an NVMe file | 11.65-11.69 | 12.61-12.72 | 42.56-42.63 |
+
+97 GiB cold (v0.18.33's case, larger), one round, staged against --hybrid: to /dev/null 21.5 against 22.5 at
+four cores, 22.4 against 23.2 at two sibling pairs (v0.18.33's shape), 22.0 against 22.4 at three cores; to an
+NVMe file 41.1 against 40.5, 41.3 against 41.9, 41.1 against 43.3 (the drive holds both).
+
+At 3 CPUs (one round, 24 GiB) each won three of six, hybrid by 4 s over the six.  At 4 CPUs staging lost to
+--cpu-only on every real file, by 1.5-3.6 s, and to hybrid in five of six cases; hybrid has caught up since
+v0.18.33 (its sampler and readers, v0.18.44-48).  At 2 CPUs it still wins four of six.  The
+compressed output is the same size either way (19.70 against 19.68 GB), so it is not the GPU's ratio.
+--adapt measures the three arms per CPU class and residency on its own host (the budget prior) and is unchanged.
+
+**A GPU count too short to rate keeps a floor (ROADMAP 48).**  --adapt --gpu-only explores the card counts it has
+not measured, all of them first.  A run whose cards were busy under 2 s (GPUC_RATE_MIN_S: the window is the batch
+tuner's ramp) filed no rate, so the count stayed unmeasured and the next run explored it again -- 12 GiB on four
+H100s did, five runs of five, each paying for every card; and a run under the 3 s save floor saved nothing at all.
+Skipping such a count would have left slower counts, which can be rated, chosen over a faster one.  Now:
+- the run files its bytes per busy second as the count's FLOOR (gpu_devices_N_gibs_floor); a ramp only slows a
+  window, so the floor is at most the rate, and the count counts as measured, predicting pessimistically;
+- a rate replaces the floor; an input that would keep the count busy 4 s at its floor explores it again;
+- a run under the save floor that explored or rechecked a count saves that count's overhead and floor;
+- -v says what the model gets: "[ADAPT] GPU count model: 2 device(s) busy 1.79 s of the run's 3.66 s, 6.72
+  GiB/s (busy under 2 s: filed as the count's floor, not its rate)".
+MEASURED, two H100s, 12 GiB on a fresh profile: 2 cards explored (floor 6.72), then 1 (rated 4.06), then 2 chosen
+from the floor, 3.62 s against 4.13; a 24 GiB run then rated 2 cards at 8.0-8.25 GiB/s -- the floor read 84-86%
+of the rate.
+
+**A GPU bringup on a small CPU budget keeps a CPU for itself.**  From the bringup's decision until a GPU stream
+registers, the hybrid CPU workers past the first n-1 wait (4 CPUs or fewer, no -T): cuInit and each device's setup
+were time-sliced against a full pool.  MEASURED, 4 node-1 CPUs, two idle H100s, a cached 24 GiB archive, -d
+--hybrid -vv timestamped, 8 runs each: the decision to "devices up" 1.2-3.4 s before, 1.0-1.3 after; "devices up" to
+the first batch 0.16-0.81 s before, 0.16-0.20 after; wall 4.40-6.22 s (mean 4.82) before, 4.53-5.60 (mean 4.73)
+after.  (With -T 2 the setup took 0.17-0.22 s every time; three decoders let it take 2.77 s once in eight: the
+"slow GPU start in about one run of five" found with ROADMAP 45.)  Worker 0 is never held; the first stream to
+register ends the hold, the bringup's end ends it when it started no worker, and it lapses after 5 s; every
+waiter is woken on a push meanwhile.  A compress whose input was read before the decision (a cached file) is in
+its drain phase, which the hold leaves alone.
+
+**Codex review (gpt-6.1-sol, xhigh), round 1: SAFE TO STAGE, four HIGH findings, all fixed.**  (1) The output side's
+idle time was read from two atomics the writer (or the --tar FrameSink) updates under its lock, so a wait ending
+between the two loads counted twice or not at all; now read under that lock.  (2) The pipe gate's growth test read
+a cap reached between the window's ends as no growth; a cap at any sample now counts.  (3) Keep-or-revert started
+measuring 16 windows after the first stream came up even with another still starting; it waits for every live
+stream.  (4) The pipe's output-side wait returned "engage" when the run stopped or the input ended with nothing
+queued, starting CUDA for nothing; it declines there.
+
+**Also:** the [PINNED] -v lines say how long each page-locked allocation took.
+
+**Suites:** -e on the 8-GPU server 977 passed, 0 failed, 1 skipped (a timing cell not exercised) of 978 in
+34m09s; the CPU-only build 424 passed, 0 failed, 167 skipped, as expected.  Codex review round 2: SAFE TO STAGE,
+after one CRITICAL (arming the bringup hold could leave worker 0 asleep beside queued work: it now wakes every
+waiter once the hold is set) and two HIGH (an older epoch's floor outlived an overhead-only calibration; two
+staging assertions still named 4 CPUs) were fixed; a self-test of the profile's GPU-count filing was added
+(GZSTD_DEBUG_GPUC_FILE_SELFTEST).
+
+**Found and left open:** a declined hybrid sample reads ~7 GB ahead (the sample's queue is eight cards' batches deep,
+v0.18.48, so it can measure the reader's rate; 0.3-0.6 s on a 4-CPU -O walk); the extract pool's GPU path is
+costlier than the plain decode's (pageable copies, a fresh output buffer a frame); one engaged 4-CPU compress in
+sixteen spent 1.8 s after its GPUs had finished, with nothing logged (teardown, not traced); and at 4 CPUs a
+--hybrid compress into one /dev/shm file loses to --cpu-only (10.7-11.2 s against 9.8-9.9), the writer slowed by the
+GPU path's threads, which the output's-pace test does not count.
 
 
 ## v0.18.67 — cards the driver lists but CUDA cannot use no longer hide the working ones: --gpu-only with some cards out of service uses every working card instead of exiting 2, --calibrate --gpu-devices=N measures, and --adapt stops asking for cards that are not there

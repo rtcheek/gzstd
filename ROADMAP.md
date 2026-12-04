@@ -1132,9 +1132,17 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     --keep-going, a foreign archive) runs the ordinary hybrid decode into the serial tar parser, which caps it at
     ~2.2 GiB/s whatever the CPUs (a 24 GiB member: 10.3-11.7 s at 4-12 CPUs): engaging lost 0.9-1.7 s at every
     count, and the default engaged at 4-8 CPUs, because the decoders block on the parser, the reader's backlog
-    grows, and the sampler reads that as a slow pool.  OPEN: (a) a sink-paced decline -- the sampler should see
-    its decoders wait on the FrameSink, on any host, rather than a calibrated price that says never; (b) retire
-    or fix --adapt's lazy GPU decoders in the extract pool.
+    grows, and the sampler reads that as a slow pool.  (a) ~~a sink-paced decline -- the sampler should see
+    its decoders wait on the FrameSink, on any host, rather than a calibrated price that says never~~ **DONE
+    v0.18.68**: the sampler caps what a GPU could save by the OUTPUT's pace (gpu_sink_headroom: rem / P - rem /
+    C, the CPU pool's output per second of its CPU time against the writer's or the parser's), decode and
+    compress, and a pipe declines on the ratio alone; (b) ~~retire or fix --adapt's lazy GPU decoders in the
+    extract pool~~ **DONE v0.18.68**: they start only while the extract runs at 80% or more of what its CPU
+    decoders could make, then keep-or-revert measures the extract with them against before, retires them under
+    1.10x, and files the verdict per CPU allowance and output in the --adapt profile (20 runs before a "no gain"
+    is measured again).  At 97 GiB the extract is writer-bound on this host and the cards' path costs the
+    writers CPU, so they lose at 8 and tie at 4 CPUs; a host whose cards out-decode its CPUs keeps them.  Left:
+    the pool's GPU path itself (pageable copies, a fresh buffer a frame) is costlier than the plain decode's.
     **The fix: the decode pool by default where the partitions cannot spread the decode.**  Inline, each
     partition decodes its own frames, and partitions end on member boundaries, so two 12 GiB members extracted
     in 11.4-11.8 s at 4-64 CPUs and one 24 GiB member among 47 small ones in 21.9-22.2 s.  --adapt's pool
@@ -1246,13 +1254,31 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     block), so it wants fchmodat and fchownat through the parent fd, as symlinks' owner already is -- owner
     first, as for regular files.
 
-48. **--adapt explores the same GPU count again when the run is too short to rate it (found v0.18.67).**  A --gpu-only
+48. ~~**--adapt explores the same GPU count again when the run is too short to rate it (found v0.18.67).**~~ **FIXED
+    v0.18.68**: a run whose cards were busy under 2 s files its bytes per busy second as the count's FLOOR
+    (gpu_devices_N_gibs_floor), the count counts as measured and predicts from it (pessimistically), a rate replaces
+    it, and an input that would keep the count busy 4 s at its floor explores it again; a run under the 3 s save
+    floor that explored a count saves that much too.  Measured, two H100s, 12 GiB --adapt --gpu-only on a fresh
+    profile: 2 cards busy 1.79 s (floor 6.72 GiB/s), then 1 card explored (4.06, rated), then 2 chosen from the
+    floor (3.62 s against 4.13); a 24 GiB run then rated 2 cards at 8.0-8.25 GiB/s, so the floor read 84-86% of
+    the rate.  A --gpu-only
     run of 8 GiB or more that explores a count saves no rate if it ends under the 3 s save floor, or its GPUs are
     busy for under 2 s (GPUC_RATE_MIN_S), so the next run explores that count again: 12 GiB on four H100s did, five
     runs of five.  Healthy hosts too; it starts with every listed card, so it keeps paying for all of them.
     Skipping a count whose run was too short is NOT the fix: it would leave the slower counts, which can be
     rated, and choose them over a faster one that cannot.  Needs measurements with every card working: whether a
     short run's wall time can stand in for its rate, or the 8 GiB floor should rise.
+
+49. **Found while measuring v0.18.68, open (8-H100 server, 4 node-1 CPUs, two idle cards).**
+    (a) A declined hybrid sample reads ~7 GB ahead: the sample's queue is eight cards' batches deep (v0.18.48) so
+    it can measure the reader's rate from the backlog's growth, and that read costs a 4-CPU -O walk 0.3-0.6 s.  A
+    reader rate from the reader's own busy time would let the queue stay shallow.  (b) The extract pool's GPU
+    path is costlier than the plain decode's: pageable H2D, a fresh output buffer a frame, a synchronous pageable
+    D2H (TarGpuDecoder), which is part of why its streams lose on this host (45b).  (c) One engaged 4-CPU
+    --hybrid compress in sixteen spent 1.8 s after its GPUs finished, nothing logged (teardown, not traced).  (d)
+    At 4 CPUs a --hybrid compress into one /dev/shm file loses to --cpu-only (10.7-11.2 s against 9.8-9.9): the
+    writer is the limit either way and the GPU path's threads slow it, which gpu_sink_headroom does not count;
+    a measured keep-or-revert, as the extract pool's, would catch it on any host.
 
 ## FIXED v0.17.85: the GPU intake deadlocked behind the throttle when one read stalled
 

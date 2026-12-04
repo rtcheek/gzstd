@@ -633,8 +633,13 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=627
-$EXTENSIVE && EXPECTED_TESTS=976
+EXPECTED_TESTS=628
+$EXTENSIVE && EXPECTED_TESTS=978
+# v0.18.68: +1 -e GPU cell (--adapt's extract starts its GPU streams where its decoders
+# limit it, keeps them where they help, and remembers): -e 976 -> 977, its no-GPU delta
+# +1.  The output's-pace arms (ROADMAP 45a) are arms of the existing sampler cell.  Then
+# +1 default nvCOMP cell (a count too short to rate keeps a floor, ROADMAP 48): 627 ->
+# 628, -e 977 -> 978; no-GPU deltas +1 (a CPU-only build skips it).
 # v0.18.67: +5 cells: a GPU subset gives CUDA the cards that answered first, a card of
 # unknown generation never replaces a proven one, --calibrate's count children choose
 # their own cards, --adapt remembers how many cards were usable (GPU), and its chooser
@@ -1083,8 +1088,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=203   # + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=288   # + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=204   # + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=290   # + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -7384,7 +7389,7 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
         -k -f "$TMPDIR/bh.zst" -o "$TMPDIR/bh.out" 2>"$TMPDIR/bh.err" || bh_why+=" $name:rc=$?"
       cmp -s "$TMPDIR/bh.out" "$TMPDIR/bh.b64" || bh_why+=" $name:bytes"
     }
-    bh_err() { tr '\r' '\n' < "$TMPDIR/bh.err" | grep -aE 'bringup window|bringup sample|skipping GPU|online' | tr '\n' ' '; }
+    bh_err() { tr '\r' '\n' < "$TMPDIR/bh.err" | grep -aE 'bringup window|bringup sink|bringup sample|pipe: |pipe gate|skipping GPU|online' | tr '\n' ' '; }
     # An empty synthetic queue cannot turn into SIZE_MAX at a real queue's cap.
     # Its virtual clock also keeps a delayed sampler from missing this decision.
     bh_run keeps-up GZSTD_DEBUG_GPU_SAMPLER_SIGNAL=empty GZSTD_DEBUG_GPU_SURPLUS_SHARE=1
@@ -7429,6 +7434,32 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
         && grep -qa 'bringup window:.*a GPU could save [0-9.]* s of ' "$TMPDIR/bh.err" \
         && ! grep -qa 'test override' "$TMPDIR/bh.err"; } || bh_why+=" behind:[$(bh_err)]"
     [[ "$(bh_ceil)" -gt 32 ]] || bh_why+=" behind:ceiling-$(bh_ceil)"
+    # THE OUTPUT'S PACE (v0.18.68, ROADMAP 45a): a pool behind its reader engages no GPU
+    # when its output side is the slower: a GPU could save at most rem / P - rem / C,
+    # with P the CPU pool's capacity and C the output side's.  The pool held back by a
+    # writer or a --tar parser it outruns read as a pool behind its reader (8-H100
+    # server: -d --tar -O 10.9-11.0 s --cpu-only against 12.9-13.2 engaged at 4 CPUs;
+    # one /dev/shm file 10.4 against 12.5-13.1).  GZSTD_DEBUG_GPU_SINK_RATES=P,C sets
+    # both capacities on the real behind arm above: slower output declines with the
+    # reason, faster engages.  Then the real signal: GZSTD_DEBUG_WRITE_US slows the
+    # writer to ~320 MiB/s behind a one-worker pool that makes more.
+    bh_run sink GZSTD_DEBUG_GPU_START_AFTER_INPUT=1 GZSTD_DEBUG_GPU_SINK_RATES=2,1
+    { grep -qa 'bringup sink:.*the CPU pool makes 2.00 GiB/s, the writer takes 1.00,.*(test override)' "$TMPDIR/bh.err" \
+        && grep -qa 'bringup sample:.*the output sets the pace: the writer takes 1.00 GiB/s and the CPU pool makes 2.00.*does not clear the guard.*-> skip' \
+             "$TMPDIR/bh.err" \
+        && grep -qa 'the output, not the CPU pool, sets the pace, so a GPU could not repay its bringup; skipping GPU bringup' \
+             "$TMPDIR/bh.err" \
+        && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" sink:[$(bh_err)]"
+    [[ "$(bh_ceil)" == 32 ]] || bh_why+=" sink:ceiling-$(bh_ceil)"
+    bh_run sink-room GZSTD_DEBUG_GPU_START_AFTER_INPUT=1 GZSTD_DEBUG_GPU_SINK_RATES=1,100
+    { grep -qa 'bringup sink:.*the CPU pool makes 1.00 GiB/s, the writer takes 100.00,.*(test override)' "$TMPDIR/bh.err" \
+        && grep -qaE 'bringup sample:.*-> engage' "$TMPDIR/bh.err" \
+        && grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" sink-room:[$(bh_err)]"
+    bh_run sink-real GZSTD_DEBUG_WRITE_US=50000
+    { grep -qaE 'bringup sink:.*the CPU pool makes [0-9.]+ GiB/s, the writer takes [0-9.]+,' "$TMPDIR/bh.err" \
+        && grep -qa 'bringup sample:.*the output sets the pace: the writer takes' "$TMPDIR/bh.err" \
+        && ! grep -qa 'test override' "$TMPDIR/bh.err" \
+        && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" sink-real:[$(bh_err)]"
     # A COMPRESS ASKS THE WAITING TEST TOO (v0.18.49).  A cold input's pread readers can
     # leave a pool that keeps up with nothing waiting (8-16 CPUs on the 8-H100 server:
     # two cards took 0-1 frames and cost 7-8%).  Synthetic live-reader signals and
@@ -7450,7 +7481,142 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
     bh_comp comp-behind GZSTD_DEBUG_GPU_SAMPLER_SIGNAL=waiting
     { grep -qa 'bringup sample:.*the queue held >= [0-9]* frames through the window (the CPU pool: 1).*-> engage' \
         "$TMPDIR/bh.err" && ! grep -qa 'bringup window' "$TMPDIR/bh.err"; } || bh_why+=" comp-behind:[$(bh_err)]"
+    # A compress's output side too (v0.18.68): compressing 24 GiB into one /dev/shm file,
+    # 7.4 s --cpu-only against 8.7-8.8 engaged at 6 CPUs.  The synthetic signal leaves
+    # the real capacities out, so the hook decides both ways.
+    bh_comp comp-sink GZSTD_DEBUG_GPU_SAMPLER_SIGNAL=waiting GZSTD_DEBUG_GPU_SINK_RATES=2,1
+    { grep -qa 'bringup sample:.*the output sets the pace: the writer takes 1.00 GiB/s and the CPU pool makes 2.00.*-> skip' \
+        "$TMPDIR/bh.err" \
+        && grep -qa 'the output, not the CPU pool, sets the pace, so a GPU could not repay its bringup; skipping GPU bringup' \
+             "$TMPDIR/bh.err" \
+        && ! grep -qaE '[0-9]+ device workers? online' "$TMPDIR/bh.err"; } || bh_why+=" comp-sink:[$(bh_err)]"
+    bh_comp comp-sink-room GZSTD_DEBUG_GPU_SAMPLER_SIGNAL=waiting GZSTD_DEBUG_GPU_SINK_RATES=1,100
+    { grep -qa 'bringup sink:.*the CPU pool makes 1.00 GiB/s, the writer takes 100.00,.*(test override)' "$TMPDIR/bh.err" \
+        && grep -qa 'bringup sample:.*-> engage' "$TMPDIR/bh.err"; } || bh_why+=" comp-sink-room:[$(bh_err)]"
     rm -f "$TMPDIR/bhc.zst"
+    # And a -d --tar parser (v0.18.68): the serial walk (-O here) feeds one parser through
+    # the FrameSink, and its pace is what the sample must read, not the writer's.
+    # GZSTD_DEBUG_SINK_POP_US slows it to ~320 MiB/s behind the one-worker pool.
+    mkdir -p "$TMPDIR/bhd" && cp "$TMPDIR/bh.b64" "$TMPDIR/bhd/bh.b64"
+    pk_t="--adapt's extract starts its GPU streams where its decoders limit it, keeps them where they help, and remembers"
+    if "$GZSTD" -q --cpu-only -f --tar -C "$TMPDIR/bhd" -o "$TMPDIR/bhd.tzst" bh.b64 2>/dev/null; then
+      env GZSTD_DEBUG_GPU_GUARD_SEC=0.05 GZSTD_DEBUG_SINK_POP_US=50000 timeout --foreground -k 10 120 \
+        "$GZSTD" -d --tar -O --hybrid -T 1 -vv "$TMPDIR/bhd.tzst" > "$TMPDIR/bh.out" 2>"$TMPDIR/bh.err" \
+        || bh_why+=" tar-sink:rc=$?"
+      cmp -s "$TMPDIR/bh.out" "$TMPDIR/bh.b64" || bh_why+=" tar-sink:bytes"
+      { grep -qaE 'bringup sink:.*the CPU pool makes [0-9.]+ GiB/s, the tar parser takes [0-9.]+,' "$TMPDIR/bh.err" \
+          && grep -qa 'bringup sample:.*the output sets the pace: the tar parser takes' "$TMPDIR/bh.err" \
+          && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" tar-sink:[$(bh_err)]"
+      # A PIPE (v0.18.68): no size, so the ratio alone -- an output the pool outruns
+      # declines, one faster engages -- decided where the pipe gate would engage, once
+      # the output side is known (at most 1 s).  The suite's global gate and guard of 0
+      # engage a pipe before any of that, so these arms set both.  The gate is --adapt's
+      # for the default too (v0.18.68): a batch's worth waiting through the window and
+      # grown by its share of what the pool took (one worker here: half).
+      bh_pipe() {   # bh_pipe NAME ENV... -> $TMPDIR/bh.err
+        local name=$1; shift
+        cat "$TMPDIR/bhd.tzst" | env GZSTD_DEBUG_GPU_GUARD_SEC=4 GZSTD_DEBUG_GPU_MIN_BYTES=16777216 "$@" \
+          timeout --foreground -k 10 120 "$GZSTD" -d --tar -O --hybrid -T 1 -vv - > "$TMPDIR/bh.out" \
+          2>"$TMPDIR/bh.err" || bh_why+=" $name:rc=$?"
+        cmp -s "$TMPDIR/bh.out" "$TMPDIR/bh.b64" || bh_why+=" $name:bytes"
+      }
+      bh_pipe pipe-sink GZSTD_DEBUG_GPU_SINK_RATES=2,1
+      { grep -qa 'bringup sink: a pipe; the CPU pool makes 2.00 GiB/s, the writer takes 1.00' "$TMPDIR/bh.err" \
+          && grep -qa "\[GPU\] pipe: .*the output sets the pace: the writer takes 1.00 GiB/s and the CPU pool makes 2.00 -> no GPUs" \
+               "$TMPDIR/bh.err" \
+          && grep -qa 'the output, not the CPU pool, sets the pace, so a GPU could not repay its bringup; skipping GPU bringup' \
+               "$TMPDIR/bh.err" \
+          && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" pipe-sink:[$(bh_err)]"
+      bh_pipe pipe-sink-room GZSTD_DEBUG_GPU_SINK_RATES=1,100
+      { grep -qa 'bringup sink: a pipe; the CPU pool makes 1.00 GiB/s, the writer takes 100.00' "$TMPDIR/bh.err" \
+          && grep -qa "\[GPU\] pipe: .*the CPU pool fell behind -> start the GPUs" "$TMPDIR/bh.err"; } \
+        || bh_why+=" pipe-sink-room:[$(bh_err)]"
+      bh_pipe pipe-sink-real GZSTD_DEBUG_SINK_POP_US=50000
+      { grep -qaE 'bringup sink: a pipe; the CPU pool makes [0-9.]+ GiB/s, the tar parser takes [0-9.]+' "$TMPDIR/bh.err" \
+          && grep -qa '\[GPU\] pipe: .*the output sets the pace: the tar parser takes' "$TMPDIR/bh.err" \
+          && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" pipe-sink-real:[$(bh_err)]"
+      # BEHIND, BUT NOT BY ENOUGH (v0.18.68): a share nothing reaches (GZSTD_DEBUG_GPU_BEHIND_SHARE)
+      # holds the gate open through the whole pipe, and the cards never start.
+      bh_pipe pipe-nearly GZSTD_DEBUG_GPU_BEHIND_SHARE=1000000000 GZSTD_DEBUG_GPU_SINK_RATES=1,100
+      { grep -qa '\[GPU\] pipe gate .*behind, but not by enough: the queue grew -\{0,1\}[0-9]* while the pool took [0-9]*' \
+             "$TMPDIR/bh.err" \
+          && grep -qa "\[GPU\] pipe: .*-> no GPUs" "$TMPDIR/bh.err" \
+          && grep -qa 'the CPU pool nearly keeps up with the reader, so a GPU would take less than its own threads cost; skipping GPU bringup' \
+               "$TMPDIR/bh.err" \
+          && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" pipe-nearly:[$(bh_err)]"
+      # --ADAPT'S EXTRACT POOL STARTS ITS GPU STREAMS ONLY WHERE ITS DECODERS LIMIT IT,
+      # KEEPS THEM ONLY WHEN THEY SPEED IT UP, AND ITS PROFILE REMEMBERS (v0.18.68, ROADMAP
+      # 45b).  One CPU decoder (GZSTD_POOL_DECODERS) that sleeps through each 16 MiB frame
+      # (GZSTD_DEBUG_POOL_DEC_US) makes the extract outlast a GPU's bringup, and spends
+      # almost no CPU time: so the start =ask requests at the first window is declined
+      # (the decoders could make far more than the extract runs at).  Past the gate (a
+      # capacity it reaches, GZSTD_DEBUG_POOL_DEC_CAP), the streams start and are judged
+      # at a forced gain (GZSTD_DEBUG_POOL_GPU_GAIN): 0.5x retires them and files -1, and
+      # the next run in that profile starts none even when asked; 2x keeps them and files
+      # +1 (GZSTD_DEBUG_ADAPT_SAVE_MIN_MS: a kept run ends under the 3 s a profile save
+      # needs; a measured verdict takes longer than that).  Decisions and the profile
+      # are asserted, never a rate.
+      pk_why=""; pk_skip=""
+      pk_run() {   # pk_run NAME XDG ENV... -> $TMPDIR/pk.err
+        local name=$1 xdg=$2; shift 2
+        rm -rf "$TMPDIR/pkx"; mkdir -p "$TMPDIR/pkx"
+        env XDG_CACHE_HOME="$xdg" GZSTD_POOL_DECODERS=1 GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=0 "$@" \
+          timeout --foreground -k 10 120 \
+          "$GZSTD" -d --tar --adapt -v "$TMPDIR/bhd.tzst" -C "$TMPDIR/pkx" >/dev/null 2>"$TMPDIR/pk.err" \
+          || pk_why+=" $name:rc=$?"
+        cmp -s "$TMPDIR/pkx/bh.b64" "$TMPDIR/bh.b64" || pk_why+=" $name:bytes"
+      }
+      pk_err() { tr '\r' '\n' < "$TMPDIR/pk.err" | sed 's/\x1b\[K//g' | grep -aE 'decode pool: (no GPU|GPU)|GPU streams' | tr '\n' ' ' | cut -c1-400; }
+      pk_key() {   # pk_key XDG -> the profile's decode pool GPU verdict and gain
+        python3 -c '
+import json,sys
+try: d=json.load(open(sys.argv[1]+"/gzstd/profile.json"))
+except Exception: sys.exit(0)
+for e in d.get("entries",{}).values():
+  dd=e.get("decompress",{})
+  for k,v in dd.items():
+    if k.startswith("tar_pool_gpu_c") and k.endswith("_file"): print(v, dd.get(k+"_gain"))' "$1"
+      }
+      pk_x0="$TMPDIR/pk0"; pk_x1="$TMPDIR/pk1"; rm -rf "$pk_x0" "$pk_x1"; mkdir -p "$pk_x0" "$pk_x1"
+      pk_run gate "$pk_x0" GZSTD_DEBUG_POOL_GPU_LAZY=ask GZSTD_DEBUG_POOL_DEC_US=50000
+      { grep -qaE 'decode pool: no GPU: the extract runs at [0-9.]+ GiB/s and its 1 CPU decoder\(s\) could make [0-9.]+, so they are not what limits it' "$TMPDIR/pk.err" \
+          && ! grep -qa 'GPU decode on' "$TMPDIR/pk.err"; } || pk_why+=" gate:[$(pk_err)]"
+      pk_run retire "$pk_x1" GZSTD_DEBUG_POOL_GPU_LAZY=ask GZSTD_DEBUG_POOL_DEC_CAP=0.0001 \
+        GZSTD_DEBUG_POOL_GPU_GAIN=0.5 GZSTD_DEBUG_POOL_DEC_US=100000
+      if ! grep -qa 'GPU decode on' "$TMPDIR/pk.err"; then
+        grep -qa 'no GPU available\|unavailable' "$TMPDIR/pk.err" && pk_skip="no GPU stream could start" \
+          || pk_why+=" retire:no-start:[$(pk_err)]"
+      elif ! grep -qa 'GPU streams' "$TMPDIR/pk.err"; then
+        pk_skip="the extract ended before a GPU stream came up"
+      else
+        { grep -qa 'decode pool: GPU streams retired: 0.50x, as GZSTD_DEBUG_POOL_GPU_GAIN says' "$TMPDIR/pk.err" \
+            && grep -qaE 'decode pool: GPU [0-9]+ stream stopped: retired by the keep-or-revert' "$TMPDIR/pk.err"; } \
+          || pk_why+=" retire:[$(pk_err)]"
+        [[ "$(pk_key "$pk_x1")" == "-1 0.5" ]] || pk_why+=" retire:profile=[$(pk_key "$pk_x1")]"
+        pk_run hold "$pk_x1" GZSTD_DEBUG_POOL_GPU_LAZY=1 GZSTD_DEBUG_POOL_DEC_US=50000
+        { grep -qaE 'decode pool: no GPU: when last measured on this host at this CPU allowance and output \(c[0-9a-z]+_file\), the GPU streams did not speed the extract up \(0.50x\); measuring again in 20 run\(s\)' "$TMPDIR/pk.err" \
+            && ! grep -qa 'GPU decode on' "$TMPDIR/pk.err"; } || pk_why+=" hold:[$(pk_err)]"
+        pk_x2="$TMPDIR/pk2"; rm -rf "$pk_x2"; mkdir -p "$pk_x2"
+        pk_run keep "$pk_x2" GZSTD_DEBUG_POOL_GPU_LAZY=1 GZSTD_DEBUG_POOL_GPU_GAIN=2 GZSTD_DEBUG_POOL_DEC_US=100000
+        if grep -qa 'GPU streams' "$TMPDIR/pk.err"; then
+          { grep -qa 'decode pool: GPU streams kept: 2.00x, as GZSTD_DEBUG_POOL_GPU_GAIN says' "$TMPDIR/pk.err" \
+              && grep -qaE 'decode pool: [0-9]+ GPU stream\(s\), [1-9][0-9]* frame\(s\) GPU-decoded' "$TMPDIR/pk.err" \
+              && ! grep -qa 'stream stopped: retired' "$TMPDIR/pk.err"; } \
+            || pk_why+=" keep:[$(pk_err)]"
+          [[ "$(pk_key "$pk_x2")" == "1 2" ]] || pk_why+=" keep:profile=[$(pk_key "$pk_x2")]"
+        else
+          pk_skip="the extract ended before a GPU stream came up (keep)"
+        fi
+      fi
+      rm -rf "$TMPDIR/pkx" "$TMPDIR/pk0" "$TMPDIR/pk1" "$TMPDIR/pk2"
+      if [[ -n "$pk_why" ]]; then fail "$pk_t" "$pk_why"
+      elif [[ -n "$pk_skip" ]]; then skip_host "$pk_t" "not exercised: $pk_skip"
+      else pass "$pk_t"; fi
+    else
+      bh_why+=" tar-sink:fixture"
+      fail "$pk_t" "fixture"
+    fi
+    rm -rf "$TMPDIR/bhd" "$TMPDIR/bhd.tzst"
     # A --tar ARCHIVE QUEUES FOR ITS CPU POOL UNTIL A GPU JOINS, AND ITS ASSEMBLER SAYS IT
     # IS BOUNDED (v0.18.51, ROADMAP 44).  The assembler reads members into owned frames,
     # and the queue's byte cap counted every provisional card's 256-frame batches from
@@ -7581,6 +7747,14 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
       bh_got=$(GZSTD_DEBUG_GPU_BOUND="${bh_c%=*}" timeout --foreground -k 5 20 "$GZSTD" 2>/dev/null </dev/null | head -c 64 | tr -cd '[:print:]'
                 echo ":${PIPESTATUS[0]}")
       [[ "$bh_got" == "${bh_c#*=}:0" ]] || bh_why+=" bound(${bh_c%=*})=$bh_got"
+    done
+    # ...and the output's (GZSTD_DEBUG_GPU_SINK_BOUND=rem,P,C): rem / P - rem / C, none
+    # once the pool outruns its output, unknown without all three.
+    for bh_c in "24,2,1=0.000" "24,1,2=12.000" "24,2,3=4.000" "24,2,2=0.000" "24,0,3=-1.000" \
+                "24,2,0=-1.000" "-1,2,3=-1.000"; do
+      bh_got=$(GZSTD_DEBUG_GPU_SINK_BOUND="${bh_c%=*}" timeout --foreground -k 5 20 "$GZSTD" 2>/dev/null </dev/null | head -c 64 | tr -cd '[:print:]'
+                echo ":${PIPESTATUS[0]}")
+      [[ "$bh_got" == "${bh_c#*=}:0" ]] || bh_why+=" sink-bound(${bh_c%=*})=$bh_got"
     done
     rm -f "$TMPDIR/bh.b64" "$TMPDIR/bh.zst" "$TMPDIR/bh.out" "$TMPDIR/bh.err"
     [[ -z "$bh_why" ]] && pass "$bh_t" || fail "$bh_t" "$bh_why"
@@ -7826,23 +8000,31 @@ PYEOF
   # including when the rest of it goes to the CPU streaming decoder.  The gate
   # is armed small and the guard long, so only the evidence can decide.  The
   # DECISION is asserted, never the time.
+  # SINCE v0.18.68 THE DEFAULT TAKES --adapt's PIPE GATE (see the cell after next):
+  # a batch's worth WAITING through the sample window, not one that has ARRIVED --
+  # a pipe its CPUs keep up with paid for the cards' start (4 CPUs, a cached 24 GiB
+  # archive through `cat` to /dev/null: 7.37-7.93 s against --cpu-only's 7.00-7.02).
+  # So an input that ends below a batch, or that the pool keeps up with, starts none,
+  # and two -19 workers fed 48 one-MiB frames at once start them.
   sg_why=""
-  sg_dec() { tr '\r' '\n' < "$1" | grep -o 'bringup sample: size unknown.*-> [a-z]*' | head -1; }
+  sg_dec() { tr '\r' '\n' < "$1" | grep -o '\[GPU\] pipe: .*-> [a-zA-Z ]*' | head -1; }
   head -c $((8*1048576)) /dev/urandom > "$TMPDIR/sg8.bin" 2>/dev/null
   cat "$sg_src" | GZSTD_DEBUG_GPU_MIN_BYTES=4194304 GZSTD_DEBUG_GPU_GUARD_SEC=60 \
     "$GZSTD" -vv -c > "$TMPDIR/sgp1.zst" 2> "$TMPDIR/sgp.log"
   sg_d=$(sg_dec "$TMPDIR/sgp.log")
-  [[ "$sg_d" == *"input ended below one batch"*"-> skip" ]] || sg_why+=" [1 MiB piped compress: ${sg_d:-no size-unknown decision}]"
-  rc=0; cat "$TMPDIR/sg8.bin" | GZSTD_DEBUG_GPU_MIN_BYTES=4194304 GZSTD_DEBUG_GPU_GUARD_SEC=60 \
-    "$GZSTD" -vv -c > "$TMPDIR/sgp8.zst" 2> "$TMPDIR/sgp.log" || rc=$?
+  [[ "$sg_d" == *"input ended with the CPU pool keeping up -> no GPUs" ]] || sg_why+=" [1 MiB piped compress: ${sg_d:-no pipe decision}]"
+  seq 1 20000000 | head -c $((48*1048576)) > "$TMPDIR/sgseq.bin"
+  rc=0; cat "$TMPDIR/sgseq.bin" | GZSTD_DEBUG_GPU_MIN_BYTES=8388608 GZSTD_DEBUG_GPU_GUARD_SEC=60 \
+    "$GZSTD" -vv -T2 -19 --chunk-size=1 -c > "$TMPDIR/sgp8.zst" 2> "$TMPDIR/sgp.log" || rc=$?
   sg_d=$(sg_dec "$TMPDIR/sgp.log")
-  [[ "$sg_d" == *"a batch's worth arrived"*"-> engage" ]] || sg_why+=" [8 MiB piped compress: ${sg_d:-no size-unknown decision}]"
-  "$GZSTD" -d -q -c "$TMPDIR/sgp8.zst" 2>/dev/null | cmp -s - "$TMPDIR/sg8.bin" && [[ $rc -eq 0 ]] \
-    || sg_why+=" [8 MiB piped compress: exit $rc or the archive does not round-trip]"
+  [[ "$sg_d" == *"the CPU pool fell behind -> start the GPUs" ]] || sg_why+=" [behind piped compress: ${sg_d:-no pipe decision}]"
+  "$GZSTD" -d -q -c "$TMPDIR/sgp8.zst" 2>/dev/null | cmp -s - "$TMPDIR/sgseq.bin" && [[ $rc -eq 0 ]] \
+    || sg_why+=" [behind piped compress: exit $rc or the archive does not round-trip]"
+  rm -f "$TMPDIR/sgseq.bin"
   cat "$sg_zst" | GZSTD_DEBUG_GPU_MIN_BYTES=4194304 GZSTD_DEBUG_GPU_GUARD_SEC=60 \
     "$GZSTD" -d -vv -c 2> "$TMPDIR/sgp.log" | cmp -s - "$sg_src" || sg_why+=" [piped -d: wrong bytes]"
   sg_d=$(sg_dec "$TMPDIR/sgp.log")
-  [[ "$sg_d" == *"input ended below one batch"*"-> skip" ]] || sg_why+=" [1 MiB piped -d: ${sg_d:-no size-unknown decision}]"
+  [[ "$sg_d" == *"input ended with the CPU pool keeping up -> no GPUs" ]] || sg_why+=" [1 MiB piped -d: ${sg_d:-no pipe decision}]"
   # Sized frames, then a sizeless one: the reader hands the rest to the CPU
   # streaming decoder once the frames before it are done, so no more GPU work
   # can come.  Guard 10 s, not 60: a run that missed the end of the queued work
@@ -7855,9 +8037,9 @@ PYEOF
   tr '\r' '\n' < "$TMPDIR/sgp.log" | grep -q 'onward is too large to split or declares no size' \
     || sg_why+=" [sized then sizeless, piped -d: the rest was not handed to the streaming decoder]"
   sg_d=$(sg_dec "$TMPDIR/sgp.log")
-  [[ "$sg_d" == *"input ended below one batch"*"-> skip" ]] || sg_why+=" [sized then sizeless, piped -d: ${sg_d:-no size-unknown decision}]"
-  [[ -z "$sg_why" ]] && pass "a pipe is held to the GPU gate: engage at one batch, skip below it" \
-    || fail "a pipe is held to the GPU gate: engage at one batch, skip below it" "$sg_why"
+  [[ "$sg_d" == *"-> no GPUs" ]] || sg_why+=" [sized then sizeless, piped -d: ${sg_d:-no pipe decision}]"
+  [[ -z "$sg_why" ]] && pass "a pipe is held to the GPU gate: engage when the CPUs fall behind, skip below a batch" \
+    || fail "a pipe is held to the GPU gate: engage when the CPUs fall behind, skip below a batch" "$sg_why"
 
   # A GPU WORKER WITH NOTHING LEFT TO TAKE IS NOT SET UP (v0.18.12, ROADMAP 17).
   # A piped archive engages the GPUs before the CPU pool has finished it, and the
@@ -7915,11 +8097,13 @@ PYEOF
     || fail "a GPU worker with nothing left to take is not set up" "$sg_why"
 
   # --ADAPT STARTS A PIPE'S GPUS ONLY WHEN THE CPUS FALL BEHIND (v0.18.13, ROADMAP 17).
-  # The default starts CUDA once a batch's worth has ARRIVED, or at the guard if the
-  # pipe is still sending; under --adapt the evidence is a batch's worth WAITING,
-  # held for the sample window, and there is no guard.  Three arms, each asserting
-  # the DECISION, never the time (--no-profile, so no stored prior picks a backend):
-  #   control  -- 160 MiB trickled past a 1 s guard WITHOUT --adapt: CUDA starts;
+  # The default started CUDA once a batch's worth had ARRIVED, or at the guard if the
+  # pipe was still sending; under --adapt the evidence is a batch's worth WAITING,
+  # held for the sample window, and there is no guard.  Since v0.18.68 the default
+  # takes the same gate.  Three arms, each asserting the DECISION, never the time
+  # (--no-profile, so no stored prior picks a backend):
+  #   default  -- 160 MiB trickled past a 1 s guard WITHOUT --adapt: no GPUs (v0.18.68;
+  #               until then the control arm, where CUDA started);
   #   kept up  -- the same trickle under --adapt: no GPUs, however long it sends;
   #   behind   -- two -19 workers fed 48 one-MiB frames at once: GPUs start.
   sg_why=""
@@ -7929,8 +8113,10 @@ PYEOF
   ap_dec() { tr '\r' '\n' < "$1" | grep -o "$2" | head -1; }
   ap_trickle | GZSTD_DEBUG_GPU_MIN_BYTES=134217728 GZSTD_DEBUG_GPU_GUARD_SEC=1 \
     "$GZSTD" -vv --no-profile -c > /dev/null 2> "$TMPDIR/ap.log"
-  [[ "$(ap_dec "$TMPDIR/ap.log" 'bringup sample: size unknown.*-> [a-z]*')" == *"-> engage" ]] \
-    || sg_why+=" [control without --adapt did not start CUDA]"
+  [[ "$(ap_dec "$TMPDIR/ap.log" '\[GPU\] pipe: .*')" == *"keeping up -> no GPUs" ]] \
+    || sg_why+=" [default: $(ap_dec "$TMPDIR/ap.log" '\[GPU\] pipe: .*\|bringup sample: size unknown.*')]"
+  ! tr '\r' '\n' < "$TMPDIR/ap.log" | grep -q 'device workers online' \
+    || sg_why+=" [default: GPU workers started]"
   ap_trickle | GZSTD_DEBUG_GPU_MIN_BYTES=134217728 GZSTD_DEBUG_GPU_GUARD_SEC=1 \
     "$GZSTD" -vv --adapt --no-profile -c > "$TMPDIR/ap.zst" 2> "$TMPDIR/ap.log"
   rc=${PIPESTATUS[1]}
@@ -7986,7 +8172,7 @@ else
   skip "small archive decompress defaults to cpu-only"        "no GPU"
   skip "small --tar creation goes cpu-only, walks once, round-trips" "no GPU"
   skip "bringup sample skips the GPU only when the job outruns cuInit" "no GPU"
-  skip "a pipe is held to the GPU gate: engage at one batch, skip below it" "no GPU"
+  skip "a pipe is held to the GPU gate: engage when the CPUs fall behind, skip below a batch" "no GPU"
   skip "a GPU worker with nothing left to take is not set up" "no GPU"
   skip "--adapt starts a pipe's GPUs only when the CPUs fall behind" "no GPU"
   skip "--adapt files a run whose GPUs got nothing as hybrid" "no GPU"
@@ -10754,7 +10940,7 @@ if has_nvcomp && command -v python3 >/dev/null 2>&1; then
   env XDG_CACHE_HOME="$GC/xdg" $AQ "$GZSTD" --adapt --cpu-only -q -k -f "$GC/small.txt" -o /dev/null 2>/dev/null
   GCP="$GC/xdg/gzstd/profile.json"
   truncate -s 200G "$GC/in200"; truncate -s 20G "$GC/in20"; truncate -s 1G "$GC/in1"
-  gpuc_set() {   # gpuc_set RUNS N:overhead_s:gibs:run ...  (gibs 0 = overhead only)
+  gpuc_set() {   # gpuc_set RUNS N:overhead_s:gibs:run[:floor] ...  (gibs 0 = overhead only)
     # GPUC_DIR=decompress plants the -d / -t model instead (v0.18.43).
     python3 - "$GCP" "$@" <<'PYEOF2'
 import json, os, sys
@@ -10765,9 +10951,11 @@ for e in j['entries'].values():
     for k in [k for k in c if k.startswith('gpu_devices_')]: del c[k]
     c['runs'] = runs
     for sp in specs:
-        n, o, g, r = sp.split(':')
+        f = sp.split(':')
+        n, o, g, r = f[:4]
         c['gpu_devices_%s_overhead_s' % n] = float(o)
         if float(g) > 0: c['gpu_devices_%s_gibs' % n] = float(g)
+        if len(f) > 4: c['gpu_devices_%s_gibs_floor' % n] = float(f[4])
         c['gpu_devices_%s_run' % n] = float(r)
 json.dump(j, open(p, 'w'))
 PYEOF2
@@ -10829,6 +11017,26 @@ PYEOF2
   LAST_TEST_MS=$(( $(now_ms) - t0 ))
   [[ -z "$why" ]] && pass "device count: short inputs never explore; stale counts are rechecked" \
     || fail "device count: short inputs never explore; stale counts are rechecked" "$why"
+
+  # A COUNT TOO SHORT TO RATE KEEPS A FLOOR (v0.18.68, ROADMAP 48).  A run whose cards
+  # were busy under 2 s files its bytes per busy second as the count's floor, and the
+  # explorer moves on (12 GiB on four H100s explored four again, five runs of five);
+  # the floor predicts (pessimistically); and an input that would keep the count busy
+  # 4 s at its floor explores it again, to rate it.
+  t0=$(now_ms); why=""
+  # The filing, on synthetic observations (GZSTD_DEBUG_GPUC_FILE_SELFTEST): the chooser's
+  # arms plant floors themselves, and the choice hook exits before any is saved.
+  gpuc_file_rc=0
+  gpuc_file_got=$(env GZSTD_DEBUG_GPUC_FILE_SELFTEST=1 timeout -k 5 20 "$GZSTD" 2>&1) || gpuc_file_rc=$?
+  [[ $gpuc_file_rc -eq 0 && "$gpuc_file_got" == "gpuc-filing-ok" ]] \
+    || why+=" [filing: exit $gpuc_file_rc, $gpuc_file_got]"
+  gpuc_set 1 8:9:0:1:25;                                 gpuc_want floor-moves-on "$GC/in20" 4 "exploring 4"
+  gpuc_set 1 8:9:0:1;                                    gpuc_want no-floor       "$GC/in20" 8 "exploring 8 \\(never measured\\)"
+  gpuc_set 5 8:9:0:2:25 4:6:29:3 2:3.6:23:4 1:2.7:14.6:5; gpuc_want floor-upgrade "$GC/in200" 8 "exploring 8 \\(only a floor of 25.00"
+  gpuc_set 5 8:2:0:2:60 4:6:29:3 2:3.6:23:4 1:2.7:14.6:5; gpuc_want floor-predicts "$GC/in1" 8 "predicted .*a floor: its runs were too short to rate it"
+  LAST_TEST_MS=$(( $(now_ms) - t0 ))
+  [[ -z "$why" ]] && pass "device count: a count too short to rate keeps a floor, and a large input rates it" \
+    || fail "device count: a count too short to rate keeps a floor, and a large input rates it" "$why"
 
   t0=$(now_ms); why=""
   got=$(gpuc_probe 8 0,0,1 "$GC/in200")
@@ -11059,6 +11267,7 @@ else
            "device count: least predicted time for the input size; stdin takes the best rate" \
            "device count: within 3% of the best, the fewer devices" \
            "device count: short inputs never explore; stale counts are rechecked" \
+           "device count: a count too short to rate keeps a floor, and a large input rates it" \
            "device count: invalid CUDA lists are left unchanged" \
            "device count: UUID prefixes are validated and applied" \
            "device count: unchanged branches exit before cuInit" \
@@ -16570,6 +16779,9 @@ section "Small CPU budget: the default stages through the GPU (v0.18.33)"
 # entry spanning identical frames decoded to one copy at exit 0; no device hung a
 # staged -t), and --adapt's budget-keyed prior.  The size floor is lowered by hook;
 # a host on PCIe Gen3 never stages by default, and skips what needs staging.
+# The small budget is 2 CPUs since v0.18.68 (it was 4: re-measured with files for
+# output, 4 CPUs staged slower than --cpu-only and than hybrid), and 4 CPUs is a
+# decline the cells check.
 if has_gpu 2>/dev/null && command -v python3 >/dev/null 2>&1 && command -v taskset >/dev/null 2>&1; then
   bs_cpus() { python3 -c "import os;print(','.join(map(str,sorted(os.sched_getaffinity(0))[:$1])))"; }
   # The progress meter shares lines with the log (a carriage return, the meter,
@@ -16583,16 +16795,16 @@ if has_gpu 2>/dev/null && command -v python3 >/dev/null 2>&1 && command -v tasks
     [[ -n "$n" ]] || n=$(awk -F, '{print NF}' <<< "$2")
     printf '%s\n' "$n"
   }
-  bs4=$(bs_cpus 4); bs8=$(bs_cpus 8)
+  bs_lo=$(bs_cpus 2); bs4=$(bs_cpus 4); bs8=$(bs_cpus 8)
   bs_src="$TMPDIR/bs.bin"; bs_zst="$TMPDIR/bs.zst"; bs_out="$TMPDIR/bs.out"; bs_log="$TMPDIR/bs.log"
   ( set +o pipefail
     head -c $((49*1048576)) /dev/urandom | base64 -w0 | head -c $((64*1048576 + 12345)) > "$bs_src" )
   "$GZSTD" -q -f --cpu-only "$bs_src" -o "$bs_zst" 2>/dev/null
   bs_env=(env GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_AUTO_STAGE_MIN_BYTES=1048576)
   # Does this host stage at all?  Ask the decision itself at -vv.
-  "${bs_env[@]}" taskset -c "$bs4" "$GZSTD" -vv -f -c "$bs_src" > "$bs_out" 2> "$bs_log"
+  "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -f -c "$bs_src" > "$bs_out" 2> "$bs_log"
   bs_rc=$?
-  bs_ncpu=$(bs_allowance "$bs_log" "$bs4")
+  bs_ncpu=$(bs_allowance "$bs_log" "$bs_lo")
   bs_class=b4; (( bs_ncpu <= 2 )) && bs_class=b2
   bs_no=$(grep -a -o 'the default does not stage: .*' "$bs_log" | head -1)
   if [[ -z "$bs_no" ]] && grep -aq '\[STAGE\] no usable GPU after all' "$bs_log"; then
@@ -16637,7 +16849,7 @@ if has_gpu 2>/dev/null && command -v python3 >/dev/null 2>&1 && command -v tasks
       bs_de=$(( bs_w < bs_s ? bs_s - bs_w : 1 ))
       [[ "$bs_dc" == "$bs_de" ]] || why+=" [depth ${bs_dc:-none}, not $bs_s slots less $bs_w workers]"
     fi
-    "${bs_env[@]}" GZSTD_DEBUG_DSTAGE_NO_CPU=1 taskset -c "$bs4" "$GZSTD" -v -f -c "$bs_src" 2> "$bs_log" \
+    "${bs_env[@]}" GZSTD_DEBUG_DSTAGE_NO_CPU=1 taskset -c "$bs_lo" "$GZSTD" -v -f -c "$bs_src" 2> "$bs_log" \
       | "$GZSTD" -d -q -c 2>/dev/null | cmp -s - "$bs_src" || why+=" [NO_CPU bytes]"
     bs_lines "$bs_log" | grep -aq 'CPU workers\? compress from the staging slots' && why+=" [NO_CPU still pooled]"
     [[ -z "$why" ]] && pass "a small CPU budget compresses through the GPU by default" \
@@ -16646,7 +16858,7 @@ if has_gpu 2>/dev/null && command -v python3 >/dev/null 2>&1 && command -v tasks
     # readers hybrid decodes as fast (4 CPUs: 13.0-14.0 s against staged
     # 13.6-13.8), and an automatic staged decode would start CUDA before reading.
     why=""
-    "${bs_env[@]}" taskset -c "$bs4" "$GZSTD" -vv -d -f -c "$bs_zst" > "$bs_out" 2> "$bs_log" || why+=" [exit $?]"
+    "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -d -f -c "$bs_zst" > "$bs_out" 2> "$bs_log" || why+=" [exit $?]"
     grep -aq 'does not stage: decompression keeps the default' "$bs_log" || why+=" [no decline reason]"
     bs_lines "$bs_log" | grep -aq '^\[STAGE\] [0-9]* CPUs allowed' && why+=" [staged]"
     cmp -s "$bs_out" "$bs_src" || why+=" [bytes]"
@@ -16657,7 +16869,7 @@ if has_gpu 2>/dev/null && command -v python3 >/dev/null 2>&1 && command -v tasks
     why=""
     for hk in GZSTD_DEBUG_FAIL_GPU_BRINGUP=all GZSTD_DEBUG_DSTAGE_PIN_FAIL=1; do
       rm -f "$bs_out"
-      "${bs_env[@]}" "$hk" timeout --foreground -k 10 120 taskset -c "$bs4" \
+      "${bs_env[@]}" "$hk" timeout --foreground -k 10 120 taskset -c "$bs_lo" \
         "$GZSTD" -v -f -o "$bs_out" "$bs_src" 2> "$bs_log"
       rc=$?
       [[ $rc -eq 0 ]] || why+=" [$hk exit $rc]"
@@ -16674,7 +16886,7 @@ if has_gpu 2>/dev/null && command -v python3 >/dev/null 2>&1 && command -v tasks
     why=""
     bs_x="$TMPDIR/bs-xdg"; rm -rf "$bs_x"; mkdir -p "$bs_x/gzstd"
     cat "$bs_src" > /dev/null   # hold these crafted-profile choices in the warm slot
-    "${bs_env[@]}" XDG_CACHE_HOME="$bs_x" taskset -c "$bs4" "$GZSTD" --adapt -vv -f -o "$bs_out" "$bs_src" 2> "$bs_log"
+    "${bs_env[@]}" XDG_CACHE_HOME="$bs_x" taskset -c "$bs_lo" "$GZSTD" --adapt -vv -f -o "$bs_out" "$bs_src" 2> "$bs_log"
     bs_fp=$(grep -a -o '^\[ADAPT\] fingerprint [0-9a-f]* driver [^ ]*' "$bs_log" | head -1)
     bs_hash=$(awk '{print $3}' <<< "$bs_fp"); bs_drv=$(awk '{print $5}' <<< "$bs_fp")
     [[ "$bs_drv" == "(none)" ]] && bs_drv=""
@@ -16691,7 +16903,7 @@ if has_gpu 2>/dev/null && command -v python3 >/dev/null 2>&1 && command -v tasks
     }
     bs_decide() {   # run once, print the decision line
       cat "$bs_src" > /dev/null
-      "${bs_env[@]}" XDG_CACHE_HOME="$bs_x" GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=600000 taskset -c "$bs4" \
+      "${bs_env[@]}" XDG_CACHE_HOME="$bs_x" GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=600000 taskset -c "$bs_lo" \
         "$GZSTD" --adapt -v -f -o "$bs_out" "$bs_src" 2> "$bs_log"
       grep -a -o 'budget prior .*' "$bs_log" | head -1
     }
@@ -16732,7 +16944,7 @@ PYEOF
     cat "$bs_src" > /dev/null
     "${bs_env[@]}" XDG_CACHE_HOME="$bs_x" GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=0 GZSTD_DEBUG_DSTAGE_STALL_FRAME=0:4500:gpu \
       GZSTD_DEBUG_WIDE_STREAMS_MIN_BYTES=1 GZSTD_DEBUG_ACQUIRE_DELAY_US=1000000 \
-      timeout --foreground -k 10 120 taskset -c "$bs4" "$GZSTD" --adapt -vv -f -o "$bs_out" "$bs_src" \
+      timeout --foreground -k 10 120 taskset -c "$bs_lo" "$GZSTD" --adapt -vv -f -o "$bs_out" "$bs_src" \
       2> "$bs_log" || why+=" [exit $?]"
     bs_filed_slot=$(grep -a -o "budget prior ($bs_ncpu CPUs, ${bs_class}_[a-z]*)" "$bs_log" | head -1 | grep -o "${bs_class}_[a-z]*")
     [[ -n "$bs_filed_slot" ]] && grep -q "\"budget_staged_${bs_filed_slot}\"" "$bs_x/gzstd/profile.json" 2>/dev/null \
@@ -16773,7 +16985,7 @@ PYEOF
     for _ in $(seq 16); do cat "$bs_src"; done > "$bs_big"
     bs_inj="cpu=1.1"; for _d in $(seq 0 31); do bs_inj="$bs_inj,gpu$_d=1"; done
     "${bs_env[@]}" GZSTD_DEBUG_DSTAGE_SLOTS=4 GZSTD_DEBUG_DSTAGE_STALL_FRAME=0:1000:gpu \
-      GZSTD_DEBUG_ADAPT_RATES="$bs_inj" timeout --foreground -k 10 120 taskset -c "$bs4" \
+      GZSTD_DEBUG_ADAPT_RATES="$bs_inj" timeout --foreground -k 10 120 taskset -c "$bs_lo" \
       "$GZSTD" --adapt --no-profile -vv -f -o "$bs_out" "$bs_big" 2> "$bs_log" || why+=" [exit $?]"
     "$GZSTD" -d -q -c "$bs_out" 2>/dev/null | cmp -s - "$bs_big" || why+=" [bytes]"
     bs_st=$(bs_lines "$bs_log" | grep -aoE '^\[GPU[0-9]+/S[0-9]+\] subchunk=' | sort -u \
@@ -16814,7 +17026,7 @@ PYEOF
       bs_gate="$TMPDIR/bs-grow.$arm.fifo"; rm -f "$bs_gate"; mkfifo "$bs_gate"
       if [[ $arm == auto ]]; then
         "${bs_env[@]}" GZSTD_DEBUG_DSTAGE_GATE="$bs_gate" timeout --foreground -k 10 120 \
-          taskset -c "$bs4" "$GZSTD" -v -f -o "$bs_gz" "$bs_g" 2> "$bs_log" &
+          taskset -c "$bs_lo" "$GZSTD" -v -f -o "$bs_gz" "$bs_g" 2> "$bs_log" &
       else
         env GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_DSTAGE_GATE="$bs_gate" timeout --foreground -k 10 120 \
           "$GZSTD" -q --direct-stage -f -o "$bs_gz" "$bs_g" 2> "$bs_log" &
@@ -16857,10 +17069,10 @@ PYEOF
     why=""
     bs_t="$TMPDIR/bs-t"; rm -rf "$bs_t"; mkdir -p "$bs_t/d" "$bs_t/x" "$bs_t/many"
     cp "$bs_src" "$bs_t/d/a.bin"; head -c 1000 /dev/urandom > "$bs_t/small.bin"
-    "${bs_env[@]}" timeout --foreground -k 10 120 taskset -c "$bs4" \
+    "${bs_env[@]}" timeout --foreground -k 10 120 taskset -c "$bs_lo" \
       "$GZSTD" -v -f -c "$bs_src" "$bs_t/d/a.bin" > "$bs_out" 2> "$bs_log"; rc=$?
     [[ $rc -eq 0 ]] || why+=" [two inputs exit $rc]"
-    bs_lines "$bs_log" | grep -aq '^\[STAGE\] 4 CPUs allowed' || why+=" [two inputs: no STAGE line]"
+    bs_lines "$bs_log" | grep -aq "^\[STAGE\] $bs_ncpu CPUs allowed" || why+=" [two inputs: no STAGE line]"
     bs_n=$(bs_lines "$bs_log" | grep -ac "^\[DSTAGE\] $bs_frames frames")
     [[ $bs_n -eq 2 ]] || why+=" [two inputs: $bs_n staged]"
     # The second input takes the first's pinned pool instead of pinning its own.
@@ -16872,7 +17084,7 @@ PYEOF
     # It must reuse the slot, not reject 112/8 < 16 as an impossible frame.
     # Charge it while the first input is held AFTER its workers joined, so this
     # tests the next input's real budget read rather than a forced slot count.
-    timeout --foreground -k 10 90 python3 -I - "$GZSTD" "$bs_src" "$bs_t/d/a.bin" "$bs_t" "$bs4" <<'PYEOF'
+    timeout --foreground -k 10 90 python3 -I - "$GZSTD" "$bs_src" "$bs_t/d/a.bin" "$bs_t" "$bs_lo" <<'PYEOF'
 import errno, os, pathlib, signal, subprocess, sys, time
 binary, first, second, directory, cpus = sys.argv[1:]
 def timed_out(*_):
@@ -16927,17 +17139,17 @@ PYEOF
     [[ $? -eq 0 ]] || why+=" [cached pool charged twice to the RAM budget]"
     "$GZSTD" -d -q -c "$bs_t/pool-bound.zst" 2>/dev/null | cmp -s - <(cat "$bs_src" "$bs_t/d/a.bin") \
       || why+=" [RAM-bound reuse bytes]"
-    "${bs_env[@]}" taskset -c "$bs4" "$GZSTD" -vv -f -c "$bs_src" "$bs_t/small.bin" 2> "$bs_log" > /dev/null
+    "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -f -c "$bs_src" "$bs_t/small.bin" 2> "$bs_log" > /dev/null
     grep -aq 'does not stage: an input is too small' "$bs_log" || why+=" [a small input staged]"
     # Pinning can fail before any GPU faults.  That setup abort must request
     # the same CPU rebuild, rather than commit an empty archive at exit 0.
     for hk in none GZSTD_DEBUG_FAIL_GPU_BRINGUP=all GZSTD_DEBUG_DSTAGE_PIN_FAIL=1; do
       rm -rf "$bs_out" "$bs_t/x"/*
-      "${bs_env[@]}" ${hk/#none/BS_NONE=1} timeout --foreground -k 10 120 taskset -c "$bs4" \
+      "${bs_env[@]}" ${hk/#none/BS_NONE=1} timeout --foreground -k 10 120 taskset -c "$bs_lo" \
         "$GZSTD" --tar -v -f -o "$bs_out" -C "$bs_t" d 2> "$bs_log"; rc=$?
       [[ $rc -eq 0 ]] || why+=" [--tar $hk exit $rc]"
       if [[ $hk == none ]]; then
-        bs_lines "$bs_log" | grep -aq '^\[STAGE\] 4 CPUs allowed' || why+=" [--tar: no STAGE line]"
+        bs_lines "$bs_log" | grep -aq "^\[STAGE\] $bs_ncpu CPUs allowed" || why+=" [--tar: no STAGE line]"
         bs_lines "$bs_log" | grep -aq '^\[DSTAGE\] --tar: [0-9]* frames' || why+=" [--tar: not staged]"
       else
         bs_lines "$bs_log" | grep -aqE 'rebuilding CPU-only|CPU-only rebuild' || why+=" [--tar $hk: no rebuild report]"
@@ -16947,7 +17159,7 @@ PYEOF
     done
     for i in $(seq 1 4200); do : > "$bs_t/many/f$i"; done
     cp "$bs_src" "$bs_t/many/zz.bin"
-    "${bs_env[@]}" taskset -c "$bs4" "$GZSTD" --tar -vv -f -o "$bs_out" -C "$bs_t" many 2> "$bs_log"
+    "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" --tar -vv -f -o "$bs_out" -C "$bs_t" many 2> "$bs_log"
     grep -aq 'does not stage: the --tar sources are too small' "$bs_log" || why+=" [an unsized tree staged]"
     rm -rf "$bs_t"
     [[ -z "$why" ]] && pass "several inputs and --tar stage by default; --tar rebuilds on the CPU" \
@@ -16959,18 +17171,24 @@ PYEOF
   # An 8-CPU mask cannot grant more than a quota (or more CPUs than the host
   # has).  The other declines still run when the high-budget case is unavailable.
   bs_high=$(bs_allowance "$bs_log" "$bs8")
-  if (( bs_high > 4 )); then
+  if (( bs_high > 2 )); then
     grep -aq 'does not stage: enough CPUs' "$bs_log" || why+=" [$bs_high CPUs]"
   fi
-  "${bs_env[@]}" taskset -c "$bs4" "$GZSTD" -vv -19 -f -c "$bs_src" 2> "$bs_log" > /dev/null
+  # 4 CPUs stage no more (v0.18.68: the cap is 2).
+  "${bs_env[@]}" taskset -c "$bs4" "$GZSTD" -vv -f -c "$bs_src" 2> "$bs_log" > /dev/null
+  bs_mid=$(bs_allowance "$bs_log" "$bs4")
+  if (( bs_mid > 2 )); then
+    grep -aq 'does not stage: enough CPUs' "$bs_log" || why+=" [$bs_mid CPUs]"
+  fi
+  "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -19 -f -c "$bs_src" 2> "$bs_log" > /dev/null
   grep -aq 'does not stage: a compression level' "$bs_log" || why+=" [-19]"
-  "${bs_env[@]}" taskset -c "$bs4" "$GZSTD" -vv -f -c "$bs_src" 2> "$bs_log" | cat > /dev/null
+  "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -f -c "$bs_src" 2> "$bs_log" | cat > /dev/null
   grep -aq 'does not stage: the output could not be discarded' "$bs_log" || why+=" [pipe]"
-  "${bs_env[@]}" GZSTD_DEBUG_AUTO_STAGE=0 taskset -c "$bs4" "$GZSTD" -vv -f -c "$bs_src" 2> "$bs_log" > /dev/null
+  "${bs_env[@]}" GZSTD_DEBUG_AUTO_STAGE=0 taskset -c "$bs_lo" "$GZSTD" -vv -f -c "$bs_src" 2> "$bs_log" > /dev/null
   grep -aq 'does not stage: switched off' "$bs_log" || why+=" [switch]"
-  "${bs_env[@]}" taskset -c "$bs4" "$GZSTD" -vv --hybrid -f -c "$bs_src" 2> "$bs_log" > /dev/null
+  "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv --hybrid -f -c "$bs_src" 2> "$bs_log" > /dev/null
   bs_lines "$bs_log" | grep -aq '^\[STAGE\] [0-9]* CPUs allowed' && why+=" [--hybrid staged]"
-  "${bs_env[@]}" taskset -c "$bs4" "$GZSTD" -vv -d -f -c "$bs_zst" 2> "$bs_log" > /dev/null
+  "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -d -f -c "$bs_zst" 2> "$bs_log" > /dev/null
   grep -aq 'does not stage: decompression keeps the default' "$bs_log" || why+=" [-d]"
   [[ -z "$why" ]] && pass "a level, a pipe, --hybrid, -d or enough CPUs keep the default" \
     || fail "a level, a pipe, --hybrid, -d or enough CPUs keep the default" "$why"
@@ -17028,7 +17246,7 @@ PYEOF
   "$GZSTD" -d -q --cpu-only -c "$bs_ff" 2>/dev/null | cmp -s - "$bs_ffg" || why+=" [--cpu-only bytes]"
   # The DEFAULT on the same small budget does not stage a decode, so it reads
   # the stream and decodes every byte.
-  "${bs_env[@]}" timeout --foreground -k 10 120 taskset -c "$bs4" \
+  "${bs_env[@]}" timeout --foreground -k 10 120 taskset -c "$bs_lo" \
     "$GZSTD" -d -q -c "$bs_ff" > "$bs_out" 2> "$bs_log"; rc=$?
   [[ $rc -eq 0 ]] && cmp -s "$bs_out" "$bs_ffg" || why+=" [default exit $rc or bytes]"
   [[ -z "$why" ]] && pass "--direct-stage: a table entry spanning identical frames exits 4" \
