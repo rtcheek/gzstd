@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.18.68  
+**Covers:** v0.9.50 → v0.18.69  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,95 @@
 
 ---
 
+
+## v0.18.69 — an O_DIRECT output is paced by its drain, not by its copies, so cards that cannot beat it stay off; the extract pool's GPU streams check each frame on the device; and a --gpu-batch the pool's streams honour is no longer called ineffective (ROADMAP 49)
+
+**An O_DIRECT output's pace is the pace its drain thread writes at (ROADMAP 49(d)).**  DirectWriter's write()
+copies into one of four 16 MiB buffers and returns; a thread of its own drains them.  The bringup sampler's output
+pace (v0.18.68) timed the writer around write(), so until the buffers filled it measured a memcpy: a --hybrid
+compress into one /dev/shm file at 4 CPUs, whose pool (1.78 GiB/s) never outran the drain (2.1), read the output
+at 3.6-17 GiB/s at its 0.25-0.41 s decision, engaged two cards and lost 1.0-1.3 s (11.5-11.8 s against
+--cpu-only's 10.5).  The drain now counts the bytes it writes beside its time, both samplers (compress and
+decompress) read them, and the output's pace is the slowest of the three: the output thread's, its writes', the
+drain's.  The drain adds a write's bytes and time, and a sample reads them, under one bookkeeping lock (never held
+across a write): read apart, a first sample holding a write's time without its bytes makes the window's difference
+read high, so the cards engage.  A sparse output (a run of zeros becomes a hole the drain never writes) leaves the
+drain's pace out from its first hole: its bytes no longer measure the pool's logical output, and the other two
+paces stand, as in v0.18.68.  -vv: "[GPU] bringup sink: the O_DIRECT output's own writes take X GiB/s", or
+"... sparse output excludes the O_DIRECT drain's physical-byte pace".  MEASURED, 8-H100 server, two idle cards, 4 node-1 CPUs, 24 GiB, --hybrid compress: into
+one /dev/shm file it declines in 6 runs of 6, 10.43-10.58 s (--cpu-only 10.5); to /dev/null the cards still
+engage (5.8-6.2 s); into an NVMe file they still engage and win, 8.66-8.72 s against --cpu-only's 10.12-10.18.
+No keep-or-revert was needed for this case, as ROADMAP 49 had guessed: the decision was right once its input was.
+Test hook: GZSTD_DEBUG_DIRECT_WRITE_US=N counts each drained write N microseconds longer than it took, without
+sleeping, so the buffers never fill and only the drain's own pace can show a slow device.
+
+**The --tar extract pool's GPU streams check each frame's content checksum on the device (ROADMAP 49(b)).**  The
+pool's decoder copied every frame back and hashed it again on the host, a pass over its bytes on the stream's
+thread; the streaming decompressor has hashed on the device all along.  It now launches the same kernel before the
+copies back, queues its metadata copies on its own stream instead of the null stream (a device-wide barrier with
+--gpu-streams N), and parks on a blocking-sync event instead of spinning; its slots are 256-aligned for the hash.
+A frame whose status, size or checksum disagrees still goes to the CPU rescue.  Its workspace is sized from
+nvCOMP's shape bound, as the streaming decoder's is, not from the exact per-batch query (a wait before it, and the
+query the streaming decoder measured faulting the device at real batch sizes); every good frame's copy back is
+queued and waited for once, not once a frame; and a CUDA error after copies were queued drains the stream before
+their host buffers (the frames, the reader's input) are freed.  MEASURED (24 GiB into /dev/shm, 4
+CPUs, two cards, the streams eager): 6.65-6.94 ms a frame against 7.38-7.45, the streams' CPU 0.5-0.9 s less, the
+run the same.  GZSTD_DEBUG_POOL_GPU_CORRUPT now flips its byte in VRAM before the hash, so its cell tests the
+device check.
+
+**What ROADMAP 49(b) thought this path lost on, it did not.**  A four-slot pinned ring each way changed neither the
+run (13.5-14.2 s against 13.6-13.7) nor the streams' CPU time, and pinning its 116 MiB a stream slowed each card's
+start from 481-597 ms to 560-819: built and dropped.  At steady state the streams run at the writer-bound rate of
+the CPU pool (2.3-2.4 GiB/s against 2.5), at ~0.3 CPU-s a GiB against ~0.85 for a CPU decoder.  What the eager
+streams lose (13.4-14.2 s against --cpu-only's 9.7-10.4) is the eager start's synchronous wait for CUDA and the
+card ranking (~3 s; --adapt's lazy start does not wait), the frame budget's growth from 6 to 134 (the CPU pool alone
+at 134: 11.0-11.7 s), and writers whose kernel time rises ~2 s each while GPU frames flow (cause not found: not the
+copies, bursts, spinning, NUMA, one file's lock, a CUDA context or a memory cgroup).  --adapt's keep-or-revert
+(v0.18.68) retires such streams per host.
+
+**--gpu-batch is no longer called ineffective where the pool's streams honour it.**  "warning: --gpu-batch does not
+reach indexed --tar extraction ... no effect" was printed under the GZSTD_POOL_GPU hook, whose streams take
+--gpu-batch as --adapt's do (it moved their frame budget: 134, 38, 22, 14).  The warning is now decided after
+the extractor's pool-or-inline choice, from the route it took: a pool with GPU streams (the hook, --adapt's lazy
+start, a routed request) does not name it; an archive decoded inline, hook or not, still does.
+
+**Characterized, not changed (ROADMAP 49(c)):** 24 engaged 4-CPU compresses to /dev/null: 22 ended 0.20-0.28 s
+after their last GPU batch; two took 1.15 and 1.68 s to free their buffers.  The steady ~0.35 s exit is the
+kernel's context teardown (_Exit does not shorten it); skipping the release removed the slow tails in 12 runs of
+12, but a run of several inputs frees and reallocates between them, so it is not taken for a driver stall about
+one run in twelve.  **Left open (ROADMAP 49(a)):** a declined sample's ~7 GB read-ahead, with its design question
+(a shallow queue that fills cannot say by how much the reader is faster); its own arc.
+
+**Also:** the -vv [WRITER] split of an O_DIRECT output's busy time subtracted the drain threads' write time from
+the producer's copy time, though the two overlap, and clamped it (reporting the drain at 100% and the copy at 0);
+it now gives the producer's copy-and-queue share and the drain's summed seconds separately.
+
+**Tests:** the -e sampler cell's sink-direct (decode), comp-direct (compress) and sparse (the decode with 64 MiB
+of zeros in front) arms, and three arms in the knobs cell (a pool's hook --gpu-batch not named; a plain run's and
+an inline hook run's still named).  No cell added.  The sparse arm requires the exclusion line, not only the
+absence of the drain's (a sample decided before 32 MiB had drained would show neither).  On a loaded host (load
+128-158 of 256) the sink-direct decode's sample declined on the reader's test, which runs first, so that arm
+requires the drain's pace measured and applied and, when the reader's test decided, notes it instead of failing.
+Nine deliberately broken builds, each caught by the check meant for it: no drain term; no byte count; either
+sampler without the drain's counters; no device checksum compare; the hook counted as a GPU route even inline; the
+route never counted; the sparse flag ignored; the sparse flag never set.
+
+**Codex review (gpt-6.1-sol, xhigh), round 1: NOT SAFE TO STAGE, six findings, all fixed as above.**  (1) CRITICAL:
+a CUDA error after the pool's copies were queued could free their host buffers under a pending copy.  (2) HIGH:
+reading the drain's two counters in order (bytes first, acquire) only made each sample conservative, not the
+difference between two.  (3) HIGH: a sparse output compared physical bytes with logical ones.  (4) MEDIUM: n + 2
+waits a healthy batch, now 2.  (5) MEDIUM: the hook counted as a GPU route even where the archive was decoded
+inline.  (6) LOW: the -vv writer split.  **Round 2: all six CORRECT as applied** (no lock-order cycle in the
+bookkeeping lock; the catch's drain stays inside the watchdog's batch phase); one MEDIUM, fixed: the new sparse
+arm passed on an absence alone, so the sample now says when it leaves the drain's pace out, and the arm requires
+that line.  **Round 3: SAFE TO STAGE**, a clean round (it accepted the sink-direct arm's
+reader-test note: the assertions that catch a broken drain measurement still hold).
+
+**Suites:** -e on the 8-GPU server 976 passed, 1 failed, 1 skipped of 978 in 29m15s.  The failure was the
+sampler cell's v0.18.68 arms (surplus, behind, sink, sink-room, sink-real) while another tenant held the host at
+load ~150 of 256: the reader read 40-106 frames/s, so the one-worker pool kept up and no arm could fall behind its
+reader; the cell alone on the quiet host afterwards: PASS twice.  The new arms passed in the loaded run too.  The
+skip is the timing cell v0.18.68 also skipped.  The CPU-only build: 424 passed, 0 failed, 167 skipped, as expected.
 
 ## v0.18.68 — the GPUs start only where they can repay their start: the output's pace caps a GPU's saving, a pipe needs the CPUs behind by enough, --adapt's extract pool keeps its GPU streams only when they help, a small CPU budget stages only up to 2 CPUs, and a count too short to rate keeps a floor
 

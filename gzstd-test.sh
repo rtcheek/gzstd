@@ -7380,7 +7380,7 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
   # asserted, never a machine's speed or a CUDA startup duration.
   if $EXTENSIVE; then
     bh_t="a decode or compress starts no GPU while its CPU pool keeps up with the reader"
-    bh_why=""
+    bh_why=""; bh_note=""
     head -c 805306368 /dev/urandom 2>/dev/null | base64 -w0 2>/dev/null | head -c 1073741824 > "$TMPDIR/bh.b64"
     "$GZSTD" -q --cpu-only -k -f "$TMPDIR/bh.b64" -o "$TMPDIR/bh.zst" 2>/dev/null || bh_why+=" fixture"
     bh_run() {   # bh_run NAME ENV... -> $TMPDIR/bh.err
@@ -7460,6 +7460,69 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
         && grep -qa 'bringup sample:.*the output sets the pace: the writer takes' "$TMPDIR/bh.err" \
         && ! grep -qa 'test override' "$TMPDIR/bh.err" \
         && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" sink-real:[$(bh_err)]"
+    # AN O_DIRECT OUTPUT'S OWN PACE (v0.18.69, ROADMAP 49(d)).  Its write() copies into
+    # one of DirectWriter's four buffers and returns; a thread of its own drains them.
+    # While the drain keeps up, the writer is timed at memcpy speed: a compress into one
+    # /dev/shm file (4 CPUs, 8-H100 server) read 3.6-17 GiB/s against the 2.1 its drain
+    # wrote, and engaged cards that lost 1.0-1.3 s.  GZSTD_DEBUG_DIRECT_WRITE_US counts
+    # each drained write 200 ms longer than it took (~80 MiB/s) WITHOUT slowing it, so
+    # the buffers never fill and only the drain's own pace can show the slow device.  A
+    # TMPDIR that takes no O_DIRECT has no drain: the arm is not exercised there.
+    env GZSTD_DEBUG_GPU_GUARD_SEC=0.05 GZSTD_DEBUG_DIRECT_WRITE_US=200000 timeout --foreground -k 10 120 \
+      "$GZSTD" -d --hybrid --direct -T 1 -vv -k -f "$TMPDIR/bh.zst" -o "$TMPDIR/bh.out" \
+      2>"$TMPDIR/bh.err" || bh_why+=" sink-direct:rc=$?"
+    cmp -s "$TMPDIR/bh.out" "$TMPDIR/bh.b64" || bh_why+=" sink-direct:bytes"
+    if tr '\r' '\n' < "$TMPDIR/bh.err" | grep -aq '^\[O_DIRECT\] named output using O_DIRECT'; then
+      { grep -qaE "bringup sink: the O_DIRECT output's own writes take 0\.0[0-9] GiB/s" "$TMPDIR/bh.err" \
+          && grep -qaE 'bringup sink:.*the writer takes 0\.0[0-9],' "$TMPDIR/bh.err" \
+          && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" sink-direct:[$(bh_err)]"
+      # The reader's test runs before the output's: on a loaded host the one-worker pool
+      # can keep up with a slowed reader, and the sample declines on that first (seen
+      # at load 128-158 of 256 CPUs).  The drain's pace was still measured and applied
+      # (the two lines above); only the decision's reason is then not this arm's.
+      if ! grep -qa 'bringup sample:.*the output sets the pace' "$TMPDIR/bh.err"; then
+        if grep -qa 'bringup sample:.*keeps up with the reader' "$TMPDIR/bh.err"; then
+          bh_note+=" (sink-direct: the reader's test decided first)"
+        else
+          bh_why+=" sink-direct:reason:[$(bh_err)]"
+        fi
+      fi
+    else
+      bh_note+=" (the O_DIRECT arms not exercised: TMPDIR takes no O_DIRECT)"
+    fi
+    # The same for a compress, whose sample is its own (the 49(d) case itself).
+    env GZSTD_DEBUG_GPU_GUARD_SEC=0.05 GZSTD_DEBUG_DIRECT_WRITE_US=200000 timeout --foreground -k 10 120 \
+      "$GZSTD" --hybrid --direct -T 1 -vv -k -f "$TMPDIR/bh.b64" -o "$TMPDIR/bhc.zst" \
+      2>"$TMPDIR/bh.err" || bh_why+=" comp-direct:rc=$?"
+    "$GZSTD" --cpu-only -d -q -c "$TMPDIR/bhc.zst" 2>/dev/null | cmp -s - "$TMPDIR/bh.b64" \
+      || bh_why+=" comp-direct:bytes"
+    rm -f "$TMPDIR/bhc.zst"
+    if tr '\r' '\n' < "$TMPDIR/bh.err" | grep -aq '^\[O_DIRECT\] named output using O_DIRECT'; then
+      { grep -qaE "bringup sink: the O_DIRECT output's own writes take 0\.0[0-9] GiB/s" "$TMPDIR/bh.err" \
+          && grep -qaE 'bringup sink:.*the writer takes 0\.0[0-9],' "$TMPDIR/bh.err" \
+          && grep -qa 'bringup sample:.*the output sets the pace' "$TMPDIR/bh.err" \
+          && ! grep -qaE '[0-9]+ device workers? online|device\(s\) online' "$TMPDIR/bh.err"; } \
+        || bh_why+=" comp-direct:[$(bh_err)]"
+    fi
+    # A SPARSE OUTPUT KEEPS THE OTHER TWO PACES (v0.18.69 review).  A run of zeros becomes
+    # a hole the drain never writes, so the drain's bytes stop measuring the pool's
+    # logical output: the first hole takes the drain's pace out of the sample.  The
+    # sink-direct decode with 64 MiB of zeros in front (sized frames of zeros ahead of
+    # bh.zst): the hole is made, the bytes are right, and the drain's pace is not used.
+    # Require the exclusion itself to be observed: absence of a drain-rate line can
+    # also mean this run decided before 32 MiB of physical writes had drained.
+    { head -c 67108864 /dev/zero | "$GZSTD" -q --cpu-only -c && cat "$TMPDIR/bh.zst"; } \
+      > "$TMPDIR/bhs.zst" 2>/dev/null || bh_why+=" sparse:fixture"
+    env GZSTD_DEBUG_GPU_GUARD_SEC=0.05 GZSTD_DEBUG_DIRECT_WRITE_US=200000 timeout --foreground -k 10 120 \
+      "$GZSTD" -d --hybrid --direct -T 1 -vv -k -f "$TMPDIR/bhs.zst" -o "$TMPDIR/bh.out" \
+      2>"$TMPDIR/bh.err" || bh_why+=" sparse:rc=$?"
+    { head -c 67108864 /dev/zero; cat "$TMPDIR/bh.b64"; } | cmp -s - "$TMPDIR/bh.out" || bh_why+=" sparse:bytes"
+    rm -f "$TMPDIR/bhs.zst"
+    if tr '\r' '\n' < "$TMPDIR/bh.err" | grep -aq '^\[O_DIRECT\] named output using O_DIRECT'; then
+      { grep -qa 'bringup sink: sparse output excludes the O_DIRECT drain' "$TMPDIR/bh.err" \
+          && ! grep -qa "the O_DIRECT output's own writes" "$TMPDIR/bh.err"; } \
+        || bh_why+=" sparse:[$(bh_err)]"
+    fi
     # A COMPRESS ASKS THE WAITING TEST TOO (v0.18.49).  A cold input's pread readers can
     # leave a pool that keeps up with nothing waiting (8-16 CPUs on the 8-H100 server:
     # two cards took 0-1 frames and cost 7-8%).  Synthetic live-reader signals and
@@ -7757,7 +7820,7 @@ for e in d.get("entries",{}).values():
       [[ "$bh_got" == "${bh_c#*=}:0" ]] || bh_why+=" sink-bound(${bh_c%=*})=$bh_got"
     done
     rm -f "$TMPDIR/bh.b64" "$TMPDIR/bh.zst" "$TMPDIR/bh.out" "$TMPDIR/bh.err"
-    [[ -z "$bh_why" ]] && pass "$bh_t" || fail "$bh_t" "$bh_why"
+    [[ -z "$bh_why" ]] && pass "$bh_t" "$bh_note" || fail "$bh_t" "$bh_why"
   fi
 
   # THIS MACHINE'S HYBRID PRICE (v0.18.57, ROADMAP 42a).  --calibrate FILE files a price
@@ -14571,6 +14634,34 @@ grep -aq 'do not reach\|does not reach' "$tk/err" && tk_why+=" [the serial walk 
 rm -rf "$tk/o"; mkdir -p "$tk/o"
 "$GZSTD" -d --tar -q --throttle-frames=64 "$tk/a.tzst" -C "$tk/o" 2>"$tk/err" || tk_why+=" [-q rc=$?]"
 [[ -s "$tk/err" ]] && tk_why+=" [-q printed: $(head -c 120 "$tk/err")]"
+# The GZSTD_POOL_GPU hook starts the pool's GPU streams, which honour --gpu-batch as
+# --adapt's do: it was named as having no effect while it moved the pool's budget
+# (v0.18.69).  Force the pool so the hook actually reaches it; no card need start.
+if has_nvcomp; then
+  rm -rf "$tk/o"; mkdir -p "$tk/o"
+  env GZSTD_FORCE_POOL=1 GZSTD_POOL_GPU=1 CUDA_VISIBLE_DEVICES= "$GZSTD" -d --tar --gpu-batch=8 "$tk/a.tzst" -C "$tk/o" \
+    2>"$tk/err" || tk_why+=" [hook rc=$?]"
+  grep -aq 'gpu-batch does not reach' "$tk/err" && tk_why+=" [the hook's --gpu-batch named]"
+  rm -rf "$tk/o"; mkdir -p "$tk/o"
+  env CUDA_VISIBLE_DEVICES= "$GZSTD" -d --tar --gpu-batch=8 "$tk/a.tzst" -C "$tk/o" \
+    2>"$tk/err" || tk_why+=" [--gpu-batch rc=$?]"
+  grep -aq 'warning: --gpu-batch does not reach indexed --tar extraction' "$tk/err" \
+    || tk_why+=" [--gpu-batch with no GPU on the route not named]"
+  # The hook alone does not force a pool: a trivial-decode archive stays inline,
+  # so its --gpu-batch still has no effect and must be named.  --hybrid preserves
+  # that request even if the input-size default would otherwise choose cpu-only.
+  mkdir -p "$tk/inline"
+  head -c 1048576 /dev/urandom > "$tk/inline/a"
+  cp "$tk/inline/a" "$tk/inline/b"
+  "$GZSTD" -q -f --tar --cpu-only --chunk-size=1 -C "$tk/inline" . -o "$tk/i.tzst" \
+    2>/dev/null || tk_why+=" [inline fixture rc=$?]"
+  rm -rf "$tk/o"; mkdir -p "$tk/o"
+  env GZSTD_POOL_GPU=1 CUDA_VISIBLE_DEVICES= "$GZSTD" -d --tar --hybrid -T2 --gpu-batch=8 \
+    "$tk/i.tzst" -C "$tk/o" 2>"$tk/err" || tk_why+=" [inline hook rc=$?]"
+  diff -r "$tk/inline" "$tk/o" >/dev/null 2>&1 || tk_why+=" [inline hook extract differs]"
+  grep -aq 'warning: --gpu-batch does not reach indexed --tar extraction' "$tk/err" \
+    || tk_why+=" [the inline hook's unused --gpu-batch not named]"
+fi
 [[ -z "$tk_why" ]] && pass "knobs an indexed -d --tar route does not read are named once" \
   || fail "knobs an indexed -d --tar route does not read are named once" "$tk_why"
 rm -rf "$tk"

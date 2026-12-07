@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.18.68";
+static constexpr const char * GZSTD_VERSION = "0.18.69";
 //
 // Architecture overview:
 //
@@ -12181,6 +12181,9 @@ struct GpuSinkSample {
   uint64_t consumer_idle_ns = 0;   // the output side waiting for frames, a wait in progress included
   uint64_t consumed_bytes = 0;     // the bytes it has taken
   uint64_t io_ns = 0;              // time inside the writes themselves (0: not timed)
+  uint64_t dev_ns = 0;             // an O_DIRECT output's drain thread: time inside its writes
+  uint64_t dev_bytes = 0;          // ... and the bytes they moved (both reset per output)
+  bool dev_sparse = false;        // this sample explicitly excluded the physical-byte pace
   uint64_t job_in_bytes = 0;       // the whole job's input (what `progress` is a share of)
   int pool_workers = 0;
   const char * consumer = "writer";
@@ -12192,8 +12195,10 @@ struct GpuSinkSample {
 // that much while busy less than 5 ms -- one that waits for frames, as /dev/null
 // does -- has no measured pace, only a floor (taken / 5 ms) in `c_floor`.
 static void gpu_sink_rates(const GpuSinkSample & a, const GpuSinkSample & b, double span_s,
-                           double & pool, double & out, double & c_floor)
+                           double & pool, double & out, double & c_floor,
+                           double * dev_rate = nullptr)
 {
+  if (dev_rate) *dev_rate = -1.0;
   constexpr double GIB = double(1ULL << 30), MIN_BYTES = double(32ULL << 20), MIN_BUSY = 0.005;
   pool = out = c_floor = -1.0;
   const double cpu = double(b.pool_cpu_ns - a.pool_cpu_ns) / 1e9;
@@ -12206,6 +12211,21 @@ static void gpu_sink_rates(const GpuSinkSample & a, const GpuSinkSample & b, dou
   if (taken < MIN_BYTES) return;
   if (cbusy >= MIN_BUSY) out = taken / cbusy / GIB;
   if (io >= 0.002 && (out < 0.0 || taken / io / GIB < out)) out = taken / io / GIB;
+  // THE DEVICE'S OWN PACE (v0.18.69, ROADMAP 49(d)).  An O_DIRECT output's write()
+  // copies into one of DirectWriter's four buffers and returns; a thread of its own
+  // drains them.  Until they fill, the writer is timed at memcpy speed: a compress
+  // into one /dev/shm file, 4 CPUs, read 3.6-17 GiB/s at 0.25-0.41 s while the drain
+  // wrote 2.1, and engaged cards that lost 1.0-1.3 s (11.5-11.8 s against --cpu-only's
+  // 10.5).  Both snapshots contain matched write-time/byte totals.  Output changes
+  // cannot straddle this window: the sampler ends before its output is finalized.
+  if (b.dev_bytes >= a.dev_bytes && b.dev_ns >= a.dev_ns) {
+    const double moved = double(b.dev_bytes - a.dev_bytes);
+    const double dev = double(b.dev_ns - a.dev_ns) / 1e9;
+    if (moved >= MIN_BYTES && dev >= 0.002) {
+      if (dev_rate) *dev_rate = moved / dev / GIB;
+      if (out < 0.0 || moved / dev / GIB < out) out = moved / dev / GIB;
+    }
+  }
   if (out < 0.0) c_floor = taken / MIN_BUSY / GIB;
 }
 
@@ -12936,7 +12956,7 @@ static bool gpu_bringup_worth_it(const Options & opt,
     // busy 5 ms.  An output side that waits for frames all the time (/dev/null, or a
     // pool far behind) never shows a capacity, so this test stays out, as it does for
     // -t, which writes nothing, and on the synthetic signal without the rates hook.
-    double sink_save = -1.0, pool_gibs = -1.0, sink_gibs = -1.0, rem_gib = -1.0;
+    double sink_save = -1.0, pool_gibs = -1.0, sink_gibs = -1.0, rem_gib = -1.0, dev_gibs = -1.0;
     const char * consumer = "writer";
     if (sink && rate > 0.0) {
       if (hook_pool > 0.0) {
@@ -12946,8 +12966,10 @@ static bool gpu_bringup_worth_it(const Options & opt,
       } else if (!test_signal && p > 0.0) {
         const GpuSinkSample k = sink();
         consumer = k.consumer;
+        if (k.dev_sparse)
+          vlog(V_DEBUG, opt, "[GPU] bringup sink: sparse output excludes the O_DIRECT drain's physical-byte pace\n");
         double floor_unused = -1.0;
-        gpu_sink_rates(sk_first, k, t - t_first, pool_gibs, sink_gibs, floor_unused);
+        gpu_sink_rates(sk_first, k, t - t_first, pool_gibs, sink_gibs, floor_unused, &dev_gibs);
         // The job's whole output, at the pool's ratio so far, and the share not done.
         if (k.job_in_bytes > 0 && k.pool_in_bytes > 0)
           rem_gib = (1.0 - p) * double(k.job_in_bytes) * double(k.pool_out_bytes)
@@ -12968,6 +12990,12 @@ static bool gpu_bringup_worth_it(const Options & opt,
             pool_gibs > 0.0 ? "measured" : "not measured yet", consumer,
             sink_gibs > 0.0 ? "measured" : "waits for frames or has not taken enough to measure");
         vlog(V_DEBUG, opt, w);
+        // Which pace the writer's is: an O_DIRECT output's drain, when it was read.
+        if (dev_gibs > 0.0) {
+          std::snprintf(w, sizeof w, "[GPU] bringup sink: the O_DIRECT output's own writes "
+                        "take %.2f GiB/s\n", dev_gibs);
+          vlog(V_DEBUG, opt, w);
+        }
       }
     }
     const bool sink_short = sink_save >= 0.0 && sink_save <= guard_sec;
@@ -14080,11 +14108,39 @@ private:
 #endif
 static inline uint64_t now_ns();   // defined below; used by DirectWriter write timing
 static uint64_t get_available_ram_bytes();   // defined below; sizes DirectWriter's buffers
-// -v writer breakdown: time inside the O_DIRECT ::write syscall, kept at file
+// -vv writer breakdown: summed time inside the DirectWriter's pwrite calls, kept at file
 // scope so the [WRITER] summary can read it after the DirectWriter is destroyed
 // (g_direct_writer is null by summary time).  Reset per output in open().
 static std::atomic<uint64_t> g_odirect_write_ns{0};
+// ... and the bytes those writes moved, so the bringup sample can read the device's
+// own pace (v0.18.69, gpu_sink_rates): write() only copies into a buffer this
+// thread drains, so the producer's timing of it is a memcpy until the buffers fill.
+static uint64_t g_odirect_write_bytes = 0;   // protected by g_odirect_stats_m
+static std::mutex g_odirect_stats_m;
+static bool g_odirect_sparse = false;       // protected by g_odirect_stats_m
 static std::atomic<bool>     g_odirect_used{false};
+#ifdef HAVE_NVCOMP
+// Publish and read the pair together, including with two drain threads.  Loading
+// bytes before time with release/acquire only makes ONE snapshot conservative:
+// time ahead of bytes in the first snapshot is subtracted from the second, so
+// their DELTA can read high.  The lock covers bookkeeping only, never a write.
+static inline void gpu_sink_dev(GpuSinkSample & k)
+{
+  // A buffered output after an earlier direct output has no drain to describe.
+  if (!g_odirect_used.load(std::memory_order_relaxed)) return;
+  std::lock_guard<std::mutex> lk(g_odirect_stats_m);
+  // Physical write bytes and the pool's logical output bytes have different
+  // units once zeros become holes.  Keep the consumer/io measurements then;
+  // a physical 1 GiB/s is not a logical 1 GiB/s ceiling for sparse output.
+  if (g_odirect_sparse) {
+    k.dev_sparse = true;
+    k.dev_bytes = k.dev_ns = 0;
+    return;
+  }
+  k.dev_bytes = g_odirect_write_bytes;
+  k.dev_ns = g_odirect_write_ns.load(std::memory_order_relaxed);
+}
+#endif
 class DirectWriter {
 public:
   static constexpr size_t ALIGN = 4096;          // filesystem block alignment
@@ -14263,7 +14319,12 @@ private:
     wt_exited_ = wt2_exited_ = false;
     free_.clear(); for (int i = 1; i < NBUF; ++i) free_.push_back(i);  // 0 is the first fill buffer
     ops_.clear();
-    g_odirect_write_ns.store(0, std::memory_order_relaxed);  // -v: per-output write-time
+    {
+      std::lock_guard<std::mutex> lk(g_odirect_stats_m);
+      g_odirect_write_ns.store(0, std::memory_order_relaxed);  // -v: per-output write-time
+      g_odirect_write_bytes = 0;
+      g_odirect_sparse = false;
+    }
     g_odirect_used.store(true, std::memory_order_relaxed);
     // The write thread starts at the first op (enqueue), not here (v0.18.24).
     // An output smaller than one 16 MiB buffer never queues one before
@@ -14514,6 +14575,10 @@ public:
   bool seek_forward(size_t offset) {
     std::lock_guard<std::timed_mutex> prod(prod_m_);   // see flush_for_exit
     if (fd_ < 0 || werr_.load(std::memory_order_relaxed)) return false;
+    if (offset > 0) {
+      std::lock_guard<std::mutex> lk(g_odirect_stats_m);
+      g_odirect_sparse = true;   // before a queued hole can count as consumed bytes
+    }
     if (buf_used_ > 0) {
       size_t tail = buf_used_ - (buf_used_ / ALIGN) * ALIGN;  // normally 0 (aligned seek point)
       enqueue({OP_WRITE, cur_bi_, buf_used_, tail, logical_written_});
@@ -14691,7 +14756,20 @@ private:
                                          (off_t)(file_base_ + op.off + body));
         }
       }
-      g_odirect_write_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+      // GZSTD_DEBUG_DIRECT_WRITE_US=N (test-only, v0.18.69): each write is COUNTED N
+      // microseconds longer than it took, not slept: a device the drain keeps up with
+      // never fills the buffers, so only its own pace can show it (gpu_sink_rates).
+      static const uint64_t dw_add_ns = [] {
+        const char * e = std::getenv("GZSTD_DEBUG_DIRECT_WRITE_US");
+        const long v = e ? std::strtol(e, nullptr, 10) : 0L;
+        return v > 0 && v <= 1000000 ? uint64_t(v) * 1000u : uint64_t(0);
+      }();
+      const uint64_t write_ns = now_ns() - t0 + dw_add_ns;
+      {
+        std::lock_guard<std::mutex> lk(g_odirect_stats_m);
+        g_odirect_write_ns.fetch_add(write_ns, std::memory_order_relaxed);
+        if (ok) g_odirect_write_bytes += op.len;
+      }
       if (!ok) werr_.store(true, std::memory_order_relaxed);
       { std::lock_guard<std::mutex> lk(mx_); free_.push_back(op.bi); }
       cv_free_.notify_one();
@@ -30395,6 +30473,11 @@ static Containment fd_containment(int start_fd,
 // throw-on-error CUDA/nvCOMP checks.
 static void checkCuda(cudaError_t st, const char * msg);
 static void checkNvcomp(nvcompStatus_t st, const char * msg);
+// The device content-checksum kernel (gpuverify.cu), which the pool decoder
+// shares with the streaming decompressor (v0.18.69).
+extern "C" void gzx_launch_xxh64(const void * base, size_t stride,
+                                 const size_t * sizes, size_t n_chunks,
+                                 unsigned int * out, cudaStream_t stream);
 // Bitmask: a device whose stuck batch was reclaimed, and whose worker was given up
 // on and left parked inside CUDA -- by GPU decompression (GzDecompInflight) or by
 // the --tar decode pool's watchdog.  Read by decompress_nvcomp (detach instead of
@@ -34619,9 +34702,10 @@ static FrameBuf decode_seek_frame(int fd,
 // clean data error (genuine corruption), exactly matching the CPU path.
 //
 // Deliberately lean vs the streaming decompress_nvcomp worker: no auto-tuner,
-// no HybridSched, no ResultStore, no pinned-memory budget, no
-// out-buffer recycling.  It just turns {frame indices} into {FrameBufs} on a
-// GPU-rich box whose few CPU decoders would otherwise leave the streams idle.
+// no HybridSched, no ResultStore.  It just turns {frame indices} into
+// {FrameBufs} on a GPU-rich box whose few CPU decoders would otherwise leave the
+// streams idle.  Its checksum and its waits are the streaming worker's, though
+// (v0.18.69): see d_ck.
 // nvCOMP zstd decode is capped at GPU_SUBCHUNK_MAX per chunk, so the caller
 // must route any frame with a larger decompressed size to the CPU path; this
 // decoder assumes every k it is handed decompresses to <= GPU_SUBCHUNK_MAX.
@@ -34629,17 +34713,38 @@ struct PoolGpuDecoder {
   int device_id = -1;
   cudaStream_t stream{};
   size_t cap_batch    = 0;   // most frames per nvCOMP call (VRAM-fit clamped)
-  size_t stride_comp  = 0;   // per-slot compressed-input bytes
-  size_t stride_decomp = 0;  // per-slot decompressed-output bytes
+  size_t stride_comp  = 0;   // per-slot compressed-input bytes (256-aligned)
+  size_t stride_decomp = 0;  // per-slot decompressed-output bytes (256-aligned)
+  size_t max_usz      = 0;   // the largest frame, as nvCOMP's temp query wants it
   size_t temp_bytes   = 0;   // current nvCOMP workspace size (grows on demand)
 
   void *  d_comp = nullptr, * d_decomp = nullptr, * d_temp = nullptr;
   void ** d_comp_ptrs = nullptr, ** d_decomp_ptrs = nullptr;
   size_t * d_comp_sizes = nullptr, * d_decomp_sizes = nullptr, * d_actual = nullptr;
   nvcompStatus_t * d_stats = nullptr;
+  // THE CONTENT CHECKSUM IS HASHED ON THE DEVICE (v0.18.69, ROADMAP 49(b)), as the
+  // streaming decompressor has done all along: until then every frame this
+  // decoder brought back was hashed again on the host, a pass over its bytes on
+  // the stream's thread.  Each frame's XXH64, low 32 bits.
+  unsigned int * d_ck = nullptr;
+  // Every normal wait on the device parks on an OS wait (cudaEventBlockingSync), as the
+  // streaming worker's drain does: CUDA's default on a host with more logical
+  // CPUs than contexts is to SPIN, and on a small CPU budget a spinning stream
+  // takes a CPU from the writers for the whole kernel.
+  //
+  // NOT PINNED STAGING.  Built and measured (8-H100 server, 4 CPUs, two cards, a
+  // 24 GiB extract into /dev/shm, the streams eager): a four-slot pinned ring each
+  // way changed neither the run (13.5-14.2 s against 13.6-13.7) nor the streams'
+  // CPU time, and pinning its 116 MiB a stream slowed each card's start from
+  // 481-597 ms to 560-819.  The copies were never what this path lost on there:
+  // that extract is writer-bound, and a stream's whole host cost is ~0.3 CPU-s a
+  // GiB against ~0.85 for a CPU decoder (ROADMAP 49(b)).
+  cudaEvent_t done_ev{};
 
   std::vector<size_t> h_comp_sizes, h_decomp_sizes, h_actual;
   std::vector<nvcompStatus_t> h_stats;
+  std::vector<unsigned int> h_ck, h_expect;
+  std::vector<char> h_has_ck;
   std::string last_error;
 
   // Allocate device buffers for up to `batch` frames of the given strides,
@@ -34648,7 +34753,11 @@ struct PoolGpuDecoder {
   // caller then simply runs without this GPU — the CPU decoders still drain the
   // queue).
   bool init(int dev, size_t batch, size_t sc, size_t sd, double frac = 0.85) {
-    device_id = dev; stride_comp = std::max<size_t>(1, sc); stride_decomp = std::max<size_t>(1, sd);
+    // Every slot 256-aligned: the hash kernel reads 8 bytes at a time from each
+    // slot's base, and the DMA engines like the alignment.
+    auto a256 = [](size_t v) { return (std::max<size_t>(1, v) + 255) & ~size_t(255); };
+    device_id = dev; stride_comp = a256(sc); stride_decomp = a256(sd);
+    max_usz = std::max<size_t>(1, sd);
     // Each failure names its call, for the caller's "unavailable" line.
     auto ok = [&](cudaError_t st, const char * what) {
       if (st == cudaSuccess) return true;
@@ -34657,12 +34766,15 @@ struct PoolGpuDecoder {
     };
     if (!ok(cudaSetDevice(dev), "cudaSetDevice")) return false;
     if (!ok(cudaStreamCreate(&stream), "cudaStreamCreate")) return false;
+    if (!ok(cudaEventCreateWithFlags(&done_ev, cudaEventBlockingSync | cudaEventDisableTiming),
+            "cudaEventCreate")) return false;
     size_t b = std::max<size_t>(1, batch);
     for (; b >= 1; b /= 2) {
       size_t free_b = 0, total_b = 0;
       if (!ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo")) return false;
       size_t est = b * stride_comp + b * stride_decomp
-                 + b * (sizeof(void*) * 2 + sizeof(size_t) * 3 + sizeof(nvcompStatus_t))
+                 + b * (sizeof(void*) * 2 + sizeof(size_t) * 3 + sizeof(nvcompStatus_t)
+                        + sizeof(unsigned int))
                  + (size_t)256 * ONE_MIB;   // nvCOMP temp headroom (queried per batch)
       if ((double)est <= (double)free_b * frac) break;
       if (b == 1) { last_error = "not enough free VRAM for one frame"; return false; }
@@ -34676,6 +34788,7 @@ struct PoolGpuDecoder {
     if (!ok(cudaMalloc(&d_decomp_sizes, cap_batch * sizeof(size_t)), "cudaMalloc")) return false;
     if (!ok(cudaMalloc(&d_actual,       cap_batch * sizeof(size_t)), "cudaMalloc")) return false;
     if (!ok(cudaMalloc(&d_stats, cap_batch * sizeof(nvcompStatus_t)), "cudaMalloc")) return false;
+    if (!ok(cudaMalloc(&d_ck, cap_batch * sizeof(unsigned int)), "cudaMalloc")) return false;
     // The slot pointer arrays are fixed for the buffer's lifetime, so upload
     // them once here rather than every batch.
     std::vector<void*> hcp(cap_batch), hdp(cap_batch);
@@ -34687,7 +34800,14 @@ struct PoolGpuDecoder {
     if (!ok(cudaMemcpy(d_decomp_ptrs, hdp.data(), cap_batch * sizeof(void*), cudaMemcpyHostToDevice), "cudaMemcpy")) return false;
     h_comp_sizes.resize(cap_batch); h_decomp_sizes.resize(cap_batch);
     h_actual.resize(cap_batch);     h_stats.resize(cap_batch);
+    h_ck.resize(cap_batch); h_expect.resize(cap_batch); h_has_ck.resize(cap_batch);
     return true;
+  }
+
+  // Wait for everything queued on the stream so far, parked rather than spinning.
+  void wait_stream(const char * what) {
+    checkCuda(cudaEventRecord(done_ev, stream), what);
+    checkCuda(cudaEventSynchronize(done_ev), what);
   }
 
   // Decode a batch of ALREADY-READ frames: comps[i]/cszs[i] are the host
@@ -34710,15 +34830,41 @@ struct PoolGpuDecoder {
     out.assign(n, nullptr);
     rescue.assign(n, 0);
     if (n == 0) return true;
+    bool stream_active = false;
+    // The hook's async copies may still reference this byte on an exception;
+    // keep it alive through the catch's stream drain, like out and the h_* arrays.
+    unsigned char corrupt_byte = 0;
     try {
       checkCuda(cudaSetDevice(device_id), "pool-gpu: cudaSetDevice");
-      // H2D straight from the reader's owned buffers -- they stay stable until the
-      // stream sync below, so no staging copy is needed (each cszs[i] <= the
-      // stride the device slots were sized to).
-      size_t total_decomp = 0;
+      stream_active = true;
+      // Each frame's own content checksum, from its trailer: Frame_Header_Descriptor
+      // bit 2 (Content_Checksum_flag) set, the frame's last four bytes are XXH64 of
+      // its content, low 32 bits, little-endian.  A frame without it is checked as
+      // the CPU path checks it: by nvCOMP's status and size alone.
+      bool any_ck = false;
       for (size_t i = 0; i < n; ++i) {
-        h_comp_sizes[i] = cszs[i]; h_decomp_sizes[i] = uszs[i]; total_decomp += uszs[i];
+        h_comp_sizes[i] = cszs[i]; h_decomp_sizes[i] = uszs[i];
+        h_has_ck[i] = !g_no_check && cszs[i] >= 9
+                      && (static_cast<unsigned char>(comps[i][4]) & 0x04);
+        h_expect[i] = h_has_ck[i] ? rd_le32(comps[i] + cszs[i] - 4) : 0;
+        any_ck = any_ck || h_has_ck[i];
       }
+      // The same workspace bound as the streaming decoder: no device input and
+      // no pre-query wait or synchronous inspection of every compressed batch.
+      // Query for this n (including a short last batch), using the unpadded frame
+      // maximum.  Allocate before queuing work that references host buffers.
+      nvcompBatchedZstdDecompressOpts_t opts{};
+      size_t needed_temp = 0;
+      checkNvcomp(nvcompBatchedZstdDecompressGetTempSizeAsync(
+          n, max_usz, opts, &needed_temp, n * max_usz), "pool-gpu: decompress temp bound");
+      if (needed_temp > temp_bytes) {
+        if (d_temp) { checkCuda(cudaFree(d_temp), "pool-gpu: temp free"); d_temp = nullptr; temp_bytes = 0; }
+        checkCuda(cudaMalloc(&d_temp, needed_temp), "pool-gpu: temp alloc");
+        temp_bytes = needed_temp;
+      }
+      // H2D straight from the reader's owned buffers -- they stay stable until the
+      // wait below, so no staging copy is needed (each cszs[i] <= the stride the
+      // device slots were sized to).
       for (size_t i = 0; i < n; ++i)
         checkCuda(cudaMemcpyAsync((char*)d_comp + i * stride_comp, comps[i], cszs[i],
                                   cudaMemcpyHostToDevice, stream), "pool-gpu: H2D input");
@@ -34726,73 +34872,81 @@ struct PoolGpuDecoder {
                                 cudaMemcpyHostToDevice, stream), "pool-gpu: H2D comp sizes");
       checkCuda(cudaMemcpyAsync(d_decomp_sizes, h_decomp_sizes.data(), n * sizeof(size_t),
                                 cudaMemcpyHostToDevice, stream), "pool-gpu: H2D decomp sizes");
-      checkCuda(cudaStreamSynchronize(stream), "pool-gpu: sync pre-temp");
-
-      nvcompBatchedZstdDecompressOpts_t opts{};
-      size_t needed_temp = 0;
-      nvcompStatus_t tst = nvcompBatchedZstdDecompressGetTempSizeSync(
-          (const void * const *)d_comp_ptrs, d_comp_sizes, n, stride_decomp,
-          &needed_temp, total_decomp, opts, d_stats, stream);
-      if (tst != nvcompSuccess)
-        throw std::runtime_error("pool-gpu: decompress temp size (nvCOMP status "
-                                 + std::to_string((int)tst) + ")");
-      if (needed_temp > temp_bytes) {
-        if (d_temp) { cudaFree(d_temp); d_temp = nullptr; temp_bytes = 0; }
-        checkCuda(cudaMalloc(&d_temp, needed_temp), "pool-gpu: temp alloc");
-        temp_bytes = needed_temp;
-      }
       checkNvcomp(nvcompBatchedZstdDecompressAsync(
           (const void * const *)d_comp_ptrs, d_comp_sizes, d_decomp_sizes,
           d_actual, n, d_temp, temp_bytes, (void * const *)d_decomp_ptrs,
           opts, d_stats, stream), "pool-gpu: decompress");
-      checkCuda(cudaStreamSynchronize(stream), "pool-gpu: sync decompress");
-      checkCuda(cudaMemcpy(h_stats.data(), d_stats, n * sizeof(nvcompStatus_t),
-                           cudaMemcpyDeviceToHost), "pool-gpu: D2H statuses");
-      checkCuda(cudaMemcpy(h_actual.data(), d_actual, n * sizeof(size_t),
-                           cudaMemcpyDeviceToHost), "pool-gpu: D2H actual sizes");
-      for (size_t i = 0; i < n; ++i) {
-        const size_t usz = h_decomp_sizes[i];
-        // nvCOMP can report success yet a size that disagrees with the index
-        // (corrupt input / transient fault); flag for CPU rescue rather than
-        // trust it, mirroring the streaming worker's guard.
-        if (h_stats[i] != nvcompSuccess || h_actual[i] != usz) { rescue[i] = 1; continue; }
-        FrameBuf fb = std::make_shared<FrameVec>(usz);
-        checkCuda(cudaMemcpy(fb->data(), (char*)d_decomp + i * stride_decomp, usz,
-                             cudaMemcpyDeviceToHost), "pool-gpu: D2H output");
-        // GZSTD_DEBUG_POOL_GPU_CORRUPT=1: flip a byte of the FIRST frame this
-        // decoder brings back, as a GPU mis-decode of the right size would.  The
-        // check below must catch it and hand the frame to the CPU.  Test-only.
-        {
-          static std::atomic<bool> fired{false};
-          static const bool arm = ::getenv("GZSTD_DEBUG_POOL_GPU_CORRUPT") != nullptr;
-          if (arm && usz > 0 && !fired.exchange(true)) (*fb)[0] ^= 0xFF;
+      // GZSTD_DEBUG_POOL_GPU_CORRUPT=1: flip the first byte of the FIRST frame this
+      // decoder produces, in VRAM and before the hash, as a GPU mis-decode of the
+      // right size would.  The check below must catch it and hand the frame to the
+      // CPU.  Test-only.
+      {
+        static std::atomic<bool> fired{false};
+        static const bool arm = ::getenv("GZSTD_DEBUG_POOL_GPU_CORRUPT") != nullptr;
+        if (arm && uszs[0] > 0 && !fired.exchange(true)) {
+          checkCuda(cudaMemcpyAsync(&corrupt_byte, d_decomp, 1, cudaMemcpyDeviceToHost, stream), "pool-gpu: hook");
+          wait_stream("pool-gpu: hook");
+          corrupt_byte ^= 0xFF;
+          checkCuda(cudaMemcpyAsync(d_decomp, &corrupt_byte, 1, cudaMemcpyHostToDevice, stream), "pool-gpu: hook");
+          wait_stream("pool-gpu: hook");
         }
-        // THE CONTENT CHECKSUM, before these bytes are published (v0.17.87).
-        // nvCOMP does not verify it, and this pool never did either: a frame the
-        // GPU mis-decoded to the RIGHT SIZE with nvcompSuccess went to disk as
-        // good data.  MEASURED: one flipped bit in a 4 GiB tar archive, extracted
-        // through this pool, exited 0 with wrong bytes in 9 of 20 trials.  The
-        // streaming GPU decompressor has checked on the device since v0.17.x;
-        // this is the same check on the host copy we already hold.  A mismatch
-        // is handed to the CPU rescue, whose decoder verifies the checksum
-        // itself and reports the corruption (exit 4) -- or, for a transient GPU
-        // fault on an intact archive, simply decodes the frame correctly.
-        // Frame_Header_Descriptor bit 2 = Content_Checksum_flag; the checksum is
-        // the frame's last four bytes.
-        if (!g_no_check && cszs[i] >= 9
-            && (static_cast<unsigned char>(comps[i][4]) & 0x04)
-            && gz_content_ck32(fb->data(), usz) != rd_le32(comps[i] + cszs[i] - 4)) {
-          rescue[i] = 1;
-          continue;
-        }
-        out[i] = std::move(fb);
       }
+      // THE CONTENT CHECKSUM, before these bytes are published (v0.17.87; on the
+      // device since v0.18.69).  nvCOMP does not verify it: a frame the GPU
+      // mis-decoded to the RIGHT SIZE with nvcompSuccess went to disk as good data
+      // (one flipped bit in a 4 GiB tar archive, extracted through this pool,
+      // exited 0 with wrong bytes in 9 of 20 trials).  A mismatch is handed to the
+      // CPU rescue, whose decoder verifies the checksum itself and reports the
+      // corruption (exit 4) -- or, for a transient GPU fault on an intact
+      // archive, decodes the frame correctly.  The DECLARED sizes are hashed, not
+      // d_actual (bounded by the slot by construction; a failed chunk's produced
+      // size is not), as the streaming worker does: the hash is only consumed for
+      // a frame whose status is success and whose produced size is the declared.
+      if (any_ck) {
+        gzx_launch_xxh64(d_decomp, stride_decomp, d_decomp_sizes, n, d_ck, stream);
+        checkCuda(cudaGetLastError(), "pool-gpu: hash launch");
+      }
+      // On this stream, never the null stream: a null-stream copy is a device-wide
+      // barrier, and --gpu-streams N puts N of these on one device.
+      checkCuda(cudaMemcpyAsync(h_stats.data(), d_stats, n * sizeof(nvcompStatus_t),
+                                cudaMemcpyDeviceToHost, stream), "pool-gpu: D2H statuses");
+      checkCuda(cudaMemcpyAsync(h_actual.data(), d_actual, n * sizeof(size_t),
+                                cudaMemcpyDeviceToHost, stream), "pool-gpu: D2H actual sizes");
+      if (any_ck)
+        checkCuda(cudaMemcpyAsync(h_ck.data(), d_ck, n * sizeof(unsigned int),
+                                  cudaMemcpyDeviceToHost, stream), "pool-gpu: D2H checksums");
+      wait_stream("pool-gpu: sync decompress");
+      bool output_queued = false;
+      for (size_t i = 0; i < n; ++i) {
+        // nvCOMP can report success yet a size that disagrees with the index
+        // (corrupt input / transient fault); flag those for CPU rescue rather than
+        // trust them, mirroring the streaming worker's guard -- and a checksum that
+        // does not match.
+        if (h_stats[i] != nvcompSuccess || h_actual[i] != uszs[i]
+            || (h_has_ck[i] && h_ck[i] != h_expect[i])) { rescue[i] = 1; continue; }
+        // Own the destination before enqueueing: if any later allocation, copy or
+        // event call throws, the catch drains the stream before clearing out.
+        out[i] = std::make_shared<FrameVec>(uszs[i]);
+        checkCuda(cudaMemcpyAsync(out[i]->data(), (char*)d_decomp + i * stride_decomp, uszs[i],
+                                  cudaMemcpyDeviceToHost, stream), "pool-gpu: D2H output");
+        output_queued = true;
+      }
+      // No frame is published until decode returns.  Queue every good frame on
+      // this stream and wait once, instead of recording and waiting n events.
+      if (output_queued) wait_stream("pool-gpu: D2H output sync");
       return true;
     } catch (const std::exception & e) {
       // Whole-stream CUDA/nvCOMP fault: hand every frame to the CPU rescue path
       // and let the caller retire this worker (a wedged GPU stays wedged —
       // see the Turing fault-rebuild history).
+      // Event record/wait itself can fail after copies were accepted.  Drain
+      // BEFORE freeing their destinations or returning the caller's inputs.
+      // Use the stream directly here because the event can be the failed call;
+      // a hung cleanup remains inside the caller's watched Batch phase.
+      const cudaError_t drained = stream_active ? cudaStreamSynchronize(stream) : cudaSuccess;
       last_error = e.what();
+      if (drained != cudaSuccess)
+        last_error += std::string("; stream drain: ") + cudaGetErrorString(drained);
       for (size_t i = 0; i < n; ++i) { out[i] = nullptr; rescue[i] = 1; }
       return false;
     }
@@ -34812,11 +34966,15 @@ struct PoolGpuDecoder {
     if (d_decomp_sizes) cudaFree(d_decomp_sizes);
     if (d_actual)      cudaFree(d_actual);
     if (d_stats)       cudaFree(d_stats);
+    if (d_ck)          cudaFree(d_ck);
+    if (done_ev)       cudaEventDestroy(done_ev);
+    done_ev = cudaEvent_t{};
     if (stream)        cudaStreamDestroy(stream);
     d_comp = d_decomp = d_temp = nullptr;
     d_comp_ptrs = d_decomp_ptrs = nullptr;
     d_comp_sizes = d_decomp_sizes = d_actual = nullptr;
     d_stats = nullptr;
+    d_ck = nullptr;
     stream = cudaStream_t{};
     device_id = -1;
   }
@@ -36419,7 +36577,8 @@ public:
                     const std::vector<uint64_t> & c_off,
                     const std::vector<uint64_t> & u_off,
                     const Options & dopt, Meter * feed_meter,
-                    const std::vector<std::string> & dirs = {}) {
+                    const std::vector<std::string> & dirs = {},
+                    const std::function<void(bool)> & note_gpu_route = {}) {
     uint64_t t0 = now_ns();
     par_mode_ = true;
     {
@@ -36854,6 +37013,9 @@ public:
              : dopt.adapt ? TarGpuMode::LAZY
 #endif
              : TarGpuMode::NONE;
+    // Only this decision knows whether the hook has a pool to start.  Inline
+    // extraction ignores GPU tuning even when GZSTD_POOL_GPU is in the environment.
+    if (note_gpu_route) note_gpu_route(pcfg.gpu != TarGpuMode::NONE);
     // A boundary frame is decoded by both owning partitions: each delivery is
     // worth only its own partition's tar bytes, as its producer counts them.
     pcfg.delivered = [&parts, &u_off](int pi, size_t k) -> uint64_t {
@@ -48474,6 +48636,9 @@ gds_cout_declined:
                                     k.consumed_bytes = m->wrote_bytes.load(std::memory_order_relaxed);
                                     k.io_ns = m->writer_disk_ns.load(std::memory_order_relaxed);
                                   }
+#ifndef _WIN32
+                                  gpu_sink_dev(k);   // an O_DIRECT output's own pace
+#endif
                                   return k;
                                 })) {
         // --adapt's pipe gate has said why already ("[ADAPT] pipe: ...").
@@ -54948,6 +55113,9 @@ gds_out_declined:
                                     k.consumed_bytes = m->wrote_bytes.load(std::memory_order_relaxed);
                                     k.io_ns = m->writer_disk_ns.load(std::memory_order_relaxed);
                                   }
+#ifndef _WIN32
+                                  gpu_sink_dev(k);   // an O_DIRECT output's own pace
+#endif
                                   if (FrameSink * fs = g_tar_decomp_sink) {
                                     k.consumer = "tar parser";
                                     k.consumer_idle_ns = fs->consumer_wait_now_ns();
@@ -56708,12 +56876,12 @@ static int extract_tar(const Options & opt, Meter * m)
     // Once an indexed route is taken: the flags it does not read, and what a typed
     // --hybrid means there (see tar_indexed_ignored_flags).
     bool said_indexed = false;
-    auto note_indexed_route = [&](bool parallel) {
+    auto note_indexed_route = [&](bool parallel, bool gpu_runs) {
       if (said_indexed) return;
       said_indexed = true;
       const tarx::TarGpuMode gm = tarx::tar_requested_gpu_mode(opt);
-      const bool gpu_runs = gm != tarx::TarGpuMode::NONE
-                         || (parallel && opt.adapt && !opt.cpu_only && !opt.gpu_only);
+      // The parallel route reports its selected TarGpuMode after the pool/inline
+      // decision.  The hook alone does not force a pool (v0.18.69 review).
       const std::string ig = tar_indexed_ignored_flags(opt, gpu_runs);
       if (!ig.empty())
         vlog(V_DEFAULT, opt, "gzstd: warning: " + ig + (ig.find(',') == std::string::npos
@@ -56752,13 +56920,13 @@ static int extract_tar(const Options & opt, Meter * m)
                                 tarx::par_extract_mem_fit(pst.c_off, pst.u_off)});
         if (Np >= 2) {
           warn_indexed_direct_read();   // this route really is page-cached
-          note_indexed_route(true);
 #ifdef HAVE_NVCOMP
           gz_require_usable_gpu(opt, "--tar parallel extract");   // CPU route
 #endif
           tarx::Extractor ex(dest_fd, opt, /*meter=*/nullptr);
           ex.set_sink_meter(m);   // live writer-pool sink timing → --adapt (not bytes)
-          ex.run_parallel(in, pbounds, psplits, pst.c_off, pst.u_off, opt, m, pdirs);
+          ex.run_parallel(in, pbounds, psplits, pst.c_off, pst.u_off, opt, m, pdirs,
+                          [&](bool gpu_runs) { note_indexed_route(true, gpu_runs); });
           // The data frames were counted as they were read; the index and seek
           // table the plan was built from are the archive's skippable frames.
           m->skipped_input_bytes.fetch_add(pst.skippable_bytes, std::memory_order_relaxed);
@@ -56795,7 +56963,10 @@ static int extract_tar(const Options & opt, Meter * m)
         plan = tarx::SeekPlan();
       if (decoded_cpu) m->note_cpu_decode_threads(1);
     }
-    if (plan.active) { warn_indexed_direct_read(); note_indexed_route(false); }
+    if (plan.active) {
+      warn_indexed_direct_read();
+      note_indexed_route(false, tarx::tar_requested_gpu_mode(opt) != tarx::TarGpuMode::NONE);
+    }
     if (plan.active && opt.verbosity >= V_VERBOSE) {
       uint64_t need = 0;
       for (size_t f : plan.frames) need += plan.c_off[f + 1] - plan.c_off[f];
@@ -60738,6 +60909,7 @@ static int gzstd_main(int argc, char ** argv)
   // sequential large-file workloads.
 #ifndef _WIN32
   std::unique_ptr<DirectWriter> direct_writer;
+  g_odirect_used.store(false, std::memory_order_relaxed);   // this output's diagnostic route
   // Or a memory limit chose it (gz_direct_for_memory); said at -v once adopted.
   uint64_t mem_direct_limit = 0, mem_direct_left = 0;
   const bool mem_direct = gz_direct_for_memory(opt, &mem_direct_limit, &mem_direct_left);
@@ -62077,16 +62249,14 @@ static int gzstd_main(int argc, char ** argv)
                       pfrom / 1024, pto / 1024, pto > pfrom ? "" : " (the system refused a larger one)");
         vlog(V_VERBOSE, opt, pline);
       }
-      // Split the "busy" time into actual device I/O vs the single-threaded
-      // zero-scan (sparse detection), so "busy 97%" isn't mistaken for "device
-      // saturated" when much of it is CPU scanning on the write thread.
+      // Split the producer's busy time into its write() and zero-scan (sparse
+      // detection).  The direct drain has its own overlapping clock below.
       const uint64_t io_ns   = meter.writer_iowrite_ns.load();
       const uint64_t disk_ns = meter.writer_disk_ns.load();
       if (opt.verbosity >= V_DEBUG && disk_ns > 0 && io_ns <= disk_ns) {  // -vv: deep write-time split
-        // io_ns = time in dw_->write (bounce-copy into the aligned buffer + the
-        // ::write syscall); the DirectWriter reports the ::write time alone, so
-        // bounce-copy = io_ns - write_syscall.  Splits the write thread's busy
-        // time three ways: actual device write / aligned bounce-copy / zero-scan.
+        // io_ns times the producer's write() (copy and waiting for a free buffer).
+        // DirectWriter's pwrite runs on separate drain threads and OVERLAPS it:
+        // its summed time cannot be subtracted to derive a bounce-copy cost.
         char sline[300];
         bool odirect = false;
 #ifndef _WIN32
@@ -62094,13 +62264,11 @@ static int gzstd_main(int argc, char ** argv)
 #endif
         const double scan_pct = double(disk_ns - io_ns) / double(disk_ns) * 100.0;
         if (odirect) {
-          uint64_t wr_ns = g_odirect_write_ns.load(std::memory_order_relaxed);
-          if (wr_ns > io_ns) wr_ns = io_ns;   // clamp (different clocks/overlap)
+          const uint64_t wr_ns = g_odirect_write_ns.load(std::memory_order_relaxed);
           std::snprintf(sline, sizeof(sline),
-            "[WRITER]   of busy: O_DIRECT ::write %.1f%% | bounce-copy→aligned %.1f%% | zero-scan %.1f%%"
-            "  (copy+write are serial on ONE thread; extract pipelines them)\n",
-            double(wr_ns) / double(disk_ns) * 100.0,
-            double(io_ns - wr_ns) / double(disk_ns) * 100.0, scan_pct);
+            "[WRITER]   of busy: buffer-copy/queue %.1f%% | zero-scan %.1f%%"
+            " | O_DIRECT pwrite %.3f s summed on drain threads (overlaps producer)\n",
+            double(io_ns) / double(disk_ns) * 100.0, scan_pct, double(wr_ns) / 1e9);
         } else {
           std::snprintf(sline, sizeof(sline),
             "[WRITER]   of busy: buffered write %.1f%% | zero-scan %.1f%%\n",

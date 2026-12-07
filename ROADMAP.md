@@ -1269,16 +1269,47 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     rated, and choose them over a faster one that cannot.  Needs measurements with every card working: whether a
     short run's wall time can stand in for its rate, or the 8 GiB floor should rise.
 
-49. **Found while measuring v0.18.68, open (8-H100 server, 4 node-1 CPUs, two idle cards).**
-    (a) A declined hybrid sample reads ~7 GB ahead: the sample's queue is eight cards' batches deep (v0.18.48) so
-    it can measure the reader's rate from the backlog's growth, and that read costs a 4-CPU -O walk 0.3-0.6 s.  A
-    reader rate from the reader's own busy time would let the queue stay shallow.  (b) The extract pool's GPU
-    path is costlier than the plain decode's: pageable H2D, a fresh output buffer a frame, a synchronous pageable
-    D2H (TarGpuDecoder), which is part of why its streams lose on this host (45b).  (c) One engaged 4-CPU
-    --hybrid compress in sixteen spent 1.8 s after its GPUs finished, nothing logged (teardown, not traced).  (d)
-    At 4 CPUs a --hybrid compress into one /dev/shm file loses to --cpu-only (10.7-11.2 s against 9.8-9.9): the
-    writer is the limit either way and the GPU path's threads slow it, which gpu_sink_headroom does not count;
-    a measured keep-or-revert, as the extract pool's, would catch it on any host.
+49. **Found while measuring v0.18.68 (8-H100 server, 4 node-1 CPUs, two idle cards).  (b) MEASURED and (d)
+    FIXED in v0.18.69; (c) characterized; (a) open, with its design question below.**
+    (a) **OPEN.**  A declined hybrid sample reads ~7 GB ahead: the sample's queue is eight cards' batches deep
+    (v0.18.48, 2,051 frames) so it can measure the reader's rate from the backlog's growth.  Re-measured: a
+    4-CPU -d --tar -O of one member to a /dev/shm file, declined, 12.44-12.54 s and 8.3-9.1 GB peak RSS against
+    --cpu-only's 12.02-12.03 s and 1.8 GB.  Sampling at the declined depth (32) and raising the ceiling on an
+    engage is easy; measuring the reader there is not.  A shallow queue that fills stays full whether the
+    reader is 5% or tenfold faster than the pool, so neither its growth nor its full time tells the surplus
+    the bound needs.  The reader's own time between pushes would (U = frames over production time, per
+    producer thread), but a producer also waits on its buffer slots (DirectReadPool acquire, the zero-copy
+    blocks a queued view pins) and that wait would read as reading; several producers push one queue; and a
+    queue serves one input of several.  Worth its own arc and review.
+    (b) **MEASURED (v0.18.69): the copies were never the cost.**  The extract pool's GPU path at steady state
+    runs at the writer-bound rate of the CPU pool (2.3-2.4 GiB/s against 2.5, 24 GiB into /dev/shm), and its
+    host cost is ~0.3 CPU-s a GiB against ~0.85 for a CPU decoder.  A four-slot pinned ring each way changed
+    neither the run nor the streams' CPU, and pinning it slowed each card's start (481-597 -> 560-819 ms):
+    built and dropped.  Kept: the content checksum hashed on the device (as the streaming decompressor does),
+    stream-ordered metadata copies and parked waits (6.65-6.94 ms a frame against 7.38-7.45; the streams'
+    CPU 0.5-0.9 s less; the run the same).  What the eager streams lose (13.4-14.2 s against 9.7-10.4) is the
+    eager start's synchronous wait for CUDA and ranking (~3 s; --adapt's lazy start does not wait), the frame
+    budget's growth from 6 to 134 (the CPU pool alone at 134: 11.0-11.7 s, minor faults 0.55M -> 1.25M), and
+    writers whose kernel time rises ~2 s each while GPU frames flow (not the copies, bursts, spinning, DMA from
+    another process, NUMA, one file's lock, cache temperature, a CUDA context or a memory cgroup; no kernel
+    profiler on the host).  --adapt's keep-or-revert (45b) retires such streams per host.
+    (c) **CHARACTERIZED: the driver, now and then.**  24 engaged 4-CPU compresses to /dev/null: 22 ended
+    0.20-0.28 s after their last GPU batch and exited 0.28-0.52 s after their last line; two took 1.15 and
+    1.68 s to free their buffers (one also 2.2 s to exit), one of them after a 2.6 s context creation per
+    card against 0.3.  The steady ~0.35 s exit is the kernel's context teardown: leaving by _Exit did not
+    shorten it.  Skipping the buffer release before exit removed the slow tails in 12 runs of 12, but a run
+    of several inputs frees and reallocates between them, so it would need a last-input signal on every GPU
+    path; not taken for a stall the host's driver makes about one run in twelve (the host was also running
+    an unattended upgrade with a DKMS hook throughout).
+    (d) **FIXED (v0.18.69): an O_DIRECT output's pace is its drain thread's.**  DirectWriter's write() copies
+    into one of four buffers that a thread of its own drains, so until they fill the bringup sample timed the
+    writer at memcpy speed: a compress into one /dev/shm file at 4 CPUs read 3.6-17 GiB/s at 0.25-0.41 s while
+    the drain wrote 2.1, and engaged cards that lost 1.0-1.3 s (11.5-11.8 s against --cpu-only's 10.5).  The
+    drain now counts its bytes beside its time (both under one lock, read together) and the sample takes the
+    slowest of the three paces; a sparse output, whose holes the drain never writes, leaves the drain's out: 6 runs of 6
+    decline at 10.43-10.58 s; to /dev/null the cards still engage (5.8-6.2 s); into an NVMe file they still
+    engage and win (8.66-8.72 against 10.12-10.18).  No keep-or-revert was needed: the decision was right
+    once its input was.
 
 ## FIXED v0.17.85: the GPU intake deadlocked behind the throttle when one read stalled
 
