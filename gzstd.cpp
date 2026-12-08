@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.18.69";
+static constexpr const char * GZSTD_VERSION = "0.18.70";
 //
 // Architecture overview:
 //
@@ -7050,6 +7050,10 @@ static bool eat_zstd_value_opt(const std::string & name, int & i, int argc,
 /*======================================================================
  Progress & metrics
 ======================================================================*/
+// How many bringup samples are reading the output side now: while any is, its
+// threads time the CPU waits inside their idle waits (GzWaitRunq, v0.18.70).
+static std::atomic<int> g_runq_wanted{0};
+
 struct Meter {
   std::atomic< uint64_t > read_bytes   { 0 };
   // Skippable input frames are parsed by the reader, not handed to a decoder.
@@ -7091,6 +7095,10 @@ struct Meter {
   // took in and gave out (compressed and decoded, either way round).  CPU time, not
   // wall: at the sample's decision the reader's threads still share the CPUs.
   std::atomic< uint64_t > writer_wait_since_ns { 0 };
+  // ...and the writer thread's id with the time it spent waiting for a CPU inside
+  // those waits (its wakeups), while a sample asks (v0.18.70; see gpu_sink_rates).
+  std::atomic< int >      writer_tid           { 0 };
+  std::atomic< uint64_t > writer_wait_runq_ns  { 0 };
   std::atomic< uint64_t > cpu_pool_cpu_ns      { 0 };
   std::atomic< uint64_t > cpu_pool_in_bytes    { 0 };
   std::atomic< uint64_t > cpu_pool_out_bytes   { 0 };
@@ -7141,6 +7149,7 @@ struct Meter {
     writer_disk_ns = 0; writer_iowrite_ns = 0; writer_hol_ns = 0;
     writer_hol_depth_ns = 0; writer_starved_ns = 0;
     writer_wait_since_ns = 0; cpu_pool_cpu_ns = 0; cpu_pool_in_bytes = 0; cpu_pool_out_bytes = 0;
+    writer_tid = 0; writer_wait_runq_ns = 0;
     extract_busy_ns = 0; extract_starved_ns = 0; writer_pool_threads = 1;
     reader_io_ns = 0; reader_parse_ns = 0; reader_copy_ns = 0;
     reader_blocked_ns = 0; reader_threads = 1; reader_serial_consumer = false;
@@ -12179,6 +12188,7 @@ struct GpuSinkSample {
   uint64_t pool_in_bytes = 0;      // ... the bytes they took in
   uint64_t pool_out_bytes = 0;     // ... and gave out
   uint64_t consumer_idle_ns = 0;   // the output side waiting for frames, a wait in progress included
+  int64_t consumer_busy_runq_ns = -1;   // ... and waiting for a CPU while busy (-1: not known)
   uint64_t consumed_bytes = 0;     // the bytes it has taken
   uint64_t io_ns = 0;              // time inside the writes themselves (0: not timed)
   uint64_t dev_ns = 0;             // an O_DIRECT output's drain thread: time inside its writes
@@ -12194,17 +12204,41 @@ struct GpuSinkSample {
 // on it, and 32 MiB taken by an output side busy 5 ms.  An output side that has taken
 // that much while busy less than 5 ms -- one that waits for frames, as /dev/null
 // does -- has no measured pace, only a floor (taken / 5 ms) in `c_floor`.
+// BOTH SIDES AS CAPACITIES (v0.18.70).  The pool's is CPU time; the output side's was
+// its busy wall time, which on a small CPU budget includes the time it waited for a
+// CPU while the pool and the reader's threads held them -- time a GPU that takes the
+// decoding over gives back.  So a parser that keeps up read as one that does not.
+// MEASURED, 8-H100 server, 4 CPUs, -d --tar -O of a cached 20 GB archive to
+// /dev/null, 40 runs: 11 declined (7.1-7.2 s against 4.5-4.8 engaged), the parser
+// read at 7.1-8.1 GiB/s against the pool's 3.4 (the guard needs ~8).  Over ~0.3 s its
+// busy time was 79-139 ms in those runs, 18-41 ms of it waiting for a CPU, and 51-85
+// in the engaged ones, 5-23 waiting; its time ON a CPU put it at 10.6-13.2 GiB/s in
+// every run.  Its busy time now leaves out its CPU waits (`c_runq`, s: the kernel's
+// run_delay for the thread, less what its idle waits took -- their wakeups, which
+// its idle time already counts).
 static void gpu_sink_rates(const GpuSinkSample & a, const GpuSinkSample & b, double span_s,
                            double & pool, double & out, double & c_floor,
-                           double * dev_rate = nullptr)
+                           double * dev_rate = nullptr, double * c_runq = nullptr,
+                           double * c_with_waits = nullptr)
 {
   if (dev_rate) *dev_rate = -1.0;
+  if (c_runq) *c_runq = -1.0;
+  if (c_with_waits) *c_with_waits = -1.0;
   constexpr double GIB = double(1ULL << 30), MIN_BYTES = double(32ULL << 20), MIN_BUSY = 0.005;
   pool = out = c_floor = -1.0;
   const double cpu = double(b.pool_cpu_ns - a.pool_cpu_ns) / 1e9;
   const double made = double(b.pool_out_bytes - a.pool_out_bytes);
   const double taken = double(b.consumed_bytes - a.consumed_bytes);
-  const double cbusy = span_s - double(b.consumer_idle_ns - a.consumer_idle_ns) / 1e9;
+  double cbusy = span_s - double(b.consumer_idle_ns - a.consumer_idle_ns) / 1e9;
+  if (a.consumer_busy_runq_ns >= 0 && b.consumer_busy_runq_ns >= a.consumer_busy_runq_ns) {
+    const double rq = std::min(std::max(0.0, cbusy),
+                               double(b.consumer_busy_runq_ns - a.consumer_busy_runq_ns) / 1e9);
+    if (c_runq) *c_runq = rq;
+    // What it read before (-vv; the suite checks the waits come out of the busy time).
+    if (c_with_waits && rq > 0.0 && taken >= MIN_BYTES && cbusy >= MIN_BUSY)
+      *c_with_waits = taken / cbusy / GIB;
+    cbusy -= rq;
+  }
   const double io = double(b.io_ns - a.io_ns) / 1e9;
   if (cpu >= 0.02 && made >= MIN_BYTES && b.pool_workers > 0)
     pool = made / cpu * double(b.pool_workers) / GIB;
@@ -12384,6 +12418,12 @@ static bool gpu_bringup_worth_it(const Options & opt,
                                  const std::function<GpuSinkSample()> & sink = {})
 {
   if (opt.gpu_only) return true;
+  // While this reads the output side, its threads time their CPU waits (GzWaitRunq).
+  struct RunqAsk {
+    bool on;
+    explicit RunqAsk(bool o) : on(o) { if (on) g_runq_wanted.fetch_add(1, std::memory_order_relaxed); }
+    ~RunqAsk() { if (on) g_runq_wanted.fetch_sub(1, std::memory_order_relaxed); }
+  } runq_ask(static_cast<bool>(sink));
   // GZSTD_DEBUG_GPU_GUARD_SEC overrides the guard; 0 disables the check so the
   // GPU always engages.  The suite sets 0 globally for the same reason it zeroes
   // GZSTD_DEBUG_GPU_MIN_BYTES — its fixtures are all far too small and quick to
@@ -12681,10 +12721,16 @@ static bool gpu_bringup_worth_it(const Options & opt,
   // and behind_frames real, so omitting compress's waiting-test arguments is
   // still detected.  A real fixture need not outrun a loaded host's sampler,
   // remain cached, or avoid a capacity marker to exercise either decision.
+  // "growing" (v0.18.70): a decode's queue that also GROWS, by as many frames as the
+  // pool takes (100 a second each, on the virtual clock), so its growth test passes
+  // without a live reader outrunning a loaded host's one-worker pool.  "waiting"
+  // keeps a queue that never grows: the price cells' decodes read it as nearly
+  // keeping up.  Decode only -- compress has no growth test.
   GpuSamplerTestClock signal_clock;
   const char * signal = ::getenv("GZSTD_DEBUG_GPU_SAMPLER_SIGNAL");
   const int test_signal = signal && std::strcmp(signal, "empty") == 0 ? 1
-                        : signal && std::strcmp(signal, "waiting") == 0 ? 2 : 0;
+                        : signal && std::strcmp(signal, "waiting") == 0 ? 2
+                        : signal && std::strcmp(signal, "growing") == 0 ? 3 : 0;
   if (test_signal) test_clock = &signal_clock;
   auto secs_in = [&] {
     return test_clock ? test_clock->seconds : std::chrono::duration<double>(
@@ -12695,7 +12741,12 @@ static bool gpu_bringup_worth_it(const Options & opt,
   };
   auto stopped = [&] { return !test_signal && stop(); };
   auto queued_backlog = [&] {
-    return test_signal ? (test_signal == 2 ? behind_frames : size_t(0)) : backlog();
+    return test_signal == 3 ? behind_frames + size_t(100.0 * secs_in())
+         : test_signal ? (test_signal == 2 ? behind_frames : size_t(0)) : backlog();
+  };
+  // The frames the reader has queued in all (the growth test's other count).
+  auto queued_pushed = [&] {
+    return test_signal == 3 ? size_t(200.0 * secs_in()) : pushed();
   };
   auto say = [&](bool engage, const char * why, double remaining, double p) {
     if (opt.verbosity >= V_DEBUG) {
@@ -12842,7 +12893,7 @@ static bool gpu_bringup_worth_it(const Options & opt,
          ? v : -1.0;
   }();
   const size_t b_first = test_growth ? queued_backlog() : 0;
-  const size_t p_first = test_growth ? pushed() : 0;
+  const size_t p_first = test_growth ? queued_pushed() : 0;
   const double t_first = secs_in();
   // The output's pace (gpu_sink_headroom) is measured from here, both sides over
   // the same span.  Test-only (GZSTD_DEBUG_GPU_SINK_RATES=P,C, GiB/s): the pool's and
@@ -12864,7 +12915,7 @@ static bool gpu_bringup_worth_it(const Options & opt,
     if (!hold(t_prev + GPU_SAMPLE_WINDOW_SEC))
       return say(false, "run ended during sample", 0.0, frac());
     const size_t b_now = test_growth ? queued_backlog() : 0;
-    const size_t p_now = test_growth ? pushed() : 0;
+    const size_t p_now = test_growth ? queued_pushed() : 0;
     capped = capped || (test_growth && b_now == SIZE_MAX);
     // Keep the old growth test; the surplus rate also remembers a cap observed
     // between window ends, when producer backpressure censored the sample.
@@ -12957,6 +13008,8 @@ static bool gpu_bringup_worth_it(const Options & opt,
     // pool far behind) never shows a capacity, so this test stays out, as it does for
     // -t, which writes nothing, and on the synthetic signal without the rates hook.
     double sink_save = -1.0, pool_gibs = -1.0, sink_gibs = -1.0, rem_gib = -1.0, dev_gibs = -1.0;
+    double c_runq = -1.0;   // the output side's CPU waits left out of its busy time, s
+    double c_with_waits = -1.0;   // ...and its pace with them in
     const char * consumer = "writer";
     if (sink && rate > 0.0) {
       if (hook_pool > 0.0) {
@@ -12969,7 +13022,8 @@ static bool gpu_bringup_worth_it(const Options & opt,
         if (k.dev_sparse)
           vlog(V_DEBUG, opt, "[GPU] bringup sink: sparse output excludes the O_DIRECT drain's physical-byte pace\n");
         double floor_unused = -1.0;
-        gpu_sink_rates(sk_first, k, t - t_first, pool_gibs, sink_gibs, floor_unused, &dev_gibs);
+        gpu_sink_rates(sk_first, k, t - t_first, pool_gibs, sink_gibs, floor_unused, &dev_gibs,
+                       &c_runq, &c_with_waits);
         // The job's whole output, at the pool's ratio so far, and the share not done.
         if (k.job_in_bytes > 0 && k.pool_in_bytes > 0)
           rem_gib = (1.0 - p) * double(k.job_in_bytes) * double(k.pool_out_bytes)
@@ -12994,6 +13048,15 @@ static bool gpu_bringup_worth_it(const Options & opt,
         if (dev_gibs > 0.0) {
           std::snprintf(w, sizeof w, "[GPU] bringup sink: the O_DIRECT output's own writes "
                         "take %.2f GiB/s\n", dev_gibs);
+          vlog(V_DEBUG, opt, w);
+        }
+        // ...and how much of the output side's busy time was a wait for a CPU (v0.18.70).
+        if (c_runq >= 0.0005) {
+          char was[48] = "";
+          if (c_with_waits > 0.0)
+            std::snprintf(was, sizeof was, " (%.2f GiB/s with them)", c_with_waits);
+          std::snprintf(w, sizeof w, "[GPU] bringup sink: the %s's busy time leaves out %.0f ms "
+                        "it waited for a CPU%s\n", consumer, c_runq * 1000.0, was);
           vlog(V_DEBUG, opt, w);
         }
       }
@@ -13167,7 +13230,8 @@ static int gz_sampler_full_queue_selftest()
 // the CPU pool's worker count.  GZSTD_DEBUG_GPU_BEHIND_FRAMES=N tests N frames
 // instead (0 = no test).  A capacity marker still passes any positive threshold;
 // GZSTD_DEBUG_GPU_SAMPLER_SIGNAL=empty forces the keeps-up arm independently of
-// capacity and EOF.  Test hooks only.  Decode and, since v0.18.49, compress.
+// capacity and EOF (=waiting and, for a decode's growth test, =growing: a pool
+// behind its reader).  Test hooks only.  Decode and, since v0.18.49, compress.
 static size_t gpu_behind_frames(int cpu_threads)
 {
   if (const char * e = ::getenv("GZSTD_DEBUG_GPU_BEHIND_FRAMES")) {
@@ -16310,6 +16374,61 @@ static inline uint64_t thread_cpu_ns() {
   return 0;
 }
 
+// THE TIME A THREAD WAITED FOR A CPU (v0.18.70; see gpu_sink_rates): the kernel's
+// run_delay for it, the second field of its schedstat, in ns; -1 where there is
+// none.  tid 0 = the calling thread.  Read only while a bringup sample asks
+// (g_runq_wanted): an open, a read and a close, a few microseconds.
+static int64_t thread_runq_ns(int tid = 0)
+{
+#ifdef __linux__
+  char path[64];
+  if (tid > 0) std::snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
+  else std::snprintf(path, sizeof path, "/proc/thread-self/schedstat");
+  const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  char b[96];
+  const ssize_t n = ::read(fd, b, sizeof b - 1);
+  ::close(fd);
+  if (n <= 0) return -1;
+  b[n] = '\0';
+  unsigned long long on_cpu = 0, waited = 0;
+  if (std::sscanf(b, "%llu %llu", &on_cpu, &waited) != 2) return -1;
+  return (int64_t)waited;
+#else
+  (void)tid;
+  return -1;
+#endif
+}
+static int gz_gettid()
+{
+#ifdef __linux__
+  return (int)::syscall(SYS_gettid);
+#else
+  return 0;
+#endif
+}
+// One idle wait of an output-side thread (FrameSink::pop, writer_run): the time it
+// spent runnable but not running inside the wait -- its wakeup -- is idle time, which
+// the wait's clock already counts; gpu_sink_rates takes only the rest off its busy
+// time.  Construct before the wait, call done() after it.
+struct GzWaitRunq {
+  int64_t r0 = g_runq_wanted.load(std::memory_order_relaxed) > 0 ? thread_runq_ns() : -1;
+  void done(std::atomic<uint64_t> & acc) const {
+    if (r0 < 0) return;
+    const int64_t r1 = thread_runq_ns();
+    if (r1 >= r0) acc.fetch_add(uint64_t(r1 - r0), std::memory_order_relaxed);
+  }
+};
+// The output side's runqueue time while busy, cumulative: its whole run_delay less
+// what its waits took (-1: not known -- no thread yet, or no schedstat).
+static int64_t gz_busy_runq_ns(int tid, uint64_t wait_runq_ns)
+{
+  if (tid <= 0) return -1;
+  const int64_t all = thread_runq_ns(tid);
+  if (all < 0) return -1;
+  return std::max<int64_t>(0, all - (int64_t)wait_runq_ns);
+}
+
 /*======================================================================
  Performance counters for -vvv timing diagnosis
  -----------------------------------------------------------------------
@@ -19182,6 +19301,18 @@ class FrameSink {
 public:
   explicit FrameSink(size_t max_bytes) : max_bytes_(max_bytes) {}
 
+  // Deepen it, never the other way (tar_sink_budget: when GPU decoders come online).
+  // A producer waiting at the old bound checks again.  False: it was that deep already.
+  bool grow_to(size_t max_bytes) {
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      if (max_bytes <= max_bytes_) return false;
+      max_bytes_ = max_bytes;
+    }
+    cv_prod_.notify_all();
+    return true;
+  }
+
   // Only writer_run's frames carry throttle permits.  Streaming and seek
   // producers do not, and must keep their ordinary zero-copy read_segs path.
   void set_permit_bound(size_t permits) {
@@ -19233,15 +19364,19 @@ public:
       }();
       if (pop_us) std::this_thread::sleep_for(std::chrono::microseconds(pop_us));
     }
+    if (!cons_tid_.load(std::memory_order_relaxed))
+      cons_tid_.store(gz_gettid(), std::memory_order_relaxed);   // one consumer thread
     std::unique_lock<std::mutex> lk(m_);
     // Consumer blocked here == the producer (decompress) is the bottleneck:
     // the tar parser is ready but no decompressed frame is available yet.
     if (q_.empty() && !closed_) {
+      const GzWaitRunq rq;
       uint64_t t0 = now_ns();
       cons_since_.store(t0, std::memory_order_relaxed);
       cv_cons_.wait(lk, [&] { return !q_.empty() || closed_; });
       cons_since_.store(0, std::memory_order_relaxed);
       cons_wait_ns_.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+      rq.done(cons_wait_runq_ns_);
     }
     if (q_.empty()) return nullptr;               // closed and drained
     FrameBuf f = std::move(q_.front());
@@ -19267,9 +19402,17 @@ public:
     return cons_wait_ns_.load(std::memory_order_relaxed) + (since ? now_ns() - since : 0);
   }
   uint64_t popped_bytes() const { return popped_.load(std::memory_order_relaxed); }
+  // ...and its waits for a CPU while busy (gz_busy_runq_ns; -1: not known).
+  int64_t consumer_busy_runq_ns() const {
+    std::lock_guard<std::mutex> lk(m_);   // pop() adds a wait's share under it
+    return gz_busy_runq_ns(cons_tid_.load(std::memory_order_relaxed),
+                           cons_wait_runq_ns_.load(std::memory_order_relaxed));
+  }
 
 private:
   std::atomic<uint64_t> cons_since_{0}, popped_{0};
+  std::atomic<int> cons_tid_{0};
+  std::atomic<uint64_t> cons_wait_runq_ns_{0};
   mutable std::mutex m_;
   std::condition_variable cv_prod_, cv_cons_;
   std::deque<FrameBuf> q_;
@@ -19315,9 +19458,22 @@ static void adapt_arm_throttle_grow(FrameThrottle & t, size_t frame_bytes,
 // next in-order batch finishes — with a 256 MiB sink the consumer drained dry
 // in those gaps and the extract writer pool sat starved (~9% of an extract-
 // bound gpu-only run vs ~1% cpu-only).  Budget roughly one completion wave,
-// clamped to an eighth of available RAM for small boxes.  The deque only
-// holds frames when the consumer lags, so an unused budget costs nothing.
-static size_t tar_sink_budget(const Options & opt) {
+// clamped to an eighth of available RAM for small boxes.
+// THE GPU'S DEPTH ONLY ONCE A GPU DECODES (v0.18.70, ROADMAP 49(a)).  "The deque
+// only holds frames when the consumer lags, so an unused budget costs nothing" was
+// true of a GPU's waves, not of a parser slower than the CPU pool: then it lags all
+// run, the sink stays full, and every frame it holds pins a decoder's buffer, so the
+// decoders allocate fresh ones.  The budget went to every run not --cpu-only -- a
+// hybrid decode whose GPU declined, or never had one (the CPU-only build).
+// MEASURED, 8-H100 server, 4 CPUs, -d --tar -O of a cached 20 GB archive into a
+// /dev/shm file, the GPU declined at once (GZSTD_DEBUG_GPU_SAMPLER_SIGNAL=empty,
+// so the sample reads nothing ahead): 10.73-10.90 s, 5.7-5.8 GB peak RSS and 1.43-1.49M
+// minor faults against --cpu-only's 10.42 s, 1.8 GB and 0.49M -- most of what 49(a)
+// charged to the sample's read-ahead.  So every sink starts at --cpu-only's depth
+// and takes this one when GPU decoders come online (decompress_nvcomp's bringup, and
+// seek_feed_pool's GPU streams under an explicit --cpu-share); --gpu-only, whose frames
+// are all a GPU's, from the start.
+static size_t tar_sink_budget(const Options & opt, bool gpu_decoding) {
   uint64_t avail = get_available_ram_bytes();
   // An eighth: the frames it holds are inside the decoder's throttle (their
   // permits go with them, v0.18.32), so this bounds only how many of them wait
@@ -19327,7 +19483,7 @@ static size_t tar_sink_budget(const Options & opt) {
   // slows, never stalls.  Unchanged wherever 32 GiB are free (the 4 GiB cap).
   uint64_t cap = avail ? avail / 8 : 4096ull * ONE_MIB;
   const uint64_t floor = std::min<uint64_t>(256 * ONE_MIB, cap);
-  if (opt.cpu_only) return (size_t)floor;
+  if (opt.cpu_only || !(gpu_decoding || opt.gpu_only)) return (size_t)floor;
   return (size_t)std::min<uint64_t>(4096ull * ONE_MIB, std::max<uint64_t>(floor, cap));
 }
 
@@ -19940,6 +20096,7 @@ static void writer_run(FILE * out, ResultStore & results,
 {
   try_boost_io_priority(!opt.gpu_only);  // only boost when CPU pool competes
   // pin_thread_to_core(1);              // disabled: hurts on loaded machines
+  if (m) m->writer_tid.store(gz_gettid(), std::memory_order_relaxed);   // gpu_sink_rates
   const bool skip_write = (opt.mode == Mode::TEST);
   // -t/-d --tar: hand decompressed frames to the in-process tar parser instead
   // of a kernel pipe.  Set by verify_tar()/extract_tar() for this archive.
@@ -20049,8 +20206,10 @@ static void writer_run(FILE * out, ResultStore & results,
       // Use timed wait to detect potential deadlocks: if all workers are done
       // but the next expected frame never arrives, something is wrong.
       if (results.workers_done) {
+        const GzWaitRunq rq;
         results.cv.wait_for(lk, std::chrono::seconds(5));
         if (m) {
+          rq.done(m->writer_wait_runq_ns);
           const uint64_t seg = now_ns() - seg_t0;
           m->writer_wait_since_ns.store(0, std::memory_order_relaxed);
           (seg_hol ? m->writer_hol_ns : m->writer_starved_ns)
@@ -20092,8 +20251,10 @@ static void writer_run(FILE * out, ResultStore & results,
           }();
           if (pre_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(pre_us));
         }
+        const GzWaitRunq rq;
         results.cv.wait(lk);
         if (m) {
+          rq.done(m->writer_wait_runq_ns);
           const uint64_t seg = now_ns() - seg_t0;
           m->writer_wait_since_ns.store(0, std::memory_order_relaxed);
           (seg_hol ? m->writer_hol_ns : m->writer_starved_ns)
@@ -41025,7 +41186,14 @@ static bool seek_feed_pool(int fd, const SeekPlan & plan, FrameSink * sink,
          "the selection on the CPU, without the GPU\n");
     return false;
   }
-  if (pool.gpu_capable) pool.start_gpu_eager();
+  if (pool.gpu_capable) {
+    pool.start_gpu_eager();
+    // Its GPU streams' completion waves take the sink's GPU depth (tar_sink_budget,
+    // v0.18.70), as decompress_nvcomp's do; --gpu-only's sink starts there.
+    if (pool.gpu_live_now() > 0 && sink->grow_to(tar_sink_budget(opt, true)))
+      vlog(V_DEBUG, opt, "[SINK] GPU decoders online: the tar sink deepens to "
+           + std::to_string(tar_sink_budget(opt, true) / ONE_MIB) + " MiB for their completion waves\n");
+  }
   pool.try_spawn(true,  n_dec - (int)pool.readers.size());
   pool.try_spawn(false, n_dec - (int)pool.dworkers.size());
   if (opt.verbosity >= V_VERBOSE) {
@@ -48632,6 +48800,9 @@ gds_cout_declined:
                                       k.consumer_idle_ns = m->writer_starved_ns.load(std::memory_order_relaxed)
                                                          + m->writer_hol_ns.load(std::memory_order_relaxed)
                                                          + (since ? now_ns() - since : 0);
+                                      k.consumer_busy_runq_ns = gz_busy_runq_ns(   // v0.18.70
+                                          m->writer_tid.load(std::memory_order_relaxed),
+                                          m->writer_wait_runq_ns.load(std::memory_order_relaxed));
                                     }
                                     k.consumed_bytes = m->wrote_bytes.load(std::memory_order_relaxed);
                                     k.io_ns = m->writer_disk_ns.load(std::memory_order_relaxed);
@@ -55109,6 +55280,9 @@ gds_out_declined:
                                       k.consumer_idle_ns = m->writer_starved_ns.load(std::memory_order_relaxed)
                                                          + m->writer_hol_ns.load(std::memory_order_relaxed)
                                                          + (since ? now_ns() - since : 0);
+                                      k.consumer_busy_runq_ns = gz_busy_runq_ns(   // v0.18.70
+                                          m->writer_tid.load(std::memory_order_relaxed),
+                                          m->writer_wait_runq_ns.load(std::memory_order_relaxed));
                                     }
                                     k.consumed_bytes = m->wrote_bytes.load(std::memory_order_relaxed);
                                     k.io_ns = m->writer_disk_ns.load(std::memory_order_relaxed);
@@ -55119,6 +55293,7 @@ gds_out_declined:
                                   if (FrameSink * fs = g_tar_decomp_sink) {
                                     k.consumer = "tar parser";
                                     k.consumer_idle_ns = fs->consumer_wait_now_ns();
+                                    k.consumer_busy_runq_ns = fs->consumer_busy_runq_ns();
                                     k.consumed_bytes = fs->popped_bytes();
                                     k.io_ns = 0;   // its writes are inside its own pace
                                   }
@@ -55384,6 +55559,13 @@ gds_out_declined:
       std::ostringstream os;
       os << "[GPU] " << gpu_threads_ok << " device(s) online";
       vlog(V_VERBOSE, opt, os.str() + "\n");
+    }
+    // Their completion waves take a --tar sink's GPU depth (tar_sink_budget, v0.18.70).
+    if (gpu_threads_ok > 0 && g_tar_decomp_sink) {
+      const size_t sb = tar_sink_budget(opt, true);
+      if (g_tar_decomp_sink->grow_to(sb))
+        vlog(V_DEBUG, opt, "[SINK] GPU decoders online: the tar sink deepens to "
+             + std::to_string(sb / ONE_MIB) + " MiB for their completion waves\n");
     }
   };
 
@@ -56986,7 +57168,7 @@ static int extract_tar(const Options & opt, Meter * m)
     // ceiling, so this is a tidy efficiency win, not a parallelization (see
     // ROADMAP for parallel-dispatch extract).  The budget bounds RAM when the
     // (write-bound) Extractor falls behind the decompressors.
-    FrameSink sink(tar_sink_budget(opt));
+    FrameSink sink(tar_sink_budget(opt, false));
     g_tar_decomp_sink = &sink;
 
     // Pass no meter to the Extractor: the decompressor already counts the tar
@@ -57255,7 +57437,7 @@ static int verify_tar(const Options & opt, Meter * m)
     // having every byte copied through a pipe and re-scanned.  This makes verify
     // decompress-bound (like plain -t) instead of single-pipe-drain bound.  The
     // budget bounds RAM if the validator ever falls behind the decompressors.
-    FrameSink sink(tar_sink_budget(opt));
+    FrameSink sink(tar_sink_budget(opt, false));
     g_tar_decomp_sink = &sink;
 
     tarx::Extractor ex(-1, opt, /*meter=*/nullptr, /*validate_only=*/true);
@@ -57861,7 +58043,7 @@ static int list_tar(const Options & opt, Meter * m)
     }
 
     if (!from_index) {  // decompress walk
-      FrameSink sink(tar_sink_budget(opt));
+      FrameSink sink(tar_sink_budget(opt, false));
       g_tar_decomp_sink = &sink;
       // Progress for the walk, like -t/-d --tar (the index route is instant
       // and needs none).  Skipped when the listing itself is on the terminal

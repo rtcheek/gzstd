@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.18.69  
+**Covers:** v0.9.50 → v0.18.70  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,82 @@
 
 ---
 
+
+## v0.18.70 — a --tar extract whose GPUs declined, or that has none, no longer keeps a GPU's 4 GiB of decoded frames waiting for its parser; the output side's waits for a CPU no longer read as its work, so a parser that keeps up no longer declines the cards; and the sampler cell decides each arm by its own test on a loaded host (ROADMAP 49(a))
+
+**The --tar sink takes a GPU's depth only once a GPU decodes (ROADMAP 49(a)).**  The FrameSink between the decoders
+and the tar parser held up to 4 GiB (an eighth of the free RAM at most) for every run not --cpu-only, so that a
+GPU's completion waves never stall its stream.  "The deque only holds frames when the consumer lags, so an unused
+budget costs nothing" was true of a GPU's waves, not of a parser slower than the CPU pool (an -O extract's serial
+walk, or a slow output behind it): then the parser lags all run, the sink stays full, every frame it holds pins a
+decoder's buffer, and the decoders allocate fresh ones.  A hybrid extract whose GPU declined paid that, and so
+did every extract of the CPU-only build.  Every sink now starts at --cpu-only's 256 MiB and deepens to the GPU's
+budget when GPU decoders come online: decompress_nvcomp's bringup, and an explicit --cpu-share selective extract
+of an indexed archive once its decode pool's GPU streams start (seek_feed_pool; found by the Codex review);
+--gpu-only, whose frames are all a GPU's, has it from the start.  -vv: "[SINK] GPU decoders online: the tar sink deepens to
+N MiB for their completion waves".  MEASURED, 8-H100 server, 4 node-1 CPUs, -d --tar -O of a cached 24 GiB
+member into one /dev/shm file:
+
+| run | before | now | --cpu-only |
+|---|---|---|---|
+| default, GPU declined at ~0.41 s | 10.89-10.96 s, 8.2-9.2 GiB peak RSS, 1.38-1.41M minor faults | 10.37-10.50 s, 4.4-5.2 GiB, 0.36-0.40M | 10.42-10.47 s, 1.7-1.8 GiB, 0.48-0.49M |
+| declined at once (no read-ahead) | 10.75-11.05 s, 5.5 GiB, 1.43-1.50M | 10.34-10.43 s, 1.7-1.8 GiB, 0.43-0.48M | |
+| CPU-only build, default | 10.79-10.88 s, 5.4-5.5 GiB, 1.41-1.44M | 10.41-10.43 s, 1.7 GiB, 0.49M | 10.32-10.36 s |
+
+Engaged runs are unchanged (into /dev/null, the sink deepening to 4096 MiB: 4.43-4.67 s against 4.50-4.85;
+engaged at once by GZSTD_DEBUG_GPU_GUARD_SEC=0: 4.21-4.25 against 4.26).
+
+**What 49(a) charged to the sample's read-ahead was mostly the sink.**  The sample's queue stays eight cards'
+batches deep (2,051 frames, v0.18.48) so it can read the reader's rate from the backlog's growth; what it reads
+ahead is bounded by the queue's byte cap (an eighth of the available RAM) and released when the decline lowers the
+ceiling to the pool's.  It costs a declined run transient RSS and no time: a plain decode of the same 24 GiB to a
+/dev/shm file declined in 9.57-9.75 s (4.0-5.6 GiB peak) against --cpu-only's 9.63-9.68 (1.5 GiB); the --tar row
+above, 10.37-10.50 s against 10.42-10.47.  Measuring the reader at a shallow depth remains as hard as 49(a) said,
+and is no longer worth it.
+
+**The output side's waits for a CPU are not its work.**  The bringup sample's output bound (v0.18.68) sets the CPU
+pool's capacity, its output per second of its threads' CPU time, against the output side's, its bytes per second
+of busy wall time (the writer's, or a --tar parser's): busy time that, on a small CPU budget, includes the time the
+thread waited for a CPU while the pool and the reader held them.  A parser that kept up read as one that did not.
+MEASURED, 8-H100 server, 4 node-1 CPUs, two cards, -d --tar -O of the cached 24 GiB member to /dev/null, 40 runs:
+11 declined (7.1-7.2 s against 4.5-4.8 engaged) with the parser at 7.1-8.1 GiB/s against the pool's 3.4 (the 4.0 s
+guard needs ~8).  Over ~0.3 s the parser was busy 79-139 ms in those runs, 18-41 of it waiting for a CPU, and 51-85
+in the engaged ones, 5-23 waiting; on a CPU, it ran at 10.6-13.2 GiB/s in every run.  The output side's busy time
+now leaves out the kernel's run delay for its thread (/proc/thread-self/schedstat), less what its idle waits'
+wakeups took (their time is idle already); each wait reads it only while a sample asks (two small reads a wait).
+-vv: "[GPU] bringup sink: the tar parser's busy time leaves out N ms it waited for a CPU (X GiB/s with them)".  The
+same 40 runs: 40 engage, 4.47-4.80 s, the parser at 10.1-13.9 at the decision.  The v0.18.68 cases still decline:
+into one /dev/shm file 4 of 4 (10.45-10.46 s, --cpu-only 10.40-10.46; the parser 2.07-2.31 against 2.9-3.1 with
+136-161 ms of waits left out), and a 6-CPU compress into one 3 of 3 (7.16-7.60 s, --cpu-only 7.44-8.11); into
+/dev/null that compress still engages.  Linux only; elsewhere the busy time is as before.
+
+**The -e sampler cell decides each arm by that arm's own test on a loaded host.**  v0.18.69's -e run failed the
+cell "a decode or compress starts no GPU while its CPU pool keeps up with the reader" under another tenant's load
+(~150 of 256 CPUs): a reader slowed to 40-106 frames/s fell behind the one-worker pool, and the reader's tests
+(keeps up, nearly keeps up) decided before the arms' own; the cell passed alone on the quiet host.  Reproduced
+with the cell on 4 CPUs shared with 8 busy loops, where the output's pace decided first as well (the writer into
+an O_DIRECT file at 0.71-0.77 GiB/s against the pool's 0.92-0.98).  Now the arms whose decision a hook sets
+(nearly, surplus, sink, sink-room) run on a new synthetic signal, GZSTD_DEBUG_GPU_SAMPLER_SIGNAL=growing: a
+decode's queue that holds the pool's worth and grows on the virtual clock by as many frames as the pool takes
+(=waiting keeps a queue that never grows, which the price cells' decodes read as nearly keeping up).  The two arms
+that read the real signal run again once when the reader's test decides first, and pass with a note ("not
+exercised") if it does again; the behind arm writes to /dev/null, whose pace is never measured, so the output's
+test stays out of it.  The cell passes on that loaded 4-CPU set (3 runs of 3) and alone, and fails for each of six mutants: the output's
+pace test off (sink, sink-real), the reader's bound off (surplus), the growth test always passing (nearly), the
+growing signal not growing (surplus, sink), the decode's real queue read as empty (tar-sink and pipe-sink, which
+keep the real signal: what behind and sink-real may now excuse with a note), and engage turned into decline
+(behind, sink-room).  New arms: the declined tar extract does not deepen its sink, an engaged one does ("[SINK]
+GPU decoders online: the tar sink deepens to N MiB"), and --gpu-only starts deep; and with three decoders and a
+slowed parser on one CPU, the parser's waits are left out and its pace with them reads lower (up to three tries; a
+kernel without per-thread schedstat is a note); and a selective extract under --cpu-share 0.5 deepens its sink,
+under 1 does not.  Six more mutants, each failed by its arm: the CPU waits not subtracted and the parser's thread
+not recorded (the CPU-wait arm), the deepening never called and the old always-deep sink (the engaged extract),
+--gpu-only starting shallow, and the seek route not deepening.
+
+**Review and suites:** Codex (gpt-6.1-sol, xhigh), two rounds, SAFE TO STAGE; its round-1 note (the --cpu-share
+seek route never deepened its sink) is the seek_feed_pool fix above.  -e on the 8-GPU server: 977 passed, 0
+failed, 1 skipped of 978 in 32m19s (the skip: no trivial batch reached a GPU, host-dependent).  The CPU-only
+build: 424 passed, 0 failed, 167 skipped of 591.
 
 ## v0.18.69 — an O_DIRECT output is paced by its drain, not by its copies, so cards that cannot beat it stay off; the extract pool's GPU streams check each frame on the device; and a --gpu-batch the pool's streams honour is no longer called ineffective (ROADMAP 49)
 

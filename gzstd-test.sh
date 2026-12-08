@@ -7378,16 +7378,24 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
   # cap, and 1 in the other arms keeps their old time gate, so each tests its own
   # condition.  Decisions, output bytes and the lowered queue ceiling are
   # asserted, never a machine's speed or a CUDA startup duration.
+  # ON ANY HOST (v0.18.70).  A loaded host's reader can fall behind the one-worker pool
+  # (another tenant at load ~150 of 256 CPUs: 40-106 frames/s), so the reader's own
+  # tests -- keeps up, nearly keeps up -- decided before the arm's (seen in a -e run;
+  # the cell passed alone on the quiet host).  The arms whose decision a hook sets
+  # (nearly, surplus, sink, sink-room) run on GZSTD_DEBUG_GPU_SAMPLER_SIGNAL=growing:
+  # a queue that holds a pool's worth and grows on a virtual clock, whatever the
+  # reader does.  The two that read the real signal (behind, sink-real) retry once
+  # when the reader's test decides first, and say so if it does again: not exercised.
   if $EXTENSIVE; then
     bh_t="a decode or compress starts no GPU while its CPU pool keeps up with the reader"
     bh_why=""; bh_note=""
     head -c 805306368 /dev/urandom 2>/dev/null | base64 -w0 2>/dev/null | head -c 1073741824 > "$TMPDIR/bh.b64"
     "$GZSTD" -q --cpu-only -k -f "$TMPDIR/bh.b64" -o "$TMPDIR/bh.zst" 2>/dev/null || bh_why+=" fixture"
-    bh_run() {   # bh_run NAME ENV... -> $TMPDIR/bh.err
-      local name=$1; shift
+    bh_run() {   # bh_run NAME ENV... -> $TMPDIR/bh.err (BH_OUT=/dev/null: no byte check)
+      local name=$1 out=${BH_OUT:-$TMPDIR/bh.out}; shift
       env GZSTD_DEBUG_GPU_GUARD_SEC=0.05 "$@" timeout --foreground -k 10 120 "$GZSTD" -d --hybrid -T 1 -vv \
-        -k -f "$TMPDIR/bh.zst" -o "$TMPDIR/bh.out" 2>"$TMPDIR/bh.err" || bh_why+=" $name:rc=$?"
-      cmp -s "$TMPDIR/bh.out" "$TMPDIR/bh.b64" || bh_why+=" $name:bytes"
+        -k -f "$TMPDIR/bh.zst" -o "$out" 2>"$TMPDIR/bh.err" || bh_why+=" $name:rc=$?"
+      [[ "$out" == /dev/null ]] || cmp -s "$out" "$TMPDIR/bh.b64" || bh_why+=" $name:bytes"
     }
     bh_err() { tr '\r' '\n' < "$TMPDIR/bh.err" | grep -aE 'bringup window|bringup sink|bringup sample|pipe: |pipe gate|skipping GPU|online' | tr '\n' ' '; }
     # An empty synthetic queue cannot turn into SIZE_MAX at a real queue's cap.
@@ -7399,22 +7407,17 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
         && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" keeps-up:[$(bh_err)]"
     bh_ceil() { tr '\r' '\n' < "$TMPDIR/bh.err" | grep -ao 'producer depth ceiling: [0-9]* frames' | tail -1 | grep -o '[0-9]*'; }
     [[ "$(bh_ceil)" == 32 ]] || bh_why+=" keeps-up:ceiling-$(bh_ceil)"
-    bh_run nearly GZSTD_DEBUG_GPU_BEHIND_SHARE=1000000000 GZSTD_DEBUG_GPU_SURPLUS_SHARE=1
+    bh_run nearly GZSTD_DEBUG_GPU_SAMPLER_SIGNAL=growing GZSTD_DEBUG_GPU_BEHIND_SHARE=1000000000 \
+      GZSTD_DEBUG_GPU_SURPLUS_SHARE=1
     { grep -qa 'bringup sample:.*the CPU pool nearly keeps up with the reader (the queue grew -\{0,1\}[0-9]* frames while its 1 workers took [0-9]*;.*-> skip' "$TMPDIR/bh.err" \
         && grep -qa 'the CPU pool nearly keeps up with the reader, so a GPU would take less than its own threads cost; skipping GPU bringup' \
              "$TMPDIR/bh.err" \
         && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" nearly:[$(bh_err)]"
     [[ "$(bh_ceil)" == 32 ]] || bh_why+=" nearly:ceiling-$(bh_ceil)"
-    bh_run surplus GZSTD_DEBUG_GPU_SURPLUS_SHARE=0
-    # ONE RETRY when the reader had not moved by the window (v0.18.66): "reader 0
-    # frames/s" in the window line means the source stalled (host I/O), so the
-    # earlier nearly-keeps-up test decided instead of the surplus one this arm is
-    # for.  Seen once in a -e run on the shared server; 8 of 8 standalone runs
-    # decided by the surplus, v0.18.65 and v0.18.66 alike.
-    if tr '\r' '\n' < "$TMPDIR/bh.err" | grep -aq 'bringup window:.*reader 0 frames/s'; then
-      bh_run surplus-retry GZSTD_DEBUG_GPU_SURPLUS_SHARE=0
-    fi
-    { grep -qa 'bringup window:.*a GPU could save 0.00 s of [0-9.]* (test override)' "$TMPDIR/bh.err" \
+    # A source that stalled (host I/O: "reader 0 frames/s", v0.18.66) or fell behind
+    # the pool cannot reach this arm's test on the growing signal.
+    bh_run surplus GZSTD_DEBUG_GPU_SAMPLER_SIGNAL=growing GZSTD_DEBUG_GPU_SURPLUS_SHARE=0
+    { grep -qa 'bringup window:.*a GPU could save 0.00 s of [0-9.]* (test signal: synthetic' "$TMPDIR/bh.err" \
         && grep -qa 'bringup sample:.*the reader ends only 0.00 s before the CPU pool would.*does not clear the guard.*-> skip' \
              "$TMPDIR/bh.err" \
         && grep -qa 'the reader ends too little before the CPU pool for a GPU to repay its bringup; skipping GPU bringup' \
@@ -7426,14 +7429,30 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
     # CPU ("file already decompressed by CPU during init"), which is no decision.
     # No bound override: this arm runs the real one (a finished reader's R, or a
     # measured s beside a one-worker pool -- far above the 0.05 s guard either way).
-    bh_run behind GZSTD_DEBUG_GPU_START_AFTER_INPUT=1
-    # Either reason: a queue held at its (RAM-sized) byte cap through the window says
-    # "stayed full" since v0.18.49 (Codex review).
-    { grep -qaE 'bringup sample:.*the queue (held >= [0-9]* frames|stayed full) through the window \(the CPU pool: 1\).*-> engage' \
-        "$TMPDIR/bh.err" && grep -qa 'device(s) online' "$TMPDIR/bh.err" \
-        && grep -qa 'bringup window:.*a GPU could save [0-9.]* s of ' "$TMPDIR/bh.err" \
-        && ! grep -qa 'test override' "$TMPDIR/bh.err"; } || bh_why+=" behind:[$(bh_err)]"
-    [[ "$(bh_ceil)" -gt 32 ]] || bh_why+=" behind:ceiling-$(bh_ceil)"
+    # bh_real NAME ENV...: a real-signal arm, run again once if the reader's own test
+    # decided it (see ON ANY HOST above); 0 = this arm's test decided, 1 = not exercised.
+    # Into /dev/null the behind arm's output side is never measured, so its pace test
+    # stays out: a loaded host's writer into an O_DIRECT TMPDIR file (0.71-0.77 GiB/s
+    # against the pool's 0.92-0.98, 4 CPUs shared with 8 busy loops) declined it first.
+    bh_reader_decided() { grep -qa 'bringup sample:.*keeps up with the reader' "$TMPDIR/bh.err"; }
+    bh_real() {
+      local name=$1; shift
+      bh_run "$name" "$@"
+      bh_reader_decided || return 0
+      bh_run "$name-retry" "$@"
+      bh_reader_decided || return 0
+      bh_note+=" ($name not exercised: the reader fell behind the one-worker pool twice)"
+      return 1
+    }
+    if BH_OUT=/dev/null bh_real behind GZSTD_DEBUG_GPU_START_AFTER_INPUT=1; then
+      # Either reason: a queue held at its (RAM-sized) byte cap through the window says
+      # "stayed full" since v0.18.49 (Codex review).
+      { grep -qaE 'bringup sample:.*the queue (held >= [0-9]* frames|stayed full) through the window \(the CPU pool: 1\).*-> engage' \
+          "$TMPDIR/bh.err" && grep -qa 'device(s) online' "$TMPDIR/bh.err" \
+          && grep -qa 'bringup window:.*a GPU could save [0-9.]* s of ' "$TMPDIR/bh.err" \
+          && ! grep -qa 'test override' "$TMPDIR/bh.err"; } || bh_why+=" behind:[$(bh_err)]"
+      [[ "$(bh_ceil)" -gt 32 ]] || bh_why+=" behind:ceiling-$(bh_ceil)"
+    fi
     # THE OUTPUT'S PACE (v0.18.68, ROADMAP 45a): a pool behind its reader engages no GPU
     # when its output side is the slower: a GPU could save at most rem / P - rem / C,
     # with P the CPU pool's capacity and C the output side's.  The pool held back by a
@@ -7443,7 +7462,8 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
     # both capacities on the real behind arm above: slower output declines with the
     # reason, faster engages.  Then the real signal: GZSTD_DEBUG_WRITE_US slows the
     # writer to ~320 MiB/s behind a one-worker pool that makes more.
-    bh_run sink GZSTD_DEBUG_GPU_START_AFTER_INPUT=1 GZSTD_DEBUG_GPU_SINK_RATES=2,1
+    bh_run sink GZSTD_DEBUG_GPU_SAMPLER_SIGNAL=growing GZSTD_DEBUG_GPU_START_AFTER_INPUT=1 \
+      GZSTD_DEBUG_GPU_SINK_RATES=2,1
     { grep -qa 'bringup sink:.*the CPU pool makes 2.00 GiB/s, the writer takes 1.00,.*(test override)' "$TMPDIR/bh.err" \
         && grep -qa 'bringup sample:.*the output sets the pace: the writer takes 1.00 GiB/s and the CPU pool makes 2.00.*does not clear the guard.*-> skip' \
              "$TMPDIR/bh.err" \
@@ -7451,15 +7471,17 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
              "$TMPDIR/bh.err" \
         && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" sink:[$(bh_err)]"
     [[ "$(bh_ceil)" == 32 ]] || bh_why+=" sink:ceiling-$(bh_ceil)"
-    bh_run sink-room GZSTD_DEBUG_GPU_START_AFTER_INPUT=1 GZSTD_DEBUG_GPU_SINK_RATES=1,100
+    bh_run sink-room GZSTD_DEBUG_GPU_SAMPLER_SIGNAL=growing GZSTD_DEBUG_GPU_START_AFTER_INPUT=1 \
+      GZSTD_DEBUG_GPU_SINK_RATES=1,100
     { grep -qa 'bringup sink:.*the CPU pool makes 1.00 GiB/s, the writer takes 100.00,.*(test override)' "$TMPDIR/bh.err" \
         && grep -qaE 'bringup sample:.*-> engage' "$TMPDIR/bh.err" \
         && grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" sink-room:[$(bh_err)]"
-    bh_run sink-real GZSTD_DEBUG_WRITE_US=50000
-    { grep -qaE 'bringup sink:.*the CPU pool makes [0-9.]+ GiB/s, the writer takes [0-9.]+,' "$TMPDIR/bh.err" \
-        && grep -qa 'bringup sample:.*the output sets the pace: the writer takes' "$TMPDIR/bh.err" \
-        && ! grep -qa 'test override' "$TMPDIR/bh.err" \
-        && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" sink-real:[$(bh_err)]"
+    if bh_real sink-real GZSTD_DEBUG_WRITE_US=50000; then
+      { grep -qaE 'bringup sink:.*the CPU pool makes [0-9.]+ GiB/s, the writer takes [0-9.]+,' "$TMPDIR/bh.err" \
+          && grep -qa 'bringup sample:.*the output sets the pace: the writer takes' "$TMPDIR/bh.err" \
+          && ! grep -qa 'test override' "$TMPDIR/bh.err" \
+          && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" sink-real:[$(bh_err)]"
+    fi
     # AN O_DIRECT OUTPUT'S OWN PACE (v0.18.69, ROADMAP 49(d)).  Its write() copies into
     # one of DirectWriter's four buffers and returns; a thread of its own drains them.
     # While the drain keeps up, the writer is timed at memcpy speed: a compress into one
@@ -7570,6 +7592,67 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
       { grep -qaE 'bringup sink:.*the CPU pool makes [0-9.]+ GiB/s, the tar parser takes [0-9.]+,' "$TMPDIR/bh.err" \
           && grep -qa 'bringup sample:.*the output sets the pace: the tar parser takes' "$TMPDIR/bh.err" \
           && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" tar-sink:[$(bh_err)]"
+      # THE SINK TAKES A GPU'S DEPTH ONLY ONCE A GPU DECODES (v0.18.70, ROADMAP 49(a)): the
+      # declined extract above keeps --cpu-only's 256 MiB; one whose cards come online
+      # deepens it (the suite's guard of 0 engages at once; GZSTD_DEBUG_GPU_START_AFTER_INPUT
+      # keeps the pool from finishing the input before they do); --gpu-only starts deep.
+      ! grep -qa 'the tar sink deepens' "$TMPDIR/bh.err" || bh_why+=" tar-sink:deepened"
+      env GZSTD_DEBUG_GPU_START_AFTER_INPUT=1 timeout --foreground -k 10 120 \
+        "$GZSTD" -d --tar -O --hybrid -T 1 -vv "$TMPDIR/bhd.tzst" > "$TMPDIR/bh.out" 2>"$TMPDIR/bh.err" \
+        || bh_why+=" tar-deepens:rc=$?"
+      cmp -s "$TMPDIR/bh.out" "$TMPDIR/bh.b64" || bh_why+=" tar-deepens:bytes"
+      { grep -qa 'device(s) online' "$TMPDIR/bh.err" \
+          && grep -qaE '\[SINK\] GPU decoders online: the tar sink deepens to [0-9]+ MiB' "$TMPDIR/bh.err"; } \
+        || bh_why+=" tar-deepens:[$(bh_err)]"
+      timeout --foreground -k 10 120 "$GZSTD" -d --tar -O --gpu-only -vv "$TMPDIR/bhd.tzst" > "$TMPDIR/bh.out" \
+        2>"$TMPDIR/bh.err" || bh_why+=" tar-gpu-only:rc=$?"
+      cmp -s "$TMPDIR/bh.out" "$TMPDIR/bh.b64" || bh_why+=" tar-gpu-only:bytes"
+      ! grep -qa 'the tar sink deepens' "$TMPDIR/bh.err" || bh_why+=" tar-gpu-only:started-shallow"
+      # ...and a selective extract of this indexed archive under an explicit --cpu-share,
+      # whose decode pool's GPU streams feed the sink (seek_feed_pool), when they start
+      # (Codex review); under --cpu-share 1 no GPU starts and the sink stays as it was.
+      for bh_sh in 0.5 1; do
+        rm -rf "$TMPDIR/bhsx" && mkdir -p "$TMPDIR/bhsx"
+        timeout --foreground -k 10 120 "$GZSTD" -d --tar -f --cpu-share "$bh_sh" -vv "$TMPDIR/bhd.tzst" \
+          -C "$TMPDIR/bhsx" bh.b64 2>"$TMPDIR/bh.err" || bh_why+=" tar-seek-$bh_sh:rc=$?"
+        cmp -s "$TMPDIR/bhsx/bh.b64" "$TMPDIR/bh.b64" || bh_why+=" tar-seek-$bh_sh:bytes"
+        if [[ $bh_sh == 1 ]]; then
+          ! grep -qa 'the tar sink deepens' "$TMPDIR/bh.err" || bh_why+=" tar-seek-1:deepened"
+        else
+          { grep -qaE 'seek-extract: [0-9]+ GPU stream' "$TMPDIR/bh.err" \
+              && grep -qaE '\[SINK\] GPU decoders online: the tar sink deepens to [0-9]+ MiB' "$TMPDIR/bh.err"; } \
+            || bh_why+=" tar-seek-$bh_sh:[$(tr '\r' '\n' < "$TMPDIR/bh.err" | grep -aE 'seek-extract|SINK\]' | tr '\n' ' ')]"
+        fi
+      done
+      rm -rf "$TMPDIR/bhsx"
+      # THE OUTPUT SIDE'S CPU WAITS ARE NOT ITS WORK (v0.18.70).  The pool's pace is per
+      # second of its CPU time; the parser's was per second of busy wall time, which on a
+      # small CPU budget includes waiting for a CPU (8-H100 server, 4 CPUs, -O /dev/null:
+      # 11 runs of 40 declined, the parser at 7.1-8.1 GiB/s against 10.6-13.2 on a CPU).
+      # Three decoders and the slowed parser on ONE CPU make it wait: the line must show
+      # its pace with the waits below the pace the test used.  Up to three tries (6 of 6
+      # fired on the server); a kernel without per-thread schedstat cannot measure it.
+      bh_cpu=$(taskset -pc $$ 2>/dev/null | sed 's/.*: *//; s/[,-].*//')
+      if [[ -r /proc/thread-self/schedstat && "$bh_cpu" =~ ^[0-9]+$ ]]; then
+        bh_rq=""
+        for bh_try in 1 2 3; do
+          env GZSTD_DEBUG_GPU_GUARD_SEC=0.05 GZSTD_DEBUG_SINK_POP_US=50000 timeout --foreground -k 10 120 \
+            taskset -c "$bh_cpu" "$GZSTD" -d --tar -O --hybrid -T 3 -vv "$TMPDIR/bhd.tzst" > /dev/null \
+            2>"$TMPDIR/bh.err" || bh_why+=" tar-runq:rc=$?"
+          bh_rq=$(tr '\r' '\n' < "$TMPDIR/bh.err" | awk '
+            /bringup sink: ends .*the tar parser takes/ {
+              match($0, /the tar parser takes [0-9.]+/); c = substr($0, RSTART + 21, RLENGTH - 21) + 0 }
+            /bringup sink: the tar parser.s busy time leaves out/ {
+              match($0, /leaves out [0-9]+/); n = substr($0, RSTART + 11, RLENGTH - 11) + 0
+              match($0, /\([0-9.]+ GiB\/s with them\)/); w = substr($0, RSTART + 1, RLENGTH - 1) + 0
+              if (n >= 2 && w > 0 && c > w) ok = 1 }
+            END { if (ok) print "ok" }')
+          [[ "$bh_rq" == ok ]] && break
+        done
+        [[ "$bh_rq" == ok ]] || bh_why+=" tar-runq:[$(bh_err)]"
+      else
+        bh_note+=" (tar-runq not exercised: no per-thread schedstat or affinity list)"
+      fi
       # A PIPE (v0.18.68): no size, so the ratio alone -- an output the pool outruns
       # declines, one faster engages -- decided where the pipe gate would engage, once
       # the output side is known (at most 1 s).  The suite's global gate and guard of 0

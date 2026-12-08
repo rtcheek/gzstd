@@ -1270,17 +1270,20 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     short run's wall time can stand in for its rate, or the 8 GiB floor should rise.
 
 49. **Found while measuring v0.18.68 (8-H100 server, 4 node-1 CPUs, two idle cards).  (b) MEASURED and (d)
-    FIXED in v0.18.69; (c) characterized; (a) open, with its design question below.**
-    (a) **OPEN.**  A declined hybrid sample reads ~7 GB ahead: the sample's queue is eight cards' batches deep
-    (v0.18.48, 2,051 frames) so it can measure the reader's rate from the backlog's growth.  Re-measured: a
-    4-CPU -d --tar -O of one member to a /dev/shm file, declined, 12.44-12.54 s and 8.3-9.1 GB peak RSS against
-    --cpu-only's 12.02-12.03 s and 1.8 GB.  Sampling at the declined depth (32) and raising the ceiling on an
-    engage is easy; measuring the reader there is not.  A shallow queue that fills stays full whether the
-    reader is 5% or tenfold faster than the pool, so neither its growth nor its full time tells the surplus
-    the bound needs.  The reader's own time between pushes would (U = frames over production time, per
-    producer thread), but a producer also waits on its buffer slots (DirectReadPool acquire, the zero-copy
-    blocks a queued view pins) and that wait would read as reading; several producers push one queue; and a
-    queue serves one input of several.  Worth its own arc and review.
+    FIXED in v0.18.69; (a) FIXED in v0.18.70; (c) characterized.**
+    (a) **FIXED (v0.18.70): the cost was the --tar sink's depth, not the sample's read-ahead.**  49(a) had a
+    declined 4-CPU -d --tar -O of one member into a /dev/shm file at 12.44-12.54 s and 8.3-9.1 GB peak RSS
+    against --cpu-only's 12.02-12.03 s and 1.8 GB, and charged it to the sample's queue (eight cards' batches,
+    2,051 frames, v0.18.48).  Declining at once, with nothing read ahead, cost the same: the FrameSink before the
+    tar parser held a GPU's 4 GiB for every run not --cpu-only, and behind a parser slower than the pool it
+    stays full all run, every frame pinning a decoder's buffer (1.4-1.5M minor faults against 0.5M).  Every sink
+    now starts at --cpu-only's 256 MiB and deepens when GPU decoders come online: a declined default 10.37-10.50 s
+    against --cpu-only's 10.42-10.47 (the CPU-only build: 10.79-10.88 -> 10.41-10.43); engaged runs unchanged.
+    The read-ahead itself is kept: bounded by the queue's byte cap (RAM / 8), released at the decline, it costs
+    transient RSS (4-5 GiB peak against 1.5-1.8) and no time (a plain decode 9.57-9.75 s against 9.63-9.68).
+    Found beside it and fixed too: the output bound timed the parser in busy wall time against the pool's CPU
+    time, so its waits for a CPU read as work -- 11 of 40 -O /dev/null extracts at 4 CPUs declined (7.1 s
+    against 4.5-4.8 engaged); the busy time now leaves them out (40 of 40 engage).
     (b) **MEASURED (v0.18.69): the copies were never the cost.**  The extract pool's GPU path at steady state
     runs at the writer-bound rate of the CPU pool (2.3-2.4 GiB/s against 2.5, 24 GiB into /dev/shm), and its
     host cost is ~0.3 CPU-s a GiB against ~0.85 for a CPU decoder.  A four-slot pinned ring each way changed
