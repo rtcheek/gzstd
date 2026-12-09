@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.18.70";
+static constexpr const char * GZSTD_VERSION = "0.18.71";
 //
 // Architecture overview:
 //
@@ -4758,8 +4758,9 @@ static void print_help()
 "Adaptive:\n"
 "  --adapt             adaptive governor: classify the run's bottleneck regime\n"
 "                      (source/compute/sink) and ACTIVELY TUNE reader pools,\n"
-"                      in-flight budget, writer parallelism, GPU batches and\n"
-"                      engine choice; persists verdicts per machine\n"
+"                      in-flight budget, writer parallelism, CPU compress\n"
+"                      workers, GPU batches and engine choice; persists\n"
+"                      verdicts per machine\n"
 "  --no-adapt          explicitly off (accepted now; default flip planned v1.0)\n"
 "  --no-profile        don't read or write the per-machine calibration profile\n"
 "  --calibrate [FILE] [ARCHIVE]\n"
@@ -5098,7 +5099,14 @@ static void print_help_long()
 "     live measured rate — the fastest feeds first, slower engines take\n"
 "     overflow, and a device whose batch blows its deadline is demoted\n"
 "     (or, past a second deadline, treated as a fault with a CPU-only\n"
-"     rebuild).  Measured verdicts persist to the per-machine profile\n"
+"     rebuild).  A CPU compress whose workers the writer waits on opens\n"
+"     more of them past the automatic 96 (v0.18.71): the physical cores,\n"
+"     then halfway to every hardware thread, then all, each step only\n"
+"     into idle CPUs and kept only if the same frames, timed before and\n"
+"     after it, show >= 10% more capacity.  Higher levels gain most\n"
+"     (measured on 128 cores: level 19 120 s -> 72 s); a level the disk\n"
+"     already limits opens none.  Not under -T N.\n"
+"     Measured verdicts persist to the per-machine profile\n"
 "     (see PROFILE below) so the next run starts at the answer.\n"
 "     On -d --tar extraction the same regimes drive extract-specific\n"
 "     actuators.  The parallel file-writer pool is sized in BOTH\n"
@@ -7253,6 +7261,7 @@ static constexpr uint32_t    ADAPT_ACT_SINK_GROW      = 1u << 3;
 static constexpr uint32_t    ADAPT_ACT_WRITER_PROBE   = 1u << 4;
 static constexpr uint32_t    ADAPT_ACT_EWRITER_GROW   = 1u << 5;  // -d --tar pool grow
 static constexpr uint32_t    ADAPT_ACT_EWRITER_TRIM   = 1u << 6;  // -d --tar pool contraction
+static constexpr uint32_t    ADAPT_ACT_CPU_GROW       = 1u << 7;  // compress: more CPU workers kept
 static std::atomic<uint32_t> g_adapt_action_flags{0};
 
 // Writer-parallelism probe (M4 action 5b).  The governor raises the probe
@@ -7308,6 +7317,164 @@ static inline int adapt_ewgrow_clamp(int base, int extra)
 static std::atomic<int>  g_adapt_ewgrow_converged{0}; // 1 = reverted w/ no gain (persist -> allowed=0 next run)
 static std::atomic<bool> g_adapt_ewgrow_engaged{false};
 static std::atomic<int>  g_adapt_ewgrow_prior_base{0}; // profile-seeded start pool size (0 = none)
+
+// THE CPU COMPRESS POOL GROWS WHERE IT PAYS (v0.18.71, --adapt).  The automatic
+// pool stops at 96 workers, a cap set for DECOMPRESSION (above 96 threads it spent
+// minutes in the kernel, ROADMAP).  Compression past it was never measured.
+// MEASURED, 8-H100 server (128 cores, 256 threads), --cpu-only --direct of a 41 GB
+// /usr tar from RAM into one NVMe file (~3 GiB/s), wall seconds, 2-4 runs a cell:
+//   level   96 workers   128          191          254-256
+//   3/5     5.3-5.8      5.5-5.7                   5.6-7.2
+//   6       6.4-6.6      5.7-6.1                   7.2-7.3
+//   7       6.2-8.1      6.1-6.9      6.3-6.4      7.8-8.6
+//   8       7.2-8.4      6.8-6.9                   7.7-8.5
+//   9       8.4-10.4     7.5-9.5      7.4-8.2      9.2-11.5
+//   12      16.7-20.0    17.3-19.2    14.2-19.1    13.6-20.4
+//   15      46.4-46.8    41.8-42.4                 31.5-33.3
+//   19      120.3-120.8  95.7-100.8   80.0         71.4-73.8
+// Same output bytes at every count.  Up to 9 the output sets the pace (its O_DIRECT
+// drain 68-76% busy at level 7) and every worker past the cores costs: they share
+// the cores the reader, writer and drain run on.  12 swings 20% run to run at any
+// count.  From 15 up every step pays.  No rule by level fits a host whose disk and
+// cores differ, so the pool starts every worker the CPUs allow, the ones past the
+// automatic count parked at a gate (they allocate nothing until their first frame),
+// and the governor opens the gate a step at a time while the run is compute-bound,
+// the writer waits on the workers and CPUs sit idle: the physical cores first, then
+// halfway to every hardware thread, then all.  A step stays only if the pool's
+// capacity rose 10%.  --adapt here: levels 3 and 7 open none (sink-bound); 12 keeps
+// 128 and reverts 191 (x1.07); 19 keeps 128 and 191 on its first run (89.5 s, the
+// last step still timing at the end) and 254 on the next, which starts at 191 from
+// the profile: 72.4 s against 120.
+//
+// HOW A STEP IS JUDGED.  Not by frames finished before and after: what is in the
+// data moves a frame's speed as much as the step does (96 workers, windows of 96
+// frames in completion order: the next window's speed 0.58-1.49x at level 7 and
+// 0.85-1.19x at 19, median 8% and 5% apart).  The same bytes are timed under both
+// counts instead.  Before the step eight workers spread evenly over the open ones
+// each copy their next frame and compress it from the copy -- the frame's real
+// output.  After it each compresses its copy again, and so does one of the workers
+// the step opened (after a frame of its own: its first allocates its context);
+// both outputs are thrown away.  The same worker's two timings are its own change
+// (old); the new worker's against the old one's after the step is how fast the new
+// ones run (new), and
+//   capacity after / before = old x (1 + (to - from) / from x new).
+// Why so: past the cores a step's workers share a core with a busy one, and every
+// worker runs at one of two speeds, a core alone or shared, ~25% apart.  Timings by
+// different workers before and after (v0.18.71's first try, spread over the pool)
+// compared those classes, not the step: 191 -> 254 at level 19 read x0.80 per worker
+// in one run and x0.95 in the next.  Means, not medians: two speeds are bimodal.
+// The cost is sixteen frames' work per step.
+static constexpr int ADAPT_CG_SENTINELS = 8;
+struct AdaptCpuGrow {
+  std::mutex mtx;
+  std::condition_variable cv;   // parked workers wait here
+  int  active = 0;              // workers [0, active) take frames
+  int  peak = 0;                // most that were ever open this run
+  bool closed = true;           // no gated pool, or its input is drained
+  int  round = 0;               // the step the sentinels are timing (1-based)
+  int  phase = 0;               // 0 none, 1 timing before the step, 2 after it
+  int  from = 0, to = 0;        // the step: copy j is timed by worker j*from/S before and
+                                // after it, and by worker from + j*(to-from)/S after it
+  int  sentinels = 0;           // S
+  unsigned gen = 0;             // the pool: one per compress_cpu_mt pass (a --verify retry
+                                // starts a second under the same governor)
+  uint64_t pre_ns[ADAPT_CG_SENTINELS] = {}, old_ns[ADAPT_CG_SENTINELS] = {},
+           new_ns[ADAPT_CG_SENTINELS] = {};
+  int  pre_round[ADAPT_CG_SENTINELS] = {}, old_round[ADAPT_CG_SENTINELS] = {},
+       new_round[ADAPT_CG_SENTINELS] = {};
+  // The copies.  Written by copy j's first worker in phase 1 and read by its two
+  // workers in phase 2; pre_round, set under mtx after the copy and the timing,
+  // orders the write before the reads (phase 2 starts only once every copy's is
+  // set).  Kept for the next round; dropped when the pool ends.
+  std::vector<char> copy[ADAPT_CG_SENTINELS];
+};
+static AdaptCpuGrow g_adapt_cg;
+// Mirrors of active and phase for each worker's lock-free look at its loop top.
+static std::atomic<int>  g_adapt_cg_active{0};
+static std::atomic<int>  g_adapt_cg_phase{0};
+static std::atomic<int>  g_adapt_cg_live{0};     // 1 while a gated pool runs (the governor acts)
+static std::atomic<int>  g_adapt_cg_base{0};     // open at the start
+static std::atomic<int>  g_adapt_cg_max{0};      // workers started: the ceiling
+static std::atomic<int>  g_adapt_cg_phys{0};     // physical cores allowed (0 = unknown)
+static std::atomic<int>  g_adapt_cg_settled{0};  // the count this run measured best (0 = no verdict)
+static std::atomic<int>  g_adapt_cg_key_level{0}, g_adapt_cg_key_allow{0};   // what it belongs to
+static std::atomic<bool> g_adapt_cg_probed{false};   // a step was timed this run
+// The profile's counts, "l<level>_t<allowance>" -> workers; filled once before any
+// worker starts (apply_backend_defaults), read by compress_cpu_mt.
+static std::map<std::string, int> g_adapt_cg_prior_map;
+static std::string adapt_cg_key(int level, int allow)
+{
+  return "l" + std::to_string(level) + "_t" + std::to_string(allow);
+}
+// Open the gate to `n` workers (more or fewer: a reverted step parks the extras
+// after their frame).  The governor's only reach into the pool.
+// For the pool `gen` only: a step decided on one pass never opens or parks the next
+// pass's workers.
+static void adapt_cg_set_active(int n, unsigned gen)
+{
+  {
+    std::lock_guard<std::mutex> lk(g_adapt_cg.mtx);
+    if (g_adapt_cg.closed || g_adapt_cg.gen != gen) return;
+    g_adapt_cg.active = n;
+    g_adapt_cg.peak = std::max(g_adapt_cg.peak, n);
+    g_adapt_cg_active.store(n, std::memory_order_release);
+  }
+  g_adapt_cg.cv.notify_all();
+}
+// The input is drained (or the run abandoned): parked workers leave, the governor
+// stops.  Idempotent; any worker leaving its loop calls it.
+static void adapt_cg_close()
+{
+  {
+    std::lock_guard<std::mutex> lk(g_adapt_cg.mtx);
+    if (g_adapt_cg.closed) return;
+    g_adapt_cg.closed = true;
+    g_adapt_cg.phase = 0;
+    g_adapt_cg_phase.store(0, std::memory_order_release);
+  }
+  g_adapt_cg_live.store(0, std::memory_order_release);
+  g_adapt_cg.cv.notify_all();
+}
+// The steps: the physical cores, halfway from them to the ceiling, the ceiling;
+// each above the current count by at least an eighth (smaller is not measurable).
+static int adapt_cg_next(int cur, int phys, int mx)
+{
+  const int lo = (phys > 0 && phys < mx) ? phys : 0;
+  const int rungs[3] = { lo, (lo > 0 ? lo : cur) + (mx - (lo > 0 ? lo : cur)) / 2, mx };
+  for (int r : rungs)
+    if (r > cur && r - cur >= std::max(1, cur / 8)) return r;
+  return 0;
+}
+// Busy and total clock ticks of the CPUs this process may use, from /proc/stat:
+// how many sit idle between two reads.  {0, 0} when unknown.
+static std::pair<unsigned long long, unsigned long long> adapt_cpu_ticks(int * n_allowed)
+{
+  unsigned long long busy = 0, total = 0;
+  if (n_allowed) *n_allowed = 0;
+#ifdef __linux__
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) != 0) return {0, 0};
+  std::ifstream f("/proc/stat");
+  std::string l;
+  while (std::getline(f, l)) {
+    if (l.size() < 4 || l.compare(0, 3, "cpu") != 0 || !std::isdigit((unsigned char)l[3])) continue;
+    int cpu = -1;
+    unsigned long long x[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (std::sscanf(l.c_str(), "cpu%d %llu %llu %llu %llu %llu %llu %llu %llu", &cpu,
+                    &x[0], &x[1], &x[2], &x[3], &x[4], &x[5], &x[6], &x[7]) < 5
+        || cpu < 0 || cpu >= CPU_SETSIZE || !CPU_ISSET(cpu, &set))
+      continue;
+    unsigned long long t = 0;
+    for (unsigned long long y : x) t += y;
+    total += t;
+    busy += t - std::min(t, x[3] + x[4]);   // idle and iowait are idle
+    if (n_allowed) ++*n_allowed;
+  }
+#endif
+  return {busy, total};
+}
+
 // Buffered reader pool: what this run's controller settled on (0 = it never ran),
 // and what the profile seeded it with (0 = no prior).  Keyed by residency at
 // save time for the same reason the read-path RATES are: the settled count is
@@ -8138,6 +8305,8 @@ public:
     g_adapt_tar_wclass_mixed.store(false, std::memory_order_relaxed);
     g_adapt_ewgrow_converged.store(0, std::memory_order_relaxed);
     g_adapt_ewgrow_engaged.store(false, std::memory_order_relaxed);
+    g_adapt_cg_settled.store(0, std::memory_order_relaxed);
+    g_adapt_cg_probed.store(false, std::memory_order_relaxed);
     for (int i = 0; i < ADAPT_DL_MAX; ++i) {
       g_adapt_dev_front_ns[i].store(0, std::memory_order_relaxed);
       g_adapt_dev_batch_ema_ns[i].store(0, std::memory_order_relaxed);
@@ -8276,6 +8445,8 @@ public:
     if (g_adapt_ewgrow_engaged.load(std::memory_order_relaxed)
         && !(acts & ADAPT_ACT_EWRITER_GROW)) os << " extract-writers(probed)";
     if (acts & ADAPT_ACT_EWRITER_TRIM)    os << " extract-writers(trimmed)";
+    if (acts & ADAPT_ACT_CPU_GROW)        os << " cpu-workers(kept)";
+    else if (g_adapt_cg_probed.load(std::memory_order_relaxed)) os << " cpu-workers(probed)";
     os << "\n";
     // Say so when a regime WAS classified but was too thin to persist.  Without
     // this the rejection is invisible: the shares line shows a regime, the
@@ -8318,7 +8489,8 @@ private:
   static constexpr double  EW_SURPLUS    = 0.50;
 
   struct Snap {
-    uint64_t wdisk = 0, wstarv = 0, wbytes = 0,
+    uint64_t whol = 0,   // writer head-of-line: waiting for the next frame (AdaptCpuGrow)
+             wdisk = 0, wstarv = 0, wbytes = 0,
              rio = 0, rparse = 0, rcopy = 0, rblocked = 0,
              ebusy = 0,   // -d --tar writer-pool busy (sums across writer_pool_threads)
              estarv = 0;  // -d --tar writer-pool starved (same sum; the surplus signal)
@@ -8334,6 +8506,7 @@ private:
   {
     s.wdisk    = m_->writer_disk_ns.load(std::memory_order_relaxed);
     s.wstarv   = m_->writer_starved_ns.load(std::memory_order_relaxed);
+    s.whol     = m_->writer_hol_ns.load(std::memory_order_relaxed);
     // EXTRACT sizes its writer pool from real write completions.  The progress
     // meter counts tar bytes PARSED in parallel mode, and parse runs ahead of the
     // writers, so sizing the pool from it steers on supply instead of on the sink.
@@ -8412,7 +8585,7 @@ private:
     snap_(cur);
     // Meter::reset() (GPU-fault CPU rebuild) zeroes the counters under us —
     // any negative delta means the window straddles a reset: re-baseline.
-    if (cur.wdisk < prev_.wdisk || cur.wstarv < prev_.wstarv
+    if (cur.wdisk < prev_.wdisk || cur.wstarv < prev_.wstarv || cur.whol < prev_.whol
         || cur.wbytes < prev_.wbytes
         || cur.rio < prev_.rio
         || cur.rparse < prev_.rparse || cur.rcopy < prev_.rcopy
@@ -8524,6 +8697,9 @@ private:
     // the tick cadence and bounded by the throttle's armed ceiling.
     if (regime_ == AdaptRegime::SINK_BOUND && last_sink_bursty_)
       g_adapt_sink_grow_tick.store(true, std::memory_order_relaxed);
+
+    // v0.18.71: the CPU compress pool's gate (AdaptCpuGrow).
+    cpu_grow_tick_(cur, t);
 
     // M4 action 5b: writer-parallelism probe controller (real ticks only —
     // the forced hook raises the flag at start and skips measurement).
@@ -8799,6 +8975,179 @@ private:
     ewgrow_rounds_cap_ = std::max(2, 1 + (max_extras + step - 1) / step);
   }
 
+  // THE CPU COMPRESS POOL'S GATE (v0.18.71, AdaptCpuGrow).  Opens a step while the
+  // writer waits on the workers -- head-of-line plus starved a quarter of its time
+  // or more, the [WRITER] verdict's upstream-bound -- and the CPUs the step needs
+  // sit idle (three quarters of them; our own workers count as busy).  Then the
+  // sentinels time their frames before the step and again after it, and the step
+  // stays on a 10% capacity gain, as the writer probes' does.  A reverted step
+  // ends the probing; a kept one may be followed by the next once the writer is
+  // still waiting a second later.  A source-bound run holds.  The forced
+  // compute-bound hook skips the writer and idle-CPU gates (the suite's runs are
+  // short and their hosts small); GZSTD_DEBUG_ADAPT_CPUGROW_CAPACITY=<x> stands in
+  // for the measured capacity ratio, so a step's verdict is the test's.
+  void cpu_grow_tick_(const Snap & cur, int64_t t)
+  {
+    if (!g_adapt_cg_live.load(std::memory_order_acquire)) {
+      if (cg_state_ == 1 || cg_state_ == 2) cg_state_ = 3;   // drained mid-step
+      return;
+    }
+    const bool forced = forced_ == AdaptRegime::COMPUTE_BOUND;
+    if (forced_ != AdaptRegime::WARMUP && !forced) return;
+    // The writer's wait share over this tick, smoothed: frames land in waves.  The
+    // counters take a wait when it ends, so the one in progress is added (as the
+    // bringup sampler does); read without the writer's lock, a wait ending between
+    // the reads can count twice in one tick, hence the clamp.
+    const uint64_t since = m_->writer_wait_since_ns.load(std::memory_order_relaxed);
+    const uint64_t now = now_ns();
+    const uint64_t wait = cur.whol + cur.wstarv + (since && now > since ? now - since : 0);
+    if (cg_prev_t_ >= 0 && t > cg_prev_t_ && wait >= cg_prev_wait_) {
+      const double share = std::min(1.0, double(wait - cg_prev_wait_) / double(t - cg_prev_t_));
+      cg_wait_ema_ = cg_wait_ema_ < 0.0 ? share : cg_wait_ema_ * 0.7 + share * 0.3;
+    }
+    cg_prev_wait_ = wait;
+    cg_prev_t_ = t;
+    ++cg_since_step_;
+    // Idle CPUs, over half a second.
+    if (cg_idle_ticks_++ % 5 == 0) {
+      int n = 0;
+      const auto c = adapt_cpu_ticks(&n);
+      if (cg_ticks_.second > 0 && c.second > cg_ticks_.second && c.first >= cg_ticks_.first && n > 0)
+        cg_idle_ = n * (1.0 - double(c.first - cg_ticks_.first) / double(c.second - cg_ticks_.second));
+      cg_ticks_ = c;
+      cg_nallowed_ = n;
+    }
+    // The pool's fields under its lock.  A --verify retry re-arms the gate under this
+    // governor: a new pool, at its starting count again, so it climbs again; a step
+    // the first pass was timing is dropped (its rounds and copies were reset).
+    int S = 1;
+    {
+      std::lock_guard<std::mutex> lk(g_adapt_cg.mtx);
+      S = std::max(1, std::min(ADAPT_CG_SENTINELS, g_adapt_cg.sentinels));
+      if (g_adapt_cg.gen != cg_gen_) {
+        if (cg_gen_ != 0) {
+          cg_state_ = 0;
+          cg_since_step_ = 0;
+        }
+        cg_gen_ = g_adapt_cg.gen;
+      }
+    }
+    if (cg_state_ == 0) {
+      // The input or the output sets the pace: more workers would only wait.  (A
+      // level-7 compress into an NVMe file at 96 workers is sink-bound once ramped;
+      // its writer still waits on the workers ~80% of the time, because the O_DIRECT
+      // drain is a thread of its own, and 128 or 191 workers ran it no faster.)
+      if (regime_ == AdaptRegime::SOURCE_BOUND || regime_ == AdaptRegime::SINK_BOUND) return;
+      if (!forced && (t < int64_t(RAMP_SEC * 1e9) || cg_since_step_ < 10 || cg_wait_ema_ < 0.25))
+        return;
+      const int cur_n = g_adapt_cg_active.load(std::memory_order_acquire);
+      const int next = adapt_cg_next(cur_n, g_adapt_cg_phys.load(std::memory_order_relaxed),
+                                     g_adapt_cg_max.load(std::memory_order_relaxed));
+      if (next <= cur_n) { cg_state_ = 3; return; }
+      if (!forced && cg_idle_ >= 0.0 && cg_idle_ < 0.75 * (next - cur_n)) {
+        if (!cg_held_said_ && opt_.verbosity >= V_VERBOSE) {
+          char l[192];
+          std::snprintf(l, sizeof l, "[ADAPT] CPU workers: %.0f CPUs idle, a step from %d to %d "
+                        "needs %d; holding at %d\n", cg_idle_, cur_n, next,
+                        (int)std::ceil(0.75 * (next - cur_n)), cur_n);
+          vlog(V_VERBOSE, opt_, l);
+          cg_held_said_ = true;
+        }
+        return;
+      }
+      cg_from_ = cur_n;
+      cg_to_ = next;
+      {
+        std::lock_guard<std::mutex> lk(g_adapt_cg.mtx);
+        if (g_adapt_cg.closed || g_adapt_cg.gen != cg_gen_) return;
+        g_adapt_cg.round = ++cg_round_;
+        g_adapt_cg.from = cg_from_;
+        g_adapt_cg.to = cg_to_;
+        g_adapt_cg.phase = 1;
+        g_adapt_cg_phase.store(1, std::memory_order_release);
+      }
+      g_adapt_cg_probed.store(true, std::memory_order_relaxed);
+      cg_state_ = 1;
+      if (opt_.verbosity >= V_VERBOSE) {
+        char l[256];
+        if (forced)
+          std::snprintf(l, sizeof l, "[ADAPT] compute-bound (forced): timing %d -> %d CPU workers "
+                        "(round %d, %d copies)\n", cg_from_, cg_to_, cg_round_, S);
+        else
+          std::snprintf(l, sizeof l, "[ADAPT] compute-bound: the writer waits on the workers %.0f%% "
+                        "of the time and %.0f of %d CPUs are idle; timing %d -> %d CPU workers "
+                        "(round %d, %d copies, kept if capacity +10%%)\n", cg_wait_ema_ * 100.0,
+                        std::max(0.0, cg_idle_), cg_nallowed_, cg_from_, cg_to_, cg_round_, S);
+        vlog(V_VERBOSE, opt_, l);
+      }
+      return;
+    }
+    if (cg_state_ == 1) {   // every sentinel timed a frame at the old count: take the step
+      int have = 0;
+      {
+        std::lock_guard<std::mutex> lk(g_adapt_cg.mtx);
+        if (g_adapt_cg.gen != cg_gen_) return;   // the next tick sees the new pool
+        for (int i = 0; i < S; ++i) have += g_adapt_cg.pre_round[i] == cg_round_;
+      }
+      if (have < S) return;
+      adapt_cg_set_active(cg_to_, cg_gen_);
+      {
+        std::lock_guard<std::mutex> lk(g_adapt_cg.mtx);
+        if (g_adapt_cg.gen != cg_gen_) return;
+        g_adapt_cg.phase = 2;
+        g_adapt_cg_phase.store(2, std::memory_order_release);
+      }
+      cg_state_ = 2;
+      return;
+    }
+    if (cg_state_ != 2) return;
+    double old_r = 0, new_r = 0, pre_s = 0, old_s = 0, new_s = 0;
+    {
+      std::lock_guard<std::mutex> lk(g_adapt_cg.mtx);
+      if (g_adapt_cg.gen != cg_gen_) return;   // the next tick sees the new pool
+      for (int i = 0; i < S; ++i)
+        if (g_adapt_cg.old_round[i] != cg_round_ || g_adapt_cg.new_round[i] != cg_round_)
+          return;   // still timing
+      for (int i = 0; i < S; ++i) {
+        old_r += double(g_adapt_cg.pre_ns[i]) / double(g_adapt_cg.old_ns[i]);
+        new_r += double(g_adapt_cg.old_ns[i]) / double(g_adapt_cg.new_ns[i]);
+        pre_s += g_adapt_cg.pre_ns[i] / 1e9;
+        old_s += g_adapt_cg.old_ns[i] / 1e9;
+        new_s += g_adapt_cg.new_ns[i] / 1e9;
+      }
+      g_adapt_cg.phase = 0;
+      g_adapt_cg_phase.store(0, std::memory_order_release);
+    }
+    old_r /= S;
+    new_r /= S;
+    double cap = old_r * (1.0 + double(cg_to_ - cg_from_) / double(cg_from_) * new_r);
+    bool hooked = false;
+    if (const char * h = std::getenv("GZSTD_DEBUG_ADAPT_CPUGROW_CAPACITY"); h && std::atof(h) > 0) {
+      cap = std::atof(h);
+      hooked = true;
+    }
+    const bool keep = cap >= 1.10;
+    cg_since_step_ = 0;
+    char l[384];
+    std::snprintf(l, sizeof l, "on the same bytes an old worker ran x%.2f and a new one x%.2f of an "
+                  "old one (%d copies, %.2f s before, %.2f and %.2f after); capacity x%.2f%s",
+                  old_r, new_r, S, pre_s / S, old_s / S, new_s / S, cap,
+                  hooked ? " (GZSTD_DEBUG_ADAPT_CPUGROW_CAPACITY)" : "");
+    if (keep) {
+      g_adapt_cg_settled.store(cg_to_, std::memory_order_relaxed);
+      g_adapt_action_flags.fetch_or(ADAPT_ACT_CPU_GROW, std::memory_order_relaxed);
+      cg_state_ = 0;
+      vlog(V_VERBOSE, opt_, std::string("[ADAPT] CPU workers KEPT: ") + std::to_string(cg_from_)
+           + " -> " + std::to_string(cg_to_) + " (" + l + ")\n");
+    } else {
+      adapt_cg_set_active(cg_from_, cg_gen_);
+      g_adapt_cg_settled.store(cg_from_, std::memory_order_relaxed);
+      cg_state_ = 3;
+      vlog(V_VERBOSE, opt_, std::string("[ADAPT] CPU workers reverted: ") + std::to_string(cg_to_)
+           + " -> " + std::to_string(cg_from_) + " (" + l + ", under x1.10)\n");
+    }
+  }
+
   void transition_(AdaptRegime to, int64_t t)
   {
     account_(t);
@@ -8856,6 +9205,19 @@ private:
   // The last classified tick's signals: the evidence a regime line reports.
   double  last_sink_busy_ = 0.0, last_rbusy_ = 0.0, last_rblocked_ = 0.0;   // tick-thread only
   bool    have_signals_ = false;               // tick-thread only
+  // AdaptCpuGrow's controller, tick-thread only.
+  int     cg_state_ = 0;                       // 0 ready / 1 timing before / 2 after / 3 done
+  unsigned cg_gen_ = 0;                        // the pool (g_adapt_cg.gen) the state is for
+  int     cg_round_ = 0, cg_from_ = 0, cg_to_ = 0;
+  int     cg_since_step_ = 0;                  // ticks since the last step (or the start)
+  bool    cg_held_said_ = false;               // the idle-CPU hold was reported
+  double  cg_wait_ema_ = -1.0;                 // the writer's wait share, smoothed (<0 = unseeded)
+  double  cg_idle_ = -1.0;                     // CPUs idle (allowed ones), <0 = unknown
+  int     cg_idle_ticks_ = 0;
+  uint64_t cg_prev_wait_ = 0;
+  int64_t cg_prev_t_ = -1;
+  std::pair<unsigned long long, unsigned long long> cg_ticks_{0, 0};
+  int     cg_nallowed_ = 0;
   int     probe_phase_ = 0;                    // 0 idle / 1 grow round / 2 contract round / 3 converged
   int     probe_rounds_ = 0;                   // tick-thread only
   int     ewgrow_rounds_cap_ = 2;              // extract: max grow rounds (sized to cpu at first probe)
@@ -9899,6 +10261,7 @@ struct AdaptObs {
   std::string src_path;                          // read path that engaged ("" = untapped)
   int writer_par = 0;                            // writer probe verdict (+1/-1, 0 = untried)
   int tar_write_threads = 0;                     // -d --tar: settled pool size (0 = untried)
+  int cg_workers = 0, cg_level = 0, cg_allow = 0; // compress: the CPU pool's measured count (AdaptCpuGrow)
   int tar_wclass = -1;                           // -d --tar: workload class the size belongs to
   int resid_class = -1;                          // input residency class the backend rate belongs to
   double avail_cores = -1.0;                     // cores available when the backend rate was produced
@@ -9987,6 +10350,12 @@ struct AdaptObs {
     }
     if (g_adapt_ewgrow_converged.load(std::memory_order_relaxed))
       tar_wt_converged = true;
+    if (compress_dir)
+      if (const int cw = g_adapt_cg_settled.load(std::memory_order_relaxed)) {
+        cg_workers = cw;
+        cg_level = g_adapt_cg_key_level.load(std::memory_order_relaxed);
+        cg_allow = g_adapt_cg_key_allow.load(std::memory_order_relaxed);
+      }
     if (!compress_dir) {
       if (const int v = g_adapt_pool_gpu_verdict.exchange(0, std::memory_order_relaxed)) {
         pool_gpu_verdict = v;
@@ -10407,6 +10776,11 @@ static void adapt_merge_dir(AdaptJv & dir, const AdaptObs & obs)
   // streaming extract paths, which do not know the geometry up front, and for
   // profiles written by an older build).  Writing the flat key from a classified
   // run keeps it meaningful as a "most recent, whatever the shape" default.
+  // The CPU compress pool's measured count (AdaptCpuGrow, v0.18.71): latest-wins,
+  // per level and per CPU allowance -- the count that pays depends on both, and a
+  // run under a smaller taskset or quota is another key, not a correction.
+  if (obs.cg_workers > 0 && obs.cg_allow > 0)
+    dir.set("cpu_workers").put_num(adapt_cg_key(obs.cg_level, obs.cg_allow), (double)obs.cg_workers);
   if (obs.tar_write_threads > 0) {
     dir.put_num("tar_write_threads", (double)obs.tar_write_threads);
     dir.put_num("tar_wt_converged", obs.tar_wt_converged ? 1 : 0);
@@ -10536,6 +10910,7 @@ struct AdaptPriors {
     double tar_write_threads = 0;                           // -d --tar settled pool size (flat fallback)
     double tar_wt_class[ADAPT_TAR_WCLASSES] = {0, 0, 0};    // -d --tar settled size per workload class
     double tar_wt_converged = 0;                            // -d --tar probe converged
+    std::map<std::string, double> cpu_workers;              // compress: AdaptCpuGrow's counts by key
     // -d --tar decode pool GPU verdicts (+1 kept, -1 retired, 0 none), the gain
     // each measured and the run that measured it.  GPU numbers: dropped on a
     // driver change.
@@ -10971,6 +11346,11 @@ static AdaptPriors adapt_load_priors()
     D.writer_par    = dj->gnum("writer_par", 0);
     D.tar_write_threads = dj->gnum("tar_write_threads", 0);
     D.tar_wt_converged  = dj->gnum("tar_wt_converged", 0);
+    if (const AdaptJv * cw = dj->get("cpu_workers"); cw && cw->t == AdaptJv::OBJ)
+      for (const auto & kv : cw->obj)
+        if (kv.second.t == AdaptJv::NUM && kv.second.num >= 1 && kv.second.num <= 65536
+            && kv.second.num == std::floor(kv.second.num))
+          D.cpu_workers[kv.first] = kv.second.num;
     for (int c = 0; c < ADAPT_TAR_WCLASSES; ++c)
       D.tar_wt_class[c] = dj->gnum(std::string("tar_write_threads_")
                                      + adapt_tar_wclass_name(c), 0);
@@ -15201,7 +15581,8 @@ static int compute_throttle_budget(size_t frame_bytes,
                                    int pipeline_parallelism,
                                    int gpu_batch_floor,
                                    const Options & opt,
-                                   bool * ram_bound = nullptr)
+                                   bool * ram_bound = nullptr,
+                                   bool log = true)
 {
   if (ram_bound) *ram_bound = false;
   size_t avail = get_available_ram_bytes();
@@ -15369,7 +15750,7 @@ static int compute_throttle_budget(size_t frame_bytes,
   }
 
   // One-line summary at -v (informational).
-  if (opt.verbosity >= V_VERBOSE) {
+  if (log && opt.verbosity >= V_VERBOSE) {
     char bud_s[32]; human_bytes(double(size_t(frames) * frame_bytes),
                                  bud_s, sizeof(bud_s));
     std::ostringstream os;
@@ -15380,7 +15761,7 @@ static int compute_throttle_budget(size_t frame_bytes,
     vlog(V_VERBOSE, opt, os.str() + "\n");
   }
   // Detailed breakdown at -vv (debug).
-  if (opt.verbosity >= V_DEBUG) {
+  if (log && opt.verbosity >= V_DEBUG) {
     char ram_s[32]; human_bytes(double(avail), ram_s, sizeof(ram_s));
     std::ostringstream os;
     os << "[THROTTLE] detail: pipeline_cap=" << pipeline_frames
@@ -17677,6 +18058,19 @@ public:
     cpu_cv_.notify_all();
     space_cv_.notify_all();
   }
+  // Only ever up, and only a cap already set: CPU workers --adapt opens raise it
+  // for their share, concurrently and in any order (AdaptCpuGrow).  Returns the cap
+  // now (0 = none).
+  size_t raise_max_bytes(size_t n)
+  {
+    std::lock_guard<std::mutex> lk(m_);
+    if (max_bytes_ == 0 || n <= max_bytes_) return max_bytes_;
+    max_bytes_ = n;
+    cv_.notify_all();         // as set_max_bytes: at_capacity_locked() feeds the
+    cpu_cv_.notify_all();     // consumers' predicates too, not only push()'s wait
+    space_cv_.notify_all();
+    return max_bytes_;
+  }
 
   // Re-enqueue tasks that were popped but never processed (e.g., GPU trivial-skip,
   // VRAM failure).  Inserts each one in SEQ ORDER, exactly like push().
@@ -19096,6 +19490,27 @@ public:
       block_count_.fetch_add(1, std::memory_order_relaxed);
       block_nanos_.fetch_add((uint64_t)ns, std::memory_order_relaxed);
     }
+  }
+
+  // --adapt's CPU pool grow (v0.18.71, AdaptCpuGrow): a worker the gate opens
+  // brings its share of frames in flight, as the budget would have counted it
+  // had the pool started that large.  Never lowers the budget; a parked worker's
+  // share stays (bounded by the caller's ceiling).  Returns the budget now (0 when
+  // disabled).
+  int raise_to(int n) {
+    if (disabled_) return 0;
+    int add = 0, now = 0;
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      if (n > max_) {
+        add = n - max_;
+        max_ += add;
+        permits_ += add;
+      }
+      now = max_;
+    }
+    for (int i = 0; i < add; ++i) cv_.notify_one();
+    return now;
   }
 
   // --adapt sink budget grow (M4 action 4).  Armed per-operation with a
@@ -22907,6 +23322,14 @@ struct CpuAgg {
   int                          frame_workers = 0;   // zstd's own workers per frame (0 = none)
   size_t                       frame_job     = 0;   // their job size (ZSTD_c_jobSize)
   std::vector<CpuThreadStats>  per_thread;
+  // --adapt's CPU pool grow (v0.18.71, AdaptCpuGrow).  `threads` stays the count
+  // the pool was sized for; workers from `threads` up wait at the gate.
+  bool                         gated = false;
+  int                          sentinels = 0;          // workers [0, sentinels) time the steps
+  int                          permits_per_worker = 0; // the throttle's share of an opened worker
+  int                          permits_cap = 0;        // the budget at the ceiling
+  size_t                       qbytes_per_worker = 0;  // the input queue's share of one (0 = no byte cap)
+  size_t                       qbytes_floor = 0, qbytes_cap = 0;   // its floor, and its RAM cap at the ceiling
 };
 
 // What one compress pass through compress_nvcomp() did, for --stats-json.
@@ -24167,8 +24590,83 @@ static void cpu_worker(
     ++pool_wait_count;                     // now: overdrafts (pool misses)
     return std::make_shared<FrameVec>();
   };
+  // --adapt's CPU pool grow (v0.18.71, AdaptCpuGrow): this worker may wait at the
+  // gate, and the first few time the governor's steps on copies of their frames.
+  const bool cg_gated = cpuagg && cpuagg->gated;
+  bool cg_raised = false;
+  uint64_t cg_frames = 0;              // frames this worker compressed
   while (true) {
     if (run_abandoned()) break;  // fault or unwind: abort without draining the queue
+    if (cg_gated) {
+      if (worker_id >= g_adapt_cg_active.load(std::memory_order_acquire)) {
+        // Parked: holds no permit, no task and no buffer.  Leaves when the input
+        // is drained (adapt_cg_close).
+        std::unique_lock<std::mutex> lk(g_adapt_cg.mtx);
+        g_adapt_cg.cv.wait(lk, [&] { return worker_id < g_adapt_cg.active || g_adapt_cg.closed; });
+        if (worker_id >= g_adapt_cg.active) break;
+      }
+      // An opened worker brings its share of the in-flight budget and of the input
+      // queue's byte cap (the heap-frame readers': a pipe, --tar, O_DIRECT), both
+      // sized for the open count at the start.  Left at 96 workers' 192 frames, the
+      // queue could never hold a frame for each of 254 and a step there never be timed.
+      if (!cg_raised && worker_id >= cpuagg->threads) {
+        const int budget = bp ? bp->raise_to(std::min(cpuagg->permits_cap,
+                                                      cpuagg->permits_per_worker * (worker_id + 1)))
+                              : 0;
+        size_t qcap = 0;
+        if (cpuagg->qbytes_per_worker)
+          qcap = tq->raise_max_bytes(std::min(cpuagg->qbytes_cap,
+                                              std::max(cpuagg->qbytes_floor,
+                                                       cpuagg->qbytes_per_worker * (size_t)(worker_id + 1))));
+        cg_raised = true;
+        if (opt->verbosity >= V_DEBUG) {
+          vlog(V_DEBUG, *opt, "[CPU/T" + std::to_string(worker_id) + "] opened: in-flight budget "
+               + (budget ? std::to_string(budget) + " frames" : std::string("unbounded"))
+               + ", input queue "
+               + (qcap ? std::to_string((unsigned long long)(qcap / ONE_MIB)) + " MiB"
+                       : std::string("uncapped")) + "\n");
+        }
+      }
+      // A copy's timings after the step: the same bytes again, by the worker that
+      // timed it before (old) and by the new worker the spread names (new), one copy
+      // a visit, after a frame of its own, and only while every open worker still
+      // has a frame queued (near the end it would only lengthen the tail).  The
+      // output is thrown away.
+      if (cg_frames > 0 && g_adapt_cg_phase.load(std::memory_order_acquire) == 2) {
+        int round = 0, j = -1;
+        bool as_new = false;
+        {
+          std::lock_guard<std::mutex> lk(g_adapt_cg.mtx);
+          const int S = g_adapt_cg.sentinels, from = g_adapt_cg.from, to = g_adapt_cg.to;
+          if (g_adapt_cg.phase == 2 && S > 0)
+            for (int k = 0; k < S && j < 0; ++k) {
+              if (g_adapt_cg.pre_round[k] != g_adapt_cg.round) continue;
+              if ((int)((int64_t)k * from / S) == worker_id
+                  && g_adapt_cg.old_round[k] != g_adapt_cg.round) {
+                j = k;
+              } else if (from + (int)((int64_t)k * (to - from) / S) == worker_id
+                         && g_adapt_cg.new_round[k] != g_adapt_cg.round) {
+                j = k;
+                as_new = true;
+              }
+            }
+          if (j >= 0) round = g_adapt_cg.round;
+        }
+        if (j >= 0 && tq->size() >= (size_t)std::max(1, g_adapt_cg_active.load(std::memory_order_relaxed))) {
+          const std::vector<char> & c = g_adapt_cg.copy[j];
+          const auto a = std::chrono::steady_clock::now();
+          compress_one_cpu_frame(c.data(), c.size(), opt->level, opt->ultra, scratch,
+                                 cpuagg->frame_workers, cpuagg->frame_job);
+          const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - a).count();
+          std::lock_guard<std::mutex> lk(g_adapt_cg.mtx);
+          if (g_adapt_cg.phase == 2 && g_adapt_cg.round == round) {
+            (as_new ? g_adapt_cg.new_ns : g_adapt_cg.old_ns)[j] = std::max<uint64_t>(1, ns);
+            (as_new ? g_adapt_cg.new_round : g_adapt_cg.old_round)[j] = round;
+          }
+        }
+      }
+    }
     Task t;
     bool got_task = false;
 #ifdef HAVE_NVCOMP
@@ -24295,10 +24793,46 @@ static void cpu_worker(
     if (t.is_staged())
       die("internal error: a --gds-only frame reached a CPU compress worker; "
           "these name a file region and carry no host bytes");
+    // A copy's first timing (AdaptCpuGrow): this frame, if the spread names this
+    // worker, compressed from a copy kept for the second, before the step.  The
+    // output is the frame's own.
+    int cg_round = 0, cg_j = -1;
+    if (cg_gated && cg_frames > 0 && g_adapt_cg_phase.load(std::memory_order_acquire) == 1) {
+      {
+        std::lock_guard<std::mutex> lk(g_adapt_cg.mtx);
+        const int S = g_adapt_cg.sentinels;
+        if (g_adapt_cg.phase == 1 && S > 0)
+          for (int k = 0; k < S; ++k)
+            if ((int)((int64_t)k * g_adapt_cg.from / S) == worker_id
+                && g_adapt_cg.pre_round[k] != g_adapt_cg.round) {
+              cg_j = k;
+              cg_round = g_adapt_cg.round;
+              break;
+            }
+      }
+      if (cg_j >= 0 && tq->size() >= (size_t)std::max(1, g_adapt_cg_active.load(std::memory_order_relaxed))) {
+        std::vector<char> & c = g_adapt_cg.copy[cg_j];
+        c.assign(in_ptr, in_ptr + t.len());
+        in_ptr = c.data();
+      } else {
+        cg_j = -1;
+        cg_round = 0;
+      }
+    }
+    const auto tc0 = std::chrono::steady_clock::now();
     const size_t csz = compress_one_cpu_frame(in_ptr, t.len(), opt->level, opt->ultra, scratch,
                                               cpuagg ? cpuagg->frame_workers : 0,
                                               cpuagg ? cpuagg->frame_job : 0);
     const auto t1 = std::chrono::steady_clock::now();
+    ++cg_frames;
+    if (cg_j >= 0) {
+      const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - tc0).count();
+      std::lock_guard<std::mutex> lk(g_adapt_cg.mtx);
+      if (g_adapt_cg.phase == 1 && g_adapt_cg.round == cg_round) {
+        g_adapt_cg.pre_ns[cg_j] = std::max<uint64_t>(1, ns);
+        g_adapt_cg.pre_round[cg_j] = cg_round;
+      }
+    }
     const double ms = std::chrono::duration_cast< std::chrono::duration<double, std::milli> >(t1 - t0).count();
     const size_t in_size = t.len();
     if (m) {   // the pool's capacity (gpu_sink_headroom)
@@ -24368,6 +24902,9 @@ static void cpu_worker(
     }
     } // end single-frame processing block
   }
+  // Whatever ended this worker's loop -- the input drained, the run abandoned, or
+  // the gate closed on it while parked -- no parked worker has a frame left to take.
+  if (cg_gated) adapt_cg_close();
 
   if (opt->verbosity >= V_DEBUG) {
     CpuThreadStats st;
@@ -41716,6 +42253,65 @@ static void compress_cpu_mt(FILE * in, FILE * out, const Options & opt, Meter * 
       }
     }
   }
+  // --adapt's CPU pool grow (v0.18.71, AdaptCpuGrow).  An automatic pool that the
+  // CPUs, not the frames or the memory, sized starts every worker the CPUs allow;
+  // those past `threads` wait at the gate until the governor measures that more pay.
+  // The ceiling is -T 0's count (every allowed hardware thread less the I/O
+  // reserve), no more than the input's frames or what the memory holds.
+  // GZSTD_DEBUG_ADAPT_CPUGROW_BASE=<n> opens only n at the start and
+  // GZSTD_DEBUG_ADAPT_CPUGROW_MAX=<n> sets the ceiling, so a small host runs it.
+  bool cg_on = false;
+  int  cg_max = 0, cg_start = threads, cg_allow = 0, cg_phys = 0;
+  if (opt.adapt && opt.cpu_threads == 0 && !chunk.serial && !small_serial && !frames_capped
+      && frame_workers == 0) {
+    if (const char * b = std::getenv("GZSTD_DEBUG_ADAPT_CPUGROW_BASE"); b && std::atoi(b) > 0)
+      threads = std::min(threads, std::atoi(b));
+    cg_allow = resolve_cpu_threads(-1);
+    cg_max = cg_allow;
+    if (const char * x = std::getenv("GZSTD_DEBUG_ADAPT_CPUGROW_MAX"); x && std::atoi(x) > 0)
+      cg_max = std::atoi(x);
+    const uint64_t sz = single_frame_size > 0 ? single_frame_size : known_input_size(opt, in);
+    if (sz > 0 && !opt.tar_mode)
+      cg_max = (int)std::min<uint64_t>((uint64_t)cg_max, (sz + chunk.bytes - 1) / chunk.bytes);
+    if (cg_max > threads)
+      cg_max = gz_mem_fit_pool(cg_max, 3 * (uint64_t)ZSTD_compressBound(chunk.bytes)
+                               + gz_cctx_mem_estimate(opt, chunk.bytes), 1, 2, 0,
+                               "compression workers", opt, /*log=*/false);
+    cg_on = cg_max > threads;
+    cg_start = threads;   // after the hook
+#ifdef __linux__
+    if (cg_on) {
+      const GzCpuAllowance & cpus = gz_cpu_allowance();
+      if (const unsigned pc = gz_physical_cores_allowed())
+        cg_phys = (int)(cpus.quota ? std::min(pc, cpus.quota) : pc);
+    }
+#endif
+#ifndef _WIN32
+    // The profile's count for this level on this allowance starts the run, into the
+    // CPUs idle now: a shared host's other jobs keep theirs.
+    if (cg_on) {
+      const auto it = g_adapt_cg_prior_map.find(adapt_cg_key(opt.level, cg_allow));
+      if (it != g_adapt_cg_prior_map.end() && it->second > threads) {
+        int want = std::min(it->second, cg_max);
+        int idle = -1;
+#ifdef __linux__
+        int n_allowed = 0;
+        const auto a = adapt_cpu_ticks(&n_allowed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));   // a measurement window
+        const auto b = adapt_cpu_ticks(nullptr);
+        if (b.second > a.second && n_allowed > 0)
+          idle = (int)(n_allowed * (1.0 - double(b.first - a.first) / double(b.second - a.second)));
+#endif
+        if (idle >= 0) want = std::min(want, std::max(threads, idle));
+        cg_start = std::max(threads, want);
+        vlog(V_VERBOSE, opt, "[ADAPT] CPU workers: the profile's count for level "
+             + std::to_string(opt.level) + " here is " + std::to_string(it->second)
+             + "; starting " + std::to_string(cg_start)
+             + (idle >= 0 ? " (" + std::to_string(idle) + " CPUs idle)" : std::string()) + "\n");
+      }
+    }
+#endif
+  }
   // Before the writer and the pool start: they inherit it (GzPoolPlacement).
   // The pool is every compressing thread: one per frame, times zstd's workers.
   const int compressing = (small_serial ? 1 : threads) * std::max(1, frame_workers);
@@ -41747,7 +42343,12 @@ static void compress_cpu_mt(FILE * in, FILE * out, const Options & opt, Meter * 
   cpuagg.threads = threads;
   cpuagg.frame_workers = frame_workers;
   cpuagg.frame_job = frame_job;
-  cpuagg.per_thread.resize((size_t)threads);
+  cpuagg.per_thread.resize((size_t)std::max(threads, cg_max));
+  if (cg_on) {
+    cpuagg.gated = true;
+    cpuagg.sentinels = std::min(ADAPT_CG_SENTINELS, threads);
+    cpuagg.permits_per_worker = opt.throttle_factor > 0 ? opt.throttle_factor : THROTTLE_SLACK_FACTOR;
+  }
 
   const size_t chosen_mib = chunk.bytes / ONE_MIB;
   const size_t host_chunk = chunk.bytes;
@@ -41812,6 +42413,12 @@ static void compress_cpu_mt(FILE * in, FILE * out, const Options & opt, Meter * 
     int qslack = opt.throttle_factor > 0 ? opt.throttle_factor : THROTTLE_SLACK_FACTOR;
     size_t qfloor = (size_t)std::max(THROTTLE_MIN_FRAMES, threads * qslack);
     queue.set_max_bytes(gz_queue_bytes_cap(qfloor * (host_chunk / 2)));
+    if (cg_on) {
+      cpuagg.qbytes_per_worker = (size_t)qslack * (host_chunk / 2);
+      cpuagg.qbytes_floor = (size_t)THROTTLE_MIN_FRAMES * (host_chunk / 2);
+      cpuagg.qbytes_cap = gz_queue_bytes_cap((size_t)std::max(THROTTLE_MIN_FRAMES, cg_max * qslack)
+                                             * (host_chunk / 2));
+    }
   }
   ResultStore results;
   // Size the throttle from the *resolved* chunk (host_chunk = chosen_mib),
@@ -41821,6 +42428,8 @@ static void compress_cpu_mt(FILE * in, FILE * out, const Options & opt, Meter * 
   // on ultra / low-RAM runs.  (ROADMAP 7.3.)
   FrameThrottle throttle(compute_throttle_budget(host_chunk, threads, 0, opt));
   adapt_arm_throttle_grow(throttle, host_chunk, opt);
+  if (cg_on && !throttle.disabled())
+    cpuagg.permits_cap = compute_throttle_budget(host_chunk, cg_max, 0, opt, nullptr, /*log=*/false);
   queue.set_throttle(&throttle, &results.next_pub);   // head-of-line overdraft wakeups
   // THE WRITER, THEN THE WORKERS, THEN THE BAR (v0.18.62, ROADMAP 46): under a
   // PID or task limit the essential thread starts first, the pool runs on the
@@ -41831,10 +42440,31 @@ static void compress_cpu_mt(FILE * in, FILE * out, const Options & opt, Meter * 
     die("cannot start the output writer thread: the system refused a thread "
         "(Resource temporarily unavailable -- a PID or task limit?)");
 
-  std::vector<std::thread> pool; pool.reserve((size_t)threads);
+  const int pool_n = cg_on ? cg_max : threads;
+  if (cg_on) {
+    std::lock_guard<std::mutex> lk(g_adapt_cg.mtx);
+    g_adapt_cg.active = cg_start;
+    g_adapt_cg.peak = cg_start;
+    g_adapt_cg.closed = false;
+    g_adapt_cg.round = 0;
+    g_adapt_cg.phase = 0;
+    g_adapt_cg.sentinels = cpuagg.sentinels;
+    ++g_adapt_cg.gen;
+    for (int i = 0; i < ADAPT_CG_SENTINELS; ++i) {
+      g_adapt_cg.pre_ns[i] = g_adapt_cg.old_ns[i] = g_adapt_cg.new_ns[i] = 0;
+      g_adapt_cg.pre_round[i] = g_adapt_cg.old_round[i] = g_adapt_cg.new_round[i] = 0;
+    }
+    g_adapt_cg_active.store(cg_start, std::memory_order_release);
+    g_adapt_cg_phase.store(0, std::memory_order_release);
+    g_adapt_cg_base.store(threads, std::memory_order_relaxed);
+    g_adapt_cg_phys.store(cg_phys, std::memory_order_relaxed);
+    g_adapt_cg_key_level.store(opt.level, std::memory_order_relaxed);
+    g_adapt_cg_key_allow.store(cg_allow, std::memory_order_relaxed);
+  }
+  std::vector<std::thread> pool; pool.reserve((size_t)pool_n);
   // A pointer to the caller's Options, not a copy of it: a copy carries every
   // input name (see decompress_cpu_mt, v0.18.23).  The workers are joined below.
-  const int workers_started = gz_try_pool(pool, threads, [&](int i) {
+  const int workers_started = gz_try_pool(pool, pool_n, [&](int i) {
     pool.emplace_back(cpu_worker, i, &queue, &results, &opt, m,
 #ifdef HAVE_NVCOMP
       nullptr,
@@ -41844,10 +42474,26 @@ static void compress_cpu_mt(FILE * in, FILE * out, const Options & opt, Meter * 
   if (workers_started == 0)
     die("cannot start a compression worker thread: the system refused a thread "
         "(Resource temporarily unavailable -- a PID or task limit?)");
-  if (workers_started < threads)
+  if (workers_started < pool_n)
     vlog(V_VERBOSE, opt, "[CPU] thread allowance: " + std::to_string(workers_started) + " of "
-         + std::to_string(threads) + " worker threads started\n");
-  if (opt.verbosity >= V_VERBOSE) std::cerr << "[CPU] " << workers_started << " worker threads online\n";
+         + std::to_string(pool_n) + " worker threads started\n");
+  if (cg_on) {
+    // The gate's ceiling is the workers that started.  Open ones count as online.
+    const int open = std::min(cg_start, workers_started);
+    g_adapt_cg_max.store(workers_started, std::memory_order_relaxed);
+    if (workers_started > open) {
+      g_adapt_cg_live.store(1, std::memory_order_release);
+      if (opt.verbosity >= V_VERBOSE)
+        std::cerr << "[CPU] " << open << " worker threads online\n"
+                  << "[CPU] --adapt: " << (workers_started - open) << " more parked ("
+                  << workers_started << " in all), opened where compression sets the pace and more pay\n";
+    } else {
+      adapt_cg_close();
+      if (opt.verbosity >= V_VERBOSE) std::cerr << "[CPU] " << workers_started << " worker threads online\n";
+    }
+  } else if (opt.verbosity >= V_VERBOSE) {
+    std::cerr << "[CPU] " << workers_started << " worker threads online\n";
+  }
   if (progress_loop_needed(opt, total_in))
     gz_try_thread(progress_thr, progress_loop, std::cref(opt), m, total_in, &progress_done);
 #ifndef _WIN32
@@ -41902,6 +42548,7 @@ static void compress_cpu_mt(FILE * in, FILE * out, const Options & opt, Meter * 
       // by construction and the output is discarded.
       g_run_abandoned.store(true, std::memory_order_relaxed);
       q.set_done();
+      adapt_cg_close();   // parked workers leave (AdaptCpuGrow)
       thr.set_done();
       { std::lock_guard<std::mutex> lk(res.m); res.workers_done = true; }
       res.cv.notify_all();
@@ -42267,6 +42914,16 @@ static void compress_cpu_mt(FILE * in, FILE * out, const Options & opt, Meter * 
   // throttle while draining the queue to avoid buffering entire output in RAM.
   thread_guard.armed = false;   // from here the normal path owns the joins
   for (auto & th : pool) th.join();
+  if (cg_on) {
+    adapt_cg_close();   // the workers closed it as they left; a pool that never ran a frame did not
+    int peak;
+    {
+      std::lock_guard<std::mutex> lk(g_adapt_cg.mtx);
+      peak = g_adapt_cg.peak;
+      for (auto & c : g_adapt_cg.copy) std::vector<char>().swap(c);
+    }
+    g_cpu_pass_threads.store(std::min(peak, workers_started), std::memory_order_relaxed);
+  }
   g_direct_read_pool = nullptr;  // workers done: no more release() calls; safe to drop the pool
   // Unmap the input HERE, not at scope exit, so the kernel tears down the page
   // tables while the writer is still draining instead of after it.  Same
@@ -64906,6 +65563,12 @@ static void apply_backend_defaults(Options & opt)
   // re-pay the probe every run.  A positive (or absent) verdict leaves the
   // controller free to probe (and a positive typically re-keeps in one
   // window).  Latest-wins on record, so hardware changes can flip it back.
+  // The CPU compress pool's counts (AdaptCpuGrow): compress_cpu_mt looks up its
+  // level and allowance.
+  g_adapt_cg_prior_map.clear();
+  if (priors.loaded && opt.mode == Mode::COMPRESS)
+    for (const auto & kv : prior_dir.cpu_workers)
+      g_adapt_cg_prior_map[kv.first] = (int)kv.second;
   if (priors.loaded && prior_dir.writer_par < 0) {
     g_adapt_writer_probe_allowed.store(0, std::memory_order_relaxed);
     if (opt.verbosity >= V_VERBOSE && !(opt.tar_mode && opt.mode == Mode::DECOMPRESS)

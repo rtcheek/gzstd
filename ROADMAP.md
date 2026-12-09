@@ -1314,6 +1314,22 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     engage and win (8.66-8.72 against 10.12-10.18).  No keep-or-revert was needed: the decision was right
     once its input was.
 
+50. **The CPU compress pool past 96 workers: what v0.18.71 left.**  v0.18.71 lets --adapt open an automatic CPU
+    compress pool past its 96 workers a step at a time, each kept on a 10% capacity gain timed on the same frames
+    (level 19 on 128 cores: 120 s -> 72 s from the second run).  Open:
+    (a) **A hybrid compress's CPU pool is not gated.**  A default level-19 run on a GPU host starts 96 CPU workers
+    beside its cards (compress_nvcomp), and HybridSched's share decides what they take.  Opening more there has to
+    agree with the scheduler's EMA rates and the GPUs' queue floor; measure first whether a hybrid level-19 run is
+    CPU-bound at all (3 GiB of /usr at -19: 9.2 s hybrid).
+    (b) **A first run learns slowly at high levels.**  A step's timings take about three frames' time (eight
+    copies before, then each again and a new worker's), ~15 s a step at level 19, so a 90 s first run ended with
+    its last step still timing, and the next run finished the climb.  Shorter copies (a slice of a frame) would
+    time faster but measure a different working set.
+    (c) **Level 12 swings 20% run to run at any count** (16.7-20.0 s at 96 workers) on a quiet host; the cause was
+    not found.  The same-bytes timing sees through it; wall-clock comparisons at that level need many runs.
+    (d) **The decompression cap stays at 96** (its kernel-time collapse above it was the reason for the cap); not
+    revisited.
+
 ## FIXED v0.17.85: the GPU intake deadlocked behind the throttle when one read stalled
 
 Found by Codex while reviewing v0.17.84, reproduced in v0.17.85 with a stall hook

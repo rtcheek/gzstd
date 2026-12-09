@@ -633,8 +633,12 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=628
-$EXTENSIVE && EXPECTED_TESTS=978
+EXPECTED_TESTS=631
+$EXTENSIVE && EXPECTED_TESTS=981
+# v0.18.71: +3 default cells, no GPU (--adapt's CPU compress pool opens parked workers a
+# step at a time and keeps a step that pays; remembers the count per level; parks
+# nothing without --adapt or under -T, and its parked workers leave): 628 -> 631,
+# -e 978 -> 981; both builds run them.
 # v0.18.68: +1 -e GPU cell (--adapt's extract starts its GPU streams where its decoders
 # limit it, keeps them where they help, and remembers): -e 976 -> 977, its no-GPU delta
 # +1.  The output's-pace arms (ROADMAP 45a) are arms of the existing sampler cell.  Then
@@ -12919,6 +12923,179 @@ fi
 
 rm -f "$TMPDIR/asg.zst" "$TMPDIR/asg.out" "$TMPDIR/asg1.err" \
       "$TMPDIR/asg2.err" "$TMPDIR/asg3.err"
+
+# ────────────────────────────────────────────────────────────
+section "--adapt CPU compress pool grows where it pays"
+
+# v0.18.71 (AdaptCpuGrow in gzstd.cpp): an automatic CPU compress pool starts every
+# worker the CPUs allow and parks those past its usual count; under --adapt the
+# governor opens them a step at a time while the writer waits on the workers, times
+# each step on copies of real frames, and keeps it on a 10% capacity gain.  The hooks
+# make that the same on any host: GZSTD_DEBUG_ADAPT_CPUGROW_BASE=2 opens two,
+# _MAX=4 makes four the ceiling (steps 2 -> 3 -> 4), the forced compute-bound regime
+# skips the writer and idle-CPU gates, and _CAPACITY stands in for the measured gain.
+# The timings still run: a step is decided only once its copies were timed before and
+# after it.  cg.bin is 128 frames of 1 MiB of word text (more than the automatic
+# pool's 96 workers, or the small-input route below takes it), which level 12
+# compresses at ~25 MB/s a worker: two rounds take a few frames' time, the run ~2 s.
+# (Random data would not do: zstd stores it raw, 192 MiB in 0.12 s.  Frames compress
+# independently, so an 8 MiB block repeated costs what fresh text does.)  The arms
+# that must end inside the governor's 3 s ramp take 192 MiB of random data
+# (cgr.bin): fast, and more frames than any pool's workers, so the small-input route
+# (one thread per frame, never gated) does not take it.
+# One or two allowed CPUs leave the automatic pool one worker (the I/O reserve), and
+# one worker compresses on the single-thread streaming path, which is never gated.
+if [[ $(nproc 2>/dev/null || echo 1) -lt 3 ]]; then
+  skip_host "--adapt opens parked CPU workers a step at a time with their share of the budget and queue, keeps a step that pays and parks a reverted one" "fewer than 3 allowed CPUs: one automatic worker, the streaming path"
+  skip_host "--adapt remembers the CPU worker count per level and starts the next run there" "fewer than 3 allowed CPUs: one automatic worker, the streaming path"
+  skip_host "the CPU compress pool parks nothing without --adapt or under -T, parked workers leave, and a rebuild climbs again" "fewer than 3 allowed CPUs: one automatic worker, the streaming path"
+else
+  awk 'BEGIN { srand(7); n = split("the of and to in is was for on that with as by at from his her " \
+    "which an be this had not are but were they have one all their or there been has more its who " \
+    "when will no if out so said what up into than them can only other new some could these time " \
+    "two may first then do any like my now over such our man me even most made after also did " \
+    "many before must through back years where much your way well down should because each just " \
+    "those people how too little state good very make world still own see men work long get here", w, " ")
+    for (i = 0; i < 2000000; i++)
+      printf "%s%s", w[int(rand() * n) + 1], (rand() < 0.1 ? sprintf(" %d\n", int(rand() * 100000)) : " ") }' \
+    | head -c $((8 * 1048576)) > "$TMPDIR/cg-blk"
+  for _ in $(seq 16); do cat "$TMPDIR/cg-blk"; done > "$TMPDIR/cg.bin"
+  head -c $((192 * 1048576)) /dev/urandom > "$TMPDIR/cgr.bin"
+  CG_IN="$TMPDIR/cg.bin"
+  cg_hooks=(GZSTD_DEBUG_ADAPT_REGIME=compute-bound GZSTD_DEBUG_ADAPT_CPUGROW_BASE=2
+            GZSTD_DEBUG_ADAPT_CPUGROW_MAX=4)
+  cg_run() {   # cg_run TAG [env...] -- [gzstd args...]: compress cg.bin, round-trip it
+    local tag=$1; shift
+    local envs=()
+    while [[ $# -gt 0 && $1 != -- ]]; do envs+=("$1"); shift; done
+    shift
+    timeout --foreground -k 10 180 env "${envs[@]}" "$GZSTD" --cpu-only -k -f -12 --chunk-size 1 \
+      --stats-json "$TMPDIR/cg-$tag.json" "$@" "$CG_IN" -o "$TMPDIR/cg-$tag.zst" \
+      2>"$TMPDIR/cg-$tag.err"
+    local rc=$?
+    [[ $rc -ne 0 ]] && { cg_why+=" $tag:rc=$rc"; return 1; }
+    "$GZSTD" -d -c --cpu-only "$TMPDIR/cg-$tag.zst" 2>/dev/null | cmp -s - "$CG_IN" \
+      || cg_why+=" $tag:bytes"
+    return 0
+  }
+  cg_has() { tr '\r' '\n' < "$TMPDIR/cg-$1.err" | sed 's/\x1b\[K//g' | grep -qaE "$2"; }
+  cg_threads() { grep -o '"cpu": { "threads": [0-9]*' "$TMPDIR/cg-$1.json" 2>/dev/null | grep -o '[0-9]*$'; }
+
+  # 1. Kept steps open 2 -> 3 -> 4, each opened worker bringing its share of the
+  #    in-flight budget and of the input queue's byte cap (read back from both: with
+  #    --throttle-factor 16 a worker's share is 16 frames and 8 MiB of queue, over the
+  #    queue's 16 MiB floor from the third worker on); a reverted step parks its worker
+  #    again: after the verdict that worker takes at most the frame it had started for.
+  cg_why=""
+  if cg_run keep "${cg_hooks[@]}" GZSTD_DEBUG_ADAPT_CPUGROW_CAPACITY=1.5 -- --adapt --no-profile -vv \
+       --throttle-factor 16; then
+    cg_has keep '^\[CPU\] 2 worker threads online' || cg_why+=" keep:not-2-online"
+    cg_has keep '^\[CPU\] --adapt: 2 more parked \(4 in all\)' || cg_why+=" keep:not-parked"
+    for st in '2 -> 3' '3 -> 4'; do
+      cg_has keep "timing $st CPU workers" && cg_has keep "CPU workers KEPT: $st " \
+        || cg_why+=" keep:step-${st// /}"
+    done
+    cg_has keep 'actions:.* cpu-workers\(kept\)' || cg_why+=" keep:summary"
+    cg_has keep '^\[CPU/T2\] opened: in-flight budget 48 frames, input queue 24 MiB' \
+      && cg_has keep '^\[CPU/T3\] opened: in-flight budget 64 frames, input queue 32 MiB' \
+      || cg_why+=" keep:shares[$(tr '\r' '\n' < "$TMPDIR/cg-keep.err" | grep -a 'opened:' | tr '\n' ';')]"
+    [[ $(cg_threads keep) == 4 ]] || cg_why+=" keep:stats-threads=$(cg_threads keep)"
+  fi
+  if cg_run rev "${cg_hooks[@]}" GZSTD_DEBUG_ADAPT_CPUGROW_CAPACITY=1.05 -- --adapt --no-profile -vv; then
+    cg_has rev 'CPU workers reverted: 3 -> 2 ' || cg_why+=" rev:no-revert"
+    ! cg_has rev 'CPU workers KEPT' || cg_why+=" rev:kept"
+    ! cg_has rev 'timing 3 -> 4' || cg_why+=" rev:stepped-again"
+    cg_has rev 'actions:.* cpu-workers\(probed\)' && ! cg_has rev 'cpu-workers\(kept\)' \
+      || cg_why+=" rev:summary"
+    cg_late=$(tr '\r' '\n' < "$TMPDIR/cg-rev.err" | sed 's/\x1b\[K//g' \
+              | awk '/CPU workers reverted: 3 -> 2/{f=1; next} f && /^\[CPU\/T2\] take /{n++} END{print n+0}')
+    [[ $cg_late -le 1 ]] || cg_why+=" rev:T2-took-$cg_late-after"
+  fi
+  if [[ -z $cg_why ]]; then
+    pass "--adapt opens parked CPU workers a step at a time with their share of the budget and queue, keeps a step that pays and parks a reverted one"
+  else
+    fail "--adapt opens parked CPU workers a step at a time with their share of the budget and queue, keeps a step that pays and parks a reverted one" "$cg_why"
+  fi
+
+  # 2. The kept count is remembered per level (and per CPU allowance) and starts the
+  #    next run at that level; another level starts at the usual count.
+  cg_why=""
+  CG_XDG="$TMPDIR/xdg-cg"
+  rm -rf "$CG_XDG"
+  if cg_run prof1 "${cg_hooks[@]}" GZSTD_DEBUG_ADAPT_CPUGROW_CAPACITY=1.5 XDG_CACHE_HOME="$CG_XDG" \
+       GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=0 -- --adapt -v; then
+    cg_rec=$(tr -d ' \n' < "$CG_XDG/gzstd/profile.json" 2>/dev/null | grep -oE '"cpu_workers":\{[^}]*\}')
+    [[ $cg_rec =~ \"l12_t[0-9]+\":4[,}] ]] || cg_why+=" prof1:not-recorded[$cg_rec]"
+  fi
+  if cg_run prof2 GZSTD_DEBUG_ADAPT_CPUGROW_BASE=2 GZSTD_DEBUG_ADAPT_CPUGROW_MAX=4 \
+       XDG_CACHE_HOME="$CG_XDG" GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=0 -- --adapt -v; then
+    # The count opens: 4, or as many of the 2 to 4 as CPUs were idle (min(4, max(2,
+    # idle))), and that many are online -- not only looked up and logged.
+    cg_seed=$(tr '\r' '\n' < "$TMPDIR/cg-prof2.err" | sed 's/\x1b\[K//g' \
+              | grep -aoE "the profile's count for level 12 here is 4; starting [0-9]+( \([0-9]+ CPUs idle\))?" | head -1)
+    if [[ -z $cg_seed ]]; then
+      cg_why+=" prof2:not-seeded"
+    else
+      cg_s=$(sed -E 's/.*starting ([0-9]+).*/\1/' <<<"$cg_seed")
+      cg_want=4
+      if [[ $cg_seed =~ \(([0-9]+)\ CPUs\ idle\) ]]; then
+        cg_i=${BASH_REMATCH[1]}
+        cg_want=$(( cg_i < 2 ? 2 : (cg_i > 4 ? 4 : cg_i) ))
+      fi
+      [[ $cg_s == "$cg_want" ]] || cg_why+=" prof2:start=$cg_s-want-$cg_want[$cg_seed]"
+      cg_has prof2 "^\[CPU\] $cg_s worker threads online" || cg_why+=" prof2:online-not-$cg_s"
+    fi
+  fi
+  if cg_run prof3 GZSTD_DEBUG_ADAPT_CPUGROW_BASE=2 GZSTD_DEBUG_ADAPT_CPUGROW_MAX=4 \
+       XDG_CACHE_HOME="$CG_XDG" GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=0 -- --adapt -v -11; then
+    ! cg_has prof3 "the profile's count for level" || cg_why+=" prof3:other-level-seeded"
+    cg_has prof3 '^\[CPU\] 2 worker threads online' || cg_why+=" prof3:not-2-online"
+  fi
+  if [[ -z $cg_why ]]; then
+    pass "--adapt remembers the CPU worker count per level and starts the next run there"
+  else
+    fail "--adapt remembers the CPU worker count per level and starts the next run there" "$cg_why"
+  fi
+
+  # 3. Nothing parks without --adapt or under -T; parked workers leave when the input is
+  #    drained with no step taken (no forced regime: the 3 s ramp outlasts the run) and
+  #    when the run is abandoned (a reader fault), instead of holding the join; and a
+  #    --verify rebuild, a second pool under the same governor, climbs again.
+  cg_why=""
+  CG_IN="$TMPDIR/cgr.bin"
+  if cg_run noad GZSTD_DEBUG_ADAPT_CPUGROW_BASE=2 GZSTD_DEBUG_ADAPT_CPUGROW_MAX=4 -- -v; then
+    ! cg_has noad 'more parked' || cg_why+=" no-adapt:parked"
+  fi
+  if cg_run tn GZSTD_DEBUG_ADAPT_CPUGROW_BASE=2 GZSTD_DEBUG_ADAPT_CPUGROW_MAX=4 -- --adapt --no-profile -v -T 3; then
+    ! cg_has tn 'more parked' && cg_has tn '^\[CPU\] 3 worker threads online' || cg_why+=" -T3:parked"
+  fi
+  if cg_run idle GZSTD_DEBUG_ADAPT_CPUGROW_BASE=2 GZSTD_DEBUG_ADAPT_CPUGROW_MAX=4 -- --adapt --no-profile -v; then
+    cg_has idle '^\[CPU\] --adapt: 2 more parked' || cg_why+=" idle:not-parked"
+    [[ $(cg_threads idle) == 2 ]] || cg_why+=" idle:stats-threads=$(cg_threads idle)"
+  fi
+  timeout --foreground -k 10 180 env GZSTD_DEBUG_THROW_READER=1 GZSTD_DEBUG_ADAPT_CPUGROW_BASE=2 \
+    GZSTD_DEBUG_ADAPT_CPUGROW_MAX=4 "$GZSTD" --adapt --no-profile --cpu-only -v -k -f -12 --chunk-size 1 \
+    "$CG_IN" -o "$TMPDIR/cg-thr.zst" 2>"$TMPDIR/cg-thr.err"
+  cg_rc=$?
+  if [[ $cg_rc -eq 0 || $cg_rc -ge 124 ]]; then
+    cg_why+=" abandoned:rc=$cg_rc"
+  elif ! cg_has thr 'more parked' || ! cg_has thr 'simulated reader fault'; then
+    cg_why+=" abandoned:not-parked-or-not-injected"
+  fi
+  CG_IN="$TMPDIR/cg.bin"
+  if cg_run rebuild "${cg_hooks[@]}" GZSTD_DEBUG_ADAPT_CPUGROW_CAPACITY=1.5 GZSTD_DEBUG_CORRUPT_FRAME=0 \
+       -- --adapt --no-profile -v --verify; then
+    cg_has rebuild 'rebuilding CPU-only' || cg_why+=" rebuild:no-rebuild"
+    cg_n=$(tr '\r' '\n' < "$TMPDIR/cg-rebuild.err" | sed 's/\x1b\[K//g' | grep -ac '^\[ADAPT\] CPU workers KEPT: 3 -> 4 ')
+    [[ $cg_n -eq 2 ]] || cg_why+=" rebuild:climbs=$cg_n-of-2"
+  fi
+  if [[ -z $cg_why ]]; then
+    pass "the CPU compress pool parks nothing without --adapt or under -T, parked workers leave, and a rebuild climbs again"
+  else
+    fail "the CPU compress pool parks nothing without --adapt or under -T, parked workers leave, and a rebuild climbs again" "$cg_why"
+  fi
+  rm -rf "$CG_XDG" "$TMPDIR"/cg-* "$TMPDIR/cg.bin" "$TMPDIR/cgr.bin"
+fi
 
 # ────────────────────────────────────────────────────────────
 section "--adapt read-path priors (next-run probe)"

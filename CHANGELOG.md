@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.18.70  
+**Covers:** v0.9.50 → v0.18.71  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,91 @@
 
 ---
 
+
+## v0.18.71 — under --adapt, a CPU compress whose workers set the pace opens more of them past the automatic 96, a step at a time and only where the same frames, timed before and after, show it pays; the count is remembered per level
+
+**The question.**  Would a higher level go faster with more of the CPUs?  The automatic CPU pool stops at 96 workers,
+a cap set for decompression (above 96 threads it spent minutes in the kernel); compression past it was never
+measured.  MEASURED, 8-H100 server (128 cores, 256 threads), --cpu-only --direct of a 41 GB /usr tar from RAM into
+one NVMe file (~3 GiB/s), wall seconds, 2-4 runs a cell (-T N for the fixed counts):
+
+| level | 96 workers (default) | 128 | 191 | 254-256 |
+|---|---|---|---|---|
+| 3/5 | 5.3-5.8 | 5.5-5.7 | | 5.6-7.2 |
+| 6 | 6.4-6.6 | 5.7-6.1 | | 7.2-7.3 |
+| 7 | 6.2-8.1 | 6.1-6.9 | 6.3-6.4 | 7.8-8.6 |
+| 8 | 7.2-8.4 | 6.8-6.9 | | 7.7-8.5 |
+| 9 | 8.4-10.4 | 7.5-9.5 | 7.4-8.2 | 9.2-11.5 |
+| 12 | 16.7-20.0 | 17.3-19.2 | 14.2-19.1 | 13.6-20.4 |
+| 15 | 46.4-46.8 | 41.8-42.4 | | 31.5-33.3 |
+| 19 | 120.3-120.8 | 95.7-100.8 | 80.0 | 71.4-73.8 |
+
+The output bytes are the same at every count.  Up to level 9 the output sets the pace (the O_DIRECT drain 68-76%
+busy at level 7), and workers past the cores cost: they share the cores the reader, writer and drain run on.  Level
+12 swings 20% run to run at any count.  From 15 up every step pays.  A rule by level would fit this host's disk
+and cores only.
+
+**What --adapt does now.**  An automatic CPU compress (no -T N) under --adapt starts every worker the CPUs allow
+(all but the two kept for I/O, after any mask, cpuset or quota, and no more than the frames or the memory fit),
+and parks those past the usual count at a gate: a parked worker holds no frame, no permit and no buffer.  -v:
+[CPU] N more parked (M in all).  A worker opened later brings its share of the in-flight budget and of the input
+queue's byte cap, both sized for the open count at the start (left at 96 workers' 192 frames, the queue of a pipe,
+a --tar or an O_DIRECT read could never hold a frame for each of 254, and that step was never timed; 41 GB of /usr
+at level 19 through a pipe, from 191: 191 -> 254 kept, x1.19, 74.8 s).  -vv: [CPU/Tn] opened: in-flight budget N
+frames, input queue M MiB, read back from both.  While the governor finds the run compute-bound, the writer waiting on the
+workers at least a quarter of the time and enough CPUs idle (three quarters of the step, read from /proc/stat over
+half a second), it opens the gate a step at a time: to the physical cores, then halfway to every hardware thread,
+then all.  A step is kept only if the pool's capacity rose 10%; otherwise its workers park again and no further
+step is tried.  A sink-bound or source-bound run opens none.  The count measured best is saved in the profile per
+level and CPU allowance (cpu_workers, l19_t254 for example) and the next run at that level starts there, clamped
+to the CPUs then idle.  -v: [ADAPT] compute-bound: the writer waits on the workers N% of the time ...; timing A ->
+B CPU workers, then [ADAPT] CPU workers KEPT or reverted with the timings; the summary lists cpu-workers(kept) or
+cpu-workers(probed).  The --tar compress takes the same pool.
+
+**How a step is judged: on the same bytes.**  Frames finished per second, before and after, cannot see a 10% step:
+what is in the data moves a frame's speed as much (96 workers, consecutive windows of 96 frames: the next window's
+speed 0.58-1.49x at level 7, 0.85-1.19x at 19).  Before the step, eight workers spread over the open ones each copy
+their next frame and compress it from the copy (the frame's real output).  After it, each compresses its copy
+again (an old worker's change), and so does one of the workers the step opened, after a frame of its own (a new
+worker's speed against an old one's); both outputs are thrown away.  Capacity after / before = old x (1 + added /
+before x new).  A first version timed the copies with different workers before and after; past the cores every
+worker runs at one of two speeds, a core alone or a core shared, ~25% apart, so it compared those classes: 191 ->
+254 at level 19 read x0.80 per worker in one run and x0.95 in the next.  The cost is sixteen frames' work a step.
+The writer's wait share adds the wait in progress (the counters take a wait when it ends, and a long one read as
+800%).
+
+**MEASURED, same host and data, --adapt --cpu-only --direct, a fresh profile then the run after it:**
+
+| level | first run | second run | default |
+|---|---|---|---|
+| 3 | 5.22 s, no step (sink-bound) | 5.33 s | 5.3-5.8 |
+| 7 | 5.76 s, no step (sink-bound) | 6.93 s | 6.2-8.1 |
+| 12 | 17.20 s, kept 96 -> 128 (x1.16) | 17.60 s from 128, 128 -> 191 reverted (x1.07) | 16.7-20.0 |
+| 19 | 89.53 s, kept 128 (x1.24) and 191 (x1.28), 254 still timing at the end | **72.35 s** from 191, kept 254 (x1.21) | 120.3-120.8 |
+
+Level 7's first version took steps there (the regime was sink-bound, but its writer still waited on the workers
+~80% of the time: the O_DIRECT drain is a thread of its own); a sink-bound run now opens none.  Not under -T N,
+a hybrid run's CPU pool (ROADMAP 50), a run that compresses each frame on several threads (inputs with
+fewer frames than workers) or a single frame; the idle-CPU check and the profile seed are Linux-only.
+
+Debug hooks (announced unless GZSTD_DEBUG_HOOKS_ACK=1): GZSTD_DEBUG_ADAPT_CPUGROW_BASE=N opens N at the start,
+GZSTD_DEBUG_ADAPT_CPUGROW_MAX=N sets the ceiling, GZSTD_DEBUG_ADAPT_CPUGROW_CAPACITY=X stands in for the measured
+capacity ratio.
+
+**A --verify rebuild climbs again.**  The rebuild after a corrupt frame is a second pool under the same governor:
+the gate carries a generation, every field the governor reads is read under the gate's lock (the Codex review
+found an unlocked read the rebuild's re-arm could race), a step decided on one pool never opens or parks the
+next's workers, and a new pool resets the governor's steps (it had stayed done from the first pass, and the
+rebuild ran at the starting count).
+
+Tests: +3 default cells, no GPU, both builds, skipped below 3 allowed CPUs (628 -> 631, -e 978 -> 981): the steps
+open, each opened worker raising the in-flight budget and the input queue's cap by its share (read back), keep, and
+park again (after a revert its worker takes at most the frame it had started for); the count is remembered per
+level, opens exactly (as many as were idle, up to it) and seeds only that level; nothing parks without --adapt or
+under -T, parked workers leave when the input drains with no step taken and when the run is abandoned, and a
+--verify rebuild climbs again.  Mutation-tested, 12 mutants, all caught: no gate, a revert that does not park, the
+keep test inverted, the count not saved, not looked up, looked up but not opened, no close at the drain (180 s
+timeouts), gated without --adapt, gated under -T, no queue raise, no budget raise, a rebuild that does not climb.
 
 ## v0.18.70 — a --tar extract whose GPUs declined, or that has none, no longer keeps a GPU's 4 GiB of decoded frames waiting for its parser; the output side's waits for a CPU no longer read as its work, so a parser that keeps up no longer declines the cards; and the sampler cell decides each arm by its own test on a loaded host (ROADMAP 49(a))
 
