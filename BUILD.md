@@ -5,7 +5,14 @@
 - C++17 compiler with `<filesystem>`: GCC 8+ (GCC 8 links `libstdc++fs` automatically) or Clang 5+
 - CMake 3.18+
 - Zstd 1.4.4+ (headers + library): `conda install zstd`, `apt install libzstd-dev` or `dnf install libzstd-devel`.
-  Decompressing with `--no-check` needs zstd 1.4.7+; built against an older zstd, it refuses and says so.
+  **1.6.0 is recommended**; the releases build it in.  Each version from 1.4.4 to 1.6.0 is supported and was
+  tested (v0.18.72) -- 1.4.4 with and without its worker threads, 1.4.8, 1.5.0, 1.5.1, 1.5.4, 1.5.5, 1.5.7 --
+  which covers the distributions' own: RHEL 8 1.4.4, Ubuntu 22.04 1.4.8, RHEL 9 1.5.1, Debian 12 1.5.4,
+  Ubuntu 24.04 1.5.5, Debian 13 1.5.7.  What an older zstd changes:
+  - gzstd's frames are byte-identical to the `zstd` of the release it was built against, not to 1.6.0's;
+  - decompressing with `--no-check` needs zstd 1.4.7+; built against an older zstd, it refuses and says so;
+  - zstd before 1.5.0 has no row match finder (`--[no-]row-match-finder` is ignored, with a warning);
+  - a libzstd built without its worker threads (RHEL 8's) runs `--sliding-window` on one thread, with a warning.
 
 **For GPU support (optional):**
 - CUDA Toolkit 11+
@@ -29,17 +36,18 @@ runs on one thread (gzstd warns); every other mode compresses frames on gzstd's 
 multithreaded zstd, build one and point CMake at it:
 
 ```bash
-curl -LO https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
-tar xf zstd-1.5.7.tar.gz && make -C zstd-1.5.7/lib -j$(nproc) libzstd.a-mt
-cmake -B build -DGZSTD_ZSTD_EXPLICIT=ON -DZSTD_INCLUDE_DIR=$PWD/zstd-1.5.7/lib \
-      -DZSTD_LIBRARY=$PWD/zstd-1.5.7/lib/libzstd.a
+curl -LO https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz
+tar xf zstd-1.6.0.tar.gz && make -C zstd-1.6.0/lib -j$(nproc) libzstd.a-mt
+cmake -B build -DGZSTD_ZSTD_EXPLICIT=ON -DZSTD_INCLUDE_DIR=$PWD/zstd-1.6.0/lib \
+      -DZSTD_LIBRARY=$PWD/zstd-1.6.0/lib/libzstd.a
 cmake --build build -j$(nproc)
 ```
 
-Both builds are confirmed on Rocky 8.10 with GCC 8.5: the system one reports
-`[zstd 1.4.4, single-threaded]`, this one `[zstd 1.5.7, multithreaded]`.
+Both builds were confirmed on Rocky 8.10 with GCC 8.5 (with zstd 1.5.7, before v0.18.72): the
+system one reports `[zstd 1.4.4, single-threaded]`, this one `[zstd 1.5.7, multithreaded]`.
 
-Releases from v0.18.10 also run here as shipped, with zstd 1.5.7 multithreaded built in.  Since
+Releases from v0.18.10 also run here as shipped, with the pinned zstd multithreaded built in (1.5.7,
+1.6.0 from v0.18.72).  Since
 v0.18.22 the release workflow starts every release binary on Rocky Linux 8.10 (glibc 2.28) and
 round-trips a file, a pipe and a tar archive there before it is published.
 
@@ -102,12 +110,12 @@ unless asked, and distributions ship it that way (Ubuntu's `libzstd-dev` does), 
 point CMake at it — opt in to the explicit pair so cached results from an older
 build directory do not silently override package discovery:
 ```bash
-make -C zstd-1.5.7/lib -j libzstd.a-mt            # static, with worker threads
+make -C zstd-1.6.0/lib -j libzstd.a-mt            # static, with worker threads
 cmake -B build -DBUILD_STATIC=ON -DGZSTD_ZSTD_EXPLICIT=ON \
-      -DZSTD_INCLUDE_DIR=$PWD/zstd-1.5.7/lib -DZSTD_LIBRARY=$PWD/zstd-1.5.7/lib/libzstd.a
+      -DZSTD_INCLUDE_DIR=$PWD/zstd-1.6.0/lib -DZSTD_LIBRARY=$PWD/zstd-1.6.0/lib/libzstd.a
 ```
 `gzstd --version` names the zstd it was linked with and whether it has worker threads,
-e.g. `[zstd 1.5.7, multithreaded]`. Likewise `--acls`
+e.g. `[zstd 1.6.0, multithreaded]`. Likewise `--acls`
 needs `libacl.a`/`libattr.a` (`apt install libacl1-dev libattr1-dev`); without
 them the binary builds but `--acls`/`--xattrs` are unavailable.
 
@@ -225,7 +233,7 @@ cmake -B build-cpu -DUSE_NVCOMP=OFF 2>&1 | grep -E 'Zstd|ACL'
 #   -- Zstd found (manual): /path/to/env/lib/libzstd.so
 #   -- ACL/xattr support: enabled (/usr/lib/x86_64-linux-gnu/libacl.so)
 grep -E '^(ZSTD|ACL)_(LIBRARY|INCLUDE_DIR)' build-cpu/CMakeCache.txt
-./build-cpu/gzstd --version          # ... [zstd 1.5.7, multithreaded]
+./build-cpu/gzstd --version          # ... [zstd 1.6.0, multithreaded]
 ldd ./build-cpu/gzstd | grep -E 'zstd|acl|stdc'
 ```
 
@@ -243,7 +251,7 @@ fails at run time (`apt install libacl1-dev` or `dnf install libacl-devel`).
   cmake -B build-cpu -DUSE_NVCOMP=OFF -DGZSTD_ZSTD_EXPLICIT=ON \
         -DZSTD_INCLUDE_DIR=/path/to/zstd/include -DZSTD_LIBRARY=/path/to/zstd/lib/libzstd.so
   ```
-  (Give both; for a source tree, `zstd-1.5.7/lib` and `zstd-1.5.7/lib/libzstd.a` -- see the
+  (Give both; for a source tree, `zstd-1.6.0/lib` and `zstd-1.6.0/lib/libzstd.a` -- see the
   RHEL section above for building a multithreaded `libzstd.a-mt`.)
 - **libacl:** it is looked up in the standard system paths and `CMAKE_PREFIX_PATH`, not in
   `$CONDA_PREFIX`.  Name it with `-DACL_INCLUDE_DIR=/path/include -DACL_LIBRARY=/path/lib/libacl.so`,

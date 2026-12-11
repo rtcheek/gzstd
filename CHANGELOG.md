@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.18.71  
+**Covers:** v0.9.50 → v0.18.72  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,424 @@
 
 ---
 
+
+## v0.18.72 — a compression level named above 3 keeps the default off the GPUs, which compress at one fixed level (ROADMAP 50(a)); zstd's --max; the one-frame writer runs the zstd workers the memory holds, and ends a pipe's frame as zstd does; gzstd moves to zstd 1.6.0 (the release build pins it; built and tested against every zstd from 1.4.4, four defects there fixed) and follows its CLI: --patch-apply, --jobsize/--split/--block-size, --memlimit-decompress and G sizes; ZSTD_NBTHREADS=0 is -T0; a dangling output link is an existing output, -o /dev/stdout is written through, an --output-dir-flat name clash refuses the run, and --train skips a sample it cannot stat; --single-thread under --sliding-window is zstd's frame with no worker threads; and an output written INTO (a device, a fifo, an fd link) must still be what was checked when it is opened, as must the --stats-json record and the member an O_DIRECT extract writes its last bytes into (ROADMAP 8)
+
+**A LEVEL NAMED ABOVE 3 COMPRESSES ON THE CPUS (ROADMAP 50(a)).**  nvCOMP compresses at one fixed level, which
+lands between zstd's -1 and -3 in ratio, so a hybrid run gave a level above 3 neither its ratio nor the GPUs' speed.
+MEASURED, -19 of an 8 GiB tar of /usr on 128 cores and 8 H100s, arms rotated:
+
+| run | wall | archive | GPU share |
+|---|---|---|---|
+| default (hybrid, 96 CPU workers) | 11.7-14.3 s | 4.36-4.38 GB | 74-77% of frames |
+| hybrid -T254 | 15.7-17.1 s | 4.24 GB | 48% |
+| hybrid -T8 / -T16 / -T32 | 10.4-12.3 s | 4.41-4.51 GB | 85-97% |
+| --cpu-only (96 workers / -T254) | 28-30 / 20-24 s | 3.71 GB | - |
+| --gpu-only | 3.9 s | 4.54 GB | 100% |
+| --cpu-only -3 | 2.7 s | 4.22 GB | - |
+
+The cards finish by about 5 s; the CPU's level-19 frames then run 1-9 s each, and the pool had taken 132 of them
+before the first GPU batch, so neither a bigger pool (ROADMAP 50(a)'s premise: worse, above) nor a yield to the
+GPUs could recover that.  Now a level named above 3 (-4 to -22, --best) with no backend is --cpu-only, as if given:
+no device is started, and --adapt still grows the CPU pool (v0.18.71).  --hybrid, --gpu-only and the GPU tuning
+flags that imply --hybrid use the GPUs at any level, as before; -3 and below keep the default; decompression is
+unaffected.  -v says so: "[BACKEND] -19 is above the level the GPUs compress at (about -3): the CPUs compress it".
+The trade is deliberate: on a host with few CPUs the GPUs' -3 is the faster archive, and -19 there now takes the
+CPUs' time to get the ratio asked for; --hybrid gets the old behaviour back.
+Options weighed and not taken: the GPUs re-running the CPU's in-flight frames, cancelling the loser -- many
+interlocks, and the GPU's copy of a frame is -3's, so it would trade the level asked for for speed.  What would
+change this: a GPU encoder at zstd's levels, which no library offers.
+
+**--max (zstd 1.5.7's; refused as unknown until now).**  zstd's setMaxCompression at its position: windowLog 31,
+chainLog/hashLog 30, searchLog 30, minMatch 3, targetLength 131072, btultra2, overlapLog 9, long-distance matching
+with ldmHashLog 30, ldmMinMatch 16 and ldmBucketSizeLog 8, and --ultra.  A later --zstd= changes one field; a later
+--long=N leaves the window at 31, as zstd's "only set windowLog if not already set".  One frame, as zstd's, so it
+implies --sliding-window (the writer that takes zstd's parameters) and --cpu-only; a GPU backend is refused with
+nvCOMP's reason, and --tar (indexed frames) is refused.  From a file it is byte-identical to `zstd --max` at -T1
+and -T4 (both builds; 3 MiB: 935,726 bytes, 6.8 s, 8.47 GB peak against zstd's 8.5).  Decoding, it is zstd's
+memory limit too: a frame whose window is 2 GiB needs -d --max or --long=31, in both tools.
+
+**THE ONE-FRAME WRITER RUNS THE ZSTD WORKERS THE MEMORY HOLDS.**  --sliding-window sized zstd's worker threads from
+the CPUs alone (128 on the server), as every pool once was (v0.18.30), and --max made that a real hazard: zstd's own
+--max of 8 MiB takes 8.5 GB from a file and 16.8 GB from a pipe, at -T1 and -T4 alike (one job; the long-distance
+table alone is 8 GiB whatever the input), and a large input runs a 1 GiB job per worker, each with 4 GiB hash and
+chain tables.  What zstd's workers allocate is counted as zstd allocates it (zstdmt_compress.c), at its own
+estimate of a context for this frame's parameters (the size cut to a known input's, as zstd cuts it): a context and
+a long-distance sequence buffer per busy job, an output buffer per job zstd's job table holds (w + 2 rounded up
+past the next power of two; finished jobs keep theirs until written), the round buffer that holds every job's input -- the larger of the long-distance window and a job per
+worker, plus two or three jobs of slack, and no more than a known input fills of it -- and, once, the long-distance
+table and a -D dictionary's tables.  A --patch-from reference is copied into a dictionary during zstd's setup;
+zstd 1.5.7 and later free it before the first job, so there it counts toward the warning, not the workers, while
+1.5.5 keeps it all frame and it is counted once beside them (the library loaded decides: gzstd links libzstd
+dynamically).  A job is never smaller than its
+overlap, -B# is clamped as zstd clamps it, libzstd's own long-distance rule (btopt and above at 2^27) is applied,
+and under --rsyncable every worker may be busy (a cut may come after any 128 KiB).  The most workers whose total
+fits three quarters of the memory this process may take run, never fewer than one; when one does not fit, a warning
+says how much it needs (zstd simply tries; so does this).  MEASURED against peak RSS with every worker running,
+counted / used: -3 -T2 -B16M 211/148 MiB, -3 -T16 429/348, --long=27 -3 187/210, -19 291/340, btopt at 2^27
+1019/1010, a 64 MiB patch 117/216 (gzstd's own 64 MiB copy of the reference is most of the rest), -19 --rsyncable
+-B1M and -B4M 787/434 and 787/196.  Under by up to 49 MiB where gzstd's own read and write buffers are the
+difference, which the quarter left over covers; over where zstd's limits are worst cases.  zstd's frame does not depend on how many workers made it, so the bytes do not
+change.  -v: "[SLIDING-WINDOW] memory: 1 of 8 zstd worker threads fit (73.40 MiB for 1, 250.54 MiB for 8,
+32.00 MiB available)".  And the frame-mode estimate (gz_cctx_mem_estimate) now counts --zstd='s long-distance table sizes: an
+ldmHashLog of 30 is 8 GiB that the default's windowLog - 7 had counted as 128 MiB.
+
+**A PIPE'S ONE FRAME ENDS AS ZSTD'S DOES.**  zstd reads a pipe until a read comes back empty, so its last data goes
+in as ZSTD_e_continue and the frame is ended by a ZSTD_e_end with no input; --sliding-window ended it with the last
+data.  The frames match unless that data exactly fills zstd's last job, which zstd then dispatches as an ordinary
+job and closes with an empty block: 3 bytes.  MEASURED with zstd 1.6.0, --long=27 -3 -T1 (2 MiB jobs) through a
+pipe: 6 MiB - 1 and + 1 identical, 6 MiB exactly 335,426 bytes against zstd's 335,429 -- and in v0.18.71 too.  It
+now ends a frame of unknown size on an empty call; pipes of 1 byte to 24 MiB at --long=27 -3, -3, -19 -T4 and
+--single-thread all match.  A sized input still ends on its last data, which is zstd's way for a file (v0.17.91).
+
+**Why now.**  zstd 1.6.0 is tagged, with a release tarball, a published sha256
+(2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8) and a signature by the key that signed 1.5.7
+(4EF4AC63455FC9F4545D9B7DEF8FE99528B52FFD), checked here.  ROADMAP 8 waited for exactly that.
+scripts/build-portable.sh pins it (ZSTD_VERSION, ZSTD_SHA256; 1.6.0's lib/Makefile still has libzstd.a-mt, and a
+static build against it reports [zstd 1.6.0, multithreaded]), and the development environment's zstd moved with it,
+so the suite's byte-identity oracles compare like with like.
+
+**What it fixes under gzstd.**  Most of 1.6.0's library fixes are on paths gzstd never calls (static contexts,
+ZSTD_compressSequences, refMultipleDDicts, 32-bit).  Three are on calls it makes:
+- #5012: multithreaded compression with ZSTD_CCtx_refPrefix could emit a VALID frame encoding WRONG data, depending
+  on thread timing.  That is how gzstd creates a patch (--patch-from on compress: --sliding-window's writer, zstd's
+  worker threads, OLD as the prefix).  --verify would have caught such a patch; a plain run would not.
+- #4931: multithreaded streaming compression accepted a wrong pledged size and wrote a corrupted frame.
+  --sliding-window pledges a named file's size, and gzstd already refuses a file that grows while it is read (it
+  checks the bytes against the pledge itself, because zstd's threads did not).  One state those checks
+  skip: --patch-from with a NEW that was empty when sized pledges 0.  MEASURED on both libraries, through the suite's
+  gate after the pledge: an empty NEW grown to 1.9 MB writes a VALID frame (its header says 1,988,895 bytes and it
+  decodes to the grown file), with a 1 KiB window sized from the empty file -- a poor patch, not a wrong one.
+- #5023: uninitialised memory exposed by streaming decompression of malformed data (gzstd's sizeless and
+  single-frame decoders stream).
+(#4848, a ZSTD_DCtx_refPrefix use-after-free, is not on gzstd's path: a patch decodes through a raw-content DDict,
+ZSTD_createDDict_advanced and ZSTD_DCtx_refDDict, whose bytes live for the run.  Codex corrected the draft.)
+And one default changes: pre-1.0 (2016-era) zstd formats no longer decode.  1.5.7's Makefile built the v0.5+
+decoders in (ZSTD_LEGACY_SUPPORT=5), so the release binary through v0.18.71 could decode such a frame from stdin;
+1.6.0's builds none, as zstd 1.6.0's own CLI.  gzstd writes none of them, and a named file in one is refused by
+gzstd's own magic check before the library sees it.  Untested: no pre-1.0 frame to hand.
+
+**Speed: no change, and the same bytes.**  MEASURED, 8-H100 server, CPU-only, the same gzstd source built twice,
+statically, against zstd 1.5.7's and 1.6.0's libzstd.a-mt; tmpfs in and out, arm order rotated each round, default
+verbosity; median (range) in seconds:
+
+| run | 1.5.7 | 1.6.0 | 1.6.0/1.5.7 |
+|---|---|---|---|
+| 4 GiB of /usr (mixed), -1, 5 rounds | 1.01 (0.98-1.05) | 1.03 (1.01-1.05) | 1.01 |
+| -3 | 1.29 (1.20-1.35) | 1.30 (1.24-1.37) | 1.01 |
+| -9 | 1.92 (1.74-1.98) | 1.90 (1.80-2.07) | 0.99 |
+| -19 | 15.55 (15.01-16.42) | 15.63 (15.37-16.20) | 1.01 |
+| -d of the -3 archive | 2.26 (2.23-2.32) | 2.33 (2.23-2.36) | 1.03 |
+| 2 GiB base64 of random, -3, 7 rounds | 0.72 (0.67-0.76) | 0.70 (0.69-0.75) | 0.97 |
+| -d, 128 frames | 1.23 (1.20-1.23) | 1.25 (1.21-1.27) | 1.02 |
+| -d -T1 | 2.16 (2.10-2.30) | 2.18 (2.12-2.27) | 1.01 |
+| -d of one --sliding-window frame | 2.36 (2.34-2.71) | 2.41 (2.33-2.44) | 1.02 |
+
+Every range overlaps its pair; zstd measured its own x86-64 decode change at -0.3% to +6.4% against a 4%
+noise floor, and this shows nothing past it either way.  The archives are the same size at every level, and on a
+256 MiB slice byte-identical at -1, -3, -9 and -19, frames and --sliding-window alike: on these fixtures the
+library changed no archive (a measurement, not a guarantee zstd makes).
+
+**The CLI, measured against both zstds.**  68 command lines, each run through zstd 1.5.7, zstd 1.6.0 and gzstd in a
+fresh directory, comparing the exit code, every file left (type, link target, content) and stderr.  31 change
+between 1.5.7 and 1.6.0.  51 now match 1.6.0 outright; 16 differ only in the exit code (gzstd's 3 for an existing
+output or a skipped input and 2 for usage, where zstd says 1) or a message's wording; one is the --stream-size=
+divergence ROADMAP already records (real only for a patch).  What changed here:
+- New spellings, each real: --patch-apply=OLD / --patch-apply OLD is -d --patch-from=OLD (#4350); --jobsize=#,
+  --split=# and the hidden --block-size=# are -B# (#4329: one value in zstd, as here, a size_t where -B# is 32 bits;
+  a warning names the spelling given); --memlimit-decompress=# is -M (#4916 fixed its parsing in zstd); sizes take
+  G, GB and GiB (#4609).
+- ZSTD_NBTHREADS=0 means -T0, every core (#4334).  It meant one thread, as 1.5.7's "no worker threads" did; -v says
+  "ZSTD_NBTHREADS=0: compression threads as -T0".
+- A DANGLING SYMLINK at an output name is an existing output (#4906, "no output through symbolic links"): refused
+  without -f (exit 3; with several inputs that one is skipped and the rest run), and -f replaces the link.  Until
+  now gzstd, like zstd 1.5.7, wrote THROUGH it and created its target -- a path the user never named.  Compress
+  and decompress, plain and --tar alike (--tar refused one even with -f; it now replaces it, as it replaces every
+  other link under -f).  The --stats-json collision check no longer counts a dangling -o as written through it, so
+  `-o dangling --stats-json its-target` says "output exists" (exit 3), not a collision (2).
+- A link to anything but a regular file -- /dev/null, a fifo, /dev/stdout onto a terminal or pipe -- is written
+  THROUGH, with or without -f, as zstd writes it; -f used to replace the link.  And `-f -o /dev/stdout` with stdout
+  redirected to a FILE is written through too: the chain ends in a procfs fd link (/dev/stdout -> /proc/self/fd/1;
+  statfs says procfs, and the directory is an fd directory).  It failed (exit 3), -f trying to put a temporary file in
+  /dev.  Without -f the file there is an existing output, refused as zstd refuses it.  zstd's own rule is "-f removes
+  the name, and writes through it if it cannot"; /dev is not writable, so the answer is the same.  Only fd links:
+  a link to /proc/self/exe, which also names a regular file, is replaced, as zstd replaces it.  Written through, the
+  file is truncated at the open, as zstd's is; so a --gpu-only run with no usable card refuses before that open, and
+  the opened file must not be a dictionary, a patch reference or a file list (exit 2) -- the link's own inode cannot
+  say what is behind it.
+- AN OUTPUT WRITTEN INTO IS STILL WHAT WAS CHECKED (found by Codex in this version's review).  A name that already
+  holds a device, a fifo or an fd link is written through, and the open resolves the name again after the stat that
+  chose that route.  A link in a shared directory, retargeted in between to another file the user can write, got
+  that file truncated and filled: an fd link since this version's write-through, and a fifo or a link to /dev/null
+  since long before it.  zstd 1.6.0 refuses the second ("replaced by a regular file since it was
+  checked").  Now the OPENED descriptor is checked before anything is truncated (OutputExpect): a device or fifo
+  must not have become a regular file, and an fd link's file must be the one the link named when the walk read it
+  -- its identity read through the held procfs directory, not the descriptor number, which at the open could be
+  the output's own new descriptor (Codex, round 2).  Either mismatch exits 3 with the other file whole.  And only
+  THIS process's fd table is written through (the directory, held, must be /proc/self/fd or /proc/thread-self/fd by
+  inode): another process's /proc/PID/fd/N names whatever that process holds, a file this command never named.  It
+  takes the replace route, which /proc refuses (exit 3).
+- THREE OLDER WRITES BY NAME, found by Codex in rounds 2 and 3 and fixed with them.  The --stats-json record is written
+  at the end of a run, through its name, after collision checks made at the start: a name that was a link to
+  /dev/null (or absent) then and a link to another file by the end got that file truncated and replaced with JSON.
+  The run now notes what the name named once its checks pass (GzStatsPlain); the writer opens without O_TRUNC and
+  must find that file, else exit 3, "it names another file than when the run began; the record was not written over
+  it".  An absent name is created (O_EXCL); a dangling link's target, as resolved when checked, likewise (a link
+  whose target does not exist yet still makes it: the first draft refused that, caught before review); a record
+  removed during the run is written afresh, as before; a name stat could not resolve reports the open's own error.
+  Round 3 tightened it: the name is resolved ONCE, before any collision check, and HELD (an O_PATH descriptor), and
+  every check of the record's name asks that snapshot.  Checked and armed by separate stats, a link could read as
+  /dev/null to the checks and as the dictionary to the arm, which then verified the dictionary and wrote over it;
+  unheld, a record removed mid-run freed its inode number, which ext4 hands to the next file created (measured: every
+  time, and never while a descriptor holds it), so a file renamed onto the name passed the identity check.  A name
+  that changed is now refused by stat BEFORE any open, and a regular record is opened O_NONBLOCK, so a fifo put there
+  refuses instead of blocking the run; and a link whose target was removed mid-run recreates that target (it exited
+  3: the create landed on the link, O_EXCL).  --tar extraction already held its record's directory (GzStatsTarget).  And
+  -d --tar --direct reopens a member by name for its last, sub-4 KiB bytes (O_DIRECT cannot write them): a file
+  moved over that name since got the tail.  The reopened file must now be the member's inode -- checked on the entry
+  before the open, and the open O_NONBLOCK, so a fifo there cannot hold the extraction (round 3) -- else exit 3,
+  "replaced or removed while it was being extracted; its last bytes were not written".  And the rename fallback (a
+  filesystem that refuses the install's rename) copied the temp after reopening it by name: a file renamed over the
+  temp was what got installed.  The reopened temp must now be the file the cleanup registry holds (the create's own
+  descriptor), else exit 3, "... is not the file this run wrote; the output was not replaced", the old output kept.
+- AND FOUR MORE, from round 4 (Codex on gpt-6.2-sol, which also wrote the fixes; adopted after review, built and
+  mutation-tested here).  -d --tar captured its record's target only inside the extractor, after the start-of-run
+  checks had approved another: a link that read as /dev/null to the checks and named the archive by the extractor
+  replaced the archive with JSON at exit 0; the extractor's held target (GzStatsTarget) is now captured before the
+  checks, and they ask it.  --tar create's early "also an archived source" check stat'ed the live name, so with
+  --overwrite the old archive was removed before the later identity check refused the run (exit 2, the old output
+  gone); it now asks the snapshot.  A record name whose symlink chain passes THROUGH the output name (record -> out.zst
+  -> stats.json, -f -o out.zst) wrote the JSON and then replaced the link with the archive, so the record's name read
+  as the archive at exit 0; every link of the chain is now compared with a replaced output name (exit 2).  And the
+  rename fallback's successful copy removed whatever was at the temp's name afterwards; it now removes it only if it
+  is still the temp.  One refusal is dropped: -t --stats-json /dev/stdout exited 2 ("also redirected stdout"), though
+  -t writes nothing there.
+- ROUND 5 (gpt-6.2-sol): six more, all older than this version, fixed here; five need another process renaming in
+  the run's own directories while it runs, the sixth (a record path through the output) does not.  THE INSTALL'S
+  RENAME MOVES A NAME: a file moved onto the temp's name was installed, and -f --rm then removed the input at exit
+  0.  The temp's name must now be the file the cleanup registry holds before the rename, and the installed name
+  after it (no rename can check the inode it moves; the second check keeps a change in that instant from reaching
+  --rm); either mismatch exits 3 with the input kept.  -d --tar's record open truncated by name after a separate
+  check; it is now opened without O_TRUNC and checked against what the check saw, as the plain path's is (a re-capture
+  after the write is compared with what was written, for when extraction takes more than one archive).  An archive
+  of -d/-t --tar, opened by name after the start-of-run checks, is compared with the record (exit 2).  A record
+  path through a directory symlink that the output replaces (-f -o out.tzst --stats-json out.tzst/r.json) is refused,
+  exit 2: it wrote the record and then made it unreachable by its own name.  An output written INTO is checked by
+  stat before its open and opened without O_CREAT, and O_NONBLOCK unless it was a fifo: retargeted to a fifo with no
+  reader it hung, to a dangling name it created an empty file.  And a record named by an fd link to a removed file is
+  no longer refused as an archived source on the strength of /proc's "... (deleted)" label.  Not taken: an O_EXCL
+  record create through a directory symlink retargeted mid-run lands in the new directory -- nothing is overwritten
+  and the record is at the name the user gave.
+- ROUND 6 found two of round 5's repairs wrong (neither ever released).  The /proc label of a held record was still
+  read as a path: a record whose only live name is a hard link outside the tree was refused as an archived source
+  (/proc still named the tree), and a record held through fd 3 whose removed directory had the output's name was
+  refused as reached through the output.  A /proc fd link's text is now followed, as a link chain or as the
+  record's canonical name, only when it names the very file the link reaches.  And -d --tar's record is compared
+  with its held target as it reads at the open, not as it read at the capture, as the plain path does: an overlay
+  with upper and lower on different filesystems may renumber a file when the write copies it up.  Not taken: a fifo
+  replaced by another fifo with no reader still blocks the open, and a file moved onto the temp between the install
+  check and the rename is installed over the old output (exit 3, the input kept) -- both need write access to the
+  directory involved, which already allows the same hang or the same replacement without any race.  Reported and
+  kept, as this version's zstd 1.6.0 behaviour: -f no longer replaces a link to /dev/null, so -f --rm through one
+  removes the input with nothing kept, as both zstd 1.5.7 and 1.6.0 do (and as v0.18.71 already did without -f,
+  and for -o /dev/null itself).
+- ROUND 7 found three edge cases in those repairs.  Without /proc (a chroot), a record inside the tree went
+  unnoticed until the walk, after --overwrite had removed the old archive.  A bare fd name run from inside
+  /proc/self/fd ("--stats-json 3") had no parent to test for procfs.  And a symlink spelled like the label
+  ("root/r.json (deleted)" pointing outside the tree) passed the identity test from the wrong place.  The record's name
+  is now canonicalized and compared with the held file itself, and a bare name's parent is ".".  Also: a record or
+  output that is a socket (stdout onto a socketpair) cannot be opened by path; that exited 3 before and still does,
+  but it was now reported as "changed since checked".  ENXIO means "changed" only when the name now leads to a fifo.
+- A FRESH ROUND on the level rule, --max, the memory cap and the pipe's ending (a new session, told to skip new
+  check-versus-open windows) found two regressions and three gaps, all fixed.  --calibrate -19 lost its hybrid price
+  passes, which a --cpu-only run skips: the level rule now leaves --calibrate alone, which prices the GPUs at the
+  level it is given (the suite's own -e cell calibrates at -15, so it would have failed too).  --max named its window
+  through --long's slot, so --max --zstd=wlog=0 wrote a 2 GiB window where zstd writes long-distance matching's own
+  128 MiB; and decoding read --long alone where zstd reads the one window --zstd=windowLog=, --max and --long share:
+  -d --max --long=27 refused the 2 GiB window zstd decodes, -d --max --zstd=wlog=27 decoded what zstd refuses, and
+  -d --zstd=wlog=31 refused (the last one since --zstd= was accepted).  All four now give zstd's answer, as do six
+  more spellings checked by hand, and the refusal names the option that set the limit.  The gaps: the memory cap
+  counted -B# jobs smaller than zstd runs them (a job is never smaller than its overlap: -19 -B1M runs 8 MiB jobs),
+  and a --patch-from frame at the level's window, not the patch's (2^(highbit(NEW)+1), with its long-distance
+  table; the writer and the cap now share one function for it), and an --adapt run kept on the CPUs by its level
+  was filed as a cpu-only rate, which a later -3 compared its hybrid rate with; it is now kept out of that
+  comparison, as --keep-going and --sliding-window runs are (the CPU pool's count per level is still filed).  Not
+  taken: counting zstd's round buffer at its whole reservation, max(window, job x workers), for every worker --
+  address space, not memory, and a matter only under ulimit -v; the cap counts what a run touches, like every pool's.
+- ITS SECOND TURN, on those fixes, found three more.  The window was still two values: a --long=N before a
+  --zstd=wlog=0 reset came back to life, where zstd's reset returns long-distance matching to libzstd's own 2^27.  It
+  is now zstd's one windowLog, set at each option's position (--zstd=windowLog= and --max set it, --long=N fills it
+  only when unset), with --long the long-distance switch; eight orderings through a pipe are zstd's bytes and twenty
+  decodes zstd's answers.  A window option then limited a patch's decode, which zstd raises to the reference: a patch
+  keeps its lifted limit unless -M is given, --patch-apply replaces an earlier -M as zstd's does, and -M itself is
+  raised to the reference's size, as zstd's FIO_adjustMemLimitForPatchFromMode (the last two since v0.17.71: -d
+  --patch-from=OLD --long=20 and -M1MB under a 2 MB reference were refused; zstd decodes both where the window fits
+  the reference, and gzstd, which lifts a patch to the format's maximum, decodes the first in any case).  And the
+  memory cap was rebuilt on zstd's allocations (above), after its --rsyncable, -B16M and automatic long-distance
+  cases measured well off.  A third turn found the rebuilt model's three remaining gaps, all fixed: --rsyncable's
+  jobs were counted at their average (4 jobs where 2 were counted, at -B4M), the output pool can hold 2w + 3
+  buffers, not w + 2, and the patch's copied reference is freed before the first job, so it was being charged to
+  every worker count.  A fourth found that 1.5.5 does keep that copy (a 64 MiB reference: 258 MiB of context after
+  the frame on 1.5.5, 193 on 1.5.7 and 1.6.0), now counted by library version, and that the job table, not the
+  pool's 2w + 3, bounds the output buffers (16 at -T6, one more than 2w + 3).
+- BUILT AGAINST AN OLDER ZSTD, THE ONE-FRAME WRITER DIED WITH SIGFPE.  Its new estimate asks libzstd for a context
+  with long-distance matching on, and libraries before 1.6.0 size it from the parameters as given: a min-match of
+  0, divided by, in ZSTD_ldm_getMaxNbSeq.  --sliding-window --long=N and --patch-from with workers were killed on a
+  gzstd built against 1.5.5 or 1.5.7 (found while checking the fourth turn's finding on a 1.5.5 build; v0.18.71's
+  one-frame writer never asked).  For those libraries the parameters are now filled in as that library resolves
+  them, for the frame-mode estimate too, which asked the same question only for frames with zstd workers of their
+  own.  The rule changed twice (read from each tag's zstd_ldm.c): through 1.5.6 a hash table of windowLog - 7
+  whatever the rate, min-match 64; from 1.5.7 the rate first, 7 - strategy / 3, and the table windowLog - rate --
+  eight times larger at btultra2 -- with min-match 32 from btultra up; and 1.5.7 subtracts an explicit rate from a
+  window shrunk to a small input unsigned, which wraps to an 8 GiB table that zstd 1.5.7 asks for (1.6.0 guards
+  it).  A fifth Codex turn found the first version of this fix using 1.5.7's rule for every older library: -19
+  --long=31 on 2 GiB fitted five workers in 5.5 GiB where 1.5.5 needs eight's room for only 130 MiB of table; and
+  the wrap went uncounted.  Checked by building against 1.5.5, 1.5.7 and 1.6.0: the crashing commands round-trip,
+  the --max and memory cells pass on all three, and each build's figures match a 1.6.0 build modelling it
+  (GZSTD_DEBUG_ZSTD_VERSION, which changes the estimates only).  The suite runs against whatever library is built
+  in, so only a build against an older zstd can catch this; RELEASING's two configurations both use 1.6.0.  A sixth
+  turn found the memory cell's hooked arms blind to their exit status (a run that died read as one that did not
+  warn); each arm now checks it.
+- BUILT AND TESTED AGAINST EVERY ZSTD FROM 1.4.4 (RHEL 8's; Ubuntu 22.04 ships 1.4.8, RHEL 9 1.5.1, Debian 12
+  1.5.4, Ubuntu 24.04 1.5.5, Debian 13 1.5.7).  1.6.0 stays the recommended build.  Against 1.4.4 with and without
+  its worker threads, 1.4.8, 1.5.0, 1.5.1, 1.5.4, 1.5.5 and 1.5.7, the dictionary, --patch-from and compat cells and
+  this version's -e cells ran twice: with zstd 1.6.0's CLI beside the build (the byte-identity cells skip) and with
+  that release's own (they compare).  Three more defects, all fixed:
+  - 1.4.4's worker threads take a first call that ends the frame with all its input in hand in one pass that
+    ignores the job size (its "single-pass shortcut", gone by 1.4.8): -B# did nothing to an input one read holds
+    (4 MiB), and the frame was not zstd 1.4.4's, whose 128 KiB reads never end a larger file on the first call.
+    One byte now goes in first, not ending the frame; zstd buffers input that is not ended, so no byte changes.
+    Sixteen cases (-3, -19, -B1M, -B2M, --long=27, -T4, --rsyncable, --zstd=) on 2.6 and 6 MB are zstd 1.4.4's
+    bytes.
+  - 1.5.0 numbered the row match finder's switch the other way round (1 disables; 1.5.1 made 1 enable), so built
+    against it --no-row-match-finder forced the row match finder ON.  The loaded library's version picks the value.
+  - With no worker threads -- a libzstd without them, or --single-thread -- the memory fit was never asked, so a
+    stream needing more than the host has went unsaid where the same frame with workers warned: --max with no
+    workers reserves 8.14 GiB on a 6 MB file (8.15 GiB measured) and 18 GiB through a pipe.  It now warns, "needs
+    about X with no worker threads, more than the Y available", from zstd's single-stream estimate.
+  The suite had assumed zstd 1.5.7's CLI in places, so it failed on correct builds: a patch to decode comes from
+  gzstd where the CLI has no --patch-from (before 1.4.5) and the cells that need zstd's own patch skip; -22 is
+  not compared where zstd reduces it to 19 (before 1.5.7); a flag the CLI lacks, or that the library ignores on
+  that fixture, is reported NOT COMPARED rather than failed (1.5.7 and later still fail); zstd 1.5.1's CLI swaps
+  --no-row-match-finder (1.5.4's does not), so it is no oracle there; -D's empty-frame and --no-dictID cells read
+  the dictionary ID from the frame header, which zstd -lv prints only in newer releases; -d --no-check expects
+  the refusal before 1.4.7; and the memory and --max cells' worker arms need a library with workers, where the
+  new no-worker arms run on every build.
+- --output-dir-flat: two inputs with one output name refuse the WHOLE run before any work, with or without -f
+  (#4974), naming both: "gzstd: A and B map to the same output file name, OUT", then "--output-dir-flat DIR:
+  multiple input files map to the same output file name, so no files were processed; --output-dir-mirror can
+  preserve the input directory structure" (exit 2; zstd 1).  The later one used to be skipped, or with -f the last
+  one won.  As in zstd, a missing input's name counts (it is still reported as "can't stat"), -d compares the
+  outputs (q.tar.zst and q.tzst are both q.tar), and an input --exclude-compressed skips does not.
+- --train skips a sample it cannot stat or that is not a regular file (a fifo, a missing name), with zstd's -v line
+  "Sample file 'X' is unreadable or stat failed, skipping...".  It refused the run (exit 3, or 2 for a fifo).  The
+  name keeps its place in the fixed-seed shuffle, so the dictionary is zstd 1.6.0's byte for byte (the names move
+  the other samples: dropping them early gives a different dictionary).  Too few samples names --split=#, as zstd
+  now does.
+
+**Two older gaps closed on the way.**  --single-thread was -T 1.  Under --sliding-window that is one zstd worker,
+and zstd's --single-thread is NONE (nbWorkers 0) -- a different frame once the input passes one job.  It now writes
+zstd's frame; the later of --single-thread and -T wins, as in zstd.  And --rsyncable with --single-thread is refused
+(exit 2), as zstd refuses it ("Rsyncable mode is not compatible with single thread mode"); it wrote the frame
+without --rsyncable.  Elsewhere --single-thread is still -T 1.
+
+zstd 1.6.0's warning for several decompression threads does not apply: gzstd's are real.
+
+**Tests.**  Three new cells, two in the default run: a level named above 3 keeps the default off the GPUs (nine
+spellings, -d and --tar; a build without nvCOMP skips it), and the one-frame pool takes the workers the memory holds
+(a hook for the memory: 2 and 1 of 8 workers, the warning, the same bytes).  The --max cell is -e (the zstd-compat
+layer): refusals anywhere, then, with 24 GiB to spare, the round trip, zstd's bytes for --max, --max --zstd= and
+--max --long=27 (from a file, and the last from a pipe, where the window shows), the cap counting its 8 GiB table,
+and a 2 GiB window refused without -d --max.  The cell for --sliding-window's zstd bytes gains the 6 MiB pipe in
+2 MiB jobs, both sides of the boundary.  Five arms whose -19 meant hybrid now say --hybrid (the pipe gates, plain
+and --adapt, and both hybrid arms of the cell that fits GPU batches to a limit, which this version's -e run found), and
+the staging cell's named level is -2, with -19's [BACKEND] line beside it.  Counts: 632 -> 634,
+-e 993 -> 996.
+
+The suite's three byte-identity gates hard-coded 1.5.7, so on any other matched pair they skipped.
+They now ask whether the zstd CLI's version equals the libzstd gzstd reports linking (same_zstd_lib), and a cell
+for behaviour a release changed asks for at least that release (zstd_cli_at_least).  Against 1.6.0 both sides, the
+--patch-from, --sliding-window switch and -D cells pass byte for byte at every level.  +11 -e cells, no GPU (-e 981
+-> 992): --patch-apply; --jobsize/--split/--block-size as -B# (the frame, the dictionary and the warning);
+--memlimit-decompress and the G suffixes; --train's skips against zstd 1.6.0's bytes, with the control that the
+names move zstd's own dictionary; --sliding-window --single-thread against zstd's frame, with the control that
+-T's differs; -o /dev/stdout, /dev/fd/1, a pipe, and a link to /proc/self/exe (run from a copy of the binary); a
+dangling output link among several inputs, both ways; an --output-dir-flat clash through a missing input, a dangling
+one under -f, -d's outputs, and not through an excluded one; a link retargeted before the open, held there by a new
+hook (GZSTD_DEBUG_OUTPUT_GATE, between the stat and the open), with unchanged controls, and another process's fd link
+refused where this one's (by pid, by thread-self) is written; the stats record's name changed mid-run (a link to
+/dev/null, and absent; another file renamed onto it, made to take its freed inode number; a fifo put there) with
+new, rewritten, /dev/null, dangling-link (and that link retargeted mid-run), removed-mid-run and link-target-removed
+controls, and the checks asking the snapshot (a new hook, GZSTD_DEBUG_STATS_ARM_GATE: the dictionary when resolved,
+/dev/null when checked, refused, exit 2); and the -d --tar --direct tail (a new hook,
+GZSTD_DEBUG_EXTRACT_TAIL_GATE, before its reopen: another file moved over the member, and a fifo; skipped where TMPDIR
+has no O_DIRECT).  +1 default cell (631 -> 632, -e 993): the rename fallback installs only the temp this run wrote (a
+new hook, GZSTD_DEBUG_RENAME_FALLBACK_GATE, before the reopen; a regular file and a fifo moved onto the temp's name),
+and removes only that temp after a copy (GZSTD_DEBUG_RENAME_FALLBACK_DONE_GATE).  Round 4's arms, in existing cells:
+-d --tar's record retargeted from /dev/null to the archive at the arm gate (exit 3, the archive whole); --tar create's
+record retargeted from an archived source to /dev/null under --overwrite (exit 2, the old archive kept); a record
+chain through the output name, -f and --overwrite (exit 2, both links and the old record kept); -t --stats-json
+/dev/stdout (exit 0).  Round 5's arms: -d --tar's record retargeted between its check and its open
+(GZSTD_DEBUG_STATS_WRITE_GATE); a -t and a -d --tar archive retargeted onto the record before its open
+(GZSTD_DEBUG_TAR_OPEN_GATE); a file moved onto the temp before the install's check and between it and the rename,
+under -f --rm (GZSTD_DEBUG_INSTALL_GATE, GZSTD_DEBUG_INSTALL_RENAME_GATE); the record through a replaced directory
+link; an fd-link record to a removed file; and a written-into output retargeted to a reader-less fifo and to a
+dangling name, before the stat check and at the open itself (GZSTD_DEBUG_OUTPUT_OPEN_GATE).  Round 6's: an fd-link
+record whose only live name is outside the tree, and one whose removed directory had the output's name; round 7's,
+the bare fd name and the label-spelled link (no /proc was checked by hand under an LD_PRELOAD that fails /proc reads:
+the suite cannot rely on a compiler or a mount namespace).  Arms added to existing cells: a
+dictionary behind an fd link (-f and --overwrite), and --gpu-only with no card onto an fd link.  Changed: the three
+flat collision cells, the output-shape matrices (a dangling link's rows, and +3 rows each for a link to /dev/null,
+which pins --tar's -f), the cell that used a dangling link to reach --tar's O_NOFOLLOW open (a dangling link no
+longer reaches it; a link to /dev/null does), and three cells that expected 1.5.7's dangling-link exit codes
+(the third, the clobber guard's -f cell, found by this version's -e run).
+Mutation-tested: 100 mutants caught, one equivalent, and one that survives, documented below.  The
+forty-five for 50(a), --max, the memory, the pipe, the review rounds and the older libraries: the level rule gone, at -3 too, ignoring a
+GPU tuning flag, on decompression too, applied to --calibrate, its run filed as a cpu-only rate; --max not one
+frame, without long-distance matching, allowed with --tar, its window left to --long; a reset reviving an earlier
+--long, a --long over a window already named, a window option limiting a patch, --patch-apply keeping an earlier -M,
+-M not raised to the reference, the refusal naming --long for every limit; the one-frame memory cap gone, blind to
+the long-distance table, silent when one worker does not fit, without the overlap, the patch's window, the input's
+bound on the round buffer or libzstd's own long-distance rule, --rsyncable's jobs counted at their size or at their
+average, w + 2 or 2w + 3 output buffers, the patch's setup copy charged to the workers or left out of the warning,
+counted as freed or as kept whatever the library, the older libraries' long-distance parameters left unset (caught
+only on a 1.5.5 build, where it is SIGFPE), 1.5.7's rule for 1.5.5, its wrap left out or applied to 1.6.0 (that one
+caught only on a 1.5.5 build), the modelled version ignored or set aside for the loaded one; a pipe's frame ended on its data;
+a memory arm's run aborted (its exit status unchecked), no warning with no worker threads, the context's size for
+the stream's, 1.5.0's switch untranslated (caught only on a 1.5.0 build beside its own CLI), and 1.4.4's shortcut
+taken (caught only on a 1.4.4 build, where the -B# control finds -B# changing nothing).  No mutant for the frame-mode estimate's long-distance sizes: no hook stands in for the memory
+there, and the real thing would allocate 8 GiB a worker.  The rest: O_NOFOLLOW dropped from --tar's open, a dangling link not an existing
+output, no procfs write-through, every procfs link written through, the stats check following a dangling link, --train dying on an unreadable sample,
+dropping it before the shuffle, the flat check ignoring missing inputs, no flat refusal, --single-thread as -T1,
+--rsyncable allowed with it, --patch-apply not decoding, the aliases' value dropped, their warning naming -B#,
+ZSTD_NBTHREADS=0 as one thread, --memlimit-decompress ignored, --tar -f not replacing a link to a device, the old
+too-few message, G unread by the 32-bit sizes; and after Codex's round, the opened file's checks dropped one at a
+time (a device become a regular file, an fd link's file not the descriptor's, a side input behind an fd link), no
+GPU refusal before an fd link's open (the caller's file went to 0 bytes), a dangling input missing from the
+flat check; and after round 2, any procfs fd directory accepted, the same-file check dropped, the stats record
+unguarded (and each part: the identity, the O_EXCL, a dangling link's resolved target, the re-create after a
+removal), and the tail written without its identity check -- the unguarded record and tail wrote into the other
+file, which is what the older code did; and after round 3, the checks stat'ing the name afresh (the dictionary was
+written), the record unheld (the renamed-onto file was written), a removed link target recreated at the link, the
+record's and the tail's opens blocking (a fifo held each run to its timeout), and the fallback copying an unverified
+temp (the old output replaced).  The O_NONBLOCK behind the record's pre-open stat has no mutant of its own: it
+covers only a change between that stat and the open, which no test can hold open.  And after round 4: the extractor
+capturing its record late, --tar create's early check stat'ing the live name, the chain's links not compared, the -t
+stdout refusal restored, and the fallback unlinking its temp's name unchecked.  After round 5: the extractor's record
+open unchecked, archives not compared with the record, the install's check before the rename and after it (each:
+the old output replaced; --rm removed the input), the through-directory check, the written-into open blocking and
+creating (a fifo held the run to its timeout; a dangling name was created), and /proc's deleted label taken as a
+path; after round 6, a /proc label followed as a link chain and taken as the record's name unchecked; after round
+7, a bare fd name's empty parent and a label taken without canonicalizing it.  The overlay
+comparison has none: no test host mounts such an overlay.  The written-into stat check before the open has no mutant of its own that fails: the open's own checks back
+it up, and what it alone prevents -- opening a retargeted device at all -- no test can observe.  Equivalent: walking the fd chain without -f (the "output exists" refusal comes first).
+
+**Suites, after the sixth review turn and the older-zstd fixes.**  -e on the 8-H100 server: 994 passed, 0 failed,
+2 skipped of 996 in 34m10s (the skips: two timing cells the host could not provoke -- the CPUs drained the queue
+first).  The CPU-only build's -e: 705 passed, 0 failed, 242 skipped of 947 in 6m4s, one short of the expected 706:
+the level-above-3 cell skips without nvCOMP and was not in the no-GPU delta (now 205, -e 291).  The run before
+the review fixes had failed the clobber cell (1.5.7's dangling-link answer) and the GPU-batch memory cell (-19
+meant hybrid), both fixed in the tests.
 
 ## v0.18.71 — under --adapt, a CPU compress whose workers set the pace opens more of them past the automatic 96, a step at a time and only where the same frames, timed before and after, show it pays; the count is remembered per level
 

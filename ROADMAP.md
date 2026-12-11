@@ -32,7 +32,7 @@ mapped, partially mapped, silently ignored, or warn-and-ignored. **An unqualifie
 "drop-in-compatible replacement" claim in the help was itself a defect** (v0.15.69): it
 was true of the common path and false of roughly thirty options.
 
-### Measured state (2026-08-06, against zstd 1.5.7)
+### Measured state (2026-08-06, against zstd 1.5.7; the 1.6.0 changes re-measured 2026-12-10)
 
 - **Parser:** of zstd's 35 advertised long options, 5 are rejected in their bare form and
   all 5 work as `--opt=VALUE`. 143 option spellings accepted overall. Bundled short flags,
@@ -62,6 +62,20 @@ was true of the common path and false of roughly thirty options.
   run). 36 command lines against zstd 1.5.7: the same files in all 36. Two differences remain, both
   deliberate: a skipped input exits 3 where zstd says 1, and when every command-line name is a link,
   gzstd still runs `--filelist`.
+- **zstd 1.6.0 (v0.18.72; gzstd links it, and the release build pins it):** 68 command lines run
+  through zstd 1.5.7, zstd 1.6.0 and gzstd, comparing the files left, the output bytes where they
+  must match, and the messages.  51 match 1.6.0 outright; 16 differ only in the exit code (gzstd's
+  3 for an existing output or a skipped input, 2 for usage, where zstd says 1) or a message's wording;
+  one is the `--stream-size=` divergence below.  New spellings, each real: `--patch-apply=OLD`
+  (`-d --patch-from=OLD`), `--jobsize=#` / `--split=#` / `--block-size=#` (`-B#`),
+  `--memlimit-decompress=#` (`-M`), and the G, GB and GiB size suffixes.  Changed as 1.6.0 changed
+  them: `ZSTD_NBTHREADS=0` is `-T0`; a DANGLING symlink at an output name is an existing output
+  (refused without `-f`, replaced with it, never followed), and a link through `/proc/self/fd`
+  (`-o /dev/stdout` onto a file) is written through with `-f`; `--output-dir-flat` refuses the whole
+  run before any work when two inputs share an output name, with or without `-f`; `--train` skips a
+  sample it cannot stat or that is not a regular file.  Two older gaps closed on the way:
+  `--single-thread` under `--sliding-window` is zstd's frame with no worker threads (it was `-T1`'s,
+  a different frame), and with `--rsyncable` it is refused, as zstd refuses it.
 - **Refused since v0.18.20:** `--format=gzip|xz|lzma|lz4` when compressing (it emitted zstd with a
   warning; Phase 8 decided against implementing it).
 - **Accepted but divergent** (each warns): `--rsyncable` without
@@ -84,6 +98,7 @@ was true of the common path and false of roughly thirty options.
 | ~~Bare `-M N` = bytes~~ | DONE v0.18.8 | the owner's ruling: zstd's meaning wins; a bare value under 1 MiB prints a note for old gzstd spellings |
 | ~~`--format=gzip\|xz\|lzma\|lz4`~~ | DECIDED AGAINST | refused when compressing since v0.18.20; a foreign input's error names its tool; see Phase 8 |
 | `-b#`/`-e#`/`-i#` benchmark mode | Medium | Overlaps `--calibrate`; decide whether to map or keep separate |
+| ~~`--max` (zstd 1.5.7+)~~ | DONE v0.18.72 | zstd's setMaxCompression at its position; implies `--sliding-window` (and so `--cpu-only`); byte-identical to `zstd --max` from a file; `--tar` and GPU backends refused; the one-frame pool is capped by memory (its LDM table alone is 8 GiB) |
 | ~~Frame-mode `-D` is not zstd's bytes~~ | DECIDED: kept (v0.18.21) | The frame workers share one CDict per level, built from the level alone; zstd loads the dictionary into its context.  A one-frame file can differ from zstd's bytes at levels 5 and 7, and past about 128 KB at most levels -- but each route wins at some levels (60 KB JSON, level 7: 2,520 bytes against zstd's 2,917; 200 KB, level 9: 9,381 against 8,544; level 16: 8,092 against 11,073), and zstd's bytes would need a CDict per worker (up to 80 MiB each at level 19).  The owner kept gzstd's route; CHANGELOG v0.18.21 has the table.  `--sliding-window -D` matches zstd on named files and pipes of at least 4 MiB without `--stream-size=` since v0.18.21 |
 | ~~`--sliding-window` from stdin records the size~~ | DECIDED: kept (v0.18.21) | stdin redirected from a file, and a pipe under 4 MiB, give a frame with its content size and a window fitted to it, which zstd never writes for stdin.  The owner kept it as a feature; the help says so |
 
@@ -130,7 +145,13 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     the profile).  The save now replaces only a profile (a numeric gzstd_profile, any epoch, or a damaged
     file that opens with that key), an empty file or a non-regular entry; any other file is left in place and
     the save is skipped, with a warning.
-8. **Move to zstd 1.6.0 once it is tagged.** Checked 2026-10-06: 1.5.7 (February 2025) is still the
+8. ~~**Move to zstd 1.6.0 once it is tagged.**~~ **DONE v0.18.72**: tagged, signed (the key that signed 1.5.7)
+   and pinned in `scripts/build-portable.sh`; the dev environment's zstd moved with it.  MEASURED: no speed change
+   either way on x86-64 (compress -1/-3/-9/-19 and decode, mixed data and base64 of random, every range
+   overlapping), and the measured fixtures' archives are byte-identical to 1.5.7's.  Its CLI changes are mapped
+   (the drop-in section above); its fixes that reach gzstd are #5012 (a patch made on zstd's threads could encode
+   wrong data), #4931 (gzstd's own pledge checks already refused growth; an empty patch NEW that grows was measured
+   valid) and the streaming decoder fix #5023, in CHANGELOG; #4848 is not on gzstd's path.  The plan, as written before the tag: Checked 2026-10-06: 1.5.7 (February 2025) is still the
    newest release; zstd's development branch calls itself 1.6.0, with a CHANGELOG entry dated December
    2025, but is untagged, 419 commits ahead. Stay on 1.5.7 until the tag: an untagged commit has no
    release tarball, published checksum or signature, and moving only the release build would reopen
@@ -1317,10 +1338,13 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
 50. **The CPU compress pool past 96 workers: what v0.18.71 left.**  v0.18.71 lets --adapt open an automatic CPU
     compress pool past its 96 workers a step at a time, each kept on a 10% capacity gain timed on the same frames
     (level 19 on 128 cores: 120 s -> 72 s from the second run).  Open:
-    (a) **A hybrid compress's CPU pool is not gated.**  A default level-19 run on a GPU host starts 96 CPU workers
-    beside its cards (compress_nvcomp), and HybridSched's share decides what they take.  Opening more there has to
-    agree with the scheduler's EMA rates and the GPUs' queue floor; measure first whether a hybrid level-19 run is
-    CPU-bound at all (3 GiB of /usr at -19: 9.2 s hybrid).
+    (a) ~~**A hybrid compress's CPU pool is not gated.**~~  DONE v0.18.72, by the other route: measured, a bigger
+    hybrid pool is WORSE at -19 (-T254 15.7-17.1 s against 11.7-14.3 at 96, 8 GiB of /usr, 8 H100s): more workers
+    take more slow frames, and the CPU had taken 132 before the first GPU batch.  The GPUs' frames are about -3's
+    (nvCOMP's one fixed level), so hybrid gives a level above 3 neither its ratio nor GPU speed.  The owner chose:
+    a level named above 3 with no backend is --cpu-only (option A of three; B, a GPU backup copy of the CPU's
+    in-flight frames with cancellation, was not taken).  What would change this: a GPU encoder at zstd's levels
+    (the GPU-encoder idea), which no library offers.
     (b) **A first run learns slowly at high levels.**  A step's timings take about three frames' time (eight
     copies before, then each again and a new worker's), ~15 s a step at level 19, so a 90 s first run ended with
     its last step still timing, and the next run finished the climb.  Shorter copies (a slice of a frame) would

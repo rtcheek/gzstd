@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.18.71";
+static constexpr const char * GZSTD_VERSION = "0.18.72";
 //
 // Architecture overview:
 //
@@ -2819,7 +2819,7 @@ enum class Mode { COMPRESS, DECOMPRESS, TEST };
 enum class PinMode { AUTO, ON, OFF };
 #endif
 // zstd's CLI defaults for dictionary training (programs/zstdcli.c,
-// defaultCoverParams / defaultFastCoverParams, v1.5.7).  --train with no
+// defaultCoverParams / defaultFastCoverParams, v1.5.7 and 1.6.0).  --train with no
 // algorithm uses the fastcover set; a bare --train-cover / --train-fastcover
 // ZEROES its set instead, exactly as zstd does, and lets ZDICT pick.
 static ZDICT_cover_params_t zstd_default_cover_params()
@@ -2887,6 +2887,9 @@ struct Options {
   bool list_mode = false;    // -l/--list: list .zst frame info, or `-l --tar` archive contents
   int level = 3;             // CPU Zstd level
   bool level_user_set = false;
+  bool level_cpu_only = false;   // the level rule (apply_backend_defaults) chose --cpu-only: not a speed verdict
+  std::string wlog_from;   // the option that last set zparams[0], zstd's windowLog: --long=N, --max, --zstd=windowLog=N
+  bool max_flag = false;   // --max (v0.18.72): zstd's every-search-parameter-at-its-limit
   bool fast_flag = false;
   bool best_flag = false;
   bool ultra = false;
@@ -3021,7 +3024,14 @@ struct Options {
   unsigned train_maxdict = 110 * 1024;      // --maxdict=#, zstd's default (112640)
   unsigned train_dict_id = 0;               // --dictID=#; 0 = derived from the content
   size_t   train_block_size = 0;            // -B#: train sample blocks; one-frame jobSize
-  bool     recursive = false;               // -r: expand directories (zstd's walk; v0.18.8 beyond --train)
+  // How that size was spelled, for messages: -B#, or zstd 1.6.0's --jobsize=#,
+  // --split=# or --block-size=# (one variable in zstd, as here; v0.18.72).
+  std::string train_block_flag = "-B#";
+  // --single-thread (v0.18.72): zstd's "no worker threads" mode, which writes a
+  // different single frame from -T1's one worker, so --sliding-window and
+  // --patch-from must know it was asked for.  Elsewhere it is -T 1, as before.
+  bool     single_thread = false;
+  bool     recursive = false;              // -r: expand directories (zstd's walk; v0.18.8 beyond --train)
   // v0.18.8, zstd's output-directory options.  Mirror wins when both are given,
   // as in zstd; -c and -o win over either.  Mapped per input by gz_map_output_dir.
   std::string out_dir_flat;                 // --output-dir-flat DIR
@@ -4623,7 +4633,8 @@ static void print_help()
 "  -D FILE             compress or decode with dictionary FILE (implies\n"
 "                      --cpu-only; --no-dictID leaves its ID out of frames)\n"
 "  --patch-from=OLD    make a patch of FILE against OLD (one frame, as zstd's);\n"
-"                      -d/-t: decode one against OLD\n"
+"                      -d/-t: decode one against OLD (--patch-apply=OLD\n"
+"                      is -d --patch-from=OLD, as in zstd 1.6.0)\n"
 "  --train FILE...     build a dictionary from sample files into -o NAME\n"
 "                      (default: dictionary); same bytes as zstd --train\n"
 "  -l                  list .zst frame info (Frames/Skips/Sizes/Ratio/Check);\n"
@@ -4680,9 +4691,13 @@ static void print_help()
 "  -20 .. -22          ultra levels (require --ultra)\n"
 "  --fast / --best     aliases for -1 / -19\n"
 "  --ultra             enable ultra levels (large window, more memory)\n"
+"  --max               zstd's maximum: every parameter at its limit, one\n"
+"                      frame (--sliding-window, CPU only); slow, 8+ GiB\n"
 "\n"
 "Backend (auto is RUNTIME-DEPENDENT: small inputs and warm regular-file\n"
-"decompress go cpu-only; otherwise hybrid.\n"
+"decompress go cpu-only; a compression level named above 3 goes\n"
+"cpu-only (the GPUs compress at one fixed level, about -3); otherwise\n"
+"hybrid.\n"
 "--adapt may override from the measured per-machine profile):\n"
 "  --cpu-only          CPU multithreaded, no GPU\n"
 "  --gpu-only          GPU only; CPU still rescues/rebuilds on failure\n"
@@ -5725,13 +5740,36 @@ static void print_help_long()
 "     Enable ultra levels.  Sets a large window (32-128 MiB depending\n"
 "     on level) which can blow RAM budgets with many threads.\n"
 "\n"
+"  --max (v0.18.72; zstd 1.5.7's)\n"
+"     Maximum compression, as zstd's: every search parameter at its\n"
+"     limit (a 2 GiB window, btultra2), long-distance matching and\n"
+"     --ultra, in ONE frame -- so it implies --sliding-window and\n"
+"     --cpu-only, and a GPU backend or --tar is refused.  From a file\n"
+"     its output is byte-identical to `zstd --max`.  Very slow (well\n"
+"     under 1 MB/s a worker) and large: its long-distance table alone\n"
+"     is 8 GiB, whatever the input, and a worker on a large input holds\n"
+"     about 10 GiB more, so the workers are capped to what the memory\n"
+"     holds.  A later --zstd= changes one parameter (--zstd=wlog=0 gives\n"
+"     long-distance matching's own 128 MiB window); a later --long=N\n"
+"     keeps the 2 GiB one, as zstd does.  Decoding a frame whose window\n"
+"     is past 128 MiB needs --max or --long=31 (zstd's decoder needs the\n"
+"     same).\n"
+"\n"
 "============================================================\n"
 " BACKEND SELECTION\n"
 "============================================================\n"
 "gzstd picks a backend automatically based on hardware and operation:\n"
 "  * no GPU:                                  --cpu-only\n"
 "  * compress, decompress and -t, GPU present: --hybrid (CPU + GPU)\n"
+"  * compress at a named level above 3:        --cpu-only (v0.18.72)\n"
 "  * inputs too small to fill one GPU batch:  --cpu-only\n"
+"\n"
+"A LEVEL ABOVE 3 COMPRESSES ON THE CPUS.  The GPUs compress at one\n"
+"fixed level, between -1 and -3 in ratio, so at -19 their frames are\n"
+"-3's while the CPU's level-19 frames set the wall clock: measured on\n"
+"128 cores and 8 H100s, hybrid -19 was 12-14 s and 4.37 GB, --cpu-only\n"
+"-19 20-30 s and 3.71 GB, and --cpu-only -3 2.7 s and 4.22 GB.  --hybrid,\n"
+"--gpu-only or a GPU tuning flag (below) uses the GPUs at any level.\n"
 "\n"
 "HYBRID DECIDES FOR ITSELF WHETHER THE GPUS ARE WORTH STARTING.  The\n"
 "CPU workers start at once.  A background thread measures how fast\n"
@@ -6094,8 +6132,10 @@ static void print_help_long()
 "     a pipe), a named file or a pipe of 4 MiB or more gives zstd's bytes,\n"
 "     these switches included (v0.18.21; they had no effect):\n"
 "     --[no-]compress-literals, --[no-]row-match-finder,\n"
-"     --target-compressed-block-size=, -B# (with worker threads), and\n"
-"     --size-hint=, which counts only when the size is not known.  -D loads\n"
+"     --target-compressed-block-size=, -B#/--jobsize=# (with worker\n"
+"     threads), --single-thread (zstd's frame with no worker threads, not\n"
+"     -T1's; since v0.18.72), and --size-hint=, which counts only when\n"
+"     the size is not known.  -D loads\n"
 "     the dictionary into this frame's compressor, as zstd does (until\n"
 "     v0.18.21 it used gzstd's shared one, and its bytes differed).\n"
 "     From stdin redirected from a file, or a pipe under 4 MiB, gzstd\n"
@@ -6130,10 +6170,11 @@ static void print_help_long()
 "     rounded up to whole CPUs.  A quota takes no I/O reserve: it is CPU\n"
 "     time, not cores.  -v says when this is fewer than the machine has.\n"
 "     ZSTD_NBTHREADS=N in the environment sets the COMPRESSION default, as\n"
-"     in zstd (v0.18.12): it means -T N, except that 0 means one thread\n"
-"     (zstd's \"no worker threads\"), not -T 0.  -T, --threads and\n"
-"     --single-thread on the command line win; -d, -t and -l never read\n"
-"     it.  Invalid or out-of-range values are ignored with a warning.\n"
+"     in zstd (v0.18.12): it means -T N, and 0 means -T 0, as in zstd\n"
+"     1.6.0 (until v0.18.72 it meant one thread, zstd 1.5.7's \"no worker\n"
+"     threads\").  -T, --threads and --single-thread on the command line\n"
+"     win; -d, -t and -l never read it.  Invalid or out-of-range values\n"
+"     are ignored with a warning.\n"
 "\n"
 "  --chunk-size N\n"
 "     Host I/O chunk size in MiB (default: 16).  Each independent\n"
@@ -6184,7 +6225,7 @@ static void print_help_long()
 "     worker queues frames unbounded — the throttle exists for a\n"
 "     reason.  Default is auto.\n"
 "\n"
-"  -M N, --memlimit=N, --memory=N    [all modes]\n"
+"  -M N, --memlimit=N, --memory=N, --memlimit-decompress=N    [all modes]\n"
 "     Memory usage limit, read as zstd reads it: a BARE N is BYTES, and a\n"
 "     size with a unit is a power of 1024 (512MB, 2G, 64MiB, 512K).  So\n"
 "     -M512 is 512 bytes and -M512M is 512 MiB.  Until v0.18.8 a bare N\n"
@@ -6197,7 +6238,9 @@ static void print_help_long()
 "         8388608 bytes (8 MiB), and the limit ... is 4 MiB.\n"
 "     The window is a property of how the data was compressed (level 3\n"
 "     uses 2 MiB, level 19 uses 8 MiB, zstd --long=27 up to 128 MiB),\n"
-"     not of the file's size.  Without -M (or --long=N) a frame decoded\n"
+"     not of the file's size.  Without -M, a window named with\n"
+"     --zstd=windowLog=N, --max or --long=N is the limit, as in zstd\n"
+"     (the first two over --long; v0.18.72).  Without any, a frame decoded\n"
 "     in one piece has no limit, and a frame too large to decode in one\n"
 "     piece -- a single-frame zstd archive -- is held to zstd's own\n"
 "     default, 128 MiB (this said \"no limit\" until v0.18.8; it never was\n"
@@ -6229,6 +6272,7 @@ static void print_help_long()
 "     --hybrid, --gds-only and --direct-stage are refused.\n"
 "\n"
 "  --patch-from=OLD, --patch-from OLD    [compress, decompress, test]\n"
+"  --patch-apply=OLD, --patch-apply OLD  [= -d --patch-from=OLD]\n"
 "     A patch is NEW compressed against OLD: every stretch NEW shares with\n"
 "     OLD becomes a reference into it, so the patch of a changed file is\n"
 "     small, and it decodes only with the same OLD.\n"
@@ -6243,8 +6287,10 @@ static void print_help_long()
 "     checks one.  OLD is used as raw content, whatever its first bytes\n"
 "     are; OLD and NEW up to 2 GiB each, as in zstd.  The patch's window\n"
 "     may span all of OLD, so the default 128 MiB decode window limit is\n"
-"     lifted to the format's maximum (an explicit -M still wins).  Cannot\n"
-"     be combined with -D.  Implies --cpu-only, like -D.\n"
+"     lifted to the format's maximum, whatever --long or --zstd=windowLog\n"
+"     names; an explicit -M still sets it, raised to OLD's size as zstd\n"
+"     raises it (v0.18.72).  Cannot be combined with -D.  Implies\n"
+"     --cpu-only, like -D.\n"
 "\n"
 "  --train FILE..., --train-fastcover[=k=#,d=#,f=#,steps=#,split=#,accel=#,\n"
 "  shrink[=#]], --train-cover[=k=#,d=#,steps=#,split=#,shrink[=#]],\n"
@@ -6259,15 +6305,18 @@ static void print_help_long()
 "       --maxdict=#   dictionary size limit (default 112640; K/M suffixes)\n"
 "       --dictID=#    the dictionary ID (default: derived from the content)\n"
 "       -#            the level the dictionary is tuned for (default 3)\n"
-"       -B#           split each sample file into #-byte samples\n"
+"       -B#, --split=#  split each sample file into #-byte samples\n"
 "       -r            train on every file under a directory (symbolic links\n"
 "                     are skipped); without -r a directory is refused\n"
 "       -T#           search threads (default: zstd's, 1 to 4 by cores)\n"
 "       -M N          load at most N bytes of samples (a bare N is bytes,\n"
 "                     -M64M is 64 MiB; zstd's --memory, byte for byte)\n"
 "     Each sample is capped at 128 KiB and the set at 2 GiB, as in zstd;\n"
-"     fewer than 5 samples is refused (exit 2).  Elsewhere -B# is zstd's\n"
-"     job size with --sliding-window and --patch-from, and warns otherwise.\n"
+"     fewer than 5 samples is refused (exit 2).  A sample that cannot be\n"
+"     stat'ed, or is not a regular file, is skipped, as in zstd 1.6.0 (-v\n"
+"     names it).  Elsewhere -B# (or --jobsize=#, --split=#, --block-size=#,\n"
+"     zstd's names for the same value) is zstd's job size with\n"
+"     --sliding-window and --patch-from, and warns otherwise.\n"
 "\n"
 #ifdef HAVE_NVCOMP
 "============================================================\n"
@@ -6532,13 +6581,16 @@ static void print_help_long()
 "     -H (= --help), --decompress / --uncompress (= -d), --test (= -t),\n"
 "     -z / --compress (compress: the default; the last of -d/-t/-z wins),\n"
 "     --keep (= -k), --force (= -f), --stdout / --to-stdout (= -c),\n"
-"     --verbose (= -v), --single-thread (= -T 1), -0 (default level),\n"
-"     -M / --memlimit / --memory, --mmap=on|off, --preallocate=on|off,\n"
+"     --verbose (= -v), --single-thread (= -T 1; with --sliding-window,\n"
+"     zstd's frame with no worker threads), -0 (default level),\n"
+"     -M / --memlimit / --memory / --memlimit-decompress, --mmap=on|off,\n"
+"     --preallocate=on|off,\n"
 "     -D FILE / -D=FILE (compress and decode with a dictionary),\n"
 "     --no-dictID, --patch-from=OLD / --patch-from OLD (making a patch,\n"
-"     and on -d and -t),\n"
+"     and on -d and -t), --patch-apply=OLD (= -d --patch-from=OLD),\n"
 "     --train, --train-cover, --train-fastcover, --train-legacy (with\n"
-"     --maxdict, --dictID, and -r / -B# for the sample set),\n"
+"     --maxdict, --dictID, and -r / -B# / --split=# for the sample set),\n"
+"     sizes with zstd's suffixes K, KB, KiB, M, MB, MiB, G, GB, GiB,\n"
 "     and bundled short flags as zstd reads them: -dc, -dkf, -qf, -dq,\n"
 "     -19f, -T4q, -dvv, -dD FILE, -fo FILE (letters d t k f c z l r q v,\n"
 "     a level, T#, and D or o last).\n"
@@ -6562,9 +6614,10 @@ static void print_help_long()
 "                  skip changes the exit code only when nothing is left\n"
 "                  to do (then 1).\n"
 "     --output-dir-flat DIR   writes every output into DIR (which must\n"
-"                  exist).  Two inputs with the same name: the later one\n"
-"                  is skipped, or with -f the last one wins -- refused\n"
-"                  outright with --rm, which would remove both inputs.\n"
+"                  exist).  Two inputs with the same output name refuse\n"
+"                  the run before any work, with or without -f, as zstd\n"
+"                  1.6.0 does (v0.18.72; the later one used to be skipped,\n"
+"                  or with -f the last one won).\n"
 "     --output-dir-mirror DIR writes each output under DIR at its input's\n"
 "                  own path, creating directories; a path with \"..\" is\n"
 "                  refused, an absolute one is mirrored in full.  Mirror\n"
@@ -6588,7 +6641,9 @@ static void print_help_long()
 "                  As with zstd's own output, a window past 128 MiB needs\n"
 "                  `zstd -d --long=N` to decode.\n"
 "     decompress / test: a frame may need a window of at most 2^N bytes,\n"
-"                  as zstd reads it; -M wins when both are given.  Without\n"
+"                  as zstd reads it; -M wins when both are given, and a\n"
+"                  --zstd=windowLog= or --max given first keeps its own\n"
+"                  window, as in zstd (v0.18.72).  Without\n"
 "                  either, a frame too large to decode in one shot is held to\n"
 "                  zstd's 128 MiB default, and the refusal names the --long=N\n"
 "                  (or -M) that decodes it.\n"
@@ -6628,6 +6683,7 @@ static void print_help_long()
 "                  which lives in zstd's worker threads); otherwise warned\n"
 "                  about and ignored: gzstd's independent frames start at\n"
 "                  fixed offsets, so one inserted byte moves every later one.\n"
+"                  Refused with --single-thread, as zstd refuses it.\n"
 "     --fast=N     selects level 1; N is ignored (N>1 warns).\n"
 "     --adapt=min,max  enables gzstd's pipeline governor; the level bounds\n"
 "                  are ignored (gzstd's --adapt is not zstd's --adapt).\n"
@@ -6655,7 +6711,8 @@ static void print_help_long()
 "  ACCEPTED WITH A WARNING, THEN IGNORED:\n"
 "     --rsyncable without --sliding-window, --[no-]pass-through, --trace, -B,\n"
 "     -b# / -e# / -i#, -S, --priority=, --format=gzip|xz|lzma|lz4 with\n"
-"     -d/-t/-l, and -B# outside --train, --sliding-window and --patch-from\n"
+"     -d/-t/-l, and -B# (or --jobsize=#, --split=#, --block-size=#)\n"
+"     outside --train, --sliding-window and --patch-from.\n"
 "     -q / -qq suppress these warnings, regardless of argument order.\n"
 "\n"
 "For a condensed option list, run `gzstd -h`.\n";
@@ -6920,9 +6977,11 @@ static void warn_ignored_zstd_opt(const std::string & opt_name,
   if (!reason.empty()) msg += " (" + reason + ")";
   std::fprintf(stderr, "gzstd: %s\n", msg.c_str());
 }
-// zstd's readU32FromChar: digits, then an optional K or M (x1024 / x1048576)
-// that may be followed by "i" and/or "B" -- so 110K, 110KB and 110KiB agree.
-// Advances `p`; false on overflow or when no digit is present.
+// zstd's readU32FromChar: digits, then an optional K, M or G (x1024, x1048576,
+// x1073741824; G since zstd 1.6.0, #4609, v0.18.72 here) that may be followed
+// by "i" and/or "B" -- so 110K, 110KB and 110KiB agree.  Advances `p`; false on
+// overflow or when no digit is present.
+static constexpr const char * GZ_ZSTD_SUFFIXES = "optional suffix K, KB, KiB, M, MB, MiB, G, GB, GiB";
 static bool zstd_read_u32(const char *& p, unsigned & out)
 {
   if (*p < '0' || *p > '9') return false;
@@ -6931,8 +6990,8 @@ static bool zstd_read_u32(const char *& p, unsigned & out)
     v = v * 10 + (uint64_t)(*p - '0');
     if (v > 0xFFFFFFFFull) return false;
   }
-  if (*p == 'K' || *p == 'M') {
-    v <<= (*p == 'M') ? 20 : 10;
+  if (*p == 'K' || *p == 'M' || *p == 'G') {
+    v <<= (*p == 'G') ? 30 : (*p == 'M') ? 20 : 10;
     if (v > 0xFFFFFFFFull) return false;
     ++p;
     if (*p == 'i') ++p;
@@ -6942,13 +7001,19 @@ static bool zstd_read_u32(const char *& p, unsigned & out)
   return true;
 }
 // A whole option value as zstd's NEXT_UINT32 reads it: a number with the
-// optional suffix above, and nothing after it.
+// optional suffix above, and nothing after it.  One too large for 32 bits says
+// so, as zstd 1.6.0 does ("numeric value overflows 32-bit unsigned int").
 static unsigned zstd_u32_value(const std::string & flag, const std::string & v)
 {
   const char * p = v.c_str();
   unsigned out = 0;
-  if (!zstd_read_u32(p, out) || *p != '\0')
-    die_usage(flag + ": '" + v + "' is not a number (optional suffix K, KB, KiB, M, MB, MiB)");
+  if (!zstd_read_u32(p, out)) {
+    if (!v.empty() && v[0] >= '0' && v[0] <= '9')
+      die_usage(flag + ": '" + v + "' overflows a 32-bit unsigned number");
+    die_usage(flag + ": '" + v + "' is not a number (" + GZ_ZSTD_SUFFIXES + ")");
+  }
+  if (*p != '\0')
+    die_usage(flag + ": '" + v + "' is not a number (" + GZ_ZSTD_SUFFIXES + ")");
   return out;
 }
 // NEXT_TSIZE in zstd's CLI has the same suffixes as NEXT_UINT32, but keeps
@@ -6959,26 +7024,28 @@ static size_t zstd_size_value(const std::string & flag, const std::string & v)
   size_t digits = 0;
   while (digits < v.size() && v[digits] >= '0' && v[digits] <= '9') ++digits;
   if (digits == 0)
-    die_usage(flag + ": '" + v + "' is not a number (optional suffix K, KB, KiB, M, MB, MiB)");
+    die_usage(flag + ": '" + v + "' is not a number (" + GZ_ZSTD_SUFFIXES + ")");
   const uint64_t n = parse_u64_value(flag, v.substr(0, digits));
   const char * p = v.c_str() + digits;
   unsigned shift = 0;
-  if (*p == 'K' || *p == 'M') {
-    shift = *p++ == 'M' ? 20 : 10;
+  if (*p == 'K' || *p == 'M' || *p == 'G') {
+    shift = *p == 'G' ? 30 : *p == 'M' ? 20 : 10;
+    ++p;
     if (*p == 'i') ++p;
     if (*p == 'B') ++p;
   }
   if (*p != '\0')
-    die_usage(flag + ": '" + v + "' is not a number (optional suffix K, KB, KiB, M, MB, MiB)");
+    die_usage(flag + ": '" + v + "' is not a number (" + GZ_ZSTD_SUFFIXES + ")");
   if (n > (SIZE_MAX >> shift)) die_usage("value out of range for " + flag + ": " + v);
   return (size_t)n << shift;
 }
-// ZSTD_NBTHREADS (v0.18.12), read as zstd 1.5.7's default_nbThreads reads it
+// ZSTD_NBTHREADS (v0.18.12), read as zstd's init_nbWorkers reads it
 // (programs/zstdcli.c): a number with the optional suffix above and nothing
 // after it.  Anything else is ignored with a warning using zstd's reason,
-// which -q hides; so is a count -T itself would refuse.  Its 0 is zstd's "no
-// worker threads", single-threaded, NOT its -T0 (all cores): here it means
-// --single-thread, -T 1.  The caller decides whether the variable applies.
+// which -q hides; so is a count -T itself would refuse.  Its 0 is -T0 (every
+// core) since zstd 1.6.0 (#4334, v0.18.72 here); zstd 1.5.7 read it as "no
+// worker threads", and it meant -T 1 here.  The caller decides whether the
+// variable applies.
 static constexpr unsigned GZ_THREAD_ARG_MAX = 4096;
 static void gz_apply_zstd_nbthreads(Options & opt)
 {
@@ -6996,10 +7063,14 @@ static void gz_apply_zstd_nbthreads(Options & opt)
                            "ZSTD_NBTHREADS=%s: %s\n", env, bad);
     return;
   }
-  opt.cpu_threads = n == 0 ? 1 : (int)n;
-  if (opt.verbosity >= V_VERBOSE)
-    std::fprintf(stderr, "gzstd: ZSTD_NBTHREADS=%s: %d compression thread%s (-T overrides it)\n",
-                 env, opt.cpu_threads, opt.cpu_threads == 1 ? "" : "s");
+  opt.cpu_threads = n == 0 ? -1 : (int)n;   // -1: -T0's every hardware thread
+  if (opt.verbosity >= V_VERBOSE) {
+    if (n == 0)
+      std::fprintf(stderr, "gzstd: ZSTD_NBTHREADS=%s: compression threads as -T0 (-T overrides it)\n", env);
+    else
+      std::fprintf(stderr, "gzstd: ZSTD_NBTHREADS=%s: %d compression thread%s (-T overrides it)\n",
+                   env, opt.cpu_threads, opt.cpu_threads == 1 ? "" : "s");
+  }
 }
 // f= and accel= exist only in the fastcover set; these let one parser serve both.
 static void set_train_f(ZDICT_fastCover_params_t & p, unsigned v) { p.f = v; }
@@ -11389,8 +11460,12 @@ static int adapt_backend_used(const Options & opt)
   // the prior must not learn from: --keep-going is a damaged-archive recovery
   // (single reader, one-shot decode, deliberately slow) and --sliding-window is
   // a compatibility constraint.  Filing either as a cpu-only rate drags
-  // overall_gibs_cpu toward a number no ordinary run would produce.
-  if (opt.keep_going || opt.sliding_window) return 0;
+  // overall_gibs_cpu toward a number no ordinary run would produce.  So does a
+  // level the GPUs do not compress at (v0.18.72, the level rule in
+  // apply_backend_defaults): a -19 that ran on the CPUs because of its level is not
+  // a cpu-only rate a -3 should be compared with (Codex review).  The CPU pool's
+  // count (AdaptCpuGrow) is filed by level, apart from this, and still is.
+  if (opt.keep_going || opt.sliding_window || opt.level_cpu_only) return 0;
   if (opt.cpu_only) return 1;
   if (opt.hybrid) {
     // "What really ran" has to include the runtime downgrades, not just the
@@ -14112,6 +14187,110 @@ struct OutputDir {
   ~OutputDir() { release(); }
 };
 
+// DOES THIS OUTPUT NAME REACH ONE OF PROCFS'S FD LINKS? (v0.18.72)  /dev/stdout
+// is a symlink to /proc/self/fd/1, /dev/fd/N to /proc/self/fd/N, and each of
+// those names an object this process already holds open.  `-f -o /dev/stdout`
+// with standard output redirected to a file reached the regular file at the end
+// of the chain, so -f replaced the link -- a temporary file in /dev, which failed
+// (exit 3) where zstd writes through.  Such a name is written THROUGH, as zstd
+// writes it; a plain symlink to a regular file is still replaced.  (zstd's rule
+// is "-f removes the name; if it cannot, write through it", and /dev is not
+// writable: the same answer for these names.)  Identified by the filesystem a
+// link lives in (statfs: procfs) AND that directory being an fd directory
+// (/proc/PID/fd, /proc/self/fd; /dev/fd resolves to it) -- not every procfs
+// link: /proc/self/exe and map_files also name regular files, and a link to one
+// of those is replaced, as zstd replaces it.  The chain is /dev (devtmpfs) ->
+// /proc/self/fd (procfs).
+//
+// ONLY THIS PROCESS'S OWN FD TABLE: the procfs directory the chain reaches must be
+// /proc/self/fd or /proc/thread-self/fd, compared by inode on a held descriptor.  The
+// files there are the ones the caller's own command line handed gzstd (its
+// redirections).  Another process's /proc/PID/fd/N names whatever that process holds,
+// a file this command never named, so such a chain is not written through (it takes
+// the replace route, which /proc refuses, exit 3).
+//
+// Returns true with the identity of the file the fd link names, read through the
+// HELD directory (the directory is opened once, checked to be procfs and ours by
+// that descriptor, and the entry is read from it), so nothing was resolved by name
+// after the checks.  This walk is still a claim about pathnames, and pathnames can
+// change before the open: a link in a directory another user can write could read
+// as /proc/self/fd/1 here and name another file when the open follows it (Codex,
+// v0.18.72 review).  So the walk only picks the route; the open proves it: the
+// opened file must be this identity (OutputExpect::same_file), checked before
+// anything is truncated.  Not the descriptor number: fstat(N) at the open could be
+// asking about the output's own new descriptor, if N was free (Codex, round 2).
+static bool gz_link_proc_fd(const std::string & path, dev_t * dev, ino_t * ino)
+{
+#ifdef __linux__
+  fs::path p(path);
+  for (int hop = 0; hop < 40; ++hop) {
+    struct stat lst {};
+    if (::lstat(p.c_str(), &lst) != 0 || !S_ISLNK(lst.st_mode)) return false;
+    const fs::path dir = p.has_parent_path() ? p.parent_path() : fs::path(".");
+    struct statfs sf {};
+    if (::statfs(dir.c_str(), &sf) == 0 && sf.f_type == 0x9fa0 /* PROC_SUPER_MAGIC */) {
+      // Any other procfs link ends the walk.
+      const std::string nm = p.filename().string();
+      if (nm.empty() || nm.size() > 9 || nm.find_first_not_of("0123456789") != std::string::npos)
+        return false;
+      const int dfd = ::open(dir.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+      if (dfd < 0) return false;
+      struct statfs hsf {};
+      struct stat dst {}, own {};
+      const bool ours = ::fstatfs(dfd, &hsf) == 0 && hsf.f_type == 0x9fa0
+          && ::fstat(dfd, &dst) == 0
+          && ((::stat("/proc/self/fd", &own) == 0
+               && own.st_dev == dst.st_dev && own.st_ino == dst.st_ino)
+              || (::stat("/proc/thread-self/fd", &own) == 0
+                  && own.st_dev == dst.st_dev && own.st_ino == dst.st_ino));
+      struct stat tst {};
+      const bool ok = ours && ::fstatat(dfd, nm.c_str(), &tst, 0) == 0 && S_ISREG(tst.st_mode);
+      ::close(dfd);
+      if (!ok) return false;
+      *dev = tst.st_dev;
+      *ino = tst.st_ino;
+      return true;
+    }
+    std::error_code ec;
+    const fs::path t = fs::read_symlink(p, ec);
+    if (ec) return false;
+    p = t.is_absolute() ? t : dir / t;
+  }
+#else
+  (void)path; (void)dev; (void)ino;
+#endif
+  return false;
+}
+
+// What the caller decided it is opening, checked against the descriptor the open
+// returns, before anything is truncated.  A name is resolved twice -- once by the
+// stat that chose this route and once by the open -- and in between a link in a
+// shared directory can be retargeted.
+//   not_regular: the caller saw a device, a fifo or a link to one, so it writes
+//     through instead of replacing; a REGULAR file at the open is a substitution
+//     (zstd 1.6.0 refuses the same way: "replaced by a regular file since it was
+//     checked").  Before v0.18.72 a fifo or a link to /dev/null retargeted to a
+//     regular file between the stat and this open truncated that file.
+//   same_file: the caller saw a procfs fd link of this process (gz_link_proc_fd);
+//     the file must be the one that link named then (dev, ino).
+//   side_inputs: an in-place write (an fd link) must not be a dictionary, a patch
+//     reference or a file list either -- the link's own inode cannot identify the
+//     file behind it, so the check is on the opened file (as for stdout).
+//   into (round 5): either route above -- what the name resolved to (dev, ino; a
+//     fifo or not) is checked by stat BEFORE the open, and the open neither
+//     creates (a name gone since is a change, not a new file) nor blocks unless
+//     that was a fifo with its reader to wait for (a fifo put there since would
+//     hold the run before any check could see it).
+struct OutputExpect {
+  bool  not_regular = false;
+  bool  same_file = false;
+  dev_t dev = 0;
+  ino_t ino = 0;
+  bool  id_known = false;   // dev/ino hold what the name resolved to when checked
+  bool  fifo = false;       // ...a fifo
+  bool  side_inputs = false;
+};
+
 // Open the output file for writing, PROVING it is not the input before destroying
 // anything.
 //
@@ -14156,22 +14335,54 @@ struct OutputDir {
 // O_EXCL a symlink dropped at the name in that window is followed and an
 // unrelated file is truncated with no -f and exit 0. O_EXCL turns the decision
 // and the act into one operation: if anything is there now, the create fails.
+#ifndef _WIN32
+static void gz_fifo_gate(const char * env);   // test rendezvous (below)
+#endif
+// ENXIO from an O_NONBLOCK write open is a fifo with no reader -- one put there
+// since the check, when the name now leads to a fifo -- or a socket, or a device
+// that is not there, which no open reaches and which were there all along: those
+// keep their own error (a socket's "changed" was wrong; Codex review, round 7).
+static bool gz_enxio_new_fifo(int dir_fd, const char * name)
+{
+  struct stat now {};
+  return ::fstatat(dir_fd, name, &now, 0) == 0 && S_ISFIFO(now.st_mode);
+}
 static FILE * open_output_verified(const std::string & path, FILE * in_file,
                                    const OutputDir & od, bool must_create,
-                                   const std::vector<std::pair<dev_t, ino_t>> * forbidden = nullptr)
+                                   const std::vector<std::pair<dev_t, ino_t>> * forbidden = nullptr,
+                                   const OutputExpect & expect = OutputExpect{})
 {
   const bool protecting_sources = (forbidden && !forbidden->empty());
   const int excl = must_create ? O_EXCL : 0;
+  // Written INTO (OutputExpect::into): checked by stat first, opened without
+  // creating, and without blocking unless it was a fifo.
+  const bool into = expect.not_regular || expect.same_file;
+  const bool nonblock = into && !expect.fifo;
+  auto check_into = [&] {
+    struct stat cur {};
+    if (into && expect.id_known
+        && (!od.valid() || ::fstatat(od.fd, od.base.c_str(), &cur, 0) != 0
+            || cur.st_dev != expect.dev || cur.st_ino != expect.ino))
+      die_io("the output " + path + " is not what it was when checked; not writing into it");
+  };
   int fd = -1;
   if (protecting_sources) {
     if (!od.valid())
       die_io("cannot open the output directory for " + path);
-    fd = ::openat(od.fd, od.base.c_str(),
-                  O_WRONLY | O_CREAT | O_NOFOLLOW | excl | O_CLOEXEC, 0666);
+    check_into();
+#ifndef _WIN32
+    if (into) gz_fifo_gate("GZSTD_DEBUG_OUTPUT_OPEN_GATE");   // between that check and the open
+#endif
+    fd = into ? ::openat(od.fd, od.base.c_str(),
+                         O_WRONLY | O_NOFOLLOW | O_CLOEXEC | (nonblock ? O_NONBLOCK : 0))
+              : ::openat(od.fd, od.base.c_str(),
+                         O_WRONLY | O_CREAT | O_NOFOLLOW | excl | O_CLOEXEC, 0666);
     const int e = errno;
     if (fd < 0) {
       if (e == EEXIST)
         die_io("output appeared while starting up (use -f to overwrite): " + path);
+      if (into && (e == ENOENT || (nonblock && e == ENXIO && gz_enxio_new_fifo(od.fd, od.base.c_str()))))
+        die_io("the output " + path + " is not what it was when checked; not writing into it");
       if (e == ELOOP)
         die_usage("--tar: the archive output " + path + " is a symlink; refusing to "
                   "write through it while source files are being protected — give -o "
@@ -14185,12 +14396,24 @@ static FILE * open_output_verified(const std::string & path, FILE * in_file,
     // nothing and removes the last place the parent name was resolved twice.
     if (!od.valid())
       die_io("cannot open the output directory for " + path);
-    fd = ::openat(od.fd, od.base.c_str(), O_WRONLY | O_CREAT | excl | O_CLOEXEC, 0666);
+    check_into();
+#ifndef _WIN32
+    if (into) gz_fifo_gate("GZSTD_DEBUG_OUTPUT_OPEN_GATE");   // between that check and the open
+#endif
+    fd = into ? ::openat(od.fd, od.base.c_str(), O_WRONLY | O_CLOEXEC | (nonblock ? O_NONBLOCK : 0))
+              : ::openat(od.fd, od.base.c_str(), O_WRONLY | O_CREAT | excl | O_CLOEXEC, 0666);
     if (fd < 0) {
       if (errno == EEXIST)
         die_io("output appeared while starting up (use -f to overwrite): " + path);
-      die_io("cannot open output: " + path + " (" + std::strerror(errno) + ")");
+      const int e = errno;
+      if (into && (e == ENOENT || (nonblock && e == ENXIO && gz_enxio_new_fifo(od.fd, od.base.c_str()))))
+        die_io("the output " + path + " is not what it was when checked; not writing into it");
+      die_io("cannot open output: " + path + " (" + std::strerror(e) + ")");
     }
+  }
+  if (nonblock) {
+    const int fl = ::fcntl(fd, F_GETFL);
+    if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
   }
   // A FAILED fstat IS NOT A PASS.  These comparisons used to be written as
   // `fstat(...) == 0 && identities match`, so a failed stat fell through to the
@@ -14244,6 +14467,28 @@ static FILE * open_output_verified(const std::string & path, FILE * in_file,
   if (::fstat(fd, &st) != 0) {
     const int e = errno; ::close(fd);
     die_io("cannot stat the output " + path + " to size it (" + std::strerror(e) + ")");
+  }
+  // The caller's expectation (OutputExpect), on the OPENED file.  Untruncated: no
+  // O_TRUNC was requested, so refusing here costs nothing.
+  if (expect.not_regular && S_ISREG(st.st_mode)) {
+    ::close(fd);
+    die_io("the output " + path + " was a device or fifo when checked and is a regular "
+           "file now; not writing into it");
+  }
+  if ((expect.same_file || (expect.not_regular && expect.id_known))
+      && (st.st_dev != expect.dev || st.st_ino != expect.ino)) {
+    ::close(fd);
+    die_io(expect.same_file
+           ? "the output " + path + " named one of this run's descriptors when checked and "
+             "another file when opened; not writing into it"
+           : "the output " + path + " is not what it was when checked; not writing into it");
+  }
+  if (expect.side_inputs) {
+    const std::string via = gz_stats_side_alias(st);
+    if (!via.empty()) {
+      ::close(fd);
+      die_usage("output would overwrite an input: " + path + " (" + via + ")");
+    }
   }
   if (S_ISREG(st.st_mode) && st.st_size > 0) {
     if (::ftruncate(fd, 0) != 0) {
@@ -15818,8 +16063,8 @@ static int ultra_window_log(int level, bool ultra)
 {
   // --long=N names the window outright, overriding a level's (ultra or not), as
   // zstd's --long does; the frame is then grown to hold it, below.
-  if (g_zparams[0]) return g_zparams[0];   // --zstd=windowLog: zstd's precedence
-  if (g_long_wlog) return g_long_wlog;
+  if (g_zparams[0]) return g_zparams[0];   // --zstd=windowLog, --max, or --long=N (see --long)
+  if (g_long_wlog) return 27;              // --long whose window --zstd=wlog=0 unset: libzstd's own
   if (!ultra || level < 20) return 0;
   // level 20 -> 25, level 21 -> 26, level 22 -> 27
   return level + 5;
@@ -21131,6 +21376,69 @@ static void apply_compress_dict(ZSTD_CCtx * cctx, int level)
 // settings (v0.18.30): the level's parameters for that size and the -D
 // dictionary, any --zstd= table sizes, and an --ultra / --long window (with
 // --long's matcher).  A single-threaded context; UINT64_MAX if zstd cannot say.
+// THE LIBZSTD THE MEMORY ESTIMATES MODEL (v0.18.72): the one LOADED -- gzstd
+// links libzstd dynamically, so the headers it was built with do not decide.
+// GZSTD_DEBUG_ZSTD_VERSION=<n> stands in for ZSTD_versionNumber() in the
+// estimates only; nothing it says changes what is compressed.
+static unsigned gz_zstd_version_model()
+{
+  if (const char * h = std::getenv("GZSTD_DEBUG_ZSTD_VERSION"); h && std::atoi(h) > 0)
+    return (unsigned)std::atoi(h);
+  return ZSTD_versionNumber();
+}
+
+// LONG-DISTANCE PARAMETERS AS THE LIBRARY RESOLVES THEM (v0.18.72): the ones
+// left at 0 are filled in when a frame starts, by ZSTD_ldm_adjustParameters, whose
+// rule changed twice (read from each tag's zstd_ldm.c; Codex review):
+//   1.4.x - 1.5.6: hashLog windowLog - 7, at least 6; minMatch 64; bucketSizeLog 3;
+//     the rate whatever is left -- an explicit rate does not change the table.
+//   1.5.7: the rate first, 7 - strategy / 3 (4 at btultra2); hashLog windowLog -
+//     rate, an UNSIGNED subtraction, so an explicit rate above a window shrunk to a
+//     small input wraps to hashLog 30, an 8 GiB table (zstd 1.5.7 asks for it, and
+//     fails where the memory is not there; so does gzstd linked against it);
+//     minMatch 32 from btultra up, 64 below; bucketSizeLog strategy, 4 to 8.
+//   1.6.0: as 1.5.7, but a rate at or above the window gives hashLog 6.
+struct GzLdmParams { int hlog, mm, blog, rate; };
+static GzLdmParams gz_ldm_resolve(const ZSTD_compressionParameters & cp, unsigned zv)
+{
+  const int wlog = (int)cp.windowLog, strat = (int)cp.strategy;
+  GzLdmParams r{};
+  if (zv < 10507) {
+    r.hlog = g_zparams[8] ? g_zparams[8] : std::max(ZSTD_HASHLOG_MIN, wlog - 7);
+    r.rate = g_zparams[11] ? g_zparams[11] : wlog < r.hlog ? 0 : wlog - r.hlog;
+    r.mm = g_zparams[9] ? g_zparams[9] : 64;
+    r.blog = std::min(g_zparams[10] ? g_zparams[10] : 3, r.hlog);
+    return r;
+  }
+  r.rate = g_zparams[11] ? g_zparams[11] : g_zparams[8] ? std::max(0, wlog - g_zparams[8]) : 7 - strat / 3;
+  r.hlog = g_zparams[8] ? g_zparams[8]
+         : wlog > r.rate ? std::clamp(wlog - r.rate, ZSTD_HASHLOG_MIN, ZSTD_HASHLOG_MAX)
+         : zv < 10600 && wlog < r.rate ? ZSTD_HASHLOG_MAX : ZSTD_HASHLOG_MIN;
+  r.mm = g_zparams[9] ? g_zparams[9] : strat >= ZSTD_btultra ? 32 : 64;
+  r.blog = std::min(g_zparams[10] ? g_zparams[10] : std::clamp(strat, 4, ZSTD_LDM_BUCKETSIZELOG_MAX), r.hlog);
+  return r;
+}
+
+// ...AND SET FOR AN ESTIMATE.  1.6.0's ZSTD_estimateCCtxSize_usingCCtxParams
+// resolves them itself; earlier libraries estimate them as given, a table of 2^0
+// entries and a division by a min-match of 0 -- SIGFPE in ZSTD_ldm_getMaxNbSeq,
+// which killed --sliding-window --long and --patch-from on a gzstd built against
+// zstd 1.5.5 or 1.5.7 (found checking a Codex review finding on a 1.5.5 build;
+// v0.18.71's one-frame writer never asked).  So for those they are set here, as
+// that library resolves them -- and for a modelled version other than the one
+// loaded, as the model's would.
+static size_t gz_estimate_ldm_defaults(ZSTD_CCtx_params * p, const ZSTD_compressionParameters & cp)
+{
+  const unsigned zv = gz_zstd_version_model();
+  if (zv >= 10600 && ZSTD_versionNumber() >= 10600) return 0;
+  const GzLdmParams r = gz_ldm_resolve(cp, zv);
+  size_t e = ZSTD_CCtxParams_setParameter(p, ZSTD_c_ldmHashLog, r.hlog);
+  if (!ZSTD_isError(e)) e = ZSTD_CCtxParams_setParameter(p, ZSTD_c_ldmMinMatch, r.mm);
+  if (!ZSTD_isError(e)) e = ZSTD_CCtxParams_setParameter(p, ZSTD_c_ldmBucketSizeLog, r.blog);
+  if (!ZSTD_isError(e) && r.rate > 0) e = ZSTD_CCtxParams_setParameter(p, ZSTD_c_ldmHashRateLog, r.rate);
+  return e;
+}
+
 static uint64_t gz_cctx_mem_estimate(const Options & opt, uint64_t frame_bytes)
 {
   ZSTD_compressionParameters cp = ZSTD_getCParams(opt.level, frame_bytes, g_dict_len);
@@ -21153,6 +21461,11 @@ static uint64_t gz_cctx_mem_estimate(const Options & opt, uint64_t frame_bytes)
   if (!ZSTD_isError(e)) e = ZSTD_CCtxParams_setParameter(p, ZSTD_c_strategy, (int)cp.strategy);
   if (!ZSTD_isError(e) && g_long_wlog)
     e = ZSTD_CCtxParams_setParameter(p, ZSTD_c_enableLongDistanceMatching, 1);
+  if (!ZSTD_isError(e) && g_long_wlog) e = gz_estimate_ldm_defaults(p, cp);
+  // ...and its table as --zstd= (or --max) sized it: ldmHashLog 30 is 8 GiB that
+  // the default's windowLog - 7 counted as 128 MiB (v0.18.72).
+  for (int k = 8; k < 12 && g_long_wlog && !ZSTD_isError(e); ++k)
+    if (g_zparams[k]) e = ZSTD_CCtxParams_setParameter(p, g_zparam_ids[k], g_zparams[k]);
   if (!ZSTD_isError(e)) e = ZSTD_estimateCCtxSize_usingCCtxParams(p);
   ZSTD_freeCCtxParams(p);
   return ZSTD_isError(e) ? UINT64_MAX : (uint64_t)e;
@@ -21322,14 +21635,14 @@ static void attach_verify_dict(ZSTD_DCtx * d)
 }
 
 /*---- --train: build a dictionary from sample files -------------------------
- Mirrors zstd's CLI (programs/dibio.c, zstdcli.c and util.c, v1.5.7) step for
+ Mirrors zstd's CLI (programs/dibio.c, zstdcli.c and util.c, v1.6.0) step for
  step, so the same samples and options give the SAME dictionary bytes as
  `zstd --train`: the same directory walk, the same fixed-seed shuffle of the
  file list, the same per-sample cap and -B# chunking, the same load limit, and
- the same ZDICT call with the same parameters.  Where zstd's behaviour is an
- accident -- a missing sample is silently skipped, a directory given without -r
- is counted as a sample of size -1 -- gzstd refuses instead: a clear error,
- never different bytes from the same valid input.
+ the same ZDICT call with the same parameters.  A name that cannot be stat'ed
+ stays in the shuffle and is skipped at loading, as in zstd 1.6.0 (a sample that
+ stats but cannot be opened is still an error, as in zstd).  A directory given
+ without -r is still refused here rather than counted as a sample.
 ----------------------------------------------------------------------------*/
 namespace train {
 
@@ -21410,8 +21723,10 @@ static int run_train(const Options & opt)
   std::vector<std::string> skipped_tree_links;
   for (const std::string & in : opt.inputs) {
     struct stat st {};
-    if (::stat(in.c_str(), &st) != 0)
-      die_io("cannot open training sample " + in + " (" + std::strerror(errno) + ")");
+    // A name that cannot be stat'ed stays in the list, as in zstd: it is shuffled
+    // with the rest (so the other samples keep zstd's order) and skipped when the
+    // sizes are taken, as zstd 1.6.0's DiB_fileStats skips it (v0.18.72).
+    if (::stat(in.c_str(), &st) != 0) { files.push_back(in); continue; }
     if (S_ISDIR(st.st_mode)) {
       if (!opt.recursive) die_usage(in + " is a directory: pass -r to train on the files under it");
       expand_dir(in, files, skipped_tree_links, opt);
@@ -21455,10 +21770,15 @@ static int run_train(const Options & opt)
   bool one_too_large = false;
   for (size_t n = 0; n < files.size(); ++n) {
     struct stat st {};
-    if (::stat(files[n].c_str(), &st) != 0)
-      die_io("cannot open training sample " + files[n] + " (" + std::strerror(errno) + ")");
-    if (!S_ISREG(st.st_mode))
-      die_usage("training sample " + files[n] + " is not a regular file");
+    // UNREADABLE OR NOT A REGULAR FILE: SKIPPED, as zstd 1.6.0's DiB_fileStats
+    // skips it (v0.18.72), with its -v line.  zstd 1.5.7 counted such a name as a sample of
+    // size -1, so its dictionary differed; this refused the run (exit 3, or 2 for
+    // a fifo or device).  The loader below skips a size of 0.
+    if (::stat(files[n].c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+      sizes[n] = 0;
+      vlog(V_VERBOSE, opt, "Sample file '" + files[n] + "' is unreadable or stat failed, skipping...\n");
+      continue;
+    }
     sizes[n] = (uint64_t)st.st_size;
     if (sizes[n] == 0) {
       vlog(V_VERBOSE, opt, "Sample file '" + files[n] + "' has zero size, skipping...\n");
@@ -21496,7 +21816,7 @@ static int run_train(const Options & opt)
                          + " bytes of each sample are loaded \n");
   if (nb_samples < 5)
     die_usage("nb of samples too low (" + std::to_string(nb_samples) + "): provide one file per "
-              "sample, or split files into fixed-size blocks representative of samples with -B#");
+              "sample, or split file(s) into fixed-size samples with --split=#");
   if (total < (uint64_t)opt.train_maxdict * 8)
     vlog(V_DEFAULT, opt, "!  Warning : data size of samples too small for target dictionary size \n"
                          "!  Samples should be about 100x larger than target dictionary size \n");
@@ -21692,6 +22012,7 @@ static std::atomic<uint64_t> g_mem_limit_bytes{0};
 // v0.18.8: N when --long=N set g_mem_limit_bytes (no -M), so the refusal names the
 // option the user actually gave.  0 = the limit came from -M.
 static int g_mem_limit_long = 0;
+static std::string g_mem_limit_flag;   // the option that set it: --long=N, --max, --zstd=windowLog=N
 
 // The smallest --long=N whose window holds `window` bytes (zstd's own hint).
 static int gz_long_for_window(uint64_t window)
@@ -21718,10 +22039,13 @@ static void gz_die_window_too_large(uint64_t window)
     msg += ": its window is " + std::to_string(window) + " bytes ("
          + std::to_string(need_mib) + " MiB)";
   if (g_mem_limit_long) {
-    msg += ", and the limit set with --long=" + std::to_string(g_mem_limit_long)
-         + " is " + gz_mem_human(lim) + ".";
-    if (window) msg += "  Decode it with --long=" + std::to_string(gz_long_for_window(window))
-                     + " or -M" + std::to_string(need_mib) + "MB";
+    msg += ", and the limit set with " + g_mem_limit_flag + " is " + gz_mem_human(lim) + ".";
+    // --long=N cannot raise a window --zstd=windowLog or --max named (zstd's
+    // precedence), so only -M is suggested then.
+    if (window && g_mem_limit_flag.rfind("--long=", 0) == 0)
+      msg += "  Decode it with --long=" + std::to_string(gz_long_for_window(window))
+           + " or -M" + std::to_string(need_mib) + "MB";
+    else if (window) msg += "  Decode it with -M" + std::to_string(need_mib) + "MB";
   } else {
     // The suggestion carries its unit: a bare -M number is BYTES (v0.18.8).
     msg += ", and the limit set with -M/--memory is " + gz_mem_human(lim) + ".";
@@ -21831,8 +22155,10 @@ static void apply_decode_options(ZSTD_DCtx * dctx, const Options & opt)
   // reference's size -- and then refuses its own patch when the window is a few
   // bytes larger (measured: "200000005 > 200000000 ... Use --long=28").  Allow
   // the format's maximum instead: memory is still only what the frame declares.
-  // An explicit -M or --long wins.  Both have already set the exact limit on
-  // this context; lifting windowLogMax here would undo it for streamed frames.
+  // An explicit -M wins: it has already set the exact limit on this context, and
+  // lifting windowLogMax here would undo it for streamed frames.  A window option
+  // (--long=N, --zstd=windowLog=, --max) sets no limit on a patch (gzstd_main), as
+  // zstd's --patch-from raises it to the reference's size (v0.18.72, Codex review).
   if (g_dict_patch && g_mem_limit_bytes.load(std::memory_order_relaxed) == 0) {
     const ZSTD_bounds b = ZSTD_dParam_getBounds(ZSTD_d_windowLogMax);
     if (!ZSTD_isError(b.error))
@@ -25830,6 +26156,25 @@ static bool needs_stream_decode(int64_t ff) {
 //   GZSTD_DEBUG_POOL_GATE       in CPU compress and decompress, after the pool and the
 //                               writer start and before the first read (proves every
 //                               thread of a placed pool is on its cache; GzPoolPlacement)
+//   GZSTD_DEBUG_EXTRACT_TAIL_GATE  in -d --tar's O_DIRECT part writer, before a member's
+//                               sub-4 KiB tail is reopened by name (proves the reopen
+//                               must reach the member it has been writing)
+//   GZSTD_DEBUG_RENAME_FALLBACK_DONE_GATE  after the fallback's copy, before the temp's
+//                               name is removed
+//   GZSTD_DEBUG_STATS_WRITE_GATE   -d --tar: after the record's check, before its open
+//   GZSTD_DEBUG_TAR_OPEN_GATE   -d/-t --tar: before each archive is opened
+//   GZSTD_DEBUG_INSTALL_GATE    before the temp is checked for the install's rename
+//   GZSTD_DEBUG_INSTALL_RENAME_GATE  between that check and the rename
+//   GZSTD_DEBUG_STATS_ARM_GATE  after --stats-json's name is resolved and held, before
+//                               any check of it (proves the checks ask that snapshot)
+//   GZSTD_DEBUG_RENAME_FALLBACK_GATE  in the rename fallback (GZSTD_DEBUG_RENAME_FALLBACK),
+//                               before the temp is reopened to be copied
+//   GZSTD_DEBUG_OUTPUT_OPEN_GATE   a written-into output: between its stat check and its
+//                               open (proves the open itself neither blocks nor creates)
+//   GZSTD_DEBUG_OUTPUT_GATE     before a single output that already exists is opened
+//                               to be written INTO (a device, a fifo, an fd link):
+//                               after the stat that chose the route (proves the open
+//                               refuses a name changed since; OutputExpect)
 static void gz_fifo_gate(const char * env)
 {
   const char * fifo = ::getenv(env);
@@ -29327,7 +29672,8 @@ private:
     const int strat = g_zparams[6] ? g_zparams[6] : (int)cp.strategy;
     const int uwl = ultra_window_log(opt.level, opt.ultra);   // --zstd=windowLog, --long, --ultra
     const int wlog = uwl ? uwl : (int)cp.windowLog;
-    const std::string what = g_zparams[6] ? std::string("--zstd=strategy=") + std::to_string(strat)
+    const std::string what = g_zparams[6] ? std::string(opt.max_flag ? "--max's strategy " : "--zstd=strategy=")
+                           + std::to_string(strat)
                            + " (" + gz_strategy_name(strat) + ")"
                            : "level " + std::to_string(opt.level) + " (" + gz_strategy_name(strat) + ")";
     if (strat >= (int)ZSTD_btlazy2) {
@@ -29585,6 +29931,202 @@ static bool device_is_rotational(const std::string & path);     // defined below
 static std::atomic<int> g_sw_pass_threads{0};
 // One zstd frame with a sliding window, using libzstd's worker pool when present.
 // The resulting frame is one unit of work for decompression.
+// THE ONE-FRAME POOL THE MEMORY HOLDS (v0.18.72).  zstd's worker threads each
+// keep a compression context and an output buffer; every job's input sits in one
+// round buffer, and the long-distance table is shared (what each costs: below, in
+// gz_sw_fit_workers).  This pool was sized from the CPUs
+// alone, as every pool once was (see gz_mem_fit_pool) -- 128 workers on the
+// server -- and --max made that a real hazard: MEASURED, zstd 1.6.0's --max of
+// 8 MiB took 8.5 GB from a file and 16.8 GB from a pipe, at -T1 and -T4 alike
+// (one job), its 2^30-entry long-distance table alone 8 GiB whatever the input;
+// and a large input runs a job of 1 GiB per worker, each with 4 GiB hash and
+// chain tables.  The most workers whose total fits three quarters of the memory
+// this process may take run; fewer run where they do
+// not fit, never fewer than one (zstd then simply tries, and so does this, with a
+// warning).  The estimate is zstd's own, at the parameters this frame will use.
+// GZSTD_DEBUG_SW_MEM_AVAIL_MIB=<n> stands in for the memory available.
+//
+// --PATCH-FROM'S PARAMETERS, for the writer and for this estimate alike (Codex
+// review: the estimate counted level 3's 2 MiB window for a patch the writer gives
+// 2 GiB and long-distance matching).  zstd's recipe (1.5.7 and 1.6.0),
+// programs/fileio.c FIO_adjustParamsForPatchFromMode: a window of
+// 2^(highbit(NEW) + 1), clamped to zstd's range, set over --long's and
+// --zstd=windowLog's; long-distance matching when that window outgrows the chain of
+// the level's default parameters for this NEW and OLD (ZSTD_cycleLog: chainLog,
+// less 1 for the binary-tree strategies).
+struct GzPatchParams { unsigned file_wlog; int wlog; bool ldm; };
+static GzPatchParams gz_patch_params(const Options & opt, uint64_t total_in)
+{
+  const uint64_t window_src_size = opt.patch_window_src_size ? opt.patch_window_src_size : total_in;
+  unsigned hb = 0;
+  for (uint64_t v = window_src_size >> 1; v; v >>= 1) ++hb;   // FIO_highbit64
+  const unsigned file_wlog = hb + 1;
+  const int wlog = std::max<int>(ZSTD_WINDOWLOG_MIN, std::min<int>(ZSTD_WINDOWLOG_MAX, (int)file_wlog));
+  const ZSTD_compressionParameters cp = ZSTD_getCParams(opt.level, (unsigned long long)window_src_size, g_dict_len);
+  const unsigned cycle = cp.chainLog - ((unsigned)cp.strategy >= (unsigned)ZSTD_btlazy2 ? 1u : 0u);
+  return { file_wlog, wlog, file_wlog > cycle };
+}
+
+static unsigned gz_sw_fit_workers(const Options & opt, unsigned n, uint64_t total_in)
+{
+  ZSTD_compressionParameters cp =
+      ZSTD_getCParams(opt.level, total_in ? total_in : ZSTD_CONTENTSIZE_UNKNOWN, g_dict_len);
+  if (const int w = ultra_window_log(opt.level, opt.ultra)) cp.windowLog = (unsigned)w;
+  if (g_zparams[1]) cp.chainLog = (unsigned)g_zparams[1];
+  if (g_zparams[2]) cp.hashLog = (unsigned)g_zparams[2];
+  if (g_zparams[3]) cp.searchLog = (unsigned)g_zparams[3];
+  if (g_zparams[4]) cp.minMatch = (unsigned)g_zparams[4];
+  if (g_zparams[5]) cp.targetLength = (unsigned)g_zparams[5];
+  if (g_zparams[6]) cp.strategy = (ZSTD_strategy)g_zparams[6];
+  if (total_in) cp = ZSTD_adjustCParams(cp, total_in, g_dict_len);   // as zstd sizes a known frame
+  GzPatchParams pp{0, 0, false};
+  if (g_dict_patch) { pp = gz_patch_params(opt, total_in); cp.windowLog = (unsigned)pp.wlog; }
+  // Long-distance matching: --long, --max, a patch's own -- or libzstd's automatic
+  // rule (ZSTD_resolveEnableLdm: btopt or above with a window of 2^27 or more), which
+  // -19 --zstd=wlog=27 meets (Codex review).
+  const bool ldm_on = g_long_wlog || pp.ldm
+                   || (cp.strategy >= ZSTD_btopt && cp.windowLog >= 27);
+  // n == 0: NO WORKER THREADS (a libzstd built without them -- RHEL 8's 1.4.4 --
+  // or --single-thread).  Nothing to cap, but one stream can still need more than
+  // the host has (--max: an 8 GiB long-distance table), and it went unsaid there
+  // while the same frame with workers warned (v0.18.72, the 1.4.4 matrix).  Its
+  // size is zstd's own single-stream estimate: the context with any long-distance
+  // table, the window's input buffer and a block's output; a -D dictionary's
+  // tables (loaded by reference, digested once); a patch's OLD is referenced as a
+  // prefix, not copied.
+  auto est = [&](bool ldm) -> uint64_t {
+    ZSTD_CCtx_params * p = ZSTD_createCCtxParams();
+    if (!p) return UINT64_MAX;
+    size_t e = ZSTD_CCtxParams_init(p, opt.level);
+    const std::pair<ZSTD_cParameter, int> v[] = {
+      {ZSTD_c_windowLog, (int)cp.windowLog}, {ZSTD_c_chainLog, (int)cp.chainLog},
+      {ZSTD_c_hashLog, (int)cp.hashLog}, {ZSTD_c_searchLog, (int)cp.searchLog},
+      {ZSTD_c_minMatch, (int)cp.minMatch}, {ZSTD_c_targetLength, (int)cp.targetLength},
+      {ZSTD_c_strategy, (int)cp.strategy} };
+    for (const auto & kv : v)
+      if (!ZSTD_isError(e)) e = ZSTD_CCtxParams_setParameter(p, kv.first, kv.second);
+    if (ldm && !ZSTD_isError(e)) {
+      e = ZSTD_CCtxParams_setParameter(p, ZSTD_c_enableLongDistanceMatching, 1);
+      if (!ZSTD_isError(e)) e = gz_estimate_ldm_defaults(p, cp);
+      for (int k = 8; k < 12 && !ZSTD_isError(e); ++k)
+        if (g_zparams[k]) e = ZSTD_CCtxParams_setParameter(p, g_zparam_ids[k], g_zparams[k]);
+    }
+    if (!ZSTD_isError(e))
+      e = n ? ZSTD_estimateCCtxSize_usingCCtxParams(p) : ZSTD_estimateCStreamSize_usingCCtxParams(p);
+    ZSTD_freeCCtxParams(p);
+    return ZSTD_isError(e) ? UINT64_MAX : (uint64_t)e;
+  };
+  uint64_t avail = get_available_ram_bytes();
+  if (const char * h = std::getenv("GZSTD_DEBUG_SW_MEM_AVAIL_MIB"); h && std::atoll(h) > 0)
+    avail = (uint64_t)std::atoll(h) * ONE_MIB;
+  if (n == 0) {
+    uint64_t one = est(ldm_on);
+    if (one == UINT64_MAX || avail == 0) return 0;
+    if (g_dict_len && !g_dict_patch) {
+      const size_t d = ZSTD_estimateCDictSize_advanced(g_dict_len, cp, ZSTD_dlm_byRef);
+      if (!ZSTD_isError(d)) one += d;
+    }
+    if (one > avail) {
+      char a[32], c[32];
+      human_bytes(double(one), a, sizeof a);
+      human_bytes(double(avail), c, sizeof c);
+      vlog(V_DEFAULT, opt, std::string("warning: this frame's compression needs about ") + a
+           + " with no worker threads, more than the " + c + " available\n");
+    }
+    return 0;
+  }
+  const uint64_t ctx = est(false);
+  const uint64_t ctx_ldm = ldm_on ? est(true) : ctx;
+  if (ctx == UINT64_MAX || ctx_ldm == UINT64_MAX) return n;
+  // WHAT ZSTD'S WORKERS ALLOCATE (zstdmt_compress.c, 1.5.7 and 1.6.0), as a function
+  // of the worker count w, so the largest w that fits is found by counting down
+  // (Codex review, twice: the first version charged each worker a job of input and
+  // the frame one window, which is not where zstd keeps either).
+  //   the section S: -B#'s job, clamped to ZSTDMT_JOBSIZE_MIN..MAX (512 KiB..1 GiB),
+  //     or 2^ZSTDMT_computeTargetJobLog; then never less than the overlap each job
+  //     takes from the one before (ZSTDMT_computeOverlapSize): -19 -B1M runs 8 MiB.
+  //   the ROUND BUFFER, every job's input: max(the window under long-distance
+  //     matching, else 0;  S x w) + S x (2, +1 with an overlap) of slack.  Reserved
+  //     whole, filled as the input arrives: a known input touches at most its size.
+  //   per busy job: a context and a long-distance sequence buffer (S / minMatch
+  //     12-byte entries); an output buffer of compressBound(S) per job the job
+  //     table holds -- w + 2 rounded up past the next power of two
+  //     (ZSTDMT_createJobsTable): finished jobs keep theirs until written, and a
+  //     buffer is made only when the pool has none to reuse, so its 2w + 3 is
+  //     never the bound (Codex review measured 16 at -T6, 32 at -T14).
+  //   once: the long-distance table (the estimate with it, less without), and a
+  //     -D dictionary's tables.  A --patch-from prefix is COPIED into a dictionary
+  //     during the setup (ZSTDMT_initCStream_internal).  zstd 1.5.7 and later free
+  //     it again before the first job, the raw prefix being referenced instead,
+  //     so no worker count changes that peak and it counts toward the warning
+  //     only; 1.5.5 keeps it for the whole frame, alongside every worker (Codex
+  //     review; 1.5.6's source is 1.5.5's here).  The library loaded decides
+  //     (gz_zstd_version_model).
+  // Jobs in a known input: its size over S -- under --rsyncable, over the 128 KiB a
+  // cut may come after (RSYNC_MIN_BLOCK_SIZE): the cuts average the job size asked
+  // for, and any one input may have many more (Codex review).
+  const unsigned cycle = cp.chainLog - (cp.strategy >= ZSTD_btlazy2 ? 1u : 0u);
+  const unsigned jlog = std::min(30u, ldm_on ? std::max(21u, cycle + 3) : std::max(20u, cp.windowLog + 2));
+  const uint64_t s_req = opt.train_block_size
+      ? std::min<uint64_t>(std::max<uint64_t>(opt.train_block_size, 512 * 1024), (uint64_t)1 << 30)
+      : (uint64_t)1 << jlog;
+  uint64_t ov = 0;
+  {
+    const int ovl = g_zparams[7] ? g_zparams[7]                      // --zstd=overlapLog
+                  : cp.strategy == ZSTD_btultra2 ? 9
+                  : cp.strategy == ZSTD_btultra || cp.strategy == ZSTD_btopt ? 8
+                  : cp.strategy == ZSTD_btlazy2 || cp.strategy == ZSTD_lazy2 ? 7 : 6;
+    const int rlog = 9 - ovl;
+    int ovlog = rlog >= 8 ? 0 : (int)cp.windowLog - rlog;
+    if (ldm_on) ovlog = std::min<int>((int)cp.windowLog, (int)jlog - 2) - rlog;
+    if (ovlog > 0) ov = (uint64_t)1 << ovlog;
+  }
+  const uint64_t S = std::max(s_req, ov);
+  const uint64_t bound = ZSTD_compressBound((size_t)S);
+  const unsigned zv = gz_zstd_version_model();
+  const uint64_t lmm = (uint64_t)gz_ldm_resolve(cp, zv).mm;
+  const uint64_t seq = ldm_on ? S / lmm * 12 : 0;
+  const uint64_t win = (uint64_t)1 << cp.windowLog;
+  const uint64_t cut = opt.rsyncable ? (uint64_t)128 * 1024 : S;
+  const uint64_t jobs = total_in ? (total_in + cut - 1) / cut : UINT64_MAX;
+  const bool copy_freed = zv >= 10507;
+  uint64_t once = ctx_ldm - ctx, setup = 0;
+  if (g_dict_len) {
+    const size_t d = ZSTD_estimateCDictSize_advanced(g_dict_len, cp,
+                                                     g_dict_patch ? ZSTD_dlm_byCopy : ZSTD_dlm_byRef);
+    if (!ZSTD_isError(d)) (g_dict_patch && copy_freed ? setup : once) += d;
+  }
+  auto need = [&](uint64_t w) -> uint64_t {
+    const uint64_t ring = std::max(ldm_on ? win : 0, S * w) + S * (ov ? 3 : 2);
+    const uint64_t busy = std::min(w, jobs);
+    uint64_t table = 2;
+    while (table <= w + 2) table <<= 1;
+    return once + (total_in ? std::min(ring, total_in) : ring)
+         + busy * (ctx + seq) + std::min(table, jobs) * bound;
+  };
+  if (avail == 0) return n;
+  const uint64_t one = std::max(need(1), setup);
+  if (one > avail) {
+    char a[32], c[32];
+    human_bytes(double(one), a, sizeof a);
+    human_bytes(double(avail), c, sizeof c);
+    vlog(V_DEFAULT, opt, std::string("warning: this frame's compression needs about ") + a
+         + " with one worker, more than the " + c + " available\n");
+  }
+  const uint64_t usable = avail / 4 * 3;
+  if (need(n) <= usable) return n;
+  unsigned w = n;
+  while (w > 1 && need(w) > usable) --w;
+  char a[32], b[32], c[32];
+  human_bytes(double(need(w)), a, sizeof a);
+  human_bytes(double(need(n)), b, sizeof b);
+  human_bytes(double(avail), c, sizeof c);
+  vlog(V_VERBOSE, opt, "[SLIDING-WINDOW] memory: " + std::to_string(w) + " of "
+       + std::to_string(n) + " zstd worker threads fit (" + a + " for " + std::to_string(w)
+       + ", " + b + " for " + std::to_string(n) + ", " + c + " available)\n");
+  return w;
+}
+
 static void compress_cpu_sliding_window(FILE * in, FILE * out, const Options & opt, Meter * m)
 {
   // v0.18.18: GzSwPlacement (above) usually replaces this count with fewer
@@ -29609,7 +30151,11 @@ static void compress_cpu_sliding_window(FILE * in, FILE * out, const Options & o
 
   // A zstd built without its worker threads cannot do this in parallel: say so
   // and compress the one frame on this thread, rather than die (v0.17.93).
-  bool sw_mt = gz_zstd_multithreaded();
+  // --single-thread asks for exactly that (v0.18.72): zstd's "no worker threads"
+  // mode, whose frame differs from -T1's one worker.  It mapped to -T 1 here, so
+  // `--sliding-window --single-thread` wrote -T1's bytes, not zstd's.
+  const bool sw_lib_mt = gz_zstd_multithreaded();
+  bool sw_mt = sw_lib_mt && !opt.single_thread;
   uint64_t total_in = known_input_size(opt, in);
   // HOW MANY WORKERS, AND WHERE (v0.18.18): decided before the progress, reader,
   // writer and zstd worker threads start, so all of them inherit it.  A claims
@@ -29628,13 +30174,18 @@ static void compress_cpu_sliding_window(FILE * in, FILE * out, const Options & o
 #endif
     place = std::make_unique<GzSwPlacement>(opt, n_threads, total_in, sample_ok);
     n_threads = place->workers();
+    n_threads = gz_sw_fit_workers(opt, n_threads, total_in);
     if (!place->detail().empty()) vlog(V_DEBUG, opt, place->detail());
     if (!place->note().empty()) vlog(V_VERBOSE, opt, place->note());
   }
   g_sw_pass_threads.store(sw_mt ? (int)n_threads : 1, std::memory_order_relaxed);
-  if (!sw_mt)
+  if (!sw_lib_mt)
     vlog(V_DEFAULT, opt, std::string("warning: this build's zstd library (") + ZSTD_versionString()
          + ") has no multithreading; --sliding-window compresses on one thread\n");
+  else if (!sw_mt)
+    vlog(V_VERBOSE, opt, "[SLIDING-WINDOW] single-frame compression with no zstd worker "
+                         "threads (--single-thread)\n");
+  if (!sw_mt) gz_sw_fit_workers(opt, 0, total_in);   // warns only: no workers to fit
   else
     vlog(V_VERBOSE, opt, "[SLIDING-WINDOW] single-frame compression with "
          + std::to_string(n_threads) + " zstd worker thread" + (n_threads == 1 ? "\n" : "s\n"));
@@ -29714,7 +30265,15 @@ static void compress_cpu_sliding_window(FILE * in, FILE * out, const Options & o
     cctx_param(ZSTD_c_literalCompressionMode, opt.zstd_literal_mode, "--[no-]compress-literals");
 #endif
 #ifdef ZSTD_c_useRowMatchFinder
-    cctx_param(ZSTD_c_useRowMatchFinder, opt.zstd_row_match, "--[no-]row-match-finder");
+    // zstd 1.5.0 numbered this switch the other way round (its
+    // ZSTD_useRowMatchFinderMode_e: 1 disables, 2 enables; 1.5.1 made it
+    // ZSTD_paramSwitch_e, 1 enables): built against 1.5.0, --no-row-match-finder
+    // forced the row match finder ON (v0.18.72, found building against every zstd
+    // from 1.4.4).  The library loaded decides.
+    cctx_param(ZSTD_c_useRowMatchFinder,
+               ZSTD_versionNumber() < 10501 && opt.zstd_row_match != GZ_ZSTD_AUTO
+                 ? (opt.zstd_row_match == GZ_ZSTD_ENABLE ? 2 : 1) : opt.zstd_row_match,
+               "--[no-]row-match-finder");
 #endif
 #ifdef GZ_HAVE_TARGET_CBLOCK
     cctx_param(ZSTD_c_targetCBlockSize, opt.zstd_target_cblock_size, "--target-compressed-block-size");
@@ -29729,27 +30288,18 @@ static void compress_cpu_sliding_window(FILE * in, FILE * out, const Options & o
   }
   if (g_dict_patch) {
     // CREATING A PATCH (v0.18.20): this one frame, with the --patch-from
-    // reference as its prefix.  zstd 1.5.7's recipe, programs/fileio.c
-    // FIO_adjustParamsForPatchFromMode, so the patch is zstd's byte for byte:
-    // a window of 2^(highbit(NEW) + 1), clamped to zstd's range, set over
-    // --long's and --zstd=windowLog's as there; long-distance matching turned on
-    // when that window outgrows the chain of the level's default parameters for
-    // this NEW and OLD (ZSTD_cycleLog: chainLog, less 1 for the binary-tree
-    // strategies); and the reference attached as raw content for this frame.
-    // gzstd_main has refused stdin, a second input, and either file over 2 GiB.
-    const uint64_t window_src_size = opt.patch_window_src_size
-                                   ? opt.patch_window_src_size : total_in;
-    unsigned hb = 0;
-    for (uint64_t v = window_src_size >> 1; v; v >>= 1) ++hb;   // FIO_highbit64
-    const unsigned file_wlog = hb + 1;
-    if (file_wlog > (unsigned)ZSTD_WINDOWLOG_MAX)
+    // reference as its prefix, so the patch is zstd's byte for byte: zstd's window
+    // and long-distance matching (gz_patch_params, which the memory estimate in
+    // gz_sw_fit_workers also counts), and the reference attached as raw content
+    // for this frame.  gzstd_main has refused stdin, a second input, and either
+    // file over 2 GiB.
+    const GzPatchParams pp = gz_patch_params(opt, total_in);
+    if (pp.file_wlog > (unsigned)ZSTD_WINDOWLOG_MAX)
       vlog(V_DEFAULT, opt, "gzstd: warning: Max window log exceeded by file (compression ratio will suffer)\n");
-    const int pwlog = std::max<int>(ZSTD_WINDOWLOG_MIN, std::min<int>(ZSTD_WINDOWLOG_MAX, (int)file_wlog));
+    const int pwlog = pp.wlog;
     st = ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, pwlog);
     if (ZSTD_isError(st)) die(std::string("--patch-from: the linked zstd refused windowLog (") + ZSTD_getErrorName(st) + ")");
-    const ZSTD_compressionParameters cp = ZSTD_getCParams(opt.level, (unsigned long long)window_src_size, g_dict_len);
-    const unsigned cycle = cp.chainLog - ((unsigned)cp.strategy >= (unsigned)ZSTD_btlazy2 ? 1u : 0u);
-    const bool ldm = file_wlog > cycle;
+    const bool ldm = pp.ldm;
     if (ldm) {
       st = ZSTD_CCtx_setParameter(cctx, ZSTD_c_enableLongDistanceMatching, 1);
       if (ZSTD_isError(st)) die(std::string("--patch-from: the linked zstd refused long-distance matching (") + ZSTD_getErrorName(st) + ")");
@@ -29978,9 +30528,34 @@ static void compress_cpu_sliding_window(FILE * in, FILE * out, const Options & o
     if (sv && n) sv->note_input(cur.data, n);
 
     ZSTD_inBuffer input = { cur.data, n, 0 };
-    ZSTD_EndDirective directive = last_chunk ? ZSTD_e_end : ZSTD_e_continue;
+    // A FRAME OF UNKNOWN SIZE ENDS ON AN EMPTY CALL, AS ZSTD'S DOES (v0.18.72).
+    // zstd reads a pipe until a read comes back empty, so its last data goes in as
+    // ZSTD_e_continue and the frame is ended by an ZSTD_e_end with no input; this
+    // ended it with the last data.  The frames are the same unless that data
+    // exactly fills zstd's last job, which zstd then dispatches as an ordinary job
+    // and closes with an empty block: 3 bytes.  MEASURED with zstd 1.6.0, --long=27
+    // -3 -T1 (2 MiB jobs) from a pipe: 6 MiB - 1 and + 1 identical, 6 MiB exactly
+    // 335,429 bytes against 335,426.  A sized input keeps ending on its last data,
+    // which is zstd's way for a file (v0.17.91).
+    const bool end_after = last_chunk && total_in == 0 && n > 0;
+    ZSTD_EndDirective directive = last_chunk && !end_after ? ZSTD_e_end : ZSTD_e_continue;
+    // ZSTD 1.4.4'S SINGLE-PASS SHORTCUT (v0.18.72).  Its worker threads take a
+    // FIRST call that ends the frame with all of its input in hand and compress it
+    // in one pass that ignores the job size (ZSTDMT_compressStream_generic, "single-
+    // pass shortcut"; gone by 1.4.8): built against it, -B# did nothing to an input
+    // one read holds (4 MiB), and the frame was not zstd 1.4.4's, whose 128 KiB
+    // reads never end a larger file on the first call.  So one byte goes in first,
+    // not ending the frame, and the rest ends it.  zstd only buffers input that is
+    // not ended, so where it is split changes no byte; 1.4.5-1.4.7 are not here to
+    // read, so they are split too.  Found building against every zstd from 1.4.4.
+    size_t held = 0;
+    if (!sw_called && sw_mt && directive == ZSTD_e_end && n > 1 && ZSTD_versionNumber() < 10408) {
+      held = n - 1; input.size = 1; directive = ZSTD_e_continue;
+    }
 
     do {
+      if (held && input.pos == input.size) { input.size += held; held = 0; directive = ZSTD_e_end; }
+      if (end_after && input.pos == input.size) directive = ZSTD_e_end;
       if (!batch) { batch = std::make_shared<FrameVec>(OUT_BATCH); batch_used = 0; }
       ZSTD_outBuffer output = { batch->data() + batch_used, OUT_BATCH - batch_used, 0 };
       size_t remaining = ZSTD_compressStream2(cctx, &output, &input, directive);
@@ -30029,7 +30604,7 @@ static void compress_cpu_sliding_window(FILE * in, FILE * out, const Options & o
         if (batch_used == OUT_BATCH) ship();
       }
 
-      if (last_chunk && remaining == 0) finished = true;
+      if (last_chunk && directive == ZSTD_e_end && remaining == 0) finished = true;
     } while (input.pos < input.size || (last_chunk && !finished));
     reader->give_back(cur);
   }
@@ -32793,6 +33368,7 @@ static void gz_select_usable_gds_preflight_device(const Options & opt)
 }
 #endif
 
+static bool gz_stats_plain_stat(struct stat * st);   // GzStatsPlain (below)
 namespace tarx {
 
 static constexpr size_t TAR_BLK    = 512;
@@ -33164,11 +33740,13 @@ static bool tar_path_excluded(const Options & opt, const std::string & path) {
 // leave it in the walk.  `via` gets the source.  A hard link to the file from
 // deeper in a tree is invisible to names; only the walk's identities see it.
 static bool tar_create_reads(const Options & opt, const std::string & path,
-                             std::string & via) {
+                             std::string & via, const struct stat * captured = nullptr) {
   struct stat tst {};
-  if (::stat(path.c_str(), &tst) != 0 || !S_ISREG(tst.st_mode)) return false;
+  if (captured) tst = *captured;
+  else if (::stat(path.c_str(), &tst) != 0) return false;
+  if (!S_ISREG(tst.st_mode)) return false;
   std::error_code ec;
-  const fs::path target = fs::weakly_canonical(path, ec);
+  const fs::path target = captured ? fs::path(path) : fs::weakly_canonical(path, ec);
   if (ec) return false;
   for (size_t si = 0; si < opt.tar_sources.size(); ++si) {
     const std::string fspath = tar_source_fspath(opt, si);
@@ -33948,7 +34526,7 @@ static TarLayout build_layout(const Options & opt, Meter * m) {
   // so -f keeps the old archive but --overwrite has already removed it.
   if (!opt.stats_json.empty()) {
     struct stat sst {};
-    if (::stat(opt.stats_json.c_str(), &sst) == 0)
+    if (gz_stats_plain_stat(&sst))
       for (const TarEntry & e : b.lay.entries)
         if (e.src_id_ok && e.src_dev == sst.st_dev && e.src_ino == sst.st_ino)
           die_usage("--stats-json output is also an archived source: " + opt.stats_json
@@ -40019,11 +40597,41 @@ private:
       // Sub-4K tail (only ever the file's last bytes): buffered fd, O_DIRECT
       // can't write unaligned lengths.
       if (fill > aligned) {
+#ifndef _WIN32
+        gz_fifo_gate("GZSTD_DEBUG_EXTRACT_TAIL_GATE");   // before the tail's reopen
+#endif
+        // The reopen is BY NAME (a second open file description, without
+        // O_DIRECT), so the name must still be the member this job has been
+        // writing through b.mfd: a regular file put there since would get the
+        // tail (Codex, v0.18.72 review).  Same inode or no write -- checked on
+        // the entry BEFORE the open too, and the open is O_NONBLOCK: a fifo put
+        // there since would otherwise hold this writer, and the extraction,
+        // forever in the open, before any check (round 3).  b.mfd holds the
+        // member's inode, so its number cannot be reissued meanwhile.
+        auto replaced = [&] {
+          if (!b.failed.exchange(true))
+            fail_io(b.rel, "replaced or removed while it was being extracted; its last "
+                           "bytes were not written");
+          return false;
+        };
+        struct stat ms {};
+        if (::fstat(b.mfd, &ms) != 0) return false;
         std::string leaf; int pfd = open_parent(b.rel, leaf, false, b.root);
+        struct stat es {};
+        if (pfd >= 0 && (::fstatat(pfd, leaf.c_str(), &es, AT_SYMLINK_NOFOLLOW) != 0
+                         || !S_ISREG(es.st_mode) || es.st_dev != ms.st_dev || es.st_ino != ms.st_ino)) {
+          ::close(pfd);
+          return replaced();
+        }
         int tfd = (pfd >= 0)
-            ? ::openat(pfd, leaf.c_str(), O_WRONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
+            ? ::openat(pfd, leaf.c_str(), O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) : -1;
         if (pfd >= 0) ::close(pfd);
-        if (tfd < 0) return false;
+        if (tfd < 0) return errno == ENXIO ? replaced() : false;
+        struct stat ts {};
+        if (::fstat(tfd, &ts) != 0 || ts.st_dev != ms.st_dev || ts.st_ino != ms.st_ino) {
+          ::close(tfd);
+          return replaced();
+        }
         bool w = pwrite_all(tfd, buf + aligned, fill - aligned, fpos + aligned);
         ::close(tfd);
         if (!w) return false;
@@ -57076,6 +57684,226 @@ static GzStatsMark gz_stats_mark(const Meter & m)
            m.skipped_input_bytes.load(), m.index_bytes.load() };
 }
 
+// WHAT THE RECORD'S NAME NAMED WHEN THE RUN BEGAN (v0.18.72).  The record is
+// written at the END of a run, through its name, and the collision checks ran at
+// the start: a name that was a link to /dev/null then and to the input (or any
+// file) by the end was truncated and filled with JSON (Codex, v0.18.72 review).
+//
+// ONE RESOLUTION, CHECKED AND THEN VERIFIED.  The run resolves the name ONCE, before
+// any collision check (gz_stats_plain_arm), and every check of the record's name
+// asks that snapshot (gz_stats_plain_stat), never the name again: a second stat
+// could approve a different file than the one the writer will verify against (a
+// link retargeted from /dev/null to the dictionary between a check and the arm --
+// Codex, round 3).  The snapshot HOLDS the file (an O_PATH descriptor), so its
+// inode number cannot be freed and reissued to an unrelated file renamed onto the
+// name (round 3, reproduced on ext4: the first new file took the freed number).
+// The writer opens without O_TRUNC, and what it opens must be that file, or one
+// this open creates (O_EXCL), checked before anything is truncated:
+//   EXISTS      the name resolved to a file: it must still (by stat, before any
+//               open, so a fifo put there cannot block the run), and the opened
+//               descriptor must be it.  A regular file is opened O_NONBLOCK.
+//               Removed since: created afresh (O_EXCL), as before -- at the name,
+//               or where its symlink chain ended when checked (round 3: a link
+//               whose target was cleaned up mid-run refused to recreate it).
+//   ABSENT      created (O_EXCL); a link put there since is refused.
+//   DANGLING    a symlink chain to an absent name: its end, as resolved when
+//               checked, is created (O_EXCL) -- `--stats-json link` whose target
+//               does not exist yet still makes it.
+//   UNRESOLVED  the name did not resolve otherwise (ELOOP, EACCES, ENOTDIR): its
+//               own error is reported; a name that resolves now named nothing then.
+// After each write the record is what the name holds (EXISTS; a multi-file run
+// rewrites it per input), held the same way.  --tar extraction keeps its own,
+// stricter check (GzStatsTarget, through a held directory); this is for the writes
+// by name.
+struct GzStatsPlain {
+  enum Kind { EXISTS, ABSENT, DANGLING, UNRESOLVED };
+  bool        armed = false;
+  Kind        kind = ABSENT;
+  struct stat st {};       // EXISTS: the file every check saw
+  int         pin = -1;    // EXISTS: holds it (O_PATH, or the descriptor that created it)
+  std::string create_at;   // where a create lands: the name, or its symlink chain's end
+  std::string resolved_at; // canonical spelling for the early tar source check
+  std::vector<std::string> links;  // each link traversed to reach create_at
+};
+static GzStatsPlain g_stats_plain;
+static constexpr int GZ_STATS_CHANGED = 100000;   // not an errno: the record's name moved
+// The record's resolution once, before any check of it (see GzStatsPlain).
+// True when both names resolve (following links) to one file.
+static bool gz_names_same_file(const std::string & a, const std::string & b)
+{
+  struct stat sa {}, sb {};
+  return ::stat(a.c_str(), &sa) == 0 && ::stat(b.c_str(), &sb) == 0
+      && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+static void gz_stats_plain_arm(const std::string & path, bool tar_create)
+{
+  if (g_stats_plain.pin >= 0) ::close(g_stats_plain.pin);
+  g_stats_plain = GzStatsPlain{};
+  GzStatsPlain & sp = g_stats_plain;
+  sp.armed = true;
+  sp.create_at = path;
+  struct stat lst {};
+  if (::lstat(path.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+    // Save the chain for the output collision check and for a later creation
+    // at its end.  A /proc fd link's text is a LABEL, not a path -- "pipe:[7]",
+    // a name since renamed, or ".../out.zst/r.json (deleted)", which the output
+    // check then matched against an output of that name (Codex, round 6) -- so
+    // it is followed only when it names the very file the link reaches.
+    fs::path p(path);
+    for (int hop = 0; hop < 40; ++hop) {
+      std::error_code ec;
+      const fs::path t = fs::read_symlink(p, ec);
+      if (ec) break;
+      sp.links.push_back(p.string());
+      const fs::path next = t.is_absolute() ? t : p.parent_path() / t;
+      struct statfs pfs {};   // (a bare "3" run inside /proc/self/fd: its parent is ".")
+      const fs::path par = p.has_parent_path() ? p.parent_path() : fs::path(".");
+      if (::statfs(par.c_str(), &pfs) == 0 && pfs.f_type == 0x9fa0 /* procfs */
+          && !gz_names_same_file(next.string(), p.string()))
+        break;   // the link itself is the chain's end
+      p = next;
+    }
+    sp.create_at = p.string();
+  }
+  // O_PATH: resolves as stat does, opens nothing (a fifo does not block, a device
+  // is not opened), and holds the inode.
+  const int pin = ::open(path.c_str(), O_PATH | O_CLOEXEC);
+  if (pin >= 0) {
+    if (::fstat(pin, &sp.st) == 0) {
+      sp.kind = GzStatsPlain::EXISTS;
+      sp.pin = pin;
+      if (tar_create && S_ISREG(sp.st.st_mode)) {
+        // The held file supplies the canonical name used in the tar walk
+        // prediction -- only a name that IS this file, canonical (no link left
+        // in it) and compared with the pin itself (no /proc needed: a chroot has
+        // none).  /proc's label for a file removed or renamed ("root/r.json
+        // (deleted)", its only live name elsewhere) is not such a name, and
+        // refused a record outside every tree (Codex, rounds 5-7).  With none,
+        // the identity checks stand alone: a source that is the record, and the
+        // walk's hard links.
+        auto name_of = [&](const fs::path & cand) {
+          std::error_code e2;
+          const fs::path c = fs::canonical(cand, e2);
+          struct stat cs {};
+          return (!e2 && ::stat(c.c_str(), &cs) == 0 && cs.st_dev == sp.st.st_dev
+                  && cs.st_ino == sp.st.st_ino) ? c.string() : std::string();
+        };
+        std::error_code ec;
+        const fs::path held_path = fs::read_symlink("/proc/self/fd/" + std::to_string(pin), ec);
+        if (!ec) sp.resolved_at = name_of(held_path);
+        if (sp.resolved_at.empty()) sp.resolved_at = name_of(sp.create_at);
+      }
+      return;
+    }
+    ::close(pin);
+    sp.kind = GzStatsPlain::UNRESOLVED;
+    return;
+  }
+  if (errno != ENOENT) { sp.kind = GzStatsPlain::UNRESOLVED; return; }
+  sp.kind = sp.links.empty() ? GzStatsPlain::ABSENT : GzStatsPlain::DANGLING;
+}
+// The snapshot, for a collision check: true (and *st) when the name resolved to a file.
+static bool gz_stats_plain_stat(struct stat * st)
+{
+  if (g_stats_plain.kind != GzStatsPlain::EXISTS) return false;
+  *st = g_stats_plain.st;
+  return true;
+}
+// Opens the record for writing per GzStatsPlain; returns the descriptor, or -1
+// with *err set (an errno, or GZ_STATS_CHANGED).  The file is not truncated yet.
+// *created: this open made the file.
+static int gz_stats_plain_open(const std::string & path, int * err, bool * created)
+{
+  GzStatsPlain & sp = g_stats_plain;
+  *created = false;
+  auto create = [&](const std::string & at) {
+    const int fd = ::open(at.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (fd < 0) *err = errno == EEXIST ? GZ_STATS_CHANGED : errno ? errno : EIO;
+    else *created = true;
+    return fd;
+  };
+  switch (sp.kind) {
+    case GzStatsPlain::EXISTS: {
+      struct stat cur {};
+      if (::stat(path.c_str(), &cur) != 0) {
+        if (errno != ENOENT) { *err = errno ? errno : EIO; return -1; }
+        // Removed since it was checked: created afresh, never over anything.  A
+        // dangling link where a link was: at the chain's end as checked; a link
+        // where there was none is a change (O_EXCL refuses it).
+        struct stat lst {};
+        const bool now_link = ::lstat(path.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode);
+        return create(now_link && !sp.links.empty() ? sp.create_at : path);
+      }
+      struct stat held {};
+      if (::fstat(sp.pin, &held) != 0) { *err = errno ? errno : EIO; return -1; }
+      if (cur.st_dev != held.st_dev || cur.st_ino != held.st_ino) {
+        *err = GZ_STATS_CHANGED;
+        return -1;
+      }
+      // A fifo record blocks for its reader, as it always has; anything else is
+      // opened O_NONBLOCK, so a fifo put there since cannot hold the run (ENXIO).
+      const bool fifo = S_ISFIFO(sp.st.st_mode);
+      const int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC | (fifo ? 0 : O_NONBLOCK));
+      if (fd < 0) {
+        const int e = errno;
+        *err = (!fifo && e == ENXIO && gz_enxio_new_fifo(AT_FDCWD, path.c_str()))
+             ? GZ_STATS_CHANGED : e ? e : EIO;
+        return -1;
+      }
+      struct stat st {};
+      // Opening a lower-layer overlay file for writing can copy it up.  Compare
+      // both descriptors after the open, while the original is still held.
+      if (::fstat(fd, &st) != 0 || ::fstat(sp.pin, &held) != 0) {
+        *err = errno ? errno : EIO;
+        ::close(fd);
+        return -1;
+      }
+      if (st.st_dev != held.st_dev || st.st_ino != held.st_ino) {
+        ::close(fd);
+        *err = GZ_STATS_CHANGED;
+        return -1;
+      }
+      if (!fifo) {
+        const int fl = ::fcntl(fd, F_GETFL);
+        if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+      }
+      return fd;
+    }
+    case GzStatsPlain::ABSENT:   return create(path);
+    case GzStatsPlain::DANGLING: return create(sp.create_at);
+    case GzStatsPlain::UNRESOLVED: {
+      struct stat cur {};
+      if (::stat(path.c_str(), &cur) == 0) { *err = GZ_STATS_CHANGED; return -1; }
+      *err = errno ? errno : EIO;
+      return -1;
+    }
+  }
+  *err = EIO;
+  return -1;
+}
+static std::string gz_stats_errstr(int e)
+{
+  return e == GZ_STATS_CHANGED
+      ? std::string("it names another file than when the run began; the record was not written over it")
+      : std::string(std::strerror(e));
+}
+
+// The extractor's record write, through its held directory (GzStatsTarget): what
+// the last capture saw, so the open is checked against it rather than trusted
+// after a separate check (Codex, round 5: unchanged() and the O_TRUNC open each
+// resolved the leaf, and a retarget between them truncated the archive), and what
+// was written, held until the caller has captured again (the capture re-resolved
+// the name and adopted whatever was there by then).
+struct GzStatsHeldWrite {
+  bool        tgt_ok = false;    // the name resolved to a file at the last capture
+  struct stat tgt_st {};
+  int         tgt_pin = -1;      // ...held (O_PATH, owned by GzStatsTarget): compared live
+  bool        dangling = false;  // ...or was a symlink chain to an absent name
+  std::string create_at;         // where that chain ends, by name
+  struct stat written {};        // out: the file written
+  int         keep = -1;         // out: holds it; the caller closes it
+};
+
 // `since`: count only what the meter gained after that mark (see GzStatsMark).
 // `dir_fd`: resolve `path` there -- --tar extraction writes through the
 // directory it held when the run began (see GzStatsTarget).
@@ -57087,7 +57915,8 @@ static int write_stats_json(const std::string & path, const Options & opt, const
                             const CompressPassStats * gpu = nullptr,
                             std::chrono::steady_clock::time_point measured_at =
                                 std::chrono::steady_clock::now(),
-                            const GzStatsMark * since = nullptr, int dir_fd = AT_FDCWD)
+                            const GzStatsMark * since = nullptr, int dir_fd = AT_FDCWD,
+                            GzStatsHeldWrite * held = nullptr)
 {
   GzStatsRun & run = g_stats_run;
   const GzStatsMark at = gz_stats_mark(meter), from = since ? *since : GzStatsMark{};
@@ -57148,14 +57977,82 @@ static int write_stats_json(const std::string & path, const Options & opt, const
   }
   js << "\n}\n";
   const std::string body = js.str();
-  const int fd = ::openat(dir_fd, path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-  if (fd < 0) return errno ? errno : EIO;
+  const bool by_name = dir_fd == AT_FDCWD;
+  int fd;
+  if (by_name) {
+    if (!g_stats_plain.armed) return EIO;
+    // Identified before it is truncated (GzStatsPlain).
+    int e = 0;
+    bool created = false;
+    fd = gz_stats_plain_open(path, &e, &created);
+    if (fd < 0) return e;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) { e = errno; ::close(fd); return e ? e : EIO; }
+    if (S_ISREG(st.st_mode) && st.st_size > 0 && ::ftruncate(fd, 0) != 0) {
+      e = errno; ::close(fd); return e ? e : EIO;
+    }
+    // The record is now this file, held: the old hold stands for an unchanged
+    // file; a file this open created is held by a duplicate of its descriptor
+    // (a regular file -- no reader waits on its writers).
+    if (created) {
+      const int pin = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+      if (pin < 0) { e = errno; ::close(fd); return e ? e : EIO; }
+      if (g_stats_plain.pin >= 0) ::close(g_stats_plain.pin);
+      g_stats_plain.pin = pin;
+    }
+    g_stats_plain.kind = GzStatsPlain::EXISTS;
+    g_stats_plain.st = st;
+  } else if (held && held->tgt_ok) {
+    // Opened without O_TRUNC (O_NONBLOCK unless it was a fifo: a fifo put there
+    // since cannot hold the run), and truncated only once it is the file the
+    // capture saw.
+    const bool fifo = S_ISFIFO(held->tgt_st.st_mode);
+    fd = ::openat(dir_fd, path.c_str(), O_WRONLY | O_CLOEXEC | (fifo ? 0 : O_NONBLOCK));
+    if (fd < 0) {
+      const int e = errno;
+      return ((!fifo && e == ENXIO && gz_enxio_new_fifo(dir_fd, path.c_str())) || e == ENOENT)
+           ? GZ_STATS_CHANGED : e ? e : EIO;
+    }
+    // Compared with the held target as it reads NOW, as the plain path compares
+    // with its pin: an overlay whose upper and lower differ may renumber a file
+    // when the write copies it up (Codex, round 6).
+    struct stat st {}, ref = held->tgt_st;
+    if (::fstat(fd, &st) != 0
+        || (held->tgt_pin >= 0 && ::fstat(held->tgt_pin, &ref) != 0)) {
+      const int e = errno; ::close(fd); return e ? e : EIO;
+    }
+    if (st.st_dev != ref.st_dev || st.st_ino != ref.st_ino) {
+      ::close(fd);
+      return GZ_STATS_CHANGED;
+    }
+    if (!fifo) {
+      const int fl = ::fcntl(fd, F_GETFL);
+      if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    }
+    if (S_ISREG(st.st_mode) && st.st_size > 0 && ::ftruncate(fd, 0) != 0) {
+      const int e = errno; ::close(fd); return e ? e : EIO;
+    }
+  } else if (held) {
+    // Absent at the capture: created, never over anything (O_EXCL) -- at the name,
+    // or where a dangling chain ended.
+    fd = held->dangling
+        ? ::open(held->create_at.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666)
+        : ::openat(dir_fd, path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (fd < 0) return errno == EEXIST ? GZ_STATS_CHANGED : errno ? errno : EIO;
+  } else {
+    fd = ::openat(dir_fd, path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd < 0) return errno ? errno : EIO;
+  }
   int err = 0;
   for (size_t done = 0; done < body.size() && !err;) {
     const ssize_t w = ::write(fd, body.data() + done, body.size() - done);
     if (w < 0 && errno == EINTR) continue;
     if (w <= 0) err = w < 0 ? errno : EIO;
     else done += (size_t)w;
+  }
+  if (held && !err) {
+    if (::fstat(fd, &held->written) != 0) err = errno ? errno : EIO;
+    else held->keep = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
   }
   if (::close(fd) != 0 && !err) err = errno ? errno : EIO;
   return err;
@@ -57179,8 +58076,10 @@ struct GzStatsTarget {
   HeldEntry ent, tgt;              // the name itself, and what it resolves to
   bool ent_ok = false, tgt_ok = false;
   struct stat ent_st {}, tgt_st {};
+  std::string path;                // as given
 
-  void begin(const std::string & path) {
+  void begin(const std::string & p) {
+    path = p;
     errno = 0;
     dir.acquire(path);
     if (!dir.valid()) dir_err = dir.base.empty() ? EISDIR : errno ? errno : ENOENT;
@@ -57194,6 +58093,25 @@ struct GzStatsTarget {
     if (f >= 0) { ent.adopt(f); ent_ok = ::fstat(f, &ent_st) == 0; }
     f = ::openat(dir.fd, dir.base.c_str(), O_PATH | O_CLOEXEC);
     if (f >= 0) { tgt.adopt(f); tgt_ok = ::fstat(f, &tgt_st) == 0; }
+  }
+  // What the next write is checked against (GzStatsHeldWrite).
+  GzStatsHeldWrite for_write() const {
+    GzStatsHeldWrite w;
+    w.tgt_ok = tgt_ok;
+    w.tgt_st = tgt_st;
+    w.tgt_pin = tgt.fd;
+    w.dangling = !tgt_ok && ent_ok && S_ISLNK(ent_st.st_mode);
+    if (w.dangling) {
+      fs::path p(path);   // follow the chain by name to its absent end
+      for (int hop = 0; hop < 40; ++hop) {
+        std::error_code ec;
+        const fs::path t = fs::read_symlink(p, ec);
+        if (ec) break;
+        p = t.is_absolute() ? t : p.parent_path() / t;
+      }
+      w.create_at = p.string();
+    }
+    return w;
   }
   bool unchanged() const {
     // A character device keeps nothing -- while the name still resolves to THAT
@@ -57233,7 +58151,7 @@ static int gz_tar_stats_verdict(const Options & opt, int rc, int err, bool moved
   const std::string msg = moved
       ? "--stats-json: " + opt.stats_json + " was written by the extraction (an archive "
         "entry of that name?); the record was not written over it"
-      : "--stats-json: cannot write " + opt.stats_json + ": " + std::strerror(err)
+      : "--stats-json: cannot write " + opt.stats_json + ": " + gz_stats_errstr(err)
         + (nodir ? " (its directory did not exist when the extraction began)" : "");
   if (rc == EXIT_OK) die_io(msg);
   vlog(V_ERROR, opt, "gzstd: " + msg + "\n");
@@ -57385,6 +58303,9 @@ static bool place_gpu_mask_guess(const Options & opt)
 #endif
 
 static void apply_backend_defaults(Options & opt);
+// The zstd level nvCOMP's fixed-level frames compare with (ratio between -1 and
+// -3, measured); a level named above it keeps the default off the GPUs.
+static constexpr int GZ_GPU_LEVEL_EQUIV = 3;
 static std::string derive_output(const std::string & input, Mode mode);
 static void gz_make_parent_dirs(const std::string & path);   // --output-dir-mirror (v0.18.8)
 
@@ -57566,7 +58487,20 @@ static std::string tar_indexed_ignored_flags(const Options & opt, bool gpu_runs)
   return l;
 }
 
-static int extract_tar(const Options & opt, Meter * m)
+// An archive opened by name after the start-of-run checks must not be the record
+// those checks approved: a name retargeted in between would be read and then
+// replaced with JSON (Codex, v0.18.72 round 5).  The plain path compares its opened
+// input the same way.  `rec`: the record as the run holds it, or null.
+static void gz_refuse_record_archive(const Options & opt, FILE * in, const std::string & arc,
+                                     const struct stat * rec)
+{
+  struct stat st {};
+  if (rec && !opt.stats_json.empty() && gz_stats_target_holds_data(*rec)
+      && ::fstat(::fileno(in), &st) == 0 && st.st_dev == rec->st_dev && st.st_ino == rec->st_ino)
+    die_usage("--stats-json output is also an input: " + opt.stats_json + " (" + arc + ")");
+}
+
+static int extract_tar(const Options & opt, Meter * m, GzStatsTarget & stats_at)
 {
 #ifndef _WIN32
   if (opt.tar_to_stdout) {
@@ -57577,11 +58511,9 @@ static int extract_tar(const Options & opt, Meter * m)
     if (ofd >= 0 && std::fflush(stdout) == 0 && ::fstat(ofd, &ost) == 0 && S_ISREG(ost.st_mode))
       gz_refuse_stdout_alias(ost, opt.tar_sources, nullptr);
     // The record would land inside the member stream (the same check as plain -c).
-    struct stat stats_st {};
     if (!opt.stats_json.empty() && ofd >= 0 && ::fstat(ofd, &ost) == 0
-        && ::stat(opt.stats_json.c_str(), &stats_st) == 0
-        && gz_stats_target_holds_data(stats_st)
-        && stats_st.st_dev == ost.st_dev && stats_st.st_ino == ost.st_ino)
+        && stats_at.tgt_ok && gz_stats_target_holds_data(stats_at.tgt_st)
+        && stats_at.tgt_st.st_dev == ost.st_dev && stats_at.tgt_st.st_ino == ost.st_ino)
       die_usage("--stats-json output is also redirected stdout: " + opt.stats_json);
     gz_stdout_will_be_written();
   }
@@ -57589,22 +58521,38 @@ static int extract_tar(const Options & opt, Meter * m)
   // --stats-json: one record for the run, rewritten after each archive (as
   // plain -d is after each input), through the directory held here; see
   // GzStatsTarget for why it is checked before every write.
-  GzStatsTarget stats_at;
   int stats_err = 0;        // the LAST write's: the record on disk is that write's
   bool stats_moved = false;
-  if (!opt.stats_json.empty()) stats_at.begin(opt.stats_json);
+  bool stats_suspect = false;   // the name left the record after a write (see below)
   auto write_record = [&](const GzStatsMark & since) {
     if (opt.stats_json.empty() || stats_moved) return;
+    if (stats_suspect) { stats_moved = true; return; }
     if (!stats_at.dir.valid()) { stats_err = stats_at.dir_err; return; }
     if (!stats_at.unchanged()) { stats_moved = true; return; }
     const double elapsed = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - m->t0).count();
     const CompressPassStats dpass = gz_dpass_take();   // this archive's GPU decode, if any
+#ifndef _WIN32
+    gz_fifo_gate("GZSTD_DEBUG_STATS_WRITE_GATE");   // between unchanged() and the open
+#endif
+    GzStatsHeldWrite hw = stats_at.for_write();
     stats_err = write_stats_json(stats_at.dir.base, opt, *m, elapsed,
                                  m->cpu_decode_threads.load(std::memory_order_relaxed),
                                  dpass.pipeline ? &dpass : nullptr,
-                                 std::chrono::steady_clock::now(), &since, stats_at.dir.fd);
+                                 std::chrono::steady_clock::now(), &since, stats_at.dir.fd, &hw);
     stats_at.capture();     // this write changed the file; compare from here
+    // ...and the name must still lead to what was just written (held until now,
+    // so its inode number cannot have been reissued): a name changed in between
+    // is not adopted as the record, and a LATER write refuses (Codex, round 5).
+    // This one is complete and stands.  (-d --tar takes one archive, so there is
+    // no later write today and no test can reach this; it keeps the loop honest
+    // for the day it takes several.)
+    if (hw.keep >= 0) {
+      if (!stats_at.tgt_ok || stats_at.tgt_st.st_dev != hw.written.st_dev
+          || stats_at.tgt_st.st_ino != hw.written.st_ino)
+        stats_suspect = true;
+      ::close(hw.keep);
+    }
   };
   int dest_fd = ::open(opt.tar_dest.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC);
   if (dest_fd < 0)
@@ -57660,7 +58608,11 @@ static int extract_tar(const Options & opt, Meter * m)
   for (const std::string & arc : opt.tar_sources) {
     if (opt.keep_going) { g_damage.reset(); g_member_ranges.reset(); }  // damage reported per archive
     const GzStatsMark arc_mark = gz_stats_mark(*m);
+#ifndef _WIN32
+    gz_fifo_gate("GZSTD_DEBUG_TAR_OPEN_GATE");   // before an archive is opened
+#endif
     FILE * in = open_input(arc);   // dies on failure
+    gz_refuse_record_archive(opt, in, arc, stats_at.tgt_ok ? &stats_at.tgt_st : nullptr);
     if (arc != "-" && gz_input_rewindable(in)) {   // validate zstd magic (not a pipe: no rewind)
       unsigned char magic[4] = {0};
       size_t nr = std::fread(magic, 1, 4, in);
@@ -58066,7 +59018,14 @@ static int verify_tar(const Options & opt, Meter * m)
   for (const std::string & arc : opt.tar_sources) {
     gz_mem_new_input();   // each archive's budgets read the memory afresh, once
     const GzStatsMark arc_mark = gz_stats_mark(*m);
+#ifndef _WIN32
+    gz_fifo_gate("GZSTD_DEBUG_TAR_OPEN_GATE");   // before an archive is opened
+#endif
     FILE * in = open_input(arc);   // dies on failure
+    {
+      struct stat rec {};
+      gz_refuse_record_archive(opt, in, arc, gz_stats_plain_stat(&rec) ? &rec : nullptr);
+    }
     uint64_t comp = 0;
     if (arc != "-") {
       struct stat st{};
@@ -60641,15 +61600,32 @@ static int gzstd_main(int argc, char ** argv)
   // decodes a corpus it generated.
   const bool user_decode = (opt.mode == Mode::DECOMPRESS || opt.mode == Mode::TEST)
                            && !opt.calibrate;
-  // --long=N stands in for -M when -M is absent: a 2^N window, as in zstd.
+  // The window named stands in for -M when -M is absent: 2^N, as in zstd, whose
+  // memLimit is 1 << compressionParams.windowLog -- one value that --zstd=windowLog=
+  // and --max set and a later --long=N only fills when unset (v0.18.72; it read
+  // --long alone, so -d --max --long=27 refused the 2 GiB window zstd decodes, and
+  // -d --zstd=wlog=31 refused, as zstd does not -- Codex review).
   uint64_t decode_limit = 0;
   if (user_decode) {
     // -M0 is "no -M", as in zstd (MEASURED: `zstd -d -M0` keeps its 128 MiB
     // default, and `--long=27 -M0` its 2^27), so it does not override --long.
-    if (opt.mem_limit_bytes) decode_limit = opt.mem_limit_bytes;
-    else if (opt.long_wlog) {
-      decode_limit = (uint64_t)1 << opt.long_wlog;
-      g_mem_limit_long = opt.long_wlog;
+    // A patch keeps the limit its reference lifts (apply_decode_options), as in zstd,
+    // whose --patch-from raises a window option's limit to the reference's size and
+    // whose --patch-apply sets the format's maximum: only -M lowers it (Codex review).
+    const int wlog = opt.zparams[0];
+    if (opt.mem_limit_bytes) {
+      decode_limit = opt.mem_limit_bytes;
+      // ...and -M itself is raised to the reference's size, as zstd's
+      // FIO_adjustMemLimitForPatchFromMode does (max(memLimit, dictSize)): -d
+      // --patch-from=OLD -M1MB decodes a 4 MiB patch in zstd, and was refused here.
+      struct stat rs{};
+      if (!opt.patch_from.empty() && ::stat(opt.patch_from.c_str(), &rs) == 0 && rs.st_size > 0)
+        decode_limit = std::max<uint64_t>(decode_limit, (uint64_t)rs.st_size);
+    }
+    else if (wlog && opt.patch_from.empty()) {
+      decode_limit = (uint64_t)1 << wlog;
+      g_mem_limit_long = wlog;
+      g_mem_limit_flag = opt.wlog_from;
     }
   }
   g_mem_limit_bytes.store(decode_limit, std::memory_order_relaxed);
@@ -60679,21 +61655,42 @@ static int gzstd_main(int argc, char ** argv)
   if (opt.train) return run_train(opt);
   // -D / --patch-from: load the run's dictionary before any coder (or thread) exists.
   load_dictionaries(opt);
+  // The record's name, resolved ONCE and held, before any check of it: every check
+  // below asks this snapshot, and the writer verifies against it (GzStatsPlain).
+  struct stat startup_stats {};
+  bool startup_stats_ok = false;
+#ifndef _WIN32
+  GzStatsTarget tar_stats;
+#endif
+  if (!opt.stats_json.empty()) {
+#ifndef _WIN32
+    if (opt.tar_mode && opt.mode == Mode::DECOMPRESS) {
+      // Extraction's own snapshot is also the one the input checks approve.
+      tar_stats.begin(opt.stats_json);
+      startup_stats = tar_stats.tgt_st;
+      startup_stats_ok = tar_stats.tgt_ok;
+    } else
+#endif
+    {
+      gz_stats_plain_arm(opt.stats_json, opt.tar_mode && opt.mode == Mode::COMPRESS);
+      startup_stats_ok = gz_stats_plain_stat(&startup_stats);
+    }
+#ifndef _WIN32
+    gz_fifo_gate("GZSTD_DEBUG_STATS_ARM_GATE");   // between the arm and the checks
+#endif
+  }
   // The stats writer opens its path with truncation.  It must not replace a
   // dictionary or reference that this run still needs, even if compression's
   // main -o destination is elsewhere.
   // Nor a list or other side input read before the work (v0.18.28; see
   // gz_stats_side_alias).
-  if (!opt.stats_json.empty()) {
-    struct stat stats_st {};
-    if (::stat(opt.stats_json.c_str(), &stats_st) == 0) {
-      if (gz_is_decode_dependency(stats_st))
-        die_usage("--stats-json would overwrite the " + g_dep_what
-                  + " this run needs: " + g_dep_path);
-      const std::string via = gz_stats_side_alias(stats_st);
-      if (!via.empty())
-        die_usage("--stats-json output is also an input: " + opt.stats_json + " (" + via + ")");
-    }
+  if (startup_stats_ok) {
+    if (gz_is_decode_dependency(startup_stats))
+      die_usage("--stats-json would overwrite the " + g_dep_what
+                + " this run needs: " + g_dep_path);
+    const std::string via = gz_stats_side_alias(startup_stats);
+    if (!via.empty())
+      die_usage("--stats-json output is also an input: " + opt.stats_json + " (" + via + ")");
   }
   // --stats-json is rewritten after EVERY input, so naming a later input
   // replaced that input with the previous file's JSON before it was read:
@@ -60706,38 +61703,35 @@ static int gzstd_main(int argc, char ** argv)
   // archive: naming an archive would replace it before it was read, or after.
   const bool tar_decode = opt.tar_mode
       && (opt.mode == Mode::DECOMPRESS || opt.mode == Mode::TEST);
-  if (!opt.stats_json.empty() && (!opt.tar_mode || tar_decode)) {
-    struct stat stats_st {};
-    if (::stat(opt.stats_json.c_str(), &stats_st) == 0
-        && gz_stats_target_holds_data(stats_st)) {
-      auto refuse_stats_input = [&](const std::string & in) {
-        struct stat input_st {};
-        const bool known = in == "-" ? ::fstat(STDIN_FILENO, &input_st) == 0
-                                     : ::stat(in.c_str(), &input_st) == 0;
-        if (known && input_st.st_dev == stats_st.st_dev
-            && input_st.st_ino == stats_st.st_ino)
-          die_usage("--stats-json output is also an input: " + opt.stats_json
-                    + (in == opt.stats_json ? "" : " (" + in + ")"));
-      };
-      // When the resolver filled stats_input_candidates, it holds every operand and
-      // every walked entry: a superset of the inputs left, so one pass covers both
-      // (a -r run over a large tree would otherwise stat each name twice).
-      const std::vector<std::string> & names =
-          tar_decode ? opt.tar_sources
-          : opt.stats_input_candidates.empty() ? opt.inputs : opt.stats_input_candidates;
-      for (const std::string & in : names) refuse_stats_input(in);
-      if (!tar_decode)
-        for (const std::string & in : opt.skipped_named_symlinks) refuse_stats_input(in);
-    }
+  if (startup_stats_ok && (!opt.tar_mode || tar_decode)
+      && gz_stats_target_holds_data(startup_stats)) {
+    auto refuse_stats_input = [&](const std::string & in) {
+      struct stat input_st {};
+      const bool known = in == "-" ? ::fstat(STDIN_FILENO, &input_st) == 0
+                                   : ::stat(in.c_str(), &input_st) == 0;
+      if (known && input_st.st_dev == startup_stats.st_dev
+          && input_st.st_ino == startup_stats.st_ino)
+        die_usage("--stats-json output is also an input: " + opt.stats_json
+                  + (in == opt.stats_json ? "" : " (" + in + ")"));
+    };
+    // When the resolver filled stats_input_candidates, it holds every operand and
+    // every walked entry: a superset of the inputs left, so one pass covers both
+    // (a -r run over a large tree would otherwise stat each name twice).
+    const std::vector<std::string> & names =
+        tar_decode ? opt.tar_sources
+        : opt.stats_input_candidates.empty() ? opt.inputs : opt.stats_input_candidates;
+    for (const std::string & in : names) refuse_stats_input(in);
+    if (!tar_decode)
+      for (const std::string & in : opt.skipped_named_symlinks) refuse_stats_input(in);
   }
 #ifndef _WIN32
   // The same for --tar create, whose stats were written over an archived
   // source at exit 0 (`--tar --stats-json root/file root`; the archive held the
   // original, the tree held JSON).  A hard-link alias deeper in the tree is
   // caught by the walk (build_layout).
-  if (!opt.stats_json.empty() && opt.tar_mode && opt.mode == Mode::COMPRESS) {
+  if (startup_stats_ok && opt.tar_mode && opt.mode == Mode::COMPRESS) {
     std::string via;
-    if (tarx::tar_create_reads(opt, opt.stats_json, via))
+    if (tarx::tar_create_reads(opt, g_stats_plain.resolved_at, via, &startup_stats))
       die_usage("--stats-json output is also an archived source: " + opt.stats_json
                 + " (inside " + via + ")");
   }
@@ -60892,7 +61886,7 @@ static int gzstd_main(int argc, char ** argv)
     // governor still sees the source/compute split.
     std::unique_ptr<AdaptGovernor> adapt;
     if (opt.adapt) { adapt = std::make_unique<AdaptGovernor>(opt, &meter); adapt->start(); }
-    int rc = extract_tar(opt, &meter);
+    int rc = extract_tar(opt, &meter, tar_stats);
     if (adapt) {
       adapt->stop();
       adapt->print_summary();
@@ -61036,7 +62030,7 @@ static int gzstd_main(int argc, char ** argv)
   // stdin redirected from a regular file, before any output transaction.
   if (in && !opt.stats_json.empty()) {
     struct stat stats_st {}, input_st {};
-    if (::stat(opt.stats_json.c_str(), &stats_st) == 0
+    if (gz_stats_plain_stat(&stats_st)
         && gz_stats_target_holds_data(stats_st)
         && ::fstat(fileno(in), &input_st) == 0
         && stats_st.st_dev == input_st.st_dev
@@ -61087,14 +62081,14 @@ static int gzstd_main(int argc, char ** argv)
   // keeps the file intact until we start writing, then overwrites it at exit 0.
   // A patch being created needs its --patch-from reference just the same (v0.18.20).
   const bool dep_needed = g_dict_compress || (g_dict_patch && opt.mode == Mode::COMPRESS);
-  if (to_stdout && (dep_needed || !opt.stats_json.empty())) {
+  if (to_stdout && opt.mode != Mode::TEST && (dep_needed || !opt.stats_json.empty())) {
     struct stat stdout_st {};
     if (::fstat(fileno(stdout), &stdout_st) == 0) {
       if (dep_needed && gz_is_decode_dependency(stdout_st))
         die_usage(g_dep_what + " and output are the same file: " + g_dep_path);
       struct stat stats_st {};
       if (!opt.stats_json.empty()
-          && ::stat(opt.stats_json.c_str(), &stats_st) == 0
+          && gz_stats_plain_stat(&stats_st)
           && gz_stats_target_holds_data(stats_st)
           && stats_st.st_dev == stdout_st.st_dev
           && stats_st.st_ino == stdout_st.st_ino)
@@ -61183,13 +62177,37 @@ static int gzstd_main(int argc, char ** argv)
     // `out_is_reg` uses AT_SYMLINK_NOFOLLOW, so a symlink is no longer counted as
     // "a regular file exists here" — it is a symlink, and the routes below treat
     // it as one.
-    const bool exists = tgt_is_reg;            // was fs::is_regular_file (follows)
-    const bool replace_existing_name = exists
-        || (out_is_lnk && opt.force && (!opt.tar_mode || tgt_present));
+    //
+    // A SYMLINK AT THE OUTPUT NAME, as zstd 1.6.0 treats it (v0.18.72, zstd #4906:
+    // "no output through symbolic links").  A DANGLING one counts as an existing
+    // output: without -f the run is refused, where it used to write through the
+    // link and create its target, as zstd 1.5.7 did; with -f the link itself is
+    // replaced.  A link to a regular file is replaced with -f, as before.  A link
+    // to anything else -- /dev/null, a fifo, /dev/stdout -> /proc/self/fd/1 -- is
+    // written THROUGH, with or without -f, as zstd writes it: -f used to replace
+    // the link, which put a temporary file in /dev and failed
+    // `gzstd -f -o /dev/stdout` with exit 3.
+    // --tar never writes through a symlink (it refuses, exit 2, while its sources
+    // are protected), and zstd has no --tar to follow, so there -f still REPLACES
+    // a link to anything, as before; the dangling link joins the rest (it was
+    // refused, exit 2, even with -f).
+    const bool dangling = out_is_lnk && !tgt_present;
+    const bool exists = tgt_is_reg || dangling;   // was fs::is_regular_file (follows)
+    // ...except a link reaching a procfs fd link (/dev/stdout redirected to a
+    // file): an existing output (refused without -f, as zstd refuses it), but
+    // written through with -f, not replaced (gz_link_proc_fd; the open proves the
+    // file is that descriptor's).  Without -f the answer is the refusal either way,
+    // so the chain is not walked.
+    dev_t through_fd_dev = 0;
+    ino_t through_fd_ino = 0;
+    const bool through_fd = opt.force && !opt.tar_mode && out_is_lnk && tgt_is_reg
+                            && gz_link_proc_fd(opt.output, &through_fd_dev, &through_fd_ino);
+    const bool replace_existing_name = opt.tar_mode ? (exists || (out_is_lnk && opt.force))
+                                                    : (exists && !through_fd);
     // Where the archive's bytes land.  A NEW file at the output name when the
     // name is absent or -f/--overwrite replaces it (a symlink there is replaced,
-    // not followed); otherwise INTO what the name resolves to -- the target a
-    // dangling symlink creates, or a device or fifo written in place.
+    // not followed); otherwise INTO what the name resolves to -- a device or
+    // fifo written in place, directly or through a symlink.
     const bool out_fresh_at_name = !out_present || (replace_existing_name && opt.force);
 
     // The stats writer runs before this output is closed and opens its own
@@ -61212,31 +62230,61 @@ static int gzstd_main(int argc, char ** argv)
         }
         return p;
       };
-      // A stats symlink may point at an output that does not exist YET, so
-      // stat() cannot compare them: follow final-component symlinks by name.
-      HeldDir stats_dir;
-      stats_dir.acquire(follow_by_name(opt.stats_json).string());
-      const bool through_link = !out_fresh_at_name && out_is_lnk;
+      // Written THROUGH a link only when its target exists (a device, a fifo):
+      // a dangling one is an existing output since v0.18.72, refused without -f
+      // ("output exists", below) and replaced with it, never followed -- so it
+      // no longer collides with a stats file at its target.
+      const bool through_link = !out_fresh_at_name && out_is_lnk && !dangling;
       HeldDir through_dir;
       if (through_link) through_dir.acquire(follow_by_name(opt.output).string());
       const int final_fd = through_link ? through_dir.fd : out_dir.fd;
       const std::string & final_base = through_link ? through_dir.base : out_dir.base;
-      struct stat stats_parent_st {}, output_parent_st {}, stats_target_st {};
-      const bool same_name = stats_dir.valid() && final_fd >= 0
-          && stats_dir.base == final_base
-          && ::fstat(stats_dir.fd, &stats_parent_st) == 0
-          && ::fstat(final_fd, &output_parent_st) == 0
-          && stats_parent_st.st_dev == output_parent_st.st_dev
-          && stats_parent_st.st_ino == output_parent_st.st_ino;
+      struct stat output_parent_st {}, stats_target_st {};
+      auto same_output_name = [&](const std::string & record_name) {
+        HeldDir record_dir;
+        record_dir.acquire(record_name);
+        struct stat record_parent_st {};
+        return record_dir.valid() && record_dir.base == final_base
+            && ::fstat(record_dir.fd, &record_parent_st) == 0
+            && record_parent_st.st_dev == output_parent_st.st_dev
+            && record_parent_st.st_ino == output_parent_st.st_ino;
+      };
+      bool same_name = false;
+      if (final_fd >= 0 && ::fstat(final_fd, &output_parent_st) == 0) {
+        // Compare the captured chain even when its end does not yet exist.
+        // Replacing a link on that chain would also redirect the record's name.
+        same_name = same_output_name(g_stats_plain.create_at)
+            || (out_fresh_at_name && std::any_of(g_stats_plain.links.begin(),
+                                                g_stats_plain.links.end(), same_output_name));
+      }
       const bool same_target = !out_fresh_at_name && tgt_present
-          && ::stat(opt.stats_json.c_str(), &stats_target_st) == 0
-          && stats_target_st.st_dev == out_tst.st_dev
-          && stats_target_st.st_ino == out_tst.st_ino;
+          && gz_stats_plain_stat(&stats_target_st)
+          && stats_target_st.st_dev == (through_fd ? through_fd_dev : out_tst.st_dev)
+          && stats_target_st.st_ino == (through_fd ? through_fd_ino : out_tst.st_ino);
       // Written in place, the shared file is the output's target, and a
       // character device there (-o /dev/null) is harmless.
       if ((same_name || same_target)
           && (out_fresh_at_name || !tgt_present || gz_stats_target_holds_data(out_tst)))
         die_usage("--stats-json output is also the archive output: " + opt.stats_json);
+      // Nor THROUGH it, as a directory: `-f -o out.tzst --stats-json out.tzst/r.json`
+      // with out.tzst a symlink to a directory wrote the record there and then
+      // replaced the link with the archive, so the record's own name no longer
+      // reached it, at exit 0 (Codex, v0.18.72 round 5).  Every directory on the
+      // record's path, and on each name its chain passed through, is compared with
+      // an output name this run replaces.
+      if (out_fresh_at_name && final_fd >= 0) {
+        std::vector<std::string> names = g_stats_plain.links;
+        names.push_back(opt.stats_json);
+        names.push_back(g_stats_plain.create_at);
+        for (const std::string & nm : names) {
+          for (fs::path a = fs::path(nm).parent_path();
+               !a.empty() && a != a.root_path(); a = a.parent_path()) {
+            if (same_output_name(a.string()))
+              die_usage("--stats-json " + opt.stats_json + " is reached through the output "
+                        + opt.output + ", which this run replaces");
+          }
+        }
+      }
     }
 
     // -f installs a temporary archive over this name; --overwrite removes it
@@ -61428,13 +62476,9 @@ static int gzstd_main(int argc, char ** argv)
     } tar_src_guard{tar_src_fds};
     // (exists / replace_existing_name: computed with the output's stats, above.)
     const bool existed_before = out_present;   // final name, including dangling symlinks
-#ifdef HAVE_NVCOMP
-    // A dangling output symlink can cause open_output_verified() to create
-    // its target.  The link existed before this run, so that target is not
-    // registered as a new output for die() to remove on a no-device refusal.
-    if (opt.gpu_only && out_is_lnk && !tgt_present && !replace_existing_name)
-      gz_require_usable_gpu(opt, "before following dangling output symlink");
-#endif
+    // (A dangling output symlink is never followed since v0.18.72 -- it is an
+    // existing output, replaced with -f -- so no target is created through one,
+    // and the --gpu-only check that used to stand here before following it is gone.)
     if (exists && !opt.force) {
       die_io("output exists (use -f to overwrite): " + opt.output);
     }
@@ -61593,8 +62637,38 @@ static int gzstd_main(int argc, char ** argv)
       // is not a regular file, so the clobber guard lets it through) and on a
       // dangling symlink, breaking both — while missing nothing, because a name
       // that already held something was never the no-clobber case.
+      //
+      // A name that held something is written INTO here, and the open resolves it
+      // again: OutputExpect says what the stat above saw, and the opened file must
+      // still be that (a device or fifo; or the descriptor an fd link names).
+      OutputExpect ex;
+      if (through_fd) {
+        ex.same_file = true;
+        ex.dev = through_fd_dev;
+        ex.ino = through_fd_ino;
+        ex.id_known = true;
+        ex.side_inputs = true;
+      } else if (out_present) {
+        ex.not_regular = true;
+        if (tgt_present) {
+          ex.dev = out_tst.st_dev;
+          ex.ino = out_tst.st_ino;
+          ex.id_known = true;
+          ex.fifo = S_ISFIFO(out_tst.st_mode);
+        }
+      }
+#ifdef HAVE_NVCOMP
+      // An fd link is written in place: the open truncates the caller's file, where
+      // an atomic replacement would leave it whole until the end.  So a run that
+      // would refuse for want of a GPU refuses before the open, not after it.
+      if (through_fd)
+        gz_require_usable_gpu(opt, "before writing through an fd link");
+#endif
+#ifndef _WIN32
+      gz_fifo_gate("GZSTD_DEBUG_OUTPUT_GATE");   // after the decision, before the open
+#endif
       out = open_output_verified(opt.output, in, out_dir,
-                                 /*must_create=*/!out_present, &tar_src_ids);
+                                 /*must_create=*/!out_present, &tar_src_ids, ex);
       // Register for cleanup-on-failure only if we are CREATING a new file;
       // never register a pre-existing special target like /dev/null.
       if (!existed_before && out)
@@ -62578,7 +63652,7 @@ static int gzstd_main(int argc, char ** argv)
     // above has been printed (v0.17.87).
     if (stats_json_failed)
       die_io("--stats-json: cannot write " + opt.stats_json + ": "
-             + std::strerror(stats_json_errno));
+             + gz_stats_errstr(stats_json_errno));
     std::fclose(in);
     continue;  // next file
   }
@@ -62694,10 +63768,42 @@ static int gzstd_main(int argc, char ** argv)
       // filesystem that refuses rename while allowing writes is not something a
       // test can arrange.  Test-only.
       const char * const rename_hook = ::getenv("GZSTD_DEBUG_RENAME_FALLBACK");
+      // THE RENAME MOVES A NAME, NOT THE FILE WE WROTE (Codex, v0.18.72 round 5).
+      // A file moved onto the temp's name meanwhile was installed, and --rm then
+      // removed the input at exit 0.  So the temp's name must still be the file
+      // the cleanup registry holds (the create's own descriptor) before the
+      // rename, and the installed name must be it after: no rename syscall can
+      // check the inode it moves, so the second check is what keeps a change in
+      // the instant between from reaching --rm.  Either mismatch exits 3 with the
+      // input kept; before the rename, the old output is kept too.
+#ifndef _WIN32
+      // (No registry descriptor -- its dup failed, so cleanup is unarmed too -- is
+      // no proof either way: the install proceeds as it always did.)
+      auto ours_at = [&](const std::string & leaf) {
+        struct stat at {}, held {};
+        const int h = (int)g_tmp_filefd;
+        if (h < 0) return true;
+        return out_dir.valid()
+            && ::fstatat(out_dir.fd, leaf.c_str(), &at, AT_SYMLINK_NOFOLLOW) == 0
+            && ::fstat(h, &held) == 0 && at.st_dev == held.st_dev && at.st_ino == held.st_ino;
+      };
+      gz_fifo_gate("GZSTD_DEBUG_INSTALL_GATE");          // before the temp is checked
+      if (!rename_hook && !ours_at(tmp_base))
+        die_io("failed to finalize output file: " + tmp + " is not the file this run "
+               "wrote; the output was not replaced");
+      gz_fifo_gate("GZSTD_DEBUG_INSTALL_RENAME_GATE");   // between that check and the rename
+#endif
       const bool rename_ok =
           out_dir.valid() && !rename_hook
           && ::renameat(out_dir.fd, tmp_base.c_str(), out_dir.fd, out_dir.base.c_str()) == 0;
       const int rename_err = rename_hook ? EXDEV : errno;
+#ifndef _WIN32
+      if (rename_ok && !ours_at(out_dir.base)) {
+        clear_tmp_file();   // the name is not ours to remove
+        die_io("the output " + opt.output + " is not the file this run wrote (it was "
+               "replaced while being installed); the input was kept");
+      }
+#endif
       if (!rename_ok) {
         // THIS FALLBACK MUST REPRODUCE WHAT THE RENAME WOULD HAVE DONE, and a
         // rename REPLACES THE NAME.  It used to open the destination with a
@@ -62714,10 +63820,31 @@ static int gzstd_main(int argc, char ** argv)
         // temp back through its pathname let a parent swap redirect what gets
         // copied, even though the destination was already descriptor-bound —
         // half a transaction is not one.
+#ifndef _WIN32
+        gz_fifo_gate("GZSTD_DEBUG_RENAME_FALLBACK_GATE");   // before the temp is reopened
+#endif
         const int sfd2 = out_dir.valid()
-            ? ::openat(out_dir.fd, tmp_base.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            ? ::openat(out_dir.fd, tmp_base.c_str(),
+                       O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             : -1;
         if (sfd2 < 0) die_io("failed to finalize output file (cannot reopen " + tmp + ")");
+        // ...and the reopen is by NAME, in the held directory: it must be the temp
+        // this run wrote, the file the cleanup registry holds (g_tmp_filefd, the
+        // create's own descriptor), or a file renamed over the temp's name would
+        // be what gets installed (Codex, v0.18.72 review).  No proof, no copy;
+        // the old output is still in place.
+        {
+          struct stat re {}, ours {};
+          const int held = (int)g_tmp_filefd;
+          if (held < 0 || ::fstat(sfd2, &re) != 0 || ::fstat(held, &ours) != 0
+              || re.st_dev != ours.st_dev || re.st_ino != ours.st_ino) {
+            ::close(sfd2);
+            die_io("failed to finalize output file: " + tmp
+                   + (held < 0 ? " cannot be checked as the file this run wrote"
+                               : " is not the file this run wrote")
+                   + "; the output was not replaced");
+          }
+        }
         (void)::unlinkat(out_dir.fd, out_dir.base.c_str(), 0);
         const int dfd2 = ::openat(out_dir.fd, out_dir.base.c_str(),
                                   O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
@@ -62787,7 +63914,13 @@ static int gzstd_main(int argc, char ** argv)
           clear_tmp_file();
           die_io("failed to finalize output file (copy failed; complete output kept at " + tmp + ")");
         }
-        (void)::unlinkat(out_dir.fd, tmp_base.c_str(), 0);
+        // The copy used a held fd.  The name may have changed again while it ran:
+        // remove it only if it is still the temp (the registry's identity check),
+        // never whatever was moved there meanwhile (Codex, round 4).
+#ifndef _WIN32
+        gz_fifo_gate("GZSTD_DEBUG_RENAME_FALLBACK_DONE_GATE");   // after the copy
+#endif
+        cleanup_tmp_file();
       }
       double rename_ms = std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(
           std::chrono::steady_clock::now() - t_rename).count();
@@ -62802,7 +63935,7 @@ static int gzstd_main(int argc, char ** argv)
     // was asked for, and the source must not be removed on the strength of it.
     if (stats_json_failed)
       die_io("--stats-json: cannot write " + opt.stats_json + ": "
-             + std::strerror(stats_json_errno) + " (output kept at " + opt.output + ")");
+             + gz_stats_errstr(stats_json_errno) + " (output kept at " + opt.output + ")");
     // A SOURCE THAT DECODED WITH DAMAGE IS NEVER REMOVED (v0.17.87).  Under
     // --keep-going a corrupt archive yields what could be recovered and exits 6
     // or 7 -- and --rm then deleted the archive, the only copy that a better tool,
@@ -62973,7 +64106,7 @@ static int gzstd_main(int argc, char ** argv)
     // failed to produce the stats it was asked for.
     if (stats_json_failed)
       die_io("--stats-json: cannot write " + opt.stats_json + ": "
-             + std::strerror(stats_json_errno));
+             + gz_stats_errstr(stats_json_errno));
     if (in) std::fclose(in);  // null in --tar mode (no input FILE*)
   }
 
@@ -64350,6 +65483,35 @@ static void apply_backend_defaults(Options & opt)
     opt.backend_user_set = true;
     vlog(V_VERBOSE, opt, "[ASYMMETRIC] --cpu-share 1 puts every frame on the CPU: "
                          "no GPU is started (as --cpu-only)\n");
+  }
+  // A NAMED LEVEL ABOVE THE GPUS' OWN COMPRESSES ON THE CPUS (v0.18.72, ROADMAP
+  // 50(a)).  nvCOMP compresses at one fixed level, which lands between zstd's -1
+  // and -3 in ratio, so a hybrid run gives a level above 3 neither its ratio nor
+  // the GPUs' speed: its GPU frames are -3's or worse, and its wall clock is the
+  // CPU's own frames at the level asked for, which outlive the cards.  MEASURED,
+  // -19 of an 8 GiB tar of /usr on a 128-core host with 8 H100s, arms rotated:
+  //   hybrid (96 CPU workers)    11.7-14.3 s   4.36-4.38 GB   GPUs 74-77% of frames
+  //   hybrid -T254               15.7-17.1 s   4.24 GB        48% (more workers take
+  //                                                           more slow frames)
+  //   --cpu-only                 20-30 s       3.71 GB
+  //   --cpu-only -3               2.7 s        4.22 GB
+  // The cards finish by ~5 s; the CPU's level-19 frames then run 1-9 s each, and it
+  // had taken 132 of them before the first GPU batch, so no yield could recover
+  // that.  A level above 3 given with no backend is --cpu-only, as if given (and
+  // --adapt still grows its pool); --hybrid, --gpu-only and a GPU tuning flag use
+  // the GPUs anyway.  -3 and below keep the default: the GPU's frames are about that.
+  // Not under --calibrate, which prices the GPUs at the level it is given: its
+  // hybrid passes are skipped on a --cpu-only run (Codex review).  The run is
+  // marked, so --adapt does not file its rate as a cpu-only verdict (below).
+  if (opt.mode == Mode::COMPRESS && !opt.calibrate && !opt.backend_user_set
+      && !opt.gpu_hybrid_tuning_seen && opt.level_user_set && opt.level > GZ_GPU_LEVEL_EQUIV) {
+    opt.cpu_only = true;
+    opt.hybrid = false;
+    opt.backend_user_set = true;
+    opt.level_cpu_only = true;
+    vlog(V_VERBOSE, opt, "[BACKEND] -" + std::to_string(opt.level) + " is above the level the "
+         "GPUs compress at (about -" + std::to_string(GZ_GPU_LEVEL_EQUIV) + "): the CPUs "
+         "compress it (--hybrid or --gpu-only uses the GPUs anyway)\n");
   }
 #endif
 #if defined(HAVE_NVCOMP) && !defined(_WIN32)
@@ -66135,6 +67297,7 @@ static bool gz_raw_option_takes_value(const std::string & a)
       || a == "-X" || a == "--files-from" || a == "--format" || a == "-C"
       || a == "--directory" || a == "--verify-engine" || a == "--stats-json"
       || a == "--pinned" || a == "--gpu-order" || a == "--patch-from"
+      || a == "--patch-apply"
       || a == "-D" || a == "--dict" || a == "--dictionary"
       || a == "--filelist" || a == "--output-dir-flat"
       || a == "--output-dir-mirror" || a == "--trace") return true;
@@ -66249,6 +67412,7 @@ static void parse_zstd_params(const std::string & spec, Options & opt)
     }
     opt.zparams[k] = v;
     opt.zparams_set = true;
+    if (k == 0) opt.wlog_from = v ? "--zstd=windowLog=" + val : std::string();
     i = end == spec.size() ? end : end + 1;
     if (end != spec.size() && i == spec.size())
       die_usage("incorrect parameter: --zstd=" + spec + " (trailing comma)");
@@ -66458,6 +67622,7 @@ static void gz_resolve_file_inputs(Options & opt)
   const bool decompress_to_files = opt.mode == Mode::DECOMPRESS && !opt.list_mode;
   std::vector<std::string> files;
   std::set<std::string> followed_file_links;  // already-known -f symlinks; no extra stat per regular file
+  std::vector<std::string> unstat_names;      // skipped below, still in --output-dir-flat's collision check
   bool dropped = false;
   for (const std::string & in : opt.inputs) {
     if (in == "-") { files.push_back(in); continue; }
@@ -66472,6 +67637,7 @@ static void gz_resolve_file_inputs(Options & opt)
       gz_drop_input(opt, "can't stat " + in + " : " + std::strerror(errno) + " -- ignored",
                     EXIT_IO);
       dropped = true;
+      unstat_names.push_back(in);
       continue;
     }
     if (S_ISLNK(st.st_mode) && opt.force)
@@ -66484,6 +67650,7 @@ static void gz_resolve_file_inputs(Options & opt)
         gz_drop_input(opt, "can't stat " + in + " : " + std::strerror(errno) + " -- ignored",
                       EXIT_IO);
         dropped = true;
+        unstat_names.push_back(in);   // a dangling link is a missing input to the flat check too
         continue;
       }
       is_dir = S_ISDIR(st.st_mode);
@@ -66576,13 +67743,47 @@ static void gz_resolve_file_inputs(Options & opt)
       kept.push_back(std::move(f));
     }
     files.swap(kept);
+    // --output-dir-flat: TWO INPUTS WITH ONE OUTPUT NAME REFUSE THE RUN (v0.18.72,
+    // as zstd 1.6.0 does, its #4974).  zstd 1.5.7 warned and wrote both to one
+    // name; gzstd skipped the later input, or with -f let the last one win.  zstd
+    // 1.6.0 compares every input's output name before any work and processes
+    // NONE when two coincide, with or without -f.  The list is the one zstd
+    // checks: after -r's walk, with --exclude-compressed's skips and links
+    // skipped without -f already gone, and a missing input still in it (skipped
+    // above as "can't stat", but zstd names it in the check).
+    if (!mirror && files.size() + unstat_names.size() > 1) {
+      std::vector<std::pair<std::string, std::string>> named;   // (output, input)
+      for (size_t k = 0; k < files.size(); ++k)
+        if (files[k] != "-") named.emplace_back(outs[k], files[k]);
+      for (const std::string & f : unstat_names) {
+        const std::string derived = derive_output(f, opt.mode);
+        const size_t slash = derived.find_last_of('/');
+        named.emplace_back(gz_path_join(opt.out_dir_flat, slash == std::string::npos
+                                        ? derived : derived.substr(slash + 1)), f);
+      }
+      std::map<std::string, std::string> first;   // output -> the first input with it
+      bool collide = false;
+      for (const auto & [out, in] : named) {
+        const auto ins = first.emplace(out, in);
+        if (ins.second) continue;
+        collide = true;
+        if (opt.verbosity >= V_ERROR)
+          std::fprintf(stderr, "gzstd: %s and %s map to the same output file name, %s\n",
+                       ins.first->second.c_str(), in.c_str(), out.c_str());
+      }
+      if (collide)
+        die_usage("--output-dir-flat " + opt.out_dir_flat + ": multiple input files map to "
+                  "the same output file name, so no files were processed; "
+                  "--output-dir-mirror can preserve the input directory structure");
+    }
   }
 
   // 3. A multi-file run skips an input whose output exists (no -f) and goes on,
   // as zstd does; it used to stop the whole run at the first one.  Two inputs
-  // with one output (--output-dir-flat over a tree): the later one is skipped,
-  // or with -f the last one wins after zstd's warning -- but never under --rm,
-  // which would delete both inputs and keep only one output.
+  // with one output (-d of a.tar.zst and a.tzst side by side; --output-dir-flat
+  // refuses its own collisions above): the later one is skipped, or with -f the
+  // last one wins after zstd's warning -- but never under --rm, which would
+  // delete both inputs and keep only one output.
   if (to_files && files.size() > 1) {
     std::vector<std::string> kept, kept_outs;
     std::map<std::string, std::string> seen;   // output -> the input it came from
@@ -66768,8 +67969,17 @@ static void gz_resolve_file_inputs(Options & opt)
       } else {
         seen.emplace(out_key, f);
       }
-      struct stat ost {};
-      if (!opt.force && ::stat(out.c_str(), &ost) == 0 && S_ISREG(ost.st_mode)) {
+      struct stat ost {}, olst {};
+      // Occupied: a regular file, or a DANGLING symlink (v0.18.72, as zstd 1.6.0
+      // counts one; the per-file open refuses it too, but that would end the run
+      // here instead of skipping this input).
+      // Under -f nothing below is consumed: the per-file open decides how to
+      // replace the output, so the probes are skipped.
+      const bool out_seen = !opt.force && ::stat(out.c_str(), &ost) == 0;
+      const bool out_reg = out_seen && S_ISREG(ost.st_mode);
+      const bool out_dangling = !opt.force && !out_seen && errno == ENOENT
+          && ::lstat(out.c_str(), &olst) == 0 && S_ISLNK(olst.st_mode);
+      if (!opt.force && (out_reg || out_dangling)) {
         bool freed_by_earlier_input = false;
         if (opt.rm_requested && !earlier_rm_inputs.empty()) {
           // The per-file loop removes a successful earlier input before it
@@ -67147,11 +68357,38 @@ static Options parse_args(int argc, char ** argv)
     }
     else if (a == "--best") { opt.best_flag = true; opt.level = 19; opt.level_user_set = true; }
     else if (a == "--ultra") { opt.ultra = true; }
+    // --max (zstd 1.5.7, v0.18.72; refused as unknown until now): zstd's
+    // setMaxCompression -- every search parameter at its limit, --ultra and --long
+    // -- at its position, so a later --zstd= changes a field, and a later --long=N
+    // leaves the window at the limit, as in zstd ("only set windowLog if not
+    // already set").  One frame, as zstd's: --sliding-window (after the loop).
+    else if (a == "--max") {
+      if (sizeof(void *) == 4) die_usage("--max is incompatible with 32-bit mode");
+      opt.max_flag = true;
+      opt.ultra = true;
+      opt.zparams[0] = ZSTD_WINDOWLOG_MAX;
+      opt.wlog_from = "--max";
+      opt.zparams[1] = ZSTD_CHAINLOG_MAX;
+      opt.zparams[2] = ZSTD_HASHLOG_MAX;
+      opt.zparams[3] = ZSTD_SEARCHLOG_MAX;
+      opt.zparams[4] = ZSTD_MINMATCH_MIN;
+      opt.zparams[5] = ZSTD_TARGETLENGTH_MAX;
+      opt.zparams[6] = ZSTD_STRATEGY_MAX;
+      opt.zparams[7] = ZSTD_OVERLAPLOG_MAX;
+      opt.zparams[8] = ZSTD_LDM_HASHLOG_MAX;
+      opt.zparams[9] = 16;                           // zstd's heuristic
+      opt.zparams[10] = ZSTD_LDM_BUCKETSIZELOG_MAX;
+      opt.zparams[11] = 0;                           // derived, as zstd leaves it
+      opt.zparams_set = true;
+      // Long-distance matching, zstd's ldmFlag; the window is the windowLog above
+      // (see --long for how the two combine).
+      opt.long_wlog = 27;
+    }
     else if (a == "--cpu-only") { opt.cpu_only = true; opt.backend_user_set = true; }
     else if (a == "--sliding-window") opt.sliding_window = true;
     else if (a == "--hybrid") { opt.hybrid = true; opt.backend_user_set = true; opt.hybrid_literal = true; }
     else if (a.rfind("-T", 0) == 0 && a.size() > 2) {
-      thread_option_seen = true;
+      thread_option_seen = true; opt.single_thread = false;   // the last of -T# and --single-thread wins, as in zstd
       std::string val = a.substr(2);
       if (!val.empty() && val[0] == '=') val = val.substr(1);
       if (val.empty()) die_usage("missing value for -T");
@@ -67165,7 +68402,7 @@ static Options parse_args(int argc, char ** argv)
       opt.cpu_threads = (th == 0) ? -1 : th;
     }
     else if (a == "-T" || a == "--threads" || a.rfind("--threads=", 0) == 0) {
-      thread_option_seen = true;
+      thread_option_seen = true; opt.single_thread = false;   // the last of -T# and --single-thread wins, as in zstd
       // Value forms: `--threads=N` (attached), or `-T N` / `--threads N`
       // (separate).  Only consume the next token as the count when it actually
       // looks like an integer — a bare `-T` (e.g. `-T --cpu-only`, `-T file.zst`,
@@ -67377,7 +68614,7 @@ static Options parse_args(int argc, char ** argv)
     }
     else if (a.rfind("--auto-threads=", 0) == 0) {}
     // Real mapping: --single-thread ≈ -T 1
-    else if (a == "--single-thread") { thread_option_seen = true; opt.cpu_threads = 1; }
+    else if (a == "--single-thread") { thread_option_seen = true; opt.cpu_threads = 1; opt.single_thread = true; }
     // Warn no-ops: zstd features gzstd does not implement.
     // (Bare --adapt is a REAL gzstd flag since v0.15.0 — the adaptive
     // governor — parsed above; it deliberately takes over zstd's flag of
@@ -67404,7 +68641,16 @@ static Options parse_args(int argc, char ** argv)
           die_usage("--long=" + v + " is out of range: a window log is 10 to 31 "
                     "(a window of 2^N bytes), as in zstd");
       }
+      // ZSTD'S ONE WINDOW (v0.18.72, Codex review).  zstd keeps one windowLog,
+      // which --zstd=windowLog= and --max set, which --long=N fills only when it is
+      // unset ("only set windowLog if not already set by --zstd"), and which
+      // --zstd=wlog=0 unsets -- leaving long-distance matching to libzstd's own
+      // window, 2^27.  Kept the same way here, at each option's position, so the
+      // order of --long and a later reset counts as in zstd: --max --long=23
+      // --zstd=wlog=0 is 2^27, --max --zstd=wlog=0 --long=23 is 2^23.  long_wlog
+      // is the long-distance switch; the window is zparams[0].
       opt.long_wlog = wl;
+      if (opt.zparams[0] == 0) { opt.zparams[0] = wl; opt.wlog_from = "--long=" + std::to_string(wl); }
     }
     // --patch-from=OLD / --patch-from OLD, zstd's spellings.  Recorded here;
     // what it means depends on the final mode (the dictionary block below).
@@ -67419,6 +68665,44 @@ static Options parse_args(int argc, char ** argv)
         die_usage(a + " needs a reference file, not the option '"
                   + std::string(argv[i + 1]) + "'");
       opt.patch_from = argv[++i];
+    }
+    // --patch-apply=OLD / --patch-apply OLD (v0.18.72): zstd 1.6.0's name for
+    // -d --patch-from=OLD, which it sets as one option (#4350): decompression,
+    // the reference, and the window limit lifted -- as -d --patch-from lifts it here.
+    else if (a.rfind("--patch-apply=", 0) == 0 || a == "--patch-apply") {
+      if (a.size() > 13) {
+        opt.patch_from = a.substr(std::strlen("--patch-apply="));
+        if (opt.patch_from.empty()) die_usage("missing value for --patch-apply");
+      } else {
+        if (i + 1 >= argc || argv[i + 1][0] == '\0') die_usage("missing value for " + a);
+        if (argv[i + 1][0] == '-')
+          die_usage(a + " needs a reference file, not the option '"
+                    + std::string(argv[i + 1]) + "'");
+        opt.patch_from = argv[++i];
+      }
+      opt.mode = Mode::DECOMPRESS;
+      // zstd sets memLimit to the format's maximum here, over an earlier -M; a later
+      // -M still sets it (Codex review).  No -M is the lifted limit (apply_decode_options).
+      opt.mem_limit_bytes = 0;
+    }
+    // zstd 1.6.0's long names for -B#'s value (#4329): --jobsize=# for a
+    // compression job, --split=# for --train's sample blocks, and the older,
+    // hidden --block-size=#.  One variable in zstd, as here, so any of them
+    // means either; they take zstd's NEXT_TSIZE (a size_t), -B# its 32 bits.
+    else if (a == "--jobsize" || a.rfind("--jobsize=", 0) == 0
+          || a == "--split" || a.rfind("--split=", 0) == 0
+          || a == "--block-size" || a.rfind("--block-size=", 0) == 0) {
+      const size_t eq = a.find('=');
+      const std::string flag = a.substr(0, eq);
+      std::string v;
+      if (eq != std::string::npos) v = a.substr(eq + 1);
+      else {
+        if (i + 1 >= argc || argv[i + 1][0] == '\0') die_usage("missing value for " + flag);
+        if (argv[i + 1][0] == '-') die_usage(flag + " needs a number, not the option '" + std::string(argv[i + 1]) + "'");
+        v = argv[++i];
+      }
+      opt.train_block_size = zstd_size_value(flag, v);
+      opt.train_block_flag = flag + "=#";
     }
     else if (a == "--rsyncable") {
       opt.rsyncable = true;   // real under --sliding-window; warned about otherwise (after the loop)
@@ -67580,6 +68864,18 @@ static Options parse_args(int argc, char ** argv)
       opt.mem_limit_bytes = parse_mem_bytes("--memlimit", argv[++i]);
       g_mem_bare_spelling = a + " " + argv[i];
     }
+    // --memlimit-decompress[=]# (v0.18.72): zstd's hidden third name for the same
+    // limit.  zstd 1.5.7 read the joined form as --memlimit followed by garbage
+    // (#4916, fixed in 1.6.0); it was an unknown option here.
+    else if (a.rfind("--memlimit-decompress=", 0) == 0) {
+      opt.mem_limit_bytes = parse_mem_bytes("--memlimit-decompress", a.substr(22));
+      g_mem_bare_spelling = a;
+    }
+    else if (a == "--memlimit-decompress") {
+      if (i + 1 >= argc) die_usage("missing value for --memlimit-decompress");
+      opt.mem_limit_bytes = parse_mem_bytes("--memlimit-decompress", argv[++i]);
+      g_mem_bare_spelling = a + " " + argv[i];
+    }
     else if (a.rfind("--memory=", 0) == 0) {
       opt.mem_limit_bytes = parse_mem_bytes("--memory", a.substr(9));
       g_mem_bare_spelling = a;
@@ -67597,6 +68893,7 @@ static Options parse_args(int argc, char ** argv)
       // zstd's -B#: in --train it splits samples into #-byte blocks (the
       // block-size check and the compress-mode warning are after the loop).
       opt.train_block_size = zstd_u32_value("-B", a.substr(2));
+      opt.train_block_flag = "-B#";
     }
     else if (a == "-B") {
       // A BARE -B TAKES NO VALUE (v0.17.87).  zstd's form is -B# with the number
@@ -67749,6 +69046,16 @@ static Options parse_args(int argc, char ** argv)
   if (opt.tar_exclude_vcs)
     for (const char * pat : VCS_EXCLUDES) opt.tar_excludes.push_back(pat);
 
+  // --max (v0.18.72) is ONE zstd frame at every parameter's limit, as zstd's:
+  // --sliding-window's writer, the one that takes zstd's parameters.  A GPU
+  // backend named with it is refused below, with nvCOMP's reason.
+  if (opt.max_flag && opt.mode == Mode::COMPRESS) {
+    if (opt.tar_mode)
+      die_usage("--max is incompatible with --tar: --max writes one zstd frame, and a "
+                "--tar archive is indexed frames");
+    if (!(opt.gpu_only || opt.hybrid || opt.gds_only || opt.direct_stage))
+      opt.sliding_window = true;
+  }
   if (opt.tar_mode) {
 #ifdef _WIN32
     die_usage("--tar is not supported on this platform");
@@ -67841,12 +69148,19 @@ static Options parse_args(int argc, char ** argv)
     // --rsyncable: zstd's is a property of its multithreaded single frame, and
     // gzstd's independent frames start at fixed offsets -- one inserted byte moves
     // every later boundary, which is exactly what rsync-friendliness must avoid.
+    // zstd refuses --rsyncable in its single-thread mode ("Rsyncable mode is not
+    // compatible with single thread mode", exit 1; 1.5.7 and 1.6.0 alike).  Now
+    // that --single-thread is that mode for zstd's frame (v0.18.72), the pair is
+    // refused here too, rather than writing the frame without --rsyncable.
+    if (opt.rsyncable && opt.single_thread && opt.mode == Mode::COMPRESS && !opt.list_mode)
+      die_usage("--rsyncable is not compatible with --single-thread (zstd's mode with no "
+                "worker threads), as in zstd; -T1 keeps one worker");
     if (opt.rsyncable && opt.mode == Mode::COMPRESS && !opt.sliding_window)
       warn_ignored_zstd_opt("--rsyncable", "gzstd's frames are cut at fixed offsets; "
                                            "it applies with --sliding-window");
     if (opt.train_block_size && !(opt.mode == Mode::COMPRESS && !opt.list_mode
                                   && (opt.sliding_window || !opt.patch_from.empty())))
-      warn_ignored_zstd_opt("-B#", "use --chunk-size N (MiB) for frame size");
+      warn_ignored_zstd_opt(opt.train_block_flag, "use --chunk-size N (MiB) for frame size");
   }
   // zstd's context switches (v0.18.20 for patches, v0.18.21 for --sliding-window):
   // their values are checked only where they reach a context, so the runs that
@@ -67942,9 +69256,10 @@ static Options parse_args(int argc, char ** argv)
   // it would silently lack what was asked for.  On decompression --long only
   // sets the window limit, and --zstd= means nothing (zstd ignores it there too).
   if ((opt.long_wlog || opt.zparams_set) && opt.mode == Mode::COMPRESS) {
-    const std::string flag = opt.long_wlog ? "--long" : "--zstd=";
-    const std::string why = opt.long_wlog ? " (nvCOMP has no long-distance matching)"
-                                          : " (nvCOMP takes none of zstd's parameters)";
+    const std::string flag = opt.max_flag ? "--max" : opt.long_wlog ? "--long" : "--zstd=";
+    const std::string why = opt.long_wlog && !opt.max_flag
+                          ? " (nvCOMP has no long-distance matching)"
+                          : " (nvCOMP takes none of zstd's parameters)";
     if (opt.gds_only)     die_usage(flag + " is incompatible with --gds-only" + why);
     if (opt.direct_stage) die_usage(flag + " is incompatible with --direct-stage" + why);
     if (opt.gpu_only)     die_usage(flag + " is incompatible with --gpu-only" + why);

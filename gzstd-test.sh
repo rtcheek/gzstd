@@ -81,6 +81,47 @@ if [[ -z "$GZSTD" ]]; then
 fi
 GZSTD=$(realpath "$GZSTD")
 
+# BYTE-IDENTITY ORACLES NEED THE SAME libzstd ON BOTH SIDES.  Cells that compare
+# gzstd's frames with zstd's ask same_zstd_lib: the zstd CLI's version equals
+# the one gzstd reports linking.  Until v0.18.72 each such cell hard-coded
+# 1.5.7, so a host with any other matched pair skipped them all.
+ZSTD_CLI_VER=$(zstd --version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+ZSTD_CLI_VER=${ZSTD_CLI_VER#v}
+GZ_ZSTD_VER=$("$GZSTD" --version 2>/dev/null | grep -oE '\[zstd [0-9]+\.[0-9]+\.[0-9]+' | head -1)
+GZ_ZSTD_VER=${GZ_ZSTD_VER#\[zstd }
+same_zstd_lib() { [[ -n "$ZSTD_CLI_VER" && "$ZSTD_CLI_VER" == "$GZ_ZSTD_VER" ]]; }
+# ...and, for an oracle that needs zstd's worker threads, a libzstd built with them.
+same_zstd_lib_mt() { same_zstd_lib && [[ $("$GZSTD" --version 2>/dev/null) == *", multithreaded]"* ]]; }
+# ...and, for behaviour a zstd release changed, a CLI at least that release.
+zstd_cli_at_least() { [[ -n "$ZSTD_CLI_VER" && $(printf '%s\n%s\n' "$1" "$ZSTD_CLI_VER" | sort -V | head -1) == "$1" ]]; }
+# zstd 1.5.1's CLI sets --no-row-match-finder to 1, which its own library (whose
+# switch 1.5.1 renumbered) reads as ENABLE, and --row-match-finder the reverse;
+# 1.5.4's is right (1.5.2 and 1.5.3 not checked).  No oracle for those flags there.
+zstd_cli_row_mf_swapped() { zstd_cli_at_least 1.5.1 && ! zstd_cli_at_least 1.5.4; }
+# ...and for what gzstd can do with the libzstd it was built against (1.4.4 up).
+gz_lib_at_least() { [[ -n "$GZ_ZSTD_VER" && $(printf '%s\n%s\n' "$1" "$GZ_ZSTD_VER" | sort -V | head -1) == "$1" ]]; }
+# The reason an identity cell gives when the two sides are different libraries.
+ZSTD_LIB_PAIR="zstd CLI ${ZSTD_CLI_VER:-none}, gzstd built against libzstd ${GZ_ZSTD_VER:-?}"
+# The dictionary ID a zstd frame's header names (0: none; -1: not a zstd frame),
+# read from the header itself -- zstd -lv prints it only from 1.5.x, so a cell
+# that asked it passed "no ID" vacuously and failed "ID 1111" on an older zstd.
+# A --patch-from patch of NEW against OLD for the cells that test DECODING one:
+# zstd's own where its CLI has --patch-from (zstd 1.4.5), else gzstd's -- the same
+# format.  The cells that need zstd's own bytes say so and skip.
+make_patch() {   # make_patch OLD NEW OUT [flags...]
+  if zstd_cli_at_least 1.4.5; then zstd -q -f "${@:4}" --patch-from="$1" "$2" -o "$3"
+  else "$GZSTD" -q -f "${@:4}" --patch-from="$1" "$2" -o "$3"; fi
+}
+frame_dict_id() {
+  local b n off id=0 i
+  b=($(od -An -tu1 -N18 "$1" 2>/dev/null))
+  [[ ${#b[@]} -ge 6 && ${b[0]} -eq 40 && ${b[1]} -eq 181 && ${b[2]} -eq 47 && ${b[3]} -eq 253 ]] || { echo -1; return; }
+  case $(( b[4] & 3 )) in 0) n=0;; 1) n=1;; 2) n=2;; 3) n=4;; esac
+  off=$(( (b[4] >> 5) & 1 ? 5 : 6 ))   # no window descriptor in a single-segment frame
+  for (( i = n - 1; i >= 0; i-- )); do id=$(( id * 256 + b[off + i] )); done
+  echo $id
+}
+
 TMPDIR=$(mktemp -d /tmp/gzstd-test.XXXXXX)
 # -T: collect every result's wall time here for the end-of-run summary.  Lives in
 # TMPDIR so the existing cleanup takes it; the per-line times print regardless.
@@ -633,8 +674,23 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=631
-$EXTENSIVE && EXPECTED_TESTS=981
+EXPECTED_TESTS=634
+$EXTENSIVE && EXPECTED_TESTS=996
+# v0.18.72 (zstd 1.6.0): +11 -e cells, no GPU (--patch-apply; --jobsize/--split/--block-size
+# as -B#; --memlimit-decompress and the G suffixes; --train skips a sample it cannot stat;
+# --sliding-window --single-thread is zstd's frame with no workers; -o /dev/stdout is
+# written through; a dangling output link is an existing output among several inputs;
+# --output-dir-flat counts a missing input and -d's outputs; an output written into
+# refuses a name changed before its open; --stats-json refuses a record name changed
+# during the run; -d --tar --direct's tail goes only into its member): -e 981 -> 992.
+# Round 3 (Codex): +1 default cell (the rename fallback installs only the temp this
+# run wrote): 631 -> 632, -e 992 -> 993.  Round 4: arms only, no new cells.  The flat
+# collision cells, the output-shape matrices (+3 rows each, a link to /dev/null), and the
+# cells that pinned 1.5.7's dangling-link rules changed their expectations, not their count.
+# Then ROADMAP 50(a) and --max: +2 default cells, any build (a level above 3 keeps the
+# default off the GPUs -- skipped, not dropped, by a build without nvCOMP; the one-frame
+# pool takes the workers the memory holds) and +1 -e cell (--max): 632 -> 634, -e 993 ->
+# 996; no-GPU deltas unchanged.  Three cells whose -19 meant hybrid name --hybrid now.
 # v0.18.71: +3 default cells, no GPU (--adapt's CPU compress pool opens parked workers a
 # step at a time and keeps a step that pays; remembers the count per level; parks
 # nothing without --adapt or under -T, and its parked workers leave): 628 -> 631,
@@ -1092,8 +1148,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=204   # + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=290   # + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=205   # + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=291   # + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -2350,6 +2406,47 @@ grep -q 'did not exist when the extraction began' "$TC/e" || why+=" made-dir-mes
 tc_go 0 beside -d --tar "$TC/a.tzst" -C "$TC/x" --stats-json "$TC/x/r.json"
 [[ "$(sk_get "$TC/x/r.json" input_bytes)" == "$(stat -c %s "$TC/g.tzst")" ]] || why+=" beside-record"
 tc_go 0 dev-null -d --tar "$TC/a.tzst" -C "$TC/x" --stats-json /dev/null
+# The record target approved at startup also governs the extraction's write.
+ln -s /dev/null "$TC/record-link"
+mkfifo "$TC/stats-gate"
+GZSTD_DEBUG_STATS_ARM_GATE="$TC/stats-gate" timeout --foreground -k 10 60 \
+  "$GZSTD" -q --cpu-only -d --tar "$TC/a.tzst" -C "$TC/x" \
+  --stats-json "$TC/record-link" 2>"$TC/e" &
+tc_pid=$!; tc_rc=0
+timeout 30 sh -c 'exec 9>"$1" && ln -sfn a.tzst "$2" && printf go >&9' \
+  sh "$TC/stats-gate" "$TC/record-link" || why+=" retarget:gate"
+wait "$tc_pid" || tc_rc=$?
+[[ $tc_rc -eq 3 ]] && grep -q 'the record was not written over it' "$TC/e" || why+=" retarget:exit=$tc_rc"
+cmp -s "$TC/a.tzst" "$TC/g.tzst" || why+=" retarget:archive-replaced"
+# Round 5 (Codex): the extractor's open of the record is checked against what its
+# check saw (a retarget between them truncated the archive at exit 0), and each
+# archive, opened by name after the start-of-run checks, is compared with the
+# record (a name retargeted onto the record was read, then replaced with JSON).
+tc_gated() {   # tc_gated WANT LABEL GATE-ENV CHANGE GZSTD-ARGS... (CHANGE: an sh command line)
+  local want=$1 label=$2 genv=$3 change=$4 pid rc=0; shift 4
+  rm -f "$TC/gate"; mkfifo "$TC/gate"
+  env "$genv=$TC/gate" timeout --foreground -k 10 60 "$GZSTD" -q --cpu-only "$@" 2>"$TC/e" &
+  pid=$!
+  timeout 30 sh -c 'exec 9>"$1" || exit 1; eval "$2" || exit 1; printf go >&9' sh "$TC/gate" "$change" \
+    || why+=" $label:gate"
+  wait "$pid" || rc=$?
+  [[ $rc -eq $want ]] || why+=" $label:exit=$rc"
+}
+rm -rf "$TC/x"; mkdir "$TC/x"; cp "$TC/g.tzst" "$TC/a.tzst"; cp "$TC/g.tzst" "$TC/b.tzst"
+ln -sfn /dev/null "$TC/rec-w"
+tc_gated 3 write-gate GZSTD_DEBUG_STATS_WRITE_GATE "ln -sfn '$TC/a.tzst' '$TC/rec-w'" \
+  -d --tar "$TC/a.tzst" -C "$TC/x" --stats-json "$TC/rec-w"
+grep -q 'the record was not written over it' "$TC/e" || why+=" write-gate:message"
+cmp -s "$TC/a.tzst" "$TC/g.tzst" || why+=" write-gate:archive-replaced"
+ln -sfn "$TC/a.tzst" "$TC/cur"
+tc_gated 2 test-open-gate GZSTD_DEBUG_TAR_OPEN_GATE "ln -sfn '$TC/b.tzst' '$TC/cur'" \
+  -t --tar "$TC/cur" --stats-json "$TC/b.tzst"
+grep -q 'also an input' "$TC/e" || why+=" test-open-gate:message"
+cmp -s "$TC/b.tzst" "$TC/g.tzst" || why+=" test-open-gate:replaced"
+rm -rf "$TC/x"; mkdir "$TC/x"; ln -sfn "$TC/a.tzst" "$TC/cur"
+tc_gated 2 extract-open-gate GZSTD_DEBUG_TAR_OPEN_GATE "ln -sfn '$TC/b.tzst' '$TC/cur'" \
+  -d --tar "$TC/cur" -C "$TC/x" --stats-json "$TC/b.tzst"
+cmp -s "$TC/b.tzst" "$TC/g.tzst" || why+=" extract-open-gate:replaced"
 tc_go 3 unwritable -d --tar "$TC/a.tzst" -C "$TC/x" --stats-json "$TC/no/dir/r.json"
 tc_kept unwritable; grep -q 'cannot write' "$TC/e" || why+=" unwritable-message"
 tc_go 3 test-unwritable -t --tar "$TC/a.tzst" --stats-json "$TC/no/dir/r.json"
@@ -2912,7 +3009,7 @@ PYEOF
   timeout 120 "$GZSTD" -q -f -D "$DICTD/a.dict" --verify --verify-retries=1 "$DICTD/empty" \
     -o "$DICTD/ce.zst" 2>"$DICTD/err" || rc=$?
   LAST_TEST_MS=$(( $(now_ms) - t0 ))
-  if [[ $rc -eq 0 ]] && zstd -lv "$DICTD/ce.zst" 2>/dev/null | grep -q "DictID: 1111" \
+  if [[ $rc -eq 0 && $(frame_dict_id "$DICTD/ce.zst") == 1111 ]] \
      && zstd -q -t -D "$DICTD/a.dict" "$DICTD/ce.zst" 2>/dev/null; then
     pass "-D on an empty input: the frame names the dictionary, --verify passes"
   else
@@ -2923,7 +3020,7 @@ PYEOF
   t0=$(now_ms); rc=0
   "$GZSTD" -q -f -D "$DICTD/a.dict" --no-dictID "$DICTD/part.00" -o "$DICTD/cn.zst" 2>"$DICTD/err" || rc=$?
   LAST_TEST_MS=$(( $(now_ms) - t0 ))
-  if [[ $rc -eq 0 ]] && ! zstd -lv "$DICTD/cn.zst" 2>/dev/null | grep -q "DictID: 1111" \
+  if [[ $rc -eq 0 && $(frame_dict_id "$DICTD/cn.zst") == 0 ]] \
      && zstd -q -d -c -D "$DICTD/a.dict" "$DICTD/cn.zst" 2>/dev/null | cmp -s - "$DICTD/part.00"; then
     pass "--no-dictID omits the dictionary ID; -D still decodes it"
   else
@@ -2962,16 +3059,20 @@ PYEOF
   # a dictionary, so reading it as one (-D) fails -- the control proves it.
   head -c 2000000 "$DICTD/body.json" > "$DICTD/old.bin"
   { cat "$DICTD/old.bin"; echo "a changed tail"; } > "$DICTD/new.bin"
-  zstd -q -f --patch-from="$DICTD/old.bin" "$DICTD/new.bin" -o "$DICTD/patch.zst"
-  t0=$(now_ms); rc=0
-  "$GZSTD" -q -d -c --patch-from="$DICTD/old.bin" "$DICTD/patch.zst" > "$DICTD/new.out" 2>"$DICTD/err" || rc=$?
-  LAST_TEST_MS=$(( $(now_ms) - t0 ))
-  [[ $rc -eq 0 ]] && files_match "$DICTD/new.bin" "$DICTD/new.out" \
-    && pass "-d --patch-from=OLD decodes a zstd --patch-from patch" \
-    || fail "-d --patch-from=OLD decodes a zstd --patch-from patch" "rc=$rc: $(head -c 200 "$DICTD/err" | tr '\n' ' ')"
+  make_patch "$DICTD/old.bin" "$DICTD/new.bin" "$DICTD/patch.zst"
+  if zstd_cli_at_least 1.4.5; then
+    t0=$(now_ms); rc=0
+    "$GZSTD" -q -d -c --patch-from="$DICTD/old.bin" "$DICTD/patch.zst" > "$DICTD/new.out" 2>"$DICTD/err" || rc=$?
+    LAST_TEST_MS=$(( $(now_ms) - t0 ))
+    [[ $rc -eq 0 ]] && files_match "$DICTD/new.bin" "$DICTD/new.out" \
+      && pass "-d --patch-from=OLD decodes a zstd --patch-from patch" \
+      || fail "-d --patch-from=OLD decodes a zstd --patch-from patch" "rc=$rc: $(head -c 200 "$DICTD/err" | tr '\n' ' ')"
+  else
+    skip "-d --patch-from=OLD decodes a zstd --patch-from patch" "zstd CLI $ZSTD_CLI_VER has no --patch-from (zstd 1.4.5)"
+  fi
   { printf '\x37\xa4\x30\xec'; head -c 3000 "$DICTD/body.json"; } > "$DICTD/magic.bin"
   { head -c 2000 "$DICTD/magic.bin"; echo " changed"; } > "$DICTD/newm.bin"
-  zstd -q -f --patch-from="$DICTD/magic.bin" "$DICTD/newm.bin" -o "$DICTD/pm.zst"
+  make_patch "$DICTD/magic.bin" "$DICTD/newm.bin" "$DICTD/pm.zst"
   t0=$(now_ms); rc=0; rcc=0
   "$GZSTD" -q -d -c --patch-from="$DICTD/magic.bin" "$DICTD/pm.zst" > "$DICTD/newm.out" 2>"$DICTD/err" || rc=$?
   "$GZSTD" -q -d -c -D "$DICTD/magic.bin" "$DICTD/pm.zst" >/dev/null 2>&1 || rcc=$?
@@ -2994,12 +3095,18 @@ PYEOF
   # the -22 arm could not catch a run that fell back to 19.
   awk 'NR % 97 == 0 { sub(/member/, "admin") } NR % 389 == 0 { print "{\"inserted\":" NR "}" } { print }' \
     "$DICTD/old.bin" > "$DICTD/newe.bin"
-  # Bitstream equality requires the same libzstd version on both sides.
-  if [[ $(zstd --version 2>/dev/null) == *v1.5.7* \
-        && $("$GZSTD" --version 2>/dev/null) == *"zstd 1.5.7"* ]]; then
-  t0=$(now_ms); why=""
+  # Bitstream equality requires the same libzstd version on both sides, and a
+  # zstd CLI with --patch-from (1.4.5).
+  if same_zstd_lib && zstd_cli_at_least 1.4.5; then
+  t0=$(now_ms); why=""; pz_note=""
   for lv in $pz_levels; do
     zstd -q -f -$lv --patch-from="$DICTD/old.bin" "$DICTD/newe.bin" -o "$DICTD/pzz.$lv.zst" 2>/dev/null
+    # zstd before 1.5.7 reduces -22 to 19 without --ultra, patch or not ("compression
+    # level higher than max, reduced to 19"); gzstd takes 20-22 for a patch as
+    # zstd 1.5.7 and 1.6.0 do, so there is no oracle for -22 there.
+    if (( lv > 19 )) && ! zstd_cli_at_least 1.5.7 && cmp -s "$DICTD/pzz.19.zst" "$DICTD/pzz.$lv.zst"; then
+      pz_note+=" -$lv(zstd $ZSTD_CLI_VER reduces it to 19)"; continue
+    fi
     rc=0; "$GZSTD" -q -f -$lv --patch-from="$DICTD/old.bin" "$DICTD/newe.bin" -o "$DICTD/pzg.$lv.zst" 2>"$DICTD/err" || rc=$?
     { [[ $rc -eq 0 ]] && cmp -s "$DICTD/pzz.$lv.zst" "$DICTD/pzg.$lv.zst"; } || why+=" -$lv(rc=$rc)"
   done
@@ -3026,6 +3133,9 @@ PY
                  "3 -B512K new" "3 --size-hint=64K new" "3 --size-hint=8192M new"; do
     read -r pz_lv pz_flag pz_in <<<"$pz_case"
     (( ++pz_variant ))
+    if [[ $pz_flag == --no-row-match-finder ]] && zstd_cli_row_mf_swapped; then
+      pz_note+=" $pz_flag(zstd $ZSTD_CLI_VER's CLI swaps it)"; continue
+    fi
     # A single-threaded libzstd cannot apply -B's worker job size.  Keep the
     # other patch comparisons on that supported build, as for sliding-window.
     if [[ $pz_flag == -B* && $("$GZSTD" --version 2>/dev/null) != *"multithreaded]"* ]]; then
@@ -3034,8 +3144,11 @@ PY
     pz_input="$DICTD/newe.bin"; [[ $pz_in == lit ]] && pz_input="$DICTD/pz-literals.bin"
     zstd -q -f -$pz_lv --patch-from="$DICTD/old.bin" "$pz_input" \
       -o "$DICTD/pzz.base$pz_variant.zst" 2>/dev/null
-    zstd -q -f -$pz_lv "$pz_flag" --patch-from="$DICTD/old.bin" "$pz_input" \
-      -o "$DICTD/pzz.opt$pz_variant.zst" 2>/dev/null
+    zrc=0; zstd -q -f -$pz_lv "$pz_flag" --patch-from="$DICTD/old.bin" "$pz_input" \
+      -o "$DICTD/pzz.opt$pz_variant.zst" 2>/dev/null || zrc=$?
+    # A zstd without the flag (--no-row-match-finder came in 1.5.0) cannot be the
+    # oracle for it; gzstd on that library warns that it is ignored, as documented.
+    if [[ $zrc -ne 0 ]]; then pz_note+=" $pz_flag(not in zstd $ZSTD_CLI_VER)"; continue; fi
     # zstd's CLI may also lack worker threads and accept -B without effect.
     # That reference cannot discriminate a job-size implementation.
     if [[ $pz_flag == -B* ]] && cmp -s "$DICTD/pzz.base$pz_variant.zst" "$DICTD/pzz.opt$pz_variant.zst"; then
@@ -3046,21 +3159,25 @@ PY
     { [[ $rc -eq 0 ]] && cmp -s "$DICTD/pzz.opt$pz_variant.zst" "$DICTD/pzg.opt$pz_variant.zst"; } \
       || why+=" $pz_flag(rc=$rc)"
     [[ $pz_flag == --size-hint=* ]] && continue
-    cmp -s "$DICTD/pzz.base$pz_variant.zst" "$DICTD/pzz.opt$pz_variant.zst" \
-      && why+=" $pz_flag did not change zstd's bytes (NOT TESTED)"
+    # The fixtures were chosen so each flag changes zstd 1.5.7's bytes; an older
+    # library may make the same bytes, and then the arm proves nothing there.
+    if cmp -s "$DICTD/pzz.base$pz_variant.zst" "$DICTD/pzz.opt$pz_variant.zst"; then
+      gz_lib_at_least 1.5.7 && why+=" $pz_flag did not change zstd's bytes (NOT TESTED)" \
+                            || pz_note+=" $pz_flag(no effect on zstd $GZ_ZSTD_VER)"
+    fi
   done
   LAST_TEST_MS=$(( $(now_ms) - t0 ))
-  if $EXTENSIVE && cmp -s "$DICTD/pzz.19.zst" "$DICTD/pzz.22.zst"; then
+  if $EXTENSIVE && cmp -s "$DICTD/pzz.19.zst" "$DICTD/pzz.22.zst" && gz_lib_at_least 1.5.7; then
     fail "$pz_t" \
          "control: zstd's -19 and -22 patches are equal -- the fixture does not discriminate, NOT TESTED"
   elif [[ -z "$why" ]]; then
-    pass "$pz_t"
+    pass "$pz_t" "${pz_note:+NOT COMPARED:$pz_note}"
   else
     fail "$pz_t" "differs at$why $(head -c 160 "$DICTD/err")"
   fi
   else
     skip "$pz_t" \
-      "requires zstd CLI and linked library 1.5.7"
+      "requires the zstd CLI at the linked library's version, with --patch-from (CLI ${ZSTD_CLI_VER:-none}, linked ${GZ_ZSTD_VER:-unknown})"
     "$GZSTD" -q -f -3 --patch-from="$DICTD/old.bin" "$DICTD/newe.bin" \
       -o "$DICTD/pzg.3.zst" 2>"$DICTD/err"
   fi
@@ -3079,51 +3196,67 @@ PY
   # show (a GPU build also warns that --sliding-window implies --cpu-only).
   # The -B arm needs workers in BOTH builds.  gzstd supports libzstd without
   # them, and zstd's CLI may accept -B without applying a job size.  Version
-  # alone cannot distinguish these builds (both still report 1.5.7), so the
+  # alone cannot distinguish these builds (both report the same version), so the
   # reference must actually produce different bytes with -B on this fixture.
   sw_cap_base="$DICTD/sw-cap-base.zst"; sw_cap_job="$DICTD/sw-cap-job.zst"
-  if [[ -s "$DICTD/pz-literals.bin" && $(zstd --version 2>/dev/null) == *v1.5.7* \
-        && $("$GZSTD" --version 2>/dev/null) == *"zstd 1.5.7, multithreaded]"* ]] \
+  if [[ -s "$DICTD/pz-literals.bin" ]] && same_zstd_lib_mt \
         && zstd -q -f -3 "$DICTD/newe.bin" -o "$sw_cap_base" 2>/dev/null \
         && zstd -q -f -3 -B512K "$DICTD/newe.bin" -o "$sw_cap_job" 2>/dev/null \
         && ! cmp -s "$sw_cap_base" "$sw_cap_job"; then
-  t0=$(now_ms); why=""; sw_variant=0
+  t0=$(now_ms); why=""; sw_note=""; sw_variant=0
   for sw_case in "3 --no-compress-literals lit" "7 --no-row-match-finder new" \
                  "3 --target-compressed-block-size=8K lit" "3 -B512K new" \
                  "3 --size-hint=64K pipe" "7 -D new" "19 -D new"; do
     read -r sw_lv sw_flag sw_in <<<"$sw_case"
     (( ++sw_variant ))
+    if [[ $sw_flag == --no-row-match-finder ]] && zstd_cli_row_mf_swapped; then
+      sw_note+=" -$sw_lv $sw_flag(zstd $ZSTD_CLI_VER's CLI swaps it)"; continue
+    fi
     sw_input="$DICTD/newe.bin"; [[ $sw_in == lit ]] && sw_input="$DICTD/pz-literals.bin"
     [[ $sw_in == pipe ]] && sw_input="$DICTD/body.json"
     sw_args=("$sw_flag"); [[ $sw_flag == -D ]] && sw_args=(-D "$DICTD/a.dict")
     sw_base="$DICTD/swz.base$sw_variant.zst"; sw_z="$DICTD/swz.opt$sw_variant.zst"
     sw_g="$DICTD/swg.opt$sw_variant.zst"; rc=0
+    zrc=0
     if [[ $sw_in == pipe ]]; then
       cat "$sw_input" | zstd -q -$sw_lv -c > "$sw_base" 2>/dev/null
-      cat "$sw_input" | zstd -q -$sw_lv "${sw_args[@]}" -c > "$sw_z" 2>/dev/null
-      cat "$sw_input" | "$GZSTD" --sliding-window -$sw_lv "${sw_args[@]}" -c > "$sw_g" 2>"$DICTD/err" || rc=$?
+      cat "$sw_input" | zstd -q -$sw_lv "${sw_args[@]}" -c > "$sw_z" 2>/dev/null || zrc=$?
     else
       zstd -q -f -$sw_lv "$sw_input" -o "$sw_base" 2>/dev/null
-      zstd -q -f -$sw_lv "${sw_args[@]}" "$sw_input" -o "$sw_z" 2>/dev/null
+      zstd -q -f -$sw_lv "${sw_args[@]}" "$sw_input" -o "$sw_z" 2>/dev/null || zrc=$?
+    fi
+    # As in the patch cell: no oracle for a flag this zstd does not have.
+    if [[ $zrc -ne 0 ]]; then sw_note+=" -$sw_lv $sw_flag(not in zstd $ZSTD_CLI_VER)"; continue; fi
+    if [[ $sw_in == pipe ]]; then
+      cat "$sw_input" | "$GZSTD" --sliding-window -$sw_lv "${sw_args[@]}" -c > "$sw_g" 2>"$DICTD/err" || rc=$?
+    else
       "$GZSTD" -f --sliding-window -$sw_lv "${sw_args[@]}" "$sw_input" -o "$sw_g" 2>"$DICTD/err" || rc=$?
     fi
     { [[ $rc -eq 0 ]] && cmp -s "$sw_z" "$sw_g"; } || why+=" -$sw_lv $sw_flag(rc=$rc)"
     grep -qi "ignored" "$DICTD/err" && why+=" -$sw_lv $sw_flag warned: $(grep -i -m1 ignored "$DICTD/err")"
-    cmp -s "$sw_base" "$sw_z" && why+=" -$sw_lv $sw_flag did not change zstd's bytes (NOT TESTED)"
+    if cmp -s "$sw_base" "$sw_z"; then
+      gz_lib_at_least 1.5.7 && why+=" -$sw_lv $sw_flag did not change zstd's bytes (NOT TESTED)" \
+                            || sw_note+=" -$sw_lv $sw_flag(no effect on zstd $GZ_ZSTD_VER)"
+    fi
   done
   LAST_TEST_MS=$(( $(now_ms) - t0 ))
-  [[ -z "$why" ]] && pass "--sliding-window: zstd's switches and -D give zstd's bytes" \
+  [[ -z "$why" ]] && pass "--sliding-window: zstd's switches and -D give zstd's bytes" "${sw_note:+NOT COMPARED:$sw_note}" \
     || fail "--sliding-window: zstd's switches and -D give zstd's bytes" "differs at$why"
   else
     skip "--sliding-window: zstd's switches and -D give zstd's bytes" \
-      "requires zstd CLI and linked library 1.5.7 with a working -B oracle"
+      "requires the zstd CLI at the linked library's version, multithreaded, with a working -B oracle (CLI ${ZSTD_CLI_VER:-none}, linked ${GZ_ZSTD_VER:-unknown})"
   fi
   rm -f "$sw_cap_base" "$sw_cap_job"
   # Both decoders rebuild NEW from it, and it is a patch, not a plain frame:
   # under a hundredth of NEW, where a plain frame of 2 MB of JSON is not.
   t0=$(now_ms); rc=0; rcz=0
   "$GZSTD" -q -d -c --patch-from="$DICTD/old.bin" "$DICTD/pzg.3.zst" > "$DICTD/pzg.out" 2>"$DICTD/err" || rc=$?
-  zstd -q -d -c --patch-from="$DICTD/old.bin" "$DICTD/pzg.3.zst" > "$DICTD/pzz.out" 2>/dev/null || rcz=$?
+  # zstd decodes a patch from 1.4.5; an older one cannot be the second decoder.
+  if zstd_cli_at_least 1.4.5; then
+    zstd -q -d -c --patch-from="$DICTD/old.bin" "$DICTD/pzg.3.zst" > "$DICTD/pzz.out" 2>/dev/null || rcz=$?
+  else
+    cp "$DICTD/pzg.out" "$DICTD/pzz.out"
+  fi
   LAST_TEST_MS=$(( $(now_ms) - t0 ))
   pz_size=$(stat -c%s "$DICTD/pzg.3.zst" 2>/dev/null || echo 0)
   [[ $rc -eq 0 && $rcz -eq 0 ]] && files_match "$DICTD/newe.bin" "$DICTD/pzg.out" \
@@ -3165,6 +3298,8 @@ PY
              (i % 3 ? "INFO" : "WARN"), i * 7 + j, int(rand()*500) > f; close(f) } }'
   train_same() {   # train_same NAME ARGS... : gzstd and zstd must write identical dictionaries
     local name=$1; shift
+    # The dictionary is libzstd's trainer's (ZDICT): the same library on both sides.
+    if ! same_zstd_lib; then skip "$name" "$ZSTD_LIB_PAIR"; return; fi
     local t0 zr=0 gr=0; t0=$(now_ms)
     rm -f "$TRD/z.dict" "$TRD/g.dict"
     zstd -q -f "$@" -o "$TRD/z.dict" >/dev/null 2>&1 || zr=$?
@@ -3203,11 +3338,16 @@ PY
   rm -f "$TRD/co.dict"
   "$GZSTD" -q --train "${TRF[@]}" -o "$TRD/co.dict" -c 2>/dev/null | cmp -s - "$TRD/dictionary" \
     && [[ ! -e "$TRD/co.dict" ]] || why+=" -o-then-c"
-  "$GZSTD" -q --train "$TRD"/set/r1.json "$TRD"/set/r2.json "$TRD"/set/r4.json -o "$TRD/x" >/dev/null 2>&1; rc=$?
-  [[ $rc -eq 2 ]] || why+=" few-samples:$rc"
+  "$GZSTD" -q --train "$TRD"/set/r1.json "$TRD"/set/r2.json "$TRD"/set/r4.json -o "$TRD/x" >/dev/null 2>"$TRD/few.err"; rc=$?
+  [[ $rc -eq 2 ]] && grep -q 'split file(s) into fixed-size samples with --split=#' "$TRD/few.err" || why+=" few-samples:$rc"
   "$GZSTD" -q --train "$TRD/set" -o "$TRD/x" >/dev/null 2>&1; rc=$?; [[ $rc -eq 2 ]] || why+=" dir-without-r:$rc"
+  # A sample that cannot be read is skipped since v0.18.72, as zstd 1.6.0 skips
+  # it (it was refused, exit 3); a run left with too few is still refused.
   "$GZSTD" -q --train "${TRF[@]}" "$TRD/missing.json" -o "$TRD/x" >/dev/null 2>&1; rc=$?
-  [[ $rc -eq 3 ]] || why+=" missing:$rc"
+  [[ $rc -eq 0 && -s "$TRD/x" ]] || why+=" missing:$rc"
+  "$GZSTD" -q --train "$TRD"/set/r1.json "$TRD/missing.json" "$TRD"/set/r2.json "$TRD"/set/r4.json \
+    "$TRD"/set/r5.json -o "$TRD/x" >/dev/null 2>&1; rc=$?
+  [[ $rc -eq 2 ]] || why+=" missing-leaves-too-few:$rc"
   "$GZSTD" -q --train-cover=q=1 "${TRF[@]}" -o "$TRD/x" >/dev/null 2>&1; rc=$?; [[ $rc -eq 2 ]] || why+=" bad-params:$rc"
   "$GZSTD" -q --train -M1 "${TRF[@]}" -o "$TRD/x" >/dev/null 2>"$TRD/m1.err"; rc=$?
   [[ $rc -eq 1 ]] && grep -aq 'cannot hold even one complete sample' "$TRD/m1.err" \
@@ -3457,6 +3597,63 @@ rm -f "$TR/t/hl" "$TR/t/a.tzst"
 [[ $rc -eq 0 ]] || why+=" excluded:$rc"
 grep -q '"mode"' "$TR/t/root/file" || why+=" excluded-no-stats"
 cp "$TR/file.orig" "$TR/t/root/file"; rm -f "$TR/t/a.tzst"
+# Changing the record link after capture must not defer the collision past --overwrite.
+printf 'old\n' > "$TR/t/a.tzst"
+ln -s root/file "$TR/t/stats-link"; mkfifo "$TR/t/stats-gate"
+GZSTD_DEBUG_STATS_ARM_GATE="$TR/t/stats-gate" timeout --foreground -k 10 60 \
+  "$GZSTD" -q --cpu-only --overwrite --tar --stats-json "$TR/t/stats-link" \
+  -o "$TR/t/a.tzst" "$TR/t/root" 2>"$TR/t/err" &
+tr_pid=$!; rc=0
+timeout 30 sh -c 'exec 9>"$1" && ln -sfn /dev/null "$2" && printf go >&9' \
+  sh "$TR/t/stats-gate" "$TR/t/stats-link" || why+=" captured-source:gate"
+wait "$tr_pid" || rc=$?
+[[ $rc -eq 2 ]] && grep -q 'also an archived source' "$TR/t/err" || why+=" captured-source:exit=$rc"
+[[ "$(cat "$TR/t/a.tzst" 2>/dev/null)" == old ]] || why+=" captured-source:lost-old-output"
+rm -f "$TR/t/a.tzst"
+# Round 5 (Codex): a record path that runs THROUGH the output name, a symlink to a
+# directory that -f replaces with the archive, is refused (exit 2) -- it wrote the
+# record and then made it unreachable by its own name -- and the link is kept.
+mkdir -p "$TR/t/recs"; ln -sfn recs "$TR/t/arc.tzst"
+( cd "$TR/t" && "$GZSTD" -q -f --tar -o arc.tzst --stats-json arc.tzst/r.json root 2>"$TR/t/err" ); rc=$?
+[[ $rc -eq 2 ]] && grep -q 'is reached through the output' "$TR/t/err" || why+=" through-output-dir:$rc"
+[[ -L "$TR/t/arc.tzst" && ! -e "$TR/t/recs/r.json" ]] || why+=" through-output-dir:replaced-or-written"
+rm -rf "$TR/t/arc.tzst" "$TR/t/recs"
+# ...and a record named by an fd link to a file removed from the tree is in no
+# tree: /proc's "root/x (deleted)" label is not a path (it was refused, exit 2).
+( exec 3<>"$TR/t/root/gone.json"; rm -f "$TR/t/root/gone.json"
+  "$GZSTD" -q --tar --stats-json /proc/self/fd/3 -o "$TR/t/a.tzst" "$TR/t/root" 2>/dev/null
+  exit $? ); rc=$?
+[[ $rc -eq 0 ]] || why+=" removed-fd-record:$rc"
+rm -f "$TR/t/a.tzst"
+# Round 6: nor when its only live name is a hard link OUTSIDE the tree (st_nlink 1,
+# /proc's label still names the tree), nor -- plain compress -- when the label's
+# removed directory has the output's name (the output check matched the label).
+( exec 3<>"$TR/t/root/gone.json"; ln "$TR/t/root/gone.json" "$TR/t/outside.json"
+  rm -f "$TR/t/root/gone.json"
+  "$GZSTD" -q --tar --stats-json /proc/self/fd/3 -o "$TR/t/a.tzst" "$TR/t/root" 2>/dev/null
+  exit $? ); rc=$?
+[[ $rc -eq 0 && -s "$TR/t/outside.json" ]] || why+=" outside-link-fd-record:$rc"
+mkdir "$TR/t/o.zst"
+( exec 3<>"$TR/t/o.zst/r.json"; rm -f "$TR/t/o.zst/r.json"; rmdir "$TR/t/o.zst"
+  "$GZSTD" -q --cpu-only --stats-json /proc/self/fd/3 -o "$TR/t/o.zst" "$TR/file.orig" 2>/dev/null
+  rc=$?; [[ $rc -eq 0 ]] && { grep -q '"mode"' /proc/self/fd/3 || rc=99; }; exit $rc ); rc=$?
+[[ $rc -eq 0 && -f "$TR/t/o.zst" ]] || why+=" removed-dir-fd-record:$rc"
+rm -rf "$TR/t/a.tzst" "$TR/t/outside.json" "$TR/t/o.zst"
+# Round 7: the same, named by a bare "3" from inside /proc/self/fd (no parent to
+# test for procfs); and a label that names the file only through a symlink planted
+# at the label's spelling, pointing outside the tree.
+mkdir "$TR/t/o.zst"
+( exec 3<>"$TR/t/o.zst/r.json"; rm -f "$TR/t/o.zst/r.json"; rmdir "$TR/t/o.zst"
+  cd /proc/self/fd || exit 98
+  "$GZSTD" -q --cpu-only --stats-json 3 -o "$TR/t/o.zst" "$TR/file.orig" 2>/dev/null
+  exit $? ); rc=$?
+[[ $rc -eq 0 && -f "$TR/t/o.zst" ]] || why+=" bare-fd-name-record:$rc"
+( exec 3<>"$TR/t/root/gone.json"; ln "$TR/t/root/gone.json" "$TR/t/outside.json"
+  rm -f "$TR/t/root/gone.json"; ln -s ../outside.json "$TR/t/root/gone.json (deleted)"
+  "$GZSTD" -q --tar --stats-json /proc/self/fd/3 -o "$TR/t/a.tzst" "$TR/t/root" 2>/dev/null
+  exit $? ); rc=$?
+[[ $rc -eq 0 && -s "$TR/t/outside.json" ]] || why+=" label-spelled-link-record:$rc"
+rm -rf "$TR/t/a.tzst" "$TR/t/outside.json" "$TR/t/o.zst" "$TR/t/root/gone.json (deleted)"
 "$GZSTD" -q --tar --stats-json "$TR/t/root/new.json" -o "$TR/t/a.tzst" "$TR/t/root" 2>/dev/null; rc=$?
 [[ $rc -eq 0 && -s "$TR/t/root/new.json" ]] || why+=" new-in-tree:$rc"
 rm -f "$TR/t/a.tzst" "$TR/t/root/new.json"
@@ -3479,6 +3676,8 @@ cp "$TR/in/a.zst" "$TR/reg"; cp "$TR/in/a.zst" "$TR/reg.orig"
 ( exec 1<>"$TR/reg"; "$GZSTD" -q -c --stats-json "$TR/reg" "$TR/in/b.zst" 2>/dev/null ); rc=$?
 [[ $rc -eq 2 ]] || why+=" regular-stdout:$rc"
 cmp -s "$TR/reg" "$TR/reg.orig" || why+=" regular-stdout-replaced"
+"$GZSTD" -q -t --stats-json /dev/stdout "$TR/in/a.zst" > "$TR/test.json" 2>/dev/null; rc=$?
+[[ $rc -eq 0 ]] && grep -q '"mode": "test"' "$TR/test.json" || why+=" test-stdout:$rc"
 LAST_TEST_MS=$(( $(now_ms) - t0 ))
 [[ -z "$why" ]] && pass "--stats-json /dev/null may also be stdin, stdout or -o; a pipe or file may not" \
   || fail "--stats-json /dev/null may also be stdin, stdout or -o; a pipe or file may not" "got$why"
@@ -3514,8 +3713,10 @@ LAST_TEST_MS=$(( $(now_ms) - t0 ))
 # -f and --overwrite put a NEW file at the output name and replace a symlink
 # there rather than follow it, so a symlink to the dictionary or the stats file
 # is no collision (v0.17.77 refused both).  An output written THROUGH a dangling
-# symlink is: `-o dangling --stats-json its-target` put JSON over the archive at
-# exit 0.  A hard link to the dictionary stays refused (conservatively).
+# symlink was: `-o dangling --stats-json its-target` put JSON over the archive at
+# exit 0.  Since v0.18.72 a dangling link is an existing output, never written
+# through: without -f it is refused as one (exit 3, not the collision's 2), and
+# -f replaces it.  A hard link to the dictionary stays refused (conservatively).
 t0=$(now_ms); why=""
 mkdir -p "$TR/o"; mk_b64 "$TR/o/f"; head -c 5000 /dev/urandom > "$TR/o/d.orig"
 for m in -f --overwrite; do
@@ -3528,6 +3729,11 @@ for m in -f --overwrite; do
   "$GZSTD" -q -D "$TR/o/d" $m -o "$TR/o/h" "$TR/o/f" 2>/dev/null; rc=$?
   [[ $rc -eq 2 ]] || why+=" $m-hardlink-to-dict:$rc"
   cmp -s "$TR/o/d" "$TR/o/d.orig" || why+=" $m-hardlink-to-dict-replaced"
+  # An fd link is written through, so the file behind it is checked against the
+  # dictionary too (v0.18.72): the link's own inode cannot identify it.
+  "$GZSTD" -q -D "$TR/o/d" $m -o /proc/self/fd/3 "$TR/o/f" 3<>"$TR/o/d" 2>/dev/null; rc=$?
+  [[ $rc -eq 2 ]] || why+=" $m-fd-link-to-dict:$rc"
+  cmp -s "$TR/o/d" "$TR/o/d.orig" || why+=" $m-fd-link-to-dict-wrote-through"
   rm -f "$TR/o/link"; echo old > "$TR/o/s"; ln -s s "$TR/o/link"
   "$GZSTD" -q $m --stats-json "$TR/o/s" -o "$TR/o/link" "$TR/o/f" 2>/dev/null; rc=$?
   [[ $rc -eq 0 && ! -L "$TR/o/link" ]] || why+=" $m-link-to-stats:$rc"
@@ -3536,10 +3742,15 @@ for m in -f --overwrite; do
   echo old > "$TR/o/x"
   "$GZSTD" -q $m --stats-json "$TR/o/x" -o "$TR/o/x" "$TR/o/f" 2>/dev/null; rc=$?
   [[ $rc -eq 2 ]] || why+=" $m-same-name:$rc"
+  # The output is one link in the stats path.  Keep both links and the old record.
+  rm -f "$TR/o/link" "$TR/o/stats-link"; echo old > "$TR/o/s"
+  ln -s s "$TR/o/link"; ln -s link "$TR/o/stats-link"
+  "$GZSTD" -q $m --stats-json "$TR/o/stats-link" -o "$TR/o/link" "$TR/o/f" 2>/dev/null; rc=$?
+  [[ $rc -eq 2 && -L "$TR/o/link" && "$(cat "$TR/o/s")" == old ]] || why+=" $m-stats-chain:$rc"
 done
 rm -f "$TR/o/T" "$TR/o/dl"; ln -s T "$TR/o/dl"
 "$GZSTD" -q -o "$TR/o/dl" --stats-json "$TR/o/T" "$TR/o/f" 2>/dev/null; rc=$?
-[[ $rc -eq 2 ]] || why+=" dangling-onto-stats:$rc"
+[[ $rc -eq 3 ]] || why+=" dangling-onto-stats:$rc"
 [[ -e "$TR/o/T" ]] && why+=" dangling-onto-stats-wrote"
 "$GZSTD" -q -f -o "$TR/o/dl" --stats-json "$TR/o/T" "$TR/o/f" 2>/dev/null; rc=$?
 [[ $rc -eq 0 && ! -L "$TR/o/dl" ]] || why+=" dangling-replaced:$rc"
@@ -6675,6 +6886,248 @@ cp "$TMPDIR/medium.txt" "$TMPDIR/c-keep-test.txt"
 files_match "$TMPDIR/medium.txt" "$TMPDIR/explicit-dec.txt" \
   && pass "-o with decompress" || fail "-o with decompress" "mismatch"
 
+# -o /dev/stdout (v0.18.72): a link through /proc/self/fd is written THROUGH, as
+# zstd writes it.  With stdout redirected to a file, -f used to replace the
+# /dev/stdout link instead -- a temporary file in /dev, exit 3.  Without -f a
+# file there is an existing output, refused as zstd refuses it (exit 3; zstd 1);
+# a pipe is a sink, written with or without -f; /dev/fd/1 is the same chain.
+t0=$(now_ms); so_why=""
+"$GZSTD" -q --cpu-only -f -o /dev/stdout "$TMPDIR/medium.txt" > "$TMPDIR/so1.zst" 2>/dev/null; rc=$?
+[[ $rc -eq 0 ]] && "$GZSTD" -q -dc "$TMPDIR/so1.zst" 2>/dev/null | cmp -s - "$TMPDIR/medium.txt" || so_why+=" -f-file:$rc"
+"$GZSTD" -q --cpu-only -o /dev/stdout "$TMPDIR/medium.txt" > "$TMPDIR/so2.zst" 2>"$TMPDIR/so.err"; rc=$?
+[[ $rc -eq 3 && ! -s "$TMPDIR/so2.zst" ]] && grep -q 'output exists' "$TMPDIR/so.err" || so_why+=" no-f-file:$rc"
+"$GZSTD" -q --cpu-only -o /dev/stdout "$TMPDIR/medium.txt" 2>/dev/null | cat > "$TMPDIR/so3.zst"; rc=${PIPESTATUS[0]}
+[[ $rc -eq 0 ]] && "$GZSTD" -q -dc "$TMPDIR/so3.zst" 2>/dev/null | cmp -s - "$TMPDIR/medium.txt" || so_why+=" pipe:$rc"
+"$GZSTD" -q --cpu-only -f -o /dev/fd/1 "$TMPDIR/medium.txt" > "$TMPDIR/so4.zst" 2>/dev/null; rc=$?
+[[ $rc -eq 0 ]] && cmp -s "$TMPDIR/so4.zst" "$TMPDIR/so1.zst" || so_why+=" fd1:$rc"
+"$GZSTD" -q --cpu-only -d -f -o /dev/stdout "$TMPDIR/so1.zst" > "$TMPDIR/so5.txt" 2>/dev/null; rc=$?
+[[ $rc -eq 0 ]] && cmp -s "$TMPDIR/so5.txt" "$TMPDIR/medium.txt" || so_why+=" decompress:$rc"
+# Only procfs FD links are written through: a link to another procfs link that
+# names a regular file (/proc/self/exe) is replaced under -f, as zstd replaces
+# it.  Run from a COPY, so a regression aims at the copy, never at $GZSTD.
+cp "$GZSTD" "$TMPDIR/so-gz"; ln -s /proc/self/exe "$TMPDIR/so6.zst"
+"$TMPDIR/so-gz" -q --cpu-only -f -o "$TMPDIR/so6.zst" "$TMPDIR/medium.txt" 2>/dev/null; rc=$?
+{ [[ $rc -eq 0 && ! -L "$TMPDIR/so6.zst" ]] && cmp -s "$TMPDIR/so-gz" "$GZSTD" \
+  && "$GZSTD" -q -dc "$TMPDIR/so6.zst" 2>/dev/null | cmp -s - "$TMPDIR/medium.txt"; } || so_why+=" exe-link:$rc"
+LAST_TEST_MS=$(( $(now_ms) - t0 ))
+[[ -z "$so_why" ]] && pass "-o /dev/stdout is written through, as zstd (-f with a file there)" \
+  || fail "-o /dev/stdout is written through, as zstd (-f with a file there)" "failing arms:$so_why"
+rm -f "$TMPDIR"/so[1-6].* "$TMPDIR/so.err" "$TMPDIR/so-gz"
+
+# AN OUTPUT WRITTEN INTO IS STILL WHAT WAS CHECKED WHEN IT IS OPENED (v0.18.72).  A
+# name that already holds a device, a fifo or an fd link is written THROUGH, and the
+# open resolves the name again.  A link retargeted in between, to another file the
+# caller can write, got that file truncated and filled (a link to /dev/null since
+# before v0.18.72; an fd link since this version's write-through, found by Codex).
+# GZSTD_DEBUG_OUTPUT_GATE holds the run between the stat that chose the route and
+# the open, and the link is retargeted there: the open must refuse (exit 3), the
+# other file stays whole, and the file behind the fd link was not truncated.
+# Control: the same runs, the link unchanged, write their archive.
+t0=$(now_ms); ow_why=""
+ow_race() {   # $1 = arm, $2 = other; rest = gzstd args; the link is $TMPDIR/ow.lnk
+  local arm=$1 other=$2; shift 2
+  rm -f "$TMPDIR/ow.gate"; mkfifo "$TMPDIR/ow.gate"
+  GZSTD_DEBUG_OUTPUT_GATE="$TMPDIR/ow.gate" timeout --foreground -k 10 60 \
+    "$GZSTD" -q --cpu-only "$@" > "$TMPDIR/ow.stdout" 2>"$TMPDIR/ow.err" &
+  local pid=$! gated=0 rc=0
+  timeout 30 sh -c 'exec 9>"$1" || exit 1; ln -sfn "$2" "$3" || exit 1; printf go >&9' \
+    sh "$TMPDIR/ow.gate" "$other" "$TMPDIR/ow.lnk" && gated=1
+  wait "$pid" || rc=$?
+  [[ $gated -eq 1 ]] || { ow_why+=" $arm:never-reached-the-gate"; return; }
+  [[ $rc -eq 3 ]] || ow_why+=" $arm:rc=$rc"
+  [[ "$(cat "$TMPDIR/ow.other" 2>/dev/null)" == precious ]] || ow_why+=" $arm:other-written"
+}
+# A link to /dev/null, retargeted to the other file.
+echo precious > "$TMPDIR/ow.other"; ln -sfn /dev/null "$TMPDIR/ow.lnk"
+ow_race special "$TMPDIR/ow.other" -o "$TMPDIR/ow.lnk" "$TMPDIR/medium.txt"
+# An fd link (to standard output, redirected to a file), retargeted likewise; the
+# redirected file must not have been truncated either.
+echo precious > "$TMPDIR/ow.other"; echo kept > "$TMPDIR/ow.fd1"; ln -sfn /proc/self/fd/1 "$TMPDIR/ow.lnk"
+rm -f "$TMPDIR/ow.gate"; mkfifo "$TMPDIR/ow.gate"
+GZSTD_DEBUG_OUTPUT_GATE="$TMPDIR/ow.gate" timeout --foreground -k 10 60 \
+  "$GZSTD" -q --cpu-only -f -o "$TMPDIR/ow.lnk" "$TMPDIR/medium.txt" 1<>"$TMPDIR/ow.fd1" 2>"$TMPDIR/ow.err" &
+ow_pid=$!; ow_gated=0; ow_rc=0
+timeout 30 sh -c 'exec 9>"$1" || exit 1; ln -sfn "$2" "$3" || exit 1; printf go >&9' \
+  sh "$TMPDIR/ow.gate" "$TMPDIR/ow.other" "$TMPDIR/ow.lnk" && ow_gated=1
+wait "$ow_pid" || ow_rc=$?
+if [[ $ow_gated -ne 1 ]]; then ow_why+=" fd:never-reached-the-gate"; else
+  [[ $ow_rc -eq 3 ]] || ow_why+=" fd:rc=$ow_rc"
+  [[ "$(cat "$TMPDIR/ow.other")" == precious ]] || ow_why+=" fd:other-written"
+  [[ "$(cat "$TMPDIR/ow.fd1")" == kept ]] || ow_why+=" fd:redirected-file-truncated"
+fi
+# Controls: the link unchanged, both routes write the archive.
+ln -sfn /dev/null "$TMPDIR/ow.lnk"
+"$GZSTD" -q --cpu-only -o "$TMPDIR/ow.lnk" "$TMPDIR/medium.txt" 2>/dev/null || ow_why+=" control-special:$?"
+ln -sfn /proc/self/fd/1 "$TMPDIR/ow.lnk"; : > "$TMPDIR/ow.fd1"
+"$GZSTD" -q --cpu-only -f -o "$TMPDIR/ow.lnk" "$TMPDIR/medium.txt" 1<>"$TMPDIR/ow.fd1" 2>/dev/null; rc=$?
+[[ $rc -eq 0 ]] && "$GZSTD" -q -dc "$TMPDIR/ow.fd1" 2>/dev/null | cmp -s - "$TMPDIR/medium.txt" || ow_why+=" control-fd:$rc"
+# ONLY THIS PROCESS'S fd links are written through (Codex, round 2): another
+# process's /proc/PID/fd/N names whatever that process holds, so it takes the
+# replace route, which /proc refuses (exit 3), and that file is untouched.  This
+# process's own, named by its pid (exec keeps the subshell's pid) or by
+# /proc/thread-self, is written through.
+echo foreign > "$TMPDIR/ow.foreign"
+( exec 199<>"$TMPDIR/ow.foreign"   # gzstd must be a CHILD here, not exec'ed in place:
+  "$GZSTD" -q --cpu-only -f -o "/proc/$BASHPID/fd/199" "$TMPDIR/medium.txt" 199>&- 2>/dev/null
+  exit $? ); rc=$?   # (the exit keeps bash from exec'ing the last command)
+[[ $rc -eq 3 && "$(cat "$TMPDIR/ow.foreign")" == foreign ]] || ow_why+=" foreign-fd:$rc"
+: > "$TMPDIR/ow.own"
+( exec "$GZSTD" -q --cpu-only -f -o "/proc/$BASHPID/fd/1" "$TMPDIR/medium.txt" > "$TMPDIR/ow.own" 2>/dev/null ); rc=$?
+[[ $rc -eq 0 ]] && "$GZSTD" -q -dc "$TMPDIR/ow.own" 2>/dev/null | cmp -s - "$TMPDIR/medium.txt" || ow_why+=" own-pid-fd:$rc"
+: > "$TMPDIR/ow.own"
+"$GZSTD" -q --cpu-only -f -o /proc/thread-self/fd/1 "$TMPDIR/medium.txt" > "$TMPDIR/ow.own" 2>/dev/null; rc=$?
+[[ $rc -eq 0 ]] && "$GZSTD" -q -dc "$TMPDIR/ow.own" 2>/dev/null | cmp -s - "$TMPDIR/medium.txt" || ow_why+=" thread-self-fd:$rc"
+# Round 5 (Codex): retargeted to a fifo with no reader, the open does not block
+# (exit 3, not the timeout); to a dangling name, it creates nothing -- whether the
+# change comes before the stat check (GZSTD_DEBUG_OUTPUT_GATE) or after it, at the
+# open itself (GZSTD_DEBUG_OUTPUT_OPEN_GATE: the open's own flags).
+for ow_g in GZSTD_DEBUG_OUTPUT_GATE GZSTD_DEBUG_OUTPUT_OPEN_GATE; do
+for ow_kind in fifo dangling; do
+  ln -sfn /dev/null "$TMPDIR/ow.lnk"; rm -f "$TMPDIR/ow.gate" "$TMPDIR/ow.to"
+  [[ $ow_kind == fifo ]] && mkfifo "$TMPDIR/ow.to"
+  mkfifo "$TMPDIR/ow.gate"
+  env "$ow_g=$TMPDIR/ow.gate" timeout --foreground -k 10 60 \
+    "$GZSTD" -q --cpu-only -o "$TMPDIR/ow.lnk" "$TMPDIR/medium.txt" 2>/dev/null &
+  ow_pid=$!; ow_gated=0; ow_rc=0
+  timeout 30 sh -c 'exec 9>"$1" || exit 1; ln -sfn "$2" "$3" || exit 1; printf go >&9' \
+    sh "$TMPDIR/ow.gate" "$TMPDIR/ow.to" "$TMPDIR/ow.lnk" && ow_gated=1
+  wait "$ow_pid" || ow_rc=$?
+  ow_arm="${ow_g#GZSTD_DEBUG_}:$ow_kind"
+  [[ $ow_gated -eq 1 ]] || ow_why+=" $ow_arm:never-reached-the-gate"
+  [[ $ow_rc -eq 3 ]] || ow_why+=" $ow_arm:rc=$ow_rc"
+  [[ $ow_kind == fifo || ! -e "$TMPDIR/ow.to" ]] || ow_why+=" $ow_arm:created"
+done
+done
+LAST_TEST_MS=$(( $(now_ms) - t0 ))
+[[ -z "$ow_why" ]] && pass "an output written into refuses a name changed before its open (exit 3)" \
+  || fail "an output written into refuses a name changed before its open (exit 3)" "failing arms:$ow_why"
+rm -f "$TMPDIR"/ow.*
+
+# THE --stats-json RECORD IS WRITTEN AT THE END, BY NAME (v0.18.72, Codex round 2).
+# Its collision checks run at the start; a name that was a link to /dev/null then,
+# or absent, and a link to another file by the end got that file truncated and
+# replaced with JSON.  The run now notes what the name named after the checks, and
+# the writer opens without truncating and must find that file (an absent name: one
+# it creates, O_EXCL).  GZSTD_DEBUG_OUTPUT_GATE holds the run mid-way (its output is
+# -o /dev/null, a write-into route) while the name changes: exit 3, the other file
+# whole.  Controls: unchanged, a new record and a rewritten one are written; a
+# dangling link's target is created (and, the link retargeted mid-run, still that
+# target, the other file whole); a record removed mid-run is written afresh.
+# Round 3 (Codex): the name is resolved once and HELD, before any check, and the
+# checks ask that snapshot.  So a record removed and another file renamed onto its
+# name is refused even where the filesystem would hand that file the freed inode
+# number (ext4 does; tmpfs never reuses one, so there the arm proves less); a fifo
+# put there refuses instead of blocking the run; a link whose target was removed
+# recreates the target; and a name that was the dictionary when resolved is refused
+# by the checks even if it reads as /dev/null when they run and the dictionary again
+# by the write (GZSTD_DEBUG_STATS_ARM_GATE, then the output gate).
+t0=$(now_ms); sr_why=""
+sr_race() {   # $1 = arm; the record is $TMPDIR/sr.rec, changed to a link to sr.other
+  local arm=$1 pid gated=0 rc=0
+  echo precious > "$TMPDIR/sr.other"
+  rm -f "$TMPDIR/sr.gate"; mkfifo "$TMPDIR/sr.gate"
+  GZSTD_DEBUG_OUTPUT_GATE="$TMPDIR/sr.gate" timeout --foreground -k 10 60 \
+    "$GZSTD" -q --cpu-only --stats-json "$TMPDIR/sr.rec" -o /dev/null "$TMPDIR/medium.txt" 2>"$TMPDIR/sr.err" &
+  pid=$!
+  timeout 30 sh -c 'exec 9>"$1" || exit 1; ln -sfn "$2" "$3" || exit 1; printf go >&9' \
+    sh "$TMPDIR/sr.gate" "$TMPDIR/sr.other" "$TMPDIR/sr.rec" && gated=1
+  wait "$pid" || rc=$?
+  [[ $gated -eq 1 ]] || { sr_why+=" $arm:never-reached-the-gate"; return; }
+  [[ $rc -eq 3 ]] && grep -q 'names another file than when the run began' "$TMPDIR/sr.err" \
+    || sr_why+=" $arm:rc=$rc"
+  [[ "$(cat "$TMPDIR/sr.other")" == precious ]] || sr_why+=" $arm:other-file-written"
+}
+ln -sfn /dev/null "$TMPDIR/sr.rec"; sr_race link-to-null
+rm -f "$TMPDIR/sr.rec"; sr_race absent
+rm -f "$TMPDIR/sr.rec"
+"$GZSTD" -q --cpu-only --stats-json "$TMPDIR/sr.rec" -o /dev/null "$TMPDIR/medium.txt" 2>/dev/null; rc=$?
+[[ $rc -eq 0 ]] && grep -q '"mode"' "$TMPDIR/sr.rec" || sr_why+=" control-new:$rc"
+echo old > "$TMPDIR/sr.rec"
+"$GZSTD" -q --cpu-only --stats-json "$TMPDIR/sr.rec" -o /dev/null "$TMPDIR/medium.txt" 2>/dev/null; rc=$?
+[[ $rc -eq 0 ]] && grep -q '"mode"' "$TMPDIR/sr.rec" && ! grep -q '^old' "$TMPDIR/sr.rec" || sr_why+=" control-rewrite:$rc"
+ln -sfn /dev/null "$TMPDIR/sr.rec"
+"$GZSTD" -q --cpu-only --stats-json "$TMPDIR/sr.rec" -o /dev/null "$TMPDIR/medium.txt" 2>/dev/null || sr_why+=" control-null:$?"
+rm -f "$TMPDIR/sr.rec" "$TMPDIR/sr.tgt"; ln -s "$TMPDIR/sr.tgt" "$TMPDIR/sr.rec"
+"$GZSTD" -q --cpu-only --stats-json "$TMPDIR/sr.rec" -o /dev/null "$TMPDIR/medium.txt" 2>/dev/null; rc=$?
+[[ $rc -eq 0 ]] && grep -q '"mode"' "$TMPDIR/sr.tgt" || sr_why+=" control-dangling:$rc"
+sr_hold() {   # $1 = arm; the rest = the command run at the gate
+  local arm=$1 pid gated=0 rc=0; shift
+  rm -f "$TMPDIR/sr.gate"; mkfifo "$TMPDIR/sr.gate"
+  GZSTD_DEBUG_OUTPUT_GATE="$TMPDIR/sr.gate" timeout --foreground -k 10 60 \
+    "$GZSTD" -q --cpu-only --stats-json "$TMPDIR/sr.rec" -o /dev/null "$TMPDIR/medium.txt" 2>/dev/null &
+  pid=$!
+  timeout 30 sh -c 'exec 9>"$1" || exit 1; shift; "$@" || exit 1; printf go >&9' \
+    sh "$TMPDIR/sr.gate" "$@" && gated=1
+  wait "$pid" || rc=$?
+  [[ $gated -eq 1 && $rc -eq 0 ]] || sr_why+=" $arm:gated=$gated,rc=$rc"
+}
+echo precious > "$TMPDIR/sr.other"; rm -f "$TMPDIR/sr.rec" "$TMPDIR/sr.tgt"; ln -s "$TMPDIR/sr.tgt" "$TMPDIR/sr.rec"
+sr_hold dangling-retargeted ln -sfn "$TMPDIR/sr.other" "$TMPDIR/sr.rec"
+grep -q '"mode"' "$TMPDIR/sr.tgt" 2>/dev/null && [[ "$(cat "$TMPDIR/sr.other")" == precious ]] \
+  || sr_why+=" dangling-retargeted:not-at-its-target"
+rm -f "$TMPDIR/sr.rec"; echo old > "$TMPDIR/sr.rec"
+sr_hold removed rm -f "$TMPDIR/sr.rec"
+grep -q '"mode"' "$TMPDIR/sr.rec" 2>/dev/null || sr_why+=" removed:not-written"
+rm -f "$TMPDIR/sr.rec" "$TMPDIR/sr.tgt"; echo old > "$TMPDIR/sr.tgt"; ln -s "$TMPDIR/sr.tgt" "$TMPDIR/sr.rec"
+sr_hold link-target-removed rm -f "$TMPDIR/sr.tgt"
+grep -q '"mode"' "$TMPDIR/sr.tgt" 2>/dev/null || sr_why+=" link-target-removed:not-recreated"
+sr_refuse() {   # $1 = arm, $2 = file that must be unchanged, $3 = its content; rest = the change
+  local arm=$1 keep=$2 want=$3 pid gated=0 rc=0; shift 3
+  rm -f "$TMPDIR/sr.gate"; mkfifo "$TMPDIR/sr.gate"
+  GZSTD_DEBUG_OUTPUT_GATE="$TMPDIR/sr.gate" timeout --foreground -k 10 60 \
+    "$GZSTD" -q --cpu-only --stats-json "$TMPDIR/sr.rec" -o /dev/null "$TMPDIR/medium.txt" 2>"$TMPDIR/sr.err" &
+  pid=$!
+  timeout 30 sh -c 'exec 9>"$1" || exit 1; shift; "$@" || exit 1; printf go >&9' \
+    sh "$TMPDIR/sr.gate" "$@" && gated=1
+  wait "$pid" || rc=$?
+  [[ $gated -eq 1 ]] || { sr_why+=" $arm:never-reached-the-gate"; return; }
+  [[ $rc -eq 3 ]] && grep -q 'names another file than when the run began' "$TMPDIR/sr.err" \
+    || sr_why+=" $arm:rc=$rc"
+  [[ "$(cat "$keep" 2>/dev/null)" == "$want" ]] || sr_why+=" $arm:other-file-written"
+}
+# Another file renamed onto the record's name, made to take its inode NUMBER where
+# the filesystem reissues one: files are created until one gets the old number
+# (ext4 gives it to the first that asks once lower free slots are used; never while
+# the run holds the record), and that one is renamed onto the name.
+rm -f "$TMPDIR/sr.rec"; echo old > "$TMPDIR/sr.rec"
+sr_refuse renamed-onto "$TMPDIR/sr.rec" report sh -c '
+  ino=$(stat -c %i "$1") || exit 1; rm -f "$1"; i=0
+  while [ $i -lt 64 ]; do
+    echo report > "$1.n$i" || exit 1
+    [ "$(stat -c %i "$1.n$i")" = "$ino" ] && break
+    i=$((i + 1))
+  done
+  [ $i -lt 64 ] || i=63
+  mv "$1.n$i" "$1" && rm -f "$1".n*' sh "$TMPDIR/sr.rec"
+rm -f "$TMPDIR/sr.rec" "$TMPDIR/sr.aside"; echo old > "$TMPDIR/sr.rec"
+sr_refuse fifo "$TMPDIR/sr.aside" old sh -c 'mv "$1" "$2" && mkfifo "$1"' sh "$TMPDIR/sr.rec" "$TMPDIR/sr.aside"
+# The checks ask the snapshot: the dictionary when resolved, /dev/null when checked,
+# the dictionary again by the write.  Refused by the checks (exit 2), the
+# dictionary whole; the output gate is then never reached, and is released here.
+head -c 4096 "$TMPDIR/medium.txt" > "$TMPDIR/sr.dict"; cp "$TMPDIR/sr.dict" "$TMPDIR/sr.dict.orig"
+rm -f "$TMPDIR/sr.rec" "$TMPDIR/sr.gate" "$TMPDIR/sr.gate2"; ln -s "$TMPDIR/sr.dict" "$TMPDIR/sr.rec"
+mkfifo "$TMPDIR/sr.gate" "$TMPDIR/sr.gate2"
+GZSTD_DEBUG_STATS_ARM_GATE="$TMPDIR/sr.gate" GZSTD_DEBUG_OUTPUT_GATE="$TMPDIR/sr.gate2" \
+  timeout --foreground -k 10 60 "$GZSTD" -q --cpu-only -D "$TMPDIR/sr.dict" \
+  --stats-json "$TMPDIR/sr.rec" -o /dev/null "$TMPDIR/medium.txt" 2>"$TMPDIR/sr.err" &
+sr_pid=$!; sr_gated=0; rc=0
+timeout 30 sh -c 'exec 9>"$1" || exit 1; ln -sfn /dev/null "$2" || exit 1; printf go >&9' \
+  sh "$TMPDIR/sr.gate" "$TMPDIR/sr.rec" && sr_gated=1
+timeout 30 sh -c 'exec 9>"$1" || exit 1; ln -sfn "$2" "$3" || exit 1; printf go >&9' \
+  sh "$TMPDIR/sr.gate2" "$TMPDIR/sr.dict" "$TMPDIR/sr.rec" &
+sr_helper=$!
+wait "$sr_pid" || rc=$?
+timeout 10 sh -c 'exec 8<"$1"; cat <&8 >/dev/null' sh "$TMPDIR/sr.gate2" 2>/dev/null   # release an unreached gate
+wait "$sr_helper" 2>/dev/null
+[[ $sr_gated -eq 1 ]] || sr_why+=" snapshot:never-reached-the-arm-gate"
+[[ $rc -eq 2 ]] && grep -q -- '--stats-json would overwrite the' "$TMPDIR/sr.err" \
+  || sr_why+=" snapshot:rc=$rc"
+cmp -s "$TMPDIR/sr.dict" "$TMPDIR/sr.dict.orig" || sr_why+=" snapshot:dictionary-written"
+LAST_TEST_MS=$(( $(now_ms) - t0 ))
+[[ -z "$sr_why" ]] && pass "--stats-json refuses a record name that changed during the run (exit 3)" \
+  || fail "--stats-json refuses a record name that changed during the run (exit 3)" "failing arms:$sr_why"
+rm -f "$TMPDIR"/sr.*
+
 rm -f "$TMPDIR/stdout-test"* "$TMPDIR/c-keep-test"* "$TMPDIR/explicit-out"* "$TMPDIR/explicit-dec"*
 fi  # $EXTENSIVE (Output redirection)
 
@@ -6769,11 +7222,12 @@ LAST_TEST_MS=0
 "$GZSTD" -k -f --cpu-only -T=4 "$TMPDIR/small.txt" -o "$TMPDIR/tform7.zst" 2>/dev/null || true
 [[ -s "$TMPDIR/tform7.zst" ]] && pass "-T=4 (equals)" || fail "-T=4 (equals)"
 
-# ZSTD_NBTHREADS (v0.18.12), read where zstd 1.5.7 reads it: the COMPRESSION
-# thread count when the line sets none.  -T and --single-thread win; 0 is zstd's
-# "no worker threads" (one thread, not -T0); a non-number is ignored with a
-# warning that -q hides; -d and -t never read it, so the decode count stays the
-# default's.  Counts come from -v's "[CPU] N worker/decompression threads online".
+# ZSTD_NBTHREADS (v0.18.12), read where zstd reads it: the COMPRESSION thread
+# count when the line sets none.  -T and --single-thread win; 0 is -T0, every
+# core, since zstd 1.6.0 (#4334; v0.18.72 -- zstd 1.5.7 read it as "no worker
+# threads", one thread here); a non-number is ignored with a warning that -q
+# hides; -d and -t never read it, so the decode count stays the default's.
+# Counts come from -v's "[CPU] N worker/decompression threads online".
 tf_why=""
 tf_run() { local ev=$1; shift; ZSTD_NBTHREADS="$ev" "$GZSTD" -f --cpu-only "$@" 2>&1 >/dev/null; }
 tf_cnt() { grep -oE '\[CPU\] ([0-9]+ [a-z]+ threads online|single-thread streaming path|the input holds 1 frame; decoding it on this thread)' <<<"$1"; }
@@ -6793,8 +7247,14 @@ o=$(tf_run 2 -v -T -c "$TMPDIR/medium.txt")
 grep -q 'ZSTD_NBTHREADS' <<<"$o" && tf_why+=" bare-T-env-line"
 o=$(tf_run 2 -v --single-thread -c "$TMPDIR/medium.txt")
 grep -q 'single-thread streaming path' <<<"$o" || tf_why+=" single-thread-lost($(tf_cnt "$o"))"
+tf_t0=$(tf_cnt "$(env -u ZSTD_NBTHREADS "$GZSTD" -f --cpu-only -v -T0 -c "$TMPDIR/medium.txt" 2>&1 >/dev/null)")
+# Control: were -T0 one thread here, 0's old meaning would pass too -- which a
+# one-CPU allowance legitimately does, so that host reports the cell as not run.
+tf_t0_one=false
+grep -q 'single-thread streaming path' <<<"$tf_t0" && tf_t0_one=true
 o=$(tf_run 0 -v -c "$TMPDIR/medium.txt")
-grep -q 'single-thread streaming path' <<<"$o" || tf_why+=" env0-not-one-thread($(tf_cnt "$o"))"
+[[ -n "$tf_t0" && "$(tf_cnt "$o")" == "$tf_t0" ]] || tf_why+=" env0-not-T0($(tf_cnt "$o") vs $tf_t0)"
+grep -q 'ZSTD_NBTHREADS=0: compression threads as -T0' <<<"$o" || tf_why+=" env0-no-v-line"
 o=$(tf_run abc -v -c "$TMPDIR/medium.txt"); [[ $? -eq 0 ]] || tf_why+=" abc-rc"
 grep -q 'ignoring environment variable setting ZSTD_NBTHREADS=abc' <<<"$o" || tf_why+=" abc-no-warning"
 [[ "$(tf_cnt "$o")" == "$tf_def_c" ]] || tf_why+=" abc-not-default($(tf_cnt "$o"))"
@@ -6809,8 +7269,42 @@ o=$(tf_run 2 -v -d -c "$TMPDIR/tform-nbt.zst")
 [[ "$(tf_cnt "$o")" == "$tf_def_d" ]] || tf_why+=" d-changed($(tf_cnt "$o") vs $tf_def_d)"
 o=$(tf_run abc -t "$TMPDIR/tform-nbt.zst")
 grep -q 'ZSTD_NBTHREADS' <<<"$o" && tf_why+=" t-read-it"
-[[ -z "$tf_why" ]] && pass "ZSTD_NBTHREADS sets the compression default, as zstd's does" \
-  || fail "ZSTD_NBTHREADS sets the compression default, as zstd's does" "$tf_why"
+if [[ -n "$tf_why" ]]; then
+  fail "ZSTD_NBTHREADS sets the compression default, as zstd's does" "$tf_why"
+elif $tf_t0_one; then
+  skip "ZSTD_NBTHREADS sets the compression default, as zstd's does" \
+    "-T0 is one thread here; 0's old and new meanings cannot be told apart"
+else
+  pass "ZSTD_NBTHREADS sets the compression default, as zstd's does"
+fi
+
+# --single-thread under --sliding-window is zstd's mode with NO worker threads
+# (v0.18.72; it was -T1, one worker, and a different frame): zstd's bytes, the
+# later of it and -T wins, as in zstd, and --rsyncable with it is refused, as zstd
+# refuses it ("not compatible with single thread mode"; exit 2, zstd 1).  The
+# input is past one zstd job at -3, so -T1's frame differs: the control.
+if same_zstd_lib_mt; then
+  t0=$(now_ms); st_why=""; seq 1 2000000 > "$TMPDIR/tform-st.txt"
+  zstd -q -f -3 --single-thread "$TMPDIR/tform-st.txt" -o "$TMPDIR/tform-st-z1.zst" 2>/dev/null
+  zstd -q -f -3 -T4 "$TMPDIR/tform-st.txt" -o "$TMPDIR/tform-st-z4.zst" 2>/dev/null
+  cmp -s "$TMPDIR/tform-st-z1.zst" "$TMPDIR/tform-st-z4.zst" && st_why+=" control:no-worker-frame-equals-T4(NOT-TESTED)"
+  for st_case in "--single-thread z1" "--single-thread -T4 z4" "-T4 --single-thread z1"; do
+    read -r -a st_args <<<"${st_case% *}"
+    "$GZSTD" -q -f --sliding-window -3 "${st_args[@]}" "$TMPDIR/tform-st.txt" -o "$TMPDIR/tform-st-g.zst" 2>/dev/null
+    cmp -s "$TMPDIR/tform-st-g.zst" "$TMPDIR/tform-st-${st_case##* }.zst" || st_why+=" [${st_case% *}]"
+  done
+  rm -f "$TMPDIR/tform-st-g.zst"
+  "$GZSTD" -q -f --sliding-window --single-thread --rsyncable "$TMPDIR/tform-st.txt" \
+    -o "$TMPDIR/tform-st-g.zst" 2>"$TMPDIR/tform-st.err"; rc=$?
+  [[ $rc -eq 2 && ! -e "$TMPDIR/tform-st-g.zst" ]] && grep -q 'not compatible with --single-thread' "$TMPDIR/tform-st.err" \
+    || st_why+=" rsyncable:$rc"
+  LAST_TEST_MS=$(( $(now_ms) - t0 ))
+  [[ -z "$st_why" ]] && pass "--sliding-window --single-thread writes zstd's frame with no worker threads" \
+    || fail "--sliding-window --single-thread writes zstd's frame with no worker threads" "failing:$st_why"
+else
+  skip "--sliding-window --single-thread writes zstd's frame with no worker threads" \
+    "requires the zstd CLI at the linked library's version, multithreaded (CLI ${ZSTD_CLI_VER:-none}, linked ${GZ_ZSTD_VER:-unknown})"
+fi
 
 rm -f "$TMPDIR"/tform*
 fi  # $EXTENSIVE (Thread option forms)
@@ -8164,8 +8658,9 @@ PYEOF
   sg_d=$(sg_dec "$TMPDIR/sgp.log")
   [[ "$sg_d" == *"input ended with the CPU pool keeping up -> no GPUs" ]] || sg_why+=" [1 MiB piped compress: ${sg_d:-no pipe decision}]"
   seq 1 20000000 | head -c $((48*1048576)) > "$TMPDIR/sgseq.bin"
+  # (--hybrid: since v0.18.72 a level named above 3 is --cpu-only by default.)
   rc=0; cat "$TMPDIR/sgseq.bin" | GZSTD_DEBUG_GPU_MIN_BYTES=8388608 GZSTD_DEBUG_GPU_GUARD_SEC=60 \
-    "$GZSTD" -vv -T2 -19 --chunk-size=1 -c > "$TMPDIR/sgp8.zst" 2> "$TMPDIR/sgp.log" || rc=$?
+    "$GZSTD" -vv --hybrid -T2 -19 --chunk-size=1 -c > "$TMPDIR/sgp8.zst" 2> "$TMPDIR/sgp.log" || rc=$?
   sg_d=$(sg_dec "$TMPDIR/sgp.log")
   [[ "$sg_d" == *"the CPU pool fell behind -> start the GPUs" ]] || sg_why+=" [behind piped compress: ${sg_d:-no pipe decision}]"
   "$GZSTD" -d -q -c "$TMPDIR/sgp8.zst" 2>/dev/null | cmp -s - "$TMPDIR/sgseq.bin" && [[ $rc -eq 0 ]] \
@@ -8278,7 +8773,7 @@ PYEOF
   "$GZSTD" -d -q -c "$TMPDIR/ap.zst" 2>/dev/null | cmp -s - "$TMPDIR/ap160.bin" || sg_why+=" [kept up: bytes]"
   seq 1 20000000 | head -c $((48*1048576)) > "$TMPDIR/apseq.bin"
   cat "$TMPDIR/apseq.bin" | GZSTD_DEBUG_GPU_MIN_BYTES=8388608 GZSTD_DEBUG_GPU_GUARD_SEC=60 \
-    "$GZSTD" -vv --adapt --no-profile -T2 -19 --chunk-size=1 -c > "$TMPDIR/ap.zst" 2> "$TMPDIR/ap.log"
+    "$GZSTD" -vv --adapt --no-profile --hybrid -T2 -19 --chunk-size=1 -c > "$TMPDIR/ap.zst" 2> "$TMPDIR/ap.log"
   rc=${PIPESTATUS[1]}
   [[ $rc -eq 0 ]] || sg_why+=" [behind: exit $rc]"
   [[ "$(ap_dec "$TMPDIR/ap.log" '\[ADAPT\] pipe: .*')" == *"fell behind -> start the GPUs" ]] \
@@ -9853,7 +10348,9 @@ PYEOF_AU
   # A REFUSAL MUST NOT COST THE USER A FILE.  --overwrite deletes the previous
   # output before the coder starts, so a no-device refusal after that point left
   # the user with neither file (v0.17.69 through v0.17.76).  And a dangling
-  # output symlink's target is created by the open, unregistered for cleanup.
+  # output symlink's target was created by the open, unregistered for cleanup;
+  # since v0.18.72 a dangling link is an existing output, refused (exit 3)
+  # before the device check and never followed.
   printf 'precious\n' > "$TMPDIR/fl-keep.zst"
   CUDA_VISIBLE_DEVICES= timeout --foreground -k 10 120 "$GZSTD" --gpu-only --overwrite -f -k \
     "$TMPDIR/large.bin" -o "$TMPDIR/fl-keep.zst" >/dev/null 2>&1
@@ -9861,14 +10358,21 @@ PYEOF_AU
   [[ $fl_rc -eq 2 ]] || fl_why+=" [--overwrite rc=$fl_rc, want 2]"
   [[ "$(cat "$TMPDIR/fl-keep.zst" 2>/dev/null)" == precious ]] \
     || fl_why+=" [--overwrite lost the previous output]"
+  # An fd link is written in place: the refusal must come before its open.
+  CUDA_VISIBLE_DEVICES= timeout --foreground -k 10 120 "$GZSTD" --gpu-only -f -k \
+    "$TMPDIR/large.bin" -o /dev/stdout 1<>"$TMPDIR/fl-keep.zst" 2>/dev/null
+  fl_rc=$?
+  [[ $fl_rc -eq 2 ]] || fl_why+=" [fd-link output rc=$fl_rc, want 2]"
+  [[ "$(cat "$TMPDIR/fl-keep.zst" 2>/dev/null)" == precious ]] \
+    || fl_why+=" [fd-link output truncated the caller's file before refusing]"
   rm -f "$TMPDIR/fl-dang.zst" "$TMPDIR/fl-tgt.zst"
   ln -s "$TMPDIR/fl-tgt.zst" "$TMPDIR/fl-dang.zst"
   # (No -f: with -f the output goes to an atomic temporary, which cleanup
-  # removes; without it the open follows the link and creates the target.)
+  # removes; without it the open used to follow the link and create the target.)
   CUDA_VISIBLE_DEVICES= timeout --foreground -k 10 120 "$GZSTD" --gpu-only -k \
     "$TMPDIR/large.bin" -o "$TMPDIR/fl-dang.zst" >/dev/null 2>&1
   fl_rc=$?
-  [[ $fl_rc -eq 2 ]] || fl_why+=" [dangling symlink rc=$fl_rc, want 2]"
+  [[ $fl_rc -eq 3 ]] || fl_why+=" [dangling symlink rc=$fl_rc, want 3]"
   [[ -e "$TMPDIR/fl-tgt.zst" ]] && fl_why+=" [the refusal left the dangling symlink's target]"
   # ...nor stdout: opened read-write onto an existing file (1<>), which --direct
   # (the default on PCIe Gen4+) truncates itself -- before v0.17.77, ahead of
@@ -13905,6 +14409,67 @@ ex_tmp=$(ls "$ex" | grep 'rf2\.zst\.gzstd\..*\.tmp$' | head -1)
 [[ -z "$ex_why" ]] && pass "a failed rename-fallback copy leaves no partial file under the final name" \
   || fail "a failed rename-fallback copy leaves no partial file under the final name" "$ex_why"
 
+# 9b. THE RENAME FALLBACK INSTALLS ONLY THE TEMP THIS RUN WROTE (v0.18.72, Codex).
+# Its copy reopens the temp by name in the output directory; a file renamed over
+# that name since was what got installed.  The reopened file must now be the one
+# the cleanup registry holds (the create's own descriptor), else exit 3 with the
+# old output in place.  GZSTD_DEBUG_RENAME_FALLBACK_GATE holds the run before the
+# reopen while another file is moved onto the temp's name.  The plain fallback is
+# the control (cell 9).
+ex_why=""
+for kind in regular fifo; do
+  printf 'OLD\n' > "$ex/rf3.zst"
+  if [[ $kind == regular ]]; then echo other > "$ex/rf3.other"; else mkfifo "$ex/rf3.other"; fi
+  mkfifo "$ex/rf3.gate"
+  GZSTD_DEBUG_RENAME_FALLBACK=1 GZSTD_DEBUG_RENAME_FALLBACK_GATE="$ex/rf3.gate" \
+    timeout --foreground -k 10 60 "$GZSTD" --cpu-only -q -f "$TMPDIR/medium.txt" -o "$ex/rf3.zst" 2>"$ex/rf3.err" &
+  ex_pid=$!; ex_gated=0; rc=0
+  timeout 30 sh -c 'exec 9>"$1" || exit 1; set -- "$2" "$3".gzstd.*.tmp; [ -e "$2" ] || exit 1; mv -f "$1" "$2" || exit 1; printf go >&9' \
+    sh "$ex/rf3.gate" "$ex/rf3.other" "$ex/rf3.zst" && ex_gated=1
+  wait "$ex_pid" || rc=$?
+  [[ $ex_gated -eq 1 ]] || ex_why+=" [$kind: never reached the gate]"
+  [[ $rc -eq 3 ]] && grep -q 'is not the file this run wrote' "$ex/rf3.err" || ex_why+=" [$kind: exit $rc, want 3]"
+  [[ "$(cat "$ex/rf3.zst")" == OLD ]] || ex_why+=" [$kind: the old output was replaced]"
+  rm -f "$ex"/rf3.*
+done
+# After a successful copy the temp's name is removed only if it is still the temp
+# (Codex, round 4): a file moved onto that name during the copy stays.
+printf 'OLD\n' > "$ex/rf3.zst"; echo other > "$ex/rf3.other"; mkfifo "$ex/rf3.gate"
+GZSTD_DEBUG_RENAME_FALLBACK=1 GZSTD_DEBUG_RENAME_FALLBACK_DONE_GATE="$ex/rf3.gate" \
+  timeout --foreground -k 10 60 "$GZSTD" --cpu-only -q -f "$TMPDIR/medium.txt" -o "$ex/rf3.zst" 2>/dev/null &
+ex_pid=$!; ex_gated=0; rc=0
+timeout 30 sh -c 'exec 9>"$1" || exit 1; set -- "$2" "$3".gzstd.*.tmp; [ -e "$2" ] || exit 1; mv -f "$1" "$2" || exit 1; printf go >&9' \
+  sh "$ex/rf3.gate" "$ex/rf3.other" "$ex/rf3.zst" && ex_gated=1
+wait "$ex_pid" || rc=$?
+[[ $ex_gated -eq 1 ]] || ex_why+=" [after-copy: never reached the gate]"
+[[ $rc -eq 0 ]] && "$GZSTD" -q -dc "$ex/rf3.zst" 2>/dev/null | cmp -s - "$TMPDIR/medium.txt" \
+  || ex_why+=" [after-copy: exit $rc or the output does not decode]"
+ex_left=$(cat "$ex"/rf3.zst.gzstd.*.tmp 2>/dev/null)
+[[ "$ex_left" == other ]] || ex_why+=" [after-copy: the file moved onto the temp's name was removed]"
+rm -f "$ex"/rf3.*
+# The ordinary install too (round 5): its rename moves a NAME.  A file moved onto
+# the temp's name before the check: exit 3, the old output and the input kept
+# (-f --rm); moved between that check and the rename, so installed: exit 3, and
+# --rm keeps the input.
+for gate in GZSTD_DEBUG_INSTALL_GATE GZSTD_DEBUG_INSTALL_RENAME_GATE; do
+  printf 'OLD\n' > "$ex/rf3.zst"; echo other > "$ex/rf3.other"; cp "$TMPDIR/medium.txt" "$ex/rf3.in"
+  mkfifo "$ex/rf3.gate"
+  env "$gate=$ex/rf3.gate" timeout --foreground -k 10 60 \
+    "$GZSTD" --cpu-only -q -f --rm -o "$ex/rf3.zst" "$ex/rf3.in" 2>"$ex/rf3.err" &
+  ex_pid=$!; ex_gated=0; rc=0
+  timeout 30 sh -c 'exec 9>"$1" || exit 1; set -- "$2" "$3".gzstd.*.tmp; [ -e "$2" ] || exit 1; mv -f "$1" "$2" || exit 1; printf go >&9' \
+    sh "$ex/rf3.gate" "$ex/rf3.other" "$ex/rf3.zst" && ex_gated=1
+  wait "$ex_pid" || rc=$?
+  [[ $ex_gated -eq 1 ]] || ex_why+=" [$gate: never reached the gate]"
+  [[ $rc -eq 3 ]] && grep -q 'is not the file this run wrote' "$ex/rf3.err" || ex_why+=" [$gate: exit $rc, want 3]"
+  cmp -s "$ex/rf3.in" "$TMPDIR/medium.txt" || ex_why+=" [$gate: --rm removed the input]"
+  [[ $gate == GZSTD_DEBUG_INSTALL_RENAME_GATE || "$(cat "$ex/rf3.zst")" == OLD ]] \
+    || ex_why+=" [$gate: the old output was replaced]"
+  rm -f "$ex"/rf3.*
+done
+[[ -z "$ex_why" ]] && pass "the install and its rename fallback install only the temp this run wrote (exit 3)" \
+  || fail "the install and its rename fallback install only the temp this run wrote (exit 3)" "$ex_why"
+
 # 10. A LISTING THAT CANNOT BE WRITTEN FAILS; A READER THAT CLOSES THE PIPE DOES
 # NOT.  -l ignored its flush, so a listing redirected to a full disk or past a
 # file-size limit exited 0, truncated -- and ignoring SIGXFSZ (cell 3) would have
@@ -15532,6 +16097,19 @@ if command -v zstd >/dev/null 2>&1; then
     cat "$sz_d/in" | zstd -q -c > "$sz_d/zp.zst"
     cmp -s "$sz_d/gp.zst" "$sz_d/zp.zst" || swz_why+=" [$swz_n bytes through a pipe differ]"
   done
+  # ...and a pipe whose data exactly fills zstd's last job: zstd sends its last
+  # data as ordinary input and ends the frame on an empty read, so that job goes out
+  # as an ordinary one and the frame closes with an empty block, 3 bytes, which
+  # gzstd left out until v0.18.72.  --long=27 -3 has 2 MiB jobs; 6 MiB is three.
+  if same_zstd_lib_mt; then
+    seq 1 4000000 | head -c $((6*1048576 + 1)) > "$sz_d/r"
+    for swz_n in $((6*1048576)) $((6*1048576 + 1)); do
+      head -c "$swz_n" "$sz_d/r" | "$GZSTD" --sliding-window --long=27 -3 -T1 -q -c > "$sz_d/gp.zst" 2>/dev/null
+      head -c "$swz_n" "$sz_d/r" | zstd --long=27 -3 -T1 -q -c > "$sz_d/zp.zst"
+      cmp -s "$sz_d/gp.zst" "$sz_d/zp.zst" \
+        || swz_why+=" [$swz_n bytes through a pipe in 2 MiB jobs: $(stat -c %s "$sz_d/gp.zst") bytes, zstd $(stat -c %s "$sz_d/zp.zst")]"
+    done
+  fi
   [[ -z "$swz_why" ]] && pass "--sliding-window output is byte-identical to zstd's" \
     || fail "--sliding-window output is byte-identical to zstd's" "$swz_why"
   rm -rf "$sz_d"
@@ -16798,6 +17376,211 @@ fi  # $EXTENSIVE (decompress tail-aware GPU intake + --direct-stage decompress, 
 
 section "Sliding-window compression"
 
+# A LEVEL ABOVE 3 KEEPS THE DEFAULT OFF THE GPUS (v0.18.72, ROADMAP 50(a)): nvCOMP
+# compresses at one fixed level, about -3, so hybrid gave -19 neither its ratio nor
+# GPU speed.  The decision is made before any device is asked about, so a GPU build
+# shows it with or without cards; a build without nvCOMP has nothing to decide.
+if has_nvcomp; then
+  la_why=""
+  la_run() {   # la_run WANT-LINE(yes|no) LABEL ARGS...
+    local want=$1 label=$2 rc=0; shift 2
+    "$GZSTD" -v "$@" > /dev/null 2> "$TMPDIR/la.err" < "$TMPDIR/small.txt" || rc=$?
+    [[ $rc -eq 0 ]] || la_why+=" [$label: exit $rc]"
+    if grep -q '\[BACKEND\] -[0-9]* is above the level the GPUs compress at' "$TMPDIR/la.err"; then
+      [[ $want == yes ]] || la_why+=" [$label: kept off the GPUs]"
+    else
+      [[ $want == no ]] || la_why+=" [$label: not kept off the GPUs]"
+    fi
+  }
+  la_run yes -19 -19 -c
+  la_run yes --best --best -c
+  la_run yes -4 -4 -c
+  la_run no -3 -3 -c
+  la_run no default -c
+  la_run no "-19 --hybrid" -19 --hybrid -c
+  has_gpu 2>/dev/null && la_run no "-19 --gpu-only" -19 --gpu-only -c
+  la_run no "-19 --gpu-batch" -19 --gpu-batch 8 -c
+  la_run no "-19 --cpu-only" -19 --cpu-only -c
+  "$GZSTD" -q -f -o "$TMPDIR/la.zst" "$TMPDIR/small.txt" 2>/dev/null
+  rc=0; "$GZSTD" -v -d -19 -c "$TMPDIR/la.zst" 2> "$TMPDIR/la.err" | cmp -s - "$TMPDIR/small.txt" || rc=1
+  [[ $rc -eq 0 ]] || la_why+=" [-d -19: wrong bytes]"
+  ! grep -q '\[BACKEND\]' "$TMPDIR/la.err" || la_why+=" [-d -19: decompression kept off the GPUs]"
+  mkdir -p "$TMPDIR/la-t"; cp "$TMPDIR/small.txt" "$TMPDIR/la-t/"
+  rc=0; "$GZSTD" -v -f --tar -19 -o "$TMPDIR/la.tzst" -C "$TMPDIR" la-t 2> "$TMPDIR/la.err" || rc=$?
+  [[ $rc -eq 0 ]] && grep -q '\[BACKEND\] -19 is above' "$TMPDIR/la.err" || la_why+=" [--tar -19: exit $rc or not kept off]"
+  # --calibrate prices the GPUs at the level it is given, so the rule leaves it
+  # alone (Codex review: its hybrid passes are skipped on a --cpu-only run).  The
+  # rule's own line is the observable: a FILE that is not there ends the run right
+  # after it, where a real calibration takes ~12 s.
+  "$GZSTD" -v --calibrate -19 "$TMPDIR/la-no-such" > /dev/null 2> "$TMPDIR/la.err"
+  grep -q 'is not a readable regular file' "$TMPDIR/la.err" || la_why+=" [--calibrate -19: $(head -c 120 "$TMPDIR/la.err")]"
+  ! grep -q '\[BACKEND\]' "$TMPDIR/la.err" || la_why+=" [--calibrate -19 kept off the GPUs]"
+  # --adapt does not file such a run as a cpu-only rate (Codex review): its CPUs ran
+  # because of the level, and a -3 would be compared with it.  Trickled over ~4.5 s,
+  # past the 4 s floor below which no backend rate is filed at all.
+  la_x="$TMPDIR/la-x"; rm -rf "$la_x"; mkdir -p "$la_x"; head -c 2000000 "$TMPDIR/large.bin" > "$TMPDIR/la.bin"
+  { for i in 0 1 2 3 4 5 6 7 8 9; do
+      dd if="$TMPDIR/la.bin" bs=200000 skip=$i count=1 status=none; sleep 0.45; done; } \
+    | env XDG_CACHE_HOME="$la_x" GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=0 "$GZSTD" -q --adapt -19 -c > "$TMPDIR/la.zst" 2>/dev/null
+  rc=${PIPESTATUS[1]}
+  [[ $rc -eq 0 ]] && "$GZSTD" -q -dc "$TMPDIR/la.zst" | cmp -s - "$TMPDIR/la.bin" || la_why+=" [--adapt -19: exit $rc or wrong bytes]"
+  grep -q '"runs"' "$la_x/gzstd/profile.json" 2>/dev/null || la_why+=" [--adapt -19: no profile written]"
+  ! grep -q '"overall_gibs_cpu"' "$la_x/gzstd/profile.json" 2>/dev/null || la_why+=" [--adapt -19: filed as a cpu-only rate]"
+  rm -rf "$la_x" "$TMPDIR/la.bin"
+  rm -rf "$TMPDIR/la-t" "$TMPDIR/la.tzst" "$TMPDIR/la.zst" "$TMPDIR/la.err"
+  [[ -z "$la_why" ]] && pass "a compression level named above 3 keeps the default off the GPUs" \
+    || fail "a compression level named above 3 keeps the default off the GPUs" "$la_why"
+else
+  skip "a compression level named above 3 keeps the default off the GPUs" "no nvCOMP build"
+fi
+
+# THE ONE-FRAME POOL TAKES THE WORKERS THE MEMORY HOLDS (v0.18.72): sized from the
+# CPUs alone, --max's frame (an 8 GiB long-distance table, ~10 GiB a worker on a
+# large input) would ask for more than any host has.  A pipe of 6 MiB is a frame of
+# unknown size, so every worker may be busy.  The hook stands in for the memory
+# available; zstd's frame does not depend on how many workers made it.
+seq 1 2000000 | head -c $((6*1048576)) > "$TMPDIR/swm.bin"
+swm_why=""; swm_note=""
+# The worker arms need a libzstd with workers (RHEL 8's 1.4.4 has none); the
+# no-worker arm at the end runs on every build.
+if [[ $("$GZSTD" --version 2>/dev/null) == *", multithreaded]"* ]]; then
+cat "$TMPDIR/swm.bin" | "$GZSTD" -q --sliding-window -T8 -c > "$TMPDIR/swm-free.zst" 2>/dev/null
+for swm_mib in 144 32; do
+  rc=0; cat "$TMPDIR/swm.bin" | GZSTD_DEBUG_SW_MEM_AVAIL_MIB=$swm_mib \
+    "$GZSTD" -vv --sliding-window -T8 -c > "$TMPDIR/swm.zst" 2> "$TMPDIR/swm.err" || rc=$?
+  swm_fit=$( [[ $swm_mib == 144 ]] && echo 2 || echo 1 )
+  [[ $rc -eq 0 ]] || swm_why+=" [$swm_mib MiB: exit $rc]"
+  grep -q "\[SLIDING-WINDOW\] memory: $swm_fit of 8 zstd worker threads fit" "$TMPDIR/swm.err" \
+    || swm_why+=" [$swm_mib MiB: not $swm_fit of 8: $(grep -o '\[SLIDING-WINDOW\] memory: [^(]*' "$TMPDIR/swm.err")]"
+  if [[ $swm_mib == 32 ]]; then
+    grep -q "warning: this frame's compression needs about" "$TMPDIR/swm.err" || swm_why+=" [32 MiB: no warning]"
+  else
+    ! grep -q "warning: this frame's compression needs" "$TMPDIR/swm.err" || swm_why+=" [144 MiB: warned]"
+  fi
+  cmp -s "$TMPDIR/swm.zst" "$TMPDIR/swm-free.zst" || swm_why+=" [$swm_mib MiB: other bytes]"
+done
+rc=0; cat "$TMPDIR/swm.bin" | GZSTD_DEBUG_SW_MEM_AVAIL_MIB=1048576 \
+  "$GZSTD" -vv --sliding-window -T8 -c 2> "$TMPDIR/swm.err" > /dev/null || rc=$?
+[[ $rc == 0 ]] || swm_why+=" [1 TiB: exit $rc]"
+! grep -q '\[SLIDING-WINDOW\] memory:' "$TMPDIR/swm.err" || swm_why+=" [1 TiB: capped]"
+"$GZSTD" -d -q -c "$TMPDIR/swm-free.zst" 2>/dev/null | cmp -s - "$TMPDIR/swm.bin" || swm_why+=" [round trip]"
+# A job is never smaller than the overlap it takes from the one before (zstd's
+# ZSTDMT_computeOverlapSize): -B1M with an overlap of the whole 8 MiB window runs
+# 8 MiB jobs, eight of them in 64 MiB -- 1 of 8 fits in 64 MiB, where 1 MiB jobs
+# would have fit all eight.  And --patch-from's window is NEW's, not the level's
+# (2 MiB at -3): with its long-distance table, 4 of 8 fit in 128 MiB.  The patch
+# arms name the library they model (GZSTD_DEBUG_ZSTD_VERSION): zstd 1.5.7 and
+# later free the copy of OLD they make at the start, 1.5.5 keeps it all frame.
+seq 1 20000000 | head -c $((64*1048576)) > "$TMPDIR/swm64.bin"
+rc=0; GZSTD_DEBUG_SW_MEM_AVAIL_MIB=64 "$GZSTD" -vv --sliding-window -1 --zstd=wlog=23,ovlog=9 -B1M -T8 \
+  -c "$TMPDIR/swm64.bin" 2> "$TMPDIR/swm.err" > /dev/null || rc=$?
+[[ $rc == 0 ]] || swm_why+=" [-B1M under an 8 MiB overlap: exit $rc]"
+grep -q '\[SLIDING-WINDOW\] memory: 1 of 8 zstd worker threads fit' "$TMPDIR/swm.err" \
+  || swm_why+=" [-B1M under an 8 MiB overlap: $(grep -o '\[SLIDING-WINDOW\] memory: [^(]*' "$TMPDIR/swm.err" || echo 'not capped')]"
+tr '0-4' '5-9' < "$TMPDIR/swm64.bin" > "$TMPDIR/swm64.old"
+rc=0; GZSTD_DEBUG_ZSTD_VERSION=10600 GZSTD_DEBUG_SW_MEM_AVAIL_MIB=128 "$GZSTD" -vv -3 -T8 \
+  --patch-from="$TMPDIR/swm64.old" -c "$TMPDIR/swm64.bin" 2> "$TMPDIR/swm.err" > "$TMPDIR/swm.zst" || rc=$?
+grep -q '\[SLIDING-WINDOW\] memory: 4 of 8 zstd worker threads fit' "$TMPDIR/swm.err" \
+  || swm_why+=" [--patch-from: exit $rc, $(grep -o '\[SLIDING-WINDOW\] memory: [^(]*' "$TMPDIR/swm.err" || echo 'not capped')]"
+"$GZSTD" -q -d --patch-from="$TMPDIR/swm64.old" -c "$TMPDIR/swm.zst" 2>/dev/null | cmp -s - "$TMPDIR/swm64.bin" \
+  || swm_why+=" [--patch-from: round trip]"
+# ...but the window counts only what the input fills of it: 64 MiB of NEW in its
+# 128 MiB window, so at 224 MiB all eight fit.
+rc=0; GZSTD_DEBUG_ZSTD_VERSION=10600 GZSTD_DEBUG_SW_MEM_AVAIL_MIB=224 "$GZSTD" -vv -3 -T8 --patch-from="$TMPDIR/swm64.old" \
+  -c "$TMPDIR/swm64.bin" 2> "$TMPDIR/swm.err" > /dev/null || rc=$?
+[[ $rc == 0 ]] || swm_why+=" [--patch-from at 224 MiB: exit $rc]"
+! grep -q '\[SLIDING-WINDOW\] memory:' "$TMPDIR/swm.err" \
+  || swm_why+=" [--patch-from at 224 MiB: $(grep -o '\[SLIDING-WINDOW\] memory: [^(]*' "$TMPDIR/swm.err")]"
+# --rsyncable may cut a job after any 128 KiB (its cuts only average the job size
+# asked for), so every worker may be busy: 8 MiB at -B4M is 2 jobs on average and
+# up to 64, and 5 of 8 workers fit in 112 MiB (counted as 2 jobs, or as one 8 MiB
+# job, nothing would be capped: Codex review, twice).
+head -c $((8*1048576)) "$TMPDIR/swm64.bin" > "$TMPDIR/swm8.bin"
+rc=0; GZSTD_DEBUG_SW_MEM_AVAIL_MIB=112 "$GZSTD" -vv --sliding-window -1 --zstd=wlog=23,ovlog=9 --rsyncable -B4M -T8 \
+  -c "$TMPDIR/swm8.bin" 2> "$TMPDIR/swm.err" > /dev/null || rc=$?
+[[ $rc == 0 ]] || swm_why+=" [--rsyncable -B4M: exit $rc]"
+grep -q '\[SLIDING-WINDOW\] memory: 5 of 8 zstd worker threads fit' "$TMPDIR/swm.err" \
+  || swm_why+=" [--rsyncable -B4M: $(grep -o '\[SLIDING-WINDOW\] memory: [^(]*' "$TMPDIR/swm.err" || echo 'not capped')]"
+# A patch's reference is copied into a dictionary during zstd's setup and freed
+# before the first job: no worker count changes that, so it is warned about, not
+# capped.  64 MiB of OLD for 4 MiB of NEW, at 64 MiB.
+head -c $((4*1048576)) "$TMPDIR/swm64.bin" > "$TMPDIR/swm4.bin"
+rc=0; GZSTD_DEBUG_ZSTD_VERSION=10600 GZSTD_DEBUG_SW_MEM_AVAIL_MIB=64 "$GZSTD" -vv -3 -T8 --patch-from="$TMPDIR/swm64.old" \
+  -c "$TMPDIR/swm4.bin" 2> "$TMPDIR/swm.err" > /dev/null || rc=$?
+[[ $rc == 0 ]] || swm_why+=" [a 64 MiB reference at 64 MiB: exit $rc]"
+grep -q "warning: this frame's compression needs about" "$TMPDIR/swm.err" \
+  && ! grep -q '\[SLIDING-WINDOW\] memory:' "$TMPDIR/swm.err" \
+  || swm_why+=" [a 64 MiB reference at 64 MiB: $(grep -ao "warning: this frame[^,]*\|\[SLIDING-WINDOW\] memory: [^(]*" "$TMPDIR/swm.err" | tr '\n' ' ')]"
+# zstd 1.5.5 keeps that copy for the whole frame, beside every worker (Codex review:
+# 667 MiB resident where the copy left out counted 333): the same 4 MiB patch fits
+# one worker in 96 MiB there, and is not capped at all where the copy is freed.
+rc=0; GZSTD_DEBUG_ZSTD_VERSION=10505 GZSTD_DEBUG_SW_MEM_AVAIL_MIB=96 "$GZSTD" -vv -3 -T8 \
+  --patch-from="$TMPDIR/swm64.old" -c "$TMPDIR/swm4.bin" 2> "$TMPDIR/swm.err" > /dev/null || rc=$?
+[[ $rc == 0 ]] || swm_why+=" [zstd 1.5.5's kept copy: exit $rc]"
+grep -q '\[SLIDING-WINDOW\] memory: 1 of 8 zstd worker threads fit' "$TMPDIR/swm.err" \
+  || swm_why+=" [zstd 1.5.5's kept copy: $(grep -o '\[SLIDING-WINDOW\] memory: [^(]*' "$TMPDIR/swm.err" || echo 'not capped')]"
+rc=0; GZSTD_DEBUG_ZSTD_VERSION=10600 GZSTD_DEBUG_SW_MEM_AVAIL_MIB=96 "$GZSTD" -vv -3 -T8 \
+  --patch-from="$TMPDIR/swm64.old" -c "$TMPDIR/swm4.bin" 2> "$TMPDIR/swm.err" > /dev/null || rc=$?
+[[ $rc == 0 ]] || swm_why+=" [1.6.0's freed copy at 96 MiB: exit $rc]"
+! grep -q '\[SLIDING-WINDOW\] memory:' "$TMPDIR/swm.err" \
+  || swm_why+=" [1.6.0's freed copy at 96 MiB: $(grep -o '\[SLIDING-WINDOW\] memory: [^(]*' "$TMPDIR/swm.err")]"
+# How libzstd fills in long-distance parameters changed twice (gz_ldm_resolve), and
+# the estimate follows the library loaded.  1.5.7 subtracts an explicit rate from the
+# window unsigned: 512 KiB of input shrinks the window to 2^19, and a rate of 20
+# wraps to an 8 GiB table, which zstd 1.5.7 asks for -- so the estimate counts it
+# and warns.  1.5.5's rule ignores the rate, and 1.6.0's gives the smallest table
+# (Codex review).  Not against a real 1.5.7: it would allocate the 8 GiB.
+head -c $((512*1024)) "$TMPDIR/swm64.bin" > "$TMPDIR/swm512k.bin"
+if ! "$GZSTD" --version 2>&1 | grep -q 'zstd 1\.5\.7'; then
+  for swm_v in 10505 10507 10600; do
+    rc=0; GZSTD_DEBUG_ZSTD_VERSION=$swm_v GZSTD_DEBUG_SW_MEM_AVAIL_MIB=256 "$GZSTD" -vv --sliding-window --long=27 \
+      --zstd=lhrlog=20 -3 -T8 -c "$TMPDIR/swm512k.bin" 2> "$TMPDIR/swm.err" > /dev/null || rc=$?
+    [[ $rc == 0 ]] || swm_why+=" [lhrlog=20 modelled as $swm_v: exit $rc]"
+    if [[ $swm_v == 10507 ]]; then
+      grep -q "warning: this frame's compression needs about 8\.[0-9]* GiB with one worker" "$TMPDIR/swm.err" \
+        && grep -q '\[SLIDING-WINDOW\] memory: 1 of 8 zstd worker threads fit' "$TMPDIR/swm.err" \
+        || swm_why+=" [1.5.7's wrapped table: $(grep -ao "warning: this frame[^,]*\|\[SLIDING-WINDOW\] memory: [^(]*" "$TMPDIR/swm.err" | tr '\n' ' ')]"
+    else
+      ! grep -q '\[SLIDING-WINDOW\] memory:\|warning: this frame' "$TMPDIR/swm.err" \
+        || swm_why+=" [lhrlog=20 modelled as $swm_v: $(grep -ao "warning: this frame[^,]*\|\[SLIDING-WINDOW\] memory: [^(]*" "$TMPDIR/swm.err" | tr '\n' ' ')]"
+    fi
+  done
+fi
+# libzstd turns long-distance matching on by itself for btopt and above with a
+# 2^27 window, and with it 1 MiB jobs where the overlap alone would make 64 MiB
+# ones: 128 MiB of input fits all eight workers in 256 MiB (Codex review).
+seq 1 40000000 | head -c $((128*1048576)) > "$TMPDIR/swm128.bin"
+rc=0; GZSTD_DEBUG_SW_MEM_AVAIL_MIB=256 "$GZSTD" -vv --sliding-window --zstd=strat=7,wlog=27,clog=12,hlog=12,slog=1 \
+  -B1M -T8 -c "$TMPDIR/swm128.bin" 2> "$TMPDIR/swm.err" > /dev/null || rc=$?
+[[ $rc -eq 0 ]] && ! grep -q '\[SLIDING-WINDOW\] memory:' "$TMPDIR/swm.err" \
+  || swm_why+=" [btopt at 2^27: exit $rc, $(grep -o '\[SLIDING-WINDOW\] memory: [^(]*' "$TMPDIR/swm.err")]"
+else
+  swm_note="worker arms: libzstd ${GZ_ZSTD_VER:-?} has no worker threads"
+fi
+# NO WORKER THREADS (--single-thread, or a libzstd without them): nothing to cap,
+# but a stream that needs more than the host has is said, as with workers.  It
+# was not (v0.18.72): -3 --long=27 through a pipe reserves a 128 MiB window and
+# an 8 MiB long-distance table, ~138 MiB in zstd's estimate.
+swm_nw=(--single-thread)
+[[ $("$GZSTD" --version 2>/dev/null) == *", multithreaded]"* ]] || swm_nw+=("")
+for swm_m in "${swm_nw[@]}"; do
+  for swm_mib in 64 1024; do
+    rc=0; head -c 1048576 "$TMPDIR/swm.bin" | GZSTD_DEBUG_SW_MEM_AVAIL_MIB=$swm_mib \
+      "$GZSTD" -vv --sliding-window $swm_m -3 --long=27 -c 2> "$TMPDIR/swm.err" > /dev/null || rc=$?
+    [[ $rc == 0 ]] || swm_why+=" [no workers${swm_m:+ $swm_m} at $swm_mib MiB: exit $rc]"
+    if [[ $swm_mib == 64 ]]; then
+      grep -q "warning: this frame's compression needs about 13[0-9]\.[0-9]* MiB with no worker threads" "$TMPDIR/swm.err" \
+        || swm_why+=" [no workers${swm_m:+ $swm_m} at 64 MiB: $(grep -ao "warning: this frame[^,]*" "$TMPDIR/swm.err" || echo 'no warning')]"
+    else
+      ! grep -q "warning: this frame" "$TMPDIR/swm.err" || swm_why+=" [no workers${swm_m:+ $swm_m} at 1 GiB: warned]"
+    fi
+    ! grep -q '\[SLIDING-WINDOW\] memory:' "$TMPDIR/swm.err" || swm_why+=" [no workers${swm_m:+ $swm_m}: capped]"
+  done
+done
+rm -f "$TMPDIR"/swm*
+[[ -z "$swm_why" ]] && pass "--sliding-window runs the zstd workers the memory holds" "$swm_note" \
+  || fail "--sliding-window runs the zstd workers the memory holds" "$swm_why"
+
 # Basic round-trip: compress with --sliding-window, decompress normally
 "$GZSTD" -k -f --sliding-window \
   "$TMPDIR/large.bin" -o "$TMPDIR/sw.zst" 2>/dev/null
@@ -17531,8 +18314,12 @@ PYEOF
   if (( bs_mid > 2 )); then
     grep -aq 'does not stage: enough CPUs' "$bs_log" || why+=" [$bs_mid CPUs]"
   fi
+  # A named level at or below the GPUs' own keeps the default and does not stage;
+  # one above it is --cpu-only before staging is asked (v0.18.72).
+  "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -2 -f -c "$bs_src" 2> "$bs_log" > /dev/null
+  grep -aq 'does not stage: a compression level' "$bs_log" || why+=" [-2]"
   "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -19 -f -c "$bs_src" 2> "$bs_log" > /dev/null
-  grep -aq 'does not stage: a compression level' "$bs_log" || why+=" [-19]"
+  grep -aq '\[BACKEND\] -19 is above the level the GPUs compress at' "$bs_log" || why+=" [-19]"
   "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -f -c "$bs_src" 2> "$bs_log" | cat > /dev/null
   grep -aq 'does not stage: the output could not be discarded' "$bs_log" || why+=" [pipe]"
   "${bs_env[@]}" GZSTD_DEBUG_AUTO_STAGE=0 taskset -c "$bs_lo" "$GZSTD" -vv -f -c "$bs_src" 2> "$bs_log" > /dev/null
@@ -17932,8 +18719,7 @@ else
     zstd -q -t "$TMPDIR/pp-mt.zst" "$TMPDIR/pp-one.zst" 2>/dev/null || pp_why+=" zstd-t"
     # With the same libzstd, the one frame is zstd's own -T -B4MiB frame, byte
     # for byte (the seek table follows it): its workers, at 4 MiB jobs.
-    pp_zv=$(zstd --version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1)
-    if [[ -n "$pp_zv" && $("$GZSTD" --version 2>/dev/null) == *"zstd ${pp_zv#v},"* ]]; then
+    if same_zstd_lib; then
       zstd -q -f -3 -T4 -B4MiB "$TMPDIR/pp-one.bin" -o "$TMPDIR/pp-one-z.zst" 2>/dev/null \
         && cmp -s <(head -c "$(stat -c %s "$TMPDIR/pp-one-z.zst")" "$TMPDIR/pp-one.zst") "$TMPDIR/pp-one-z.zst" \
         || pp_why+=" one-frame:not-zstd-T4-B4MiB"
@@ -19066,7 +19852,8 @@ fi
 #    --gpu-only compress under 512 MiB took the 32-frame floor for 8 frames'
 #    room, -d --cpu-share 2,048 frames.  The hybrid arm runs one CPU worker at
 #    -19 so that the input outlasts CUDA's start (the suite engages every
-#    bringup; GZSTD_DEBUG_GPU_GUARD_SEC=0).
+#    bringup; GZSTD_DEBUG_GPU_GUARD_SEC=0), named --hybrid since a level above 3
+#    alone is --cpu-only (v0.18.72).
 pm_t8="memory: a limit fits the GPU batches before it declines a GPU"
 if ! has_gpu 2>/dev/null; then
   skip "$pm_t8" "no GPU"
@@ -19084,7 +19871,7 @@ else
   pm_f=$(pm_thr "$TMPDIR/pm8.err")
   grep -qaE "$pm_fit_re" "$TMPDIR/pm8.err" && [[ -n "$pm_f" ]] && (( pm_f <= 64 )) \
     || pm_why+=" share:[$(grep -ah 'GPU\] memory\|^\[THROTTLE\] [0-9]' "$TMPDIR/pm8.err" | tr '\n' ' ')]"
-  pm_g8 hybrid $((16 << 30)) "$TMPDIR/pm8.err" -v -f -19 -T 1
+  pm_g8 hybrid $((16 << 30)) "$TMPDIR/pm8.err" -v -f --hybrid -19 -T 1
   grep -qaE "$pm_fit_re" "$TMPDIR/pm8.err" && grep -qaE '[0-9]+ device workers? online' "$TMPDIR/pm8.err" \
     && ! grep -qa 'hybrid running CPU-only' "$TMPDIR/pm8.err" \
     || pm_why+=" hybrid:[$(grep -ah 'GPU\] memory\|device worker\|CPU-only\|skipping GPU' "$TMPDIR/pm8.err" | tr '\n' ' ')]"
@@ -19124,7 +19911,7 @@ else
     "$GZSTD" "${@:2}" -c "$TMPDIR/pm8.bin" 2>"$TMPDIR/pm8.err" \
       | "$GZSTD" -d -q --cpu-only -c | cmp -s - "$TMPDIR/pm8.bin" || pm_why+=" $1:bytes"
   }
-  pm_g8m M-hybrid -v -f -19 -T 1 -M256M
+  pm_g8m M-hybrid -v -f --hybrid -19 -T 1 -M256M
   pm_f=$(pm_thr "$TMPDIR/pm8.err")
   grep -qaE "GPU\] memory: .*up to [0-9]+ frames a stream, not [0-9]+, fit -M's 256.00 MiB" "$TMPDIR/pm8.err" \
     && grep -qaE '[0-9]+ device workers? online' "$TMPDIR/pm8.err" && [[ -n "$pm_f" ]] && (( pm_f <= 16 )) \
@@ -19459,13 +20246,42 @@ if command -v zstd &>/dev/null && [[ -s "$DICTD/a.dict" ]]; then
   # --patch-from: the flag layer around the default-run decode cells.
   dict_cell "--patch-from OLD (separated spelling)" "$DICTD/new.bin" \
     "$GZSTD" -q -d -c --patch-from "$DICTD/old.bin" "$DICTD/patch.zst"
+  # --patch-apply=OLD is zstd 1.6.0's -d --patch-from=OLD (its #4350): both
+  # spellings decode, it wins over an earlier -z, -t still tests, and a value that
+  # looks like an option is refused as --patch-from's is.
+  t0=$(now_ms); why=""
+  "$GZSTD" -q -c --patch-apply="$DICTD/old.bin" "$DICTD/patch.zst" 2>/dev/null | cmp -s - "$DICTD/new.bin" || why+=" equals"
+  "$GZSTD" -q -c --patch-apply "$DICTD/old.bin" "$DICTD/patch.zst" 2>/dev/null | cmp -s - "$DICTD/new.bin" || why+=" separated"
+  "$GZSTD" -q -z -c --patch-apply="$DICTD/old.bin" "$DICTD/patch.zst" 2>/dev/null | cmp -s - "$DICTD/new.bin" || why+=" after-z"
+  "$GZSTD" -q --patch-apply="$DICTD/old.bin" -t "$DICTD/patch.zst" 2>/dev/null || why+=" then-t:$?"
+  "$GZSTD" -q -c --patch-apply -c "$DICTD/patch.zst" >/dev/null 2>&1; rc=$?; [[ $rc -eq 2 ]] || why+=" option:$rc"
+  # A PATCH'S LIMIT (v0.18.72, Codex review).  A window option sets no limit on a
+  # patch, which keeps the lifted one: zstd raises it to the reference's size,
+  # this to the format's maximum (this frame's window is 15 bytes past the
+  # reference, which zstd then refuses, its own patch).  --patch-apply replaces an
+  # earlier -M, as zstd's memLimit; a later -M is raised to the reference's size,
+  # as zstd's: a patch smaller than its reference decodes under -M1MB.
+  for pa in "-d --patch-from=OLD --zstd=wlog=20" "-d --patch-from=OLD --long=20" \
+            "--patch-apply=OLD --zstd=wlog=20" "-M1MB --patch-apply=OLD"; do
+    "$GZSTD" -q -c ${pa//OLD/$DICTD/old.bin} "$DICTD/patch.zst" 2>/dev/null | cmp -s - "$DICTD/new.bin" \
+      || why+=" [$pa: refused]"
+  done
+  "$GZSTD" -q -c --patch-apply="$DICTD/old.bin" -M1MB "$DICTD/patch.zst" > /dev/null 2>&1 && why+=" [later -M1MB: decoded]"
+  { head -c 1500000 "$DICTD/old.bin"; echo "a changed tail"; } > "$DICTD/new15.bin"
+  make_patch "$DICTD/old.bin" "$DICTD/new15.bin" "$DICTD/patch15.zst"
+  "$GZSTD" -q -c -d --patch-from="$DICTD/old.bin" -M1MB "$DICTD/patch15.zst" 2>/dev/null \
+    | cmp -s - "$DICTD/new15.bin" || why+=" [-M1MB under a 2 MB reference: refused]"
+  rm -f "$DICTD/new15.bin" "$DICTD/patch15.zst"
+  LAST_TEST_MS=$(( $(now_ms) - t0 ))
+  [[ -z "$why" ]] && pass "--patch-apply=OLD decodes as -d --patch-from=OLD (zstd 1.6.0)" \
+    || fail "--patch-apply=OLD decodes as -d --patch-from=OLD (zstd 1.6.0)" "got$why"
 
   # A patch whose window is past the 128 MiB default.  zstd's own decoder caps
   # the window at the reference's size and refuses such a patch without --long
   # (measured at 200 MB); gzstd allows the format's maximum.
   head -c 140000000 /dev/urandom > "$DICTD/old140.bin"
   { cat "$DICTD/old140.bin"; echo "tail"; } > "$DICTD/new140.bin"
-  zstd -q -f --patch-from="$DICTD/old140.bin" "$DICTD/new140.bin" -o "$DICTD/p140.zst"
+  make_patch "$DICTD/old140.bin" "$DICTD/new140.bin" "$DICTD/p140.zst"
   dict_cell "--patch-from with a window past 128 MiB" "$DICTD/new140.bin" \
     "$GZSTD" -q -d -c --patch-from="$DICTD/old140.bin" "$DICTD/p140.zst"
   rm -f "$DICTD/old140.bin" "$DICTD/new140.bin" "$DICTD/p140.zst" "$DICTD/cell.out"
@@ -19505,6 +20321,31 @@ if command -v zstd &>/dev/null && [[ -s "$DICTD/a.dict" ]]; then
   train_same "--maxdict 8K --dictID=4242 -19: same bytes as zstd" --train --maxdict 8K --dictID=4242 -19 "${TRF[@]}"
   train_same "--train-cover=d=8,steps=4 (parameter search): same bytes" --train-cover=d=8,steps=4 "${TRF[@]}"
   train_same "samples over 128 KiB are capped as zstd caps them" --train "${TRF[@]}" "$TRD"/big0.txt "$TRD"/big1.txt
+  # zstd 1.6.0 SKIPS a sample it cannot stat or that is not a regular file (1.5.7
+  # counted it, with size -1).  Each name still holds its place in the shuffle,
+  # so the dictionary is zstd's only if gzstd keeps it there too: the control is
+  # that zstd's own dictionary changes when the names are added.  -v names each
+  # skip as zstd does.
+  if zstd_cli_at_least 1.6.0 && same_zstd_lib; then
+    t0=$(now_ms); why=""
+    rm -f "$TRD/fifo"; mkfifo "$TRD/fifo"; : > "$TRD/empty"
+    TRX=( "$TRD"/set/r1*.json "$TRD/missing.json" "$TRD/fifo" "$TRD/empty" "$TRD"/set/r[2-9]*.json )
+    zstd -q -f --train "${TRX[@]}" -o "$TRD/zx.dict" >/dev/null 2>&1 || why+=" zstd-failed(NOT-TESTED)"
+    zstd -q -f --train "$TRD"/set/r1*.json "$TRD"/set/r[2-9]*.json -o "$TRD/z0.dict" >/dev/null 2>&1
+    cmp -s "$TRD/zx.dict" "$TRD/z0.dict" && why+=" control:names-do-not-move-the-shuffle(NOT-TESTED)"
+    "$GZSTD" -v -f --train "${TRX[@]}" -o "$TRD/gx.dict" >/dev/null 2>"$DICTD/err"; rc=$?
+    { [[ $rc -eq 0 ]] && cmp -s "$TRD/zx.dict" "$TRD/gx.dict"; } || why+=" bytes:$rc"
+    for skipped in "missing.json' is unreadable or stat failed" "fifo' is unreadable or stat failed" "empty' has zero size"; do
+      grep -q "Sample file '$TRD/$skipped, skipping" "$DICTD/err" || why+=" no-v-line[$skipped]"
+    done
+    rm -f "$TRD/fifo" "$TRD/empty" "$TRD/zx.dict" "$TRD/z0.dict" "$TRD/gx.dict"
+    LAST_TEST_MS=$(( $(now_ms) - t0 ))
+    [[ -z "$why" ]] && pass "--train skips a missing, empty or non-regular sample, as zstd 1.6.0" \
+      || fail "--train skips a missing, empty or non-regular sample, as zstd 1.6.0" "got$why"
+  else
+    skip "--train skips a missing, empty or non-regular sample, as zstd 1.6.0" \
+      "requires zstd 1.6.0 or later on both sides ($ZSTD_LIB_PAIR)"
+  fi
 else
   for c in "-dD FILE (bundled, zstd spelling)" "-D=FILE (zstd spelling)" \
            "--dict=FILE (gzstd alias)" "-t -D verifies zstd -D data" \
@@ -19515,6 +20356,7 @@ else
            "-D refuses an option or empty value (exit 2)" \
            "compress -D with a raw-content dictionary" \
            "--patch-from OLD (separated spelling)" \
+           "--patch-apply=OLD decodes as -d --patch-from=OLD (zstd 1.6.0)" \
            "--patch-from with a window past 128 MiB" \
            "--patch-from errors: with -D, empty, option 2; missing reference 3" \
            "compress --patch-from: --verify, -c and --rm (the reference kept)" \
@@ -19522,7 +20364,8 @@ else
            "--train-fastcover (bare): same bytes as zstd" \
            "--maxdict 8K --dictID=4242 -19: same bytes as zstd" \
            "--train-cover=d=8,steps=4 (parameter search): same bytes" \
-           "samples over 128 KiB are capped as zstd caps them"; do
+           "samples over 128 KiB are capped as zstd caps them" \
+           "--train skips a missing, empty or non-regular sample, as zstd 1.6.0"; do
     skip "$c" "zstd or python3 not installed"
   done
 fi
@@ -19532,6 +20375,27 @@ fi
 ("$GZSTD" --memlimit=256 -f "$TMPDIR/zc.bin" >/dev/null 2>&1) && pass "--memlimit=N accepted" || fail "--memlimit=N accepted"
 ("$GZSTD" --memlimit 256 -f "$TMPDIR/zc.bin" >/dev/null 2>&1) && pass "--memlimit N accepted" || fail "--memlimit N accepted"
 ("$GZSTD" --memory=256 -f "$TMPDIR/zc.bin" >/dev/null 2>&1) && pass "--memory=N accepted" || fail "--memory=N accepted"
+
+# --memlimit-decompress is one more name for -M (zstd 1.6.0 fixed its parsing, its
+# #4916), and sizes take zstd 1.6.0's G, GB and GiB (its #4609): a 4 MB window is
+# refused under 1M by every spelling (exit 1, as -M) and decoded under 1G.  A
+# value past 32 bits is refused where zstd reads 32 (exit 2; zstd 1).
+t0=$(now_ms); why=""
+head -c 4000000 /dev/urandom > "$TMPDIR/zc-w4.bin"
+"$GZSTD" -q -f --cpu-only --sliding-window -19 "$TMPDIR/zc-w4.bin" -o "$TMPDIR/zc-w4.zst" 2>/dev/null
+for ml in -M1M --memlimit-decompress=1M "--memlimit-decompress 1M"; do
+  "$GZSTD" -q -d -c $ml "$TMPDIR/zc-w4.zst" >/dev/null 2>"$TMPDIR/zc.err"; rc=$?
+  [[ $rc -eq 1 ]] && grep -q 'requires too much memory' "$TMPDIR/zc.err" || why+=" [$ml]:$rc"
+done
+for ml in --memlimit-decompress=1G -M1G -M1GB -M1GiB "--memory 1G"; do
+  "$GZSTD" -q -d -c $ml "$TMPDIR/zc-w4.zst" 2>/dev/null | cmp -s - "$TMPDIR/zc-w4.bin" || why+=" [$ml]"
+done
+"$GZSTD" -q --train --maxdict=4G "$TMPDIR/zc.bin" -o "$TMPDIR/zc.dict" 2>"$TMPDIR/zc.err"; rc=$?
+[[ $rc -eq 2 ]] && grep -q "'4G' overflows a 32-bit unsigned number" "$TMPDIR/zc.err" || why+=" maxdict-4G:$rc"
+LAST_TEST_MS=$(( $(now_ms) - t0 ))
+[[ -z "$why" ]] && pass "--memlimit-decompress is -M, and sizes take G, GB, GiB (zstd 1.6.0)" \
+  || fail "--memlimit-decompress is -M, and sizes take G, GB, GiB (zstd 1.6.0)" "got$why"
+rm -f "$TMPDIR/zc-w4.bin" "$TMPDIR/zc-w4.zst" "$TMPDIR/zc.err" "$TMPDIR/zc.dict"
 
 # -M tightens the throttle budget at -vv (source should show `source=ram`).
 # large.bin in 1 MiB frames, 32 of them: a one-frame input takes the throttle-free
@@ -19620,7 +20484,9 @@ fi
 # --sliding-window --long=N is zstd's own single frame: byte-identical.  On THIS
 # data, where long-distance matching changes the bytes -- on random data it
 # changes nothing, and a build that ignored --long matched zstd there too.
-if command -v zstd >/dev/null 2>&1; then
+if command -v zstd >/dev/null 2>&1 && ! same_zstd_lib_mt; then
+  skip "--sliding-window --long=27: same bytes as zstd --long=27" "$ZSTD_LIB_PAIR, threads on both sides"
+elif command -v zstd >/dev/null 2>&1; then
   "$GZSTD" -q -f --sliding-window -T2 --long=27 "$TMPDIR/long.bin" -o "$TMPDIR/long-g.zst" 2>/dev/null
   zstd -q -f -T2 --long=27 "$TMPDIR/long.bin" -o "$TMPDIR/long-z.zst" 2>/dev/null
   cmp -s "$TMPDIR/long-g.zst" "$TMPDIR/long-z.zst" \
@@ -19645,7 +20511,9 @@ rc=0; "$GZSTD" --long=32 -f "$TMPDIR/zc.bin" -o /dev/null >/dev/null 2>&1 || rc=
 # build that ignored it would fail), and --sliding-window must match zstd's.
 head -c 6M /dev/urandom | base64 -w 0 | head -c 8M > "$TMPDIR/zp.txt"
 zp_spec="wlog=20,clog=18,hlog=17,slog=3,mml=5,tlen=16,strat=4"
-if command -v zstd >/dev/null 2>&1; then
+if command -v zstd >/dev/null 2>&1 && ! same_zstd_lib_mt; then
+  skip "--sliding-window --zstd=...: same bytes as zstd --zstd=..." "$ZSTD_LIB_PAIR, threads on both sides"
+elif command -v zstd >/dev/null 2>&1; then
   "$GZSTD" -q -f --sliding-window -T2 --zstd=$zp_spec "$TMPDIR/zp.txt" -o "$TMPDIR/zp-g.zst" 2>/dev/null
   zstd -q -f -T2 --zstd=$zp_spec "$TMPDIR/zp.txt" -o "$TMPDIR/zp-z.zst" 2>/dev/null
   zstd -q -f -T2 "$TMPDIR/zp.txt" -o "$TMPDIR/zp-n.zst" 2>/dev/null
@@ -19692,7 +20560,9 @@ if [[ -n "$nc_n" && -n "$nc_c" && $(( nc_n & 4 )) -eq 0 && $(( nc_c & 4 )) -eq 4
 else
   fail "--no-check writes frames without a checksum (the default keeps it)" "descriptors $nc_n / $nc_c"
 fi
-if command -v zstd >/dev/null 2>&1; then
+if command -v zstd >/dev/null 2>&1 && ! same_zstd_lib_mt; then
+  skip "--sliding-window --no-check: same bytes as zstd --no-check" "$ZSTD_LIB_PAIR, threads on both sides"
+elif command -v zstd >/dev/null 2>&1; then
   "$GZSTD" -q -f --sliding-window -T2 --no-check "$TMPDIR/nc.txt" -o "$TMPDIR/nc-g.zst" 2>/dev/null
   zstd -q -f -T2 --no-check "$TMPDIR/nc.txt" -o "$TMPDIR/nc-z.zst" 2>/dev/null
   cmp -s "$TMPDIR/nc-g.zst" "$TMPDIR/nc-z.zst" \
@@ -19711,10 +20581,20 @@ f=open('$TMPDIR/nc-bad.zst','r+b'); f.seek(2*1024*1024); b=f.read(1); f.seek(2*1
 rc_c=0; "$GZSTD" -q --cpu-only -d -c "$TMPDIR/nc-bad.zst" >/dev/null 2>&1 || rc_c=$?
 rc_n=0; "$GZSTD" -q --cpu-only -d --no-check -c "$TMPDIR/nc-bad.zst" >/dev/null 2>&1 || rc_n=$?
 rc_t=0; "$GZSTD" -q --cpu-only -t --no-check "$TMPDIR/nc-bad.zst" >/dev/null 2>&1 || rc_t=$?
-[[ $rc_c -eq 4 && $rc_n -eq 0 && $rc_t -eq 0 ]] \
-  && pass "-d/-t --no-check skip the checksum (exit 0), as zstd does; without it exit 4" \
-  || fail "-d/-t --no-check skip the checksum (exit 0), as zstd does; without it exit 4" \
-          "default=$rc_c -d --no-check=$rc_n -t --no-check=$rc_t"
+# Decoding without the checksum needs zstd 1.4.7 (ZSTD_d_forceIgnoreChecksum):
+# built against an older one, gzstd refuses it and says so (BUILD.md).
+if gz_lib_at_least 1.4.7; then
+  [[ $rc_c -eq 4 && $rc_n -eq 0 && $rc_t -eq 0 ]] \
+    && pass "-d/-t --no-check skip the checksum (exit 0), as zstd does; without it exit 4" \
+    || fail "-d/-t --no-check skip the checksum (exit 0), as zstd does; without it exit 4" \
+            "default=$rc_c -d --no-check=$rc_n -t --no-check=$rc_t"
+else
+  nc_msg=$("$GZSTD" -q --cpu-only -d --no-check -c "$TMPDIR/nc-bad.zst" 2>&1 >/dev/null)
+  [[ $rc_c -eq 4 && $rc_n -eq 1 && $rc_t -eq 1 && $nc_msg == *"needs zstd 1.4.7 or newer"* ]] \
+    && pass "-d/-t --no-check skip the checksum (exit 0), as zstd does; without it exit 4" \
+    || fail "-d/-t --no-check skip the checksum (exit 0), as zstd does; without it exit 4" \
+            "zstd $GZ_ZSTD_VER: default=$rc_c, --no-check refused with -d=$rc_n -t=$rc_t (want 1, naming 1.4.7)"
+fi
 # The device verify is skipped too: MEASURED, 4 GiB entropy-coded --gpu-only
 # decode on an H100, 3.26-3.37 s with it and 2.19-2.27 s without.
 if has_gpu 2>/dev/null; then
@@ -19732,7 +20612,9 @@ rc=0; "$GZSTD" -q --verify --no-check -f "$TMPDIR/nc.txt" -o /dev/null >/dev/nul
                 || fail "--verify with --no-check is refused (exit 2)" "rc=$rc"
 # --rsyncable (v0.18.8) is real under --sliding-window: zstd's own, in its worker
 # threads.  (Frame mode still warns; it is in the warn-no-op loop above.)
-if command -v zstd >/dev/null 2>&1; then
+if command -v zstd >/dev/null 2>&1 && ! same_zstd_lib_mt; then
+  skip "--sliding-window --rsyncable: same bytes as zstd --rsyncable" "$ZSTD_LIB_PAIR, threads on both sides"
+elif command -v zstd >/dev/null 2>&1; then
   # A FIXED input, 16 MiB.  Whether the mode moves a byte depends on where its
   # sync points land, so on random input it is a coin toss -- MEASURED, 4 MiB of
   # base64 changed in 1 to 3 seeds of 5 -- and a cell on random data would pass
@@ -19757,6 +20639,37 @@ rm -f "$TMPDIR/nc.txt" "$TMPDIR/nc-n.zst" "$TMPDIR/nc-c.zst" "$TMPDIR/nc-g.zst" 
       "$TMPDIR/nc.bin" "$TMPDIR/nc-bad.zst"
 out=$("$GZSTD" -B128K -f "$TMPDIR/zc.bin" 2>&1)
 echo "$out" | grep -qi "chunk-size" && pass "-B# warns" || fail "-B# warns"
+
+# --jobsize=#, --split=# and --block-size=# are zstd 1.6.0's names for -B# (its
+# #4329): the same job size for --sliding-window (the control: it changes the
+# bytes), the same --train sample split, and the warning names the spelling used.
+t0=$(now_ms); why=""
+for f in --jobsize=128K "--split 128K" --block-size=128K; do
+  out=$("$GZSTD" $f -f "$TMPDIR/zc.bin" 2>&1)
+  grep -q -- "warning: ${f%%[= ]*}=# accepted for zstd compatibility but ignored" <<<"$out" || why+=" [$f]warn"
+done
+if [[ $("$GZSTD" --version 2>/dev/null) == *", multithreaded]"* ]]; then
+  seq 1 400000 > "$TMPDIR/zc-js.txt"
+  "$GZSTD" -q -f --sliding-window -3 "$TMPDIR/zc-js.txt" -o "$TMPDIR/zc-js0.zst" 2>/dev/null
+  "$GZSTD" -q -f --sliding-window -3 -B512K "$TMPDIR/zc-js.txt" -o "$TMPDIR/zc-jsB.zst" 2>/dev/null
+  cmp -s "$TMPDIR/zc-js0.zst" "$TMPDIR/zc-jsB.zst" && why+=" control:-B-did-not-change-the-frame(NOT-TESTED)"
+  for f in --jobsize=512K "--jobsize 512K" --block-size=512K; do
+    rm -f "$TMPDIR/zc-jsJ.zst"
+    "$GZSTD" -q -f --sliding-window -3 $f "$TMPDIR/zc-js.txt" -o "$TMPDIR/zc-jsJ.zst" 2>/dev/null
+    cmp -s "$TMPDIR/zc-jsJ.zst" "$TMPDIR/zc-jsB.zst" || why+=" [$f]frame"
+  done
+fi
+for j in 0 1 2; do seq $((j * 7)) 3 90000 > "$TMPDIR/zc-tr$j.txt"; done
+"$GZSTD" -q -f --train -B1K "$TMPDIR"/zc-tr?.txt -o "$TMPDIR/zc-trB.dict" 2>/dev/null
+for f in --split=1K "--split 1K" --jobsize=1K; do
+  rm -f "$TMPDIR/zc-trS.dict"
+  "$GZSTD" -q -f --train $f "$TMPDIR"/zc-tr?.txt -o "$TMPDIR/zc-trS.dict" 2>/dev/null
+  cmp -s "$TMPDIR/zc-trS.dict" "$TMPDIR/zc-trB.dict" || why+=" [$f]dict"
+done
+LAST_TEST_MS=$(( $(now_ms) - t0 ))
+[[ -z "$why" ]] && pass "--jobsize=#, --split=#, --block-size=# are -B# (zstd 1.6.0's names)" \
+  || fail "--jobsize=#, --split=#, --block-size=# are -B# (zstd 1.6.0's names)" "got$why"
+rm -f "$TMPDIR"/zc-js* "$TMPDIR"/zc-tr*
 
 # -q suppresses compat warnings (--adapt=… still warns; bare --adapt is real)
 out=$("$GZSTD" -q --adapt=min=1,max=19 -f "$TMPDIR/zc.bin" 2>&1)
@@ -19809,6 +20722,97 @@ expect_exit 2 "$GZSTD" -dx "$TMPDIR/bf.zst" \
    | grep -q "take seq=") \
   && pass "-vv still maps to debug (repeat flag not bundled)" || fail "-vv still maps to debug"
 rm -f "$TMPDIR/bf.bin" "$TMPDIR/bf.zst" "$TMPDIR/bf" "$TMPDIR/bf.out"
+
+# --max (zstd 1.5.7's, v0.18.72; refused as unknown until then): every search
+# parameter at its limit, --ultra and --long, ONE frame -- so --sliding-window and
+# the CPUs.  Its long-distance table is 8 GiB whatever the input (zstd's own --max
+# of a few MiB takes 8.5 GB), so the runs are held to a host with 16 GiB to spare;
+# the refusals run anywhere.
+t0=$(now_ms); mx_why=""
+"$GZSTD" -q -f --max --tar -o "$TMPDIR/mx.tzst" "$TMPDIR/small.txt" 2> "$TMPDIR/mx.err"; rc=$?
+[[ $rc -eq 2 ]] && grep -q -- '--max is incompatible with --tar' "$TMPDIR/mx.err" || mx_why+=" [--tar: exit $rc]"
+if has_nvcomp; then
+  "$GZSTD" -q -f --max --gpu-only -o "$TMPDIR/mx.zst" "$TMPDIR/small.txt" 2> "$TMPDIR/mx.err"; rc=$?
+  [[ $rc -eq 2 ]] && grep -q -- '--max is incompatible with --gpu-only' "$TMPDIR/mx.err" || mx_why+=" [--gpu-only: exit $rc]"
+fi
+mx_avail=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo 2>/dev/null)
+if [[ -n "$mx_avail" ]] && (( mx_avail >= 24 )); then
+  head -c 262144 "$TMPDIR/medium.txt" > "$TMPDIR/mx.bin"
+  rc=0; "$GZSTD" -q -f --max -T1 -o "$TMPDIR/mx.zst" "$TMPDIR/mx.bin" 2> "$TMPDIR/mx.err" || rc=$?
+  [[ $rc -eq 0 ]] || mx_why+=" [compress: exit $rc]"
+  "$GZSTD" -q -d -c "$TMPDIR/mx.zst" 2>/dev/null | cmp -s - "$TMPDIR/mx.bin" || mx_why+=" [round trip]"
+  ! command -v zstd &>/dev/null || [[ "$(zstd -l "$TMPDIR/mx.zst" 2>/dev/null | awk 'NR==2 {print $1}')" == 1 ]] \
+    || mx_why+=" [not one frame]"
+  # The oracle: zstd's own --max, at its position -- a later --zstd= changes one
+  # field, and a later --long=N cannot shrink the window.
+  if same_zstd_lib_mt && zstd_cli_at_least 1.5.7; then
+    for mx_args in "--max" "--max --zstd=strategy=3" "--max --long=27"; do
+      zstd -q -f $mx_args -T1 -o "$TMPDIR/mx-z.zst" "$TMPDIR/mx.bin" 2>/dev/null
+      "$GZSTD" -q -f $mx_args -T1 -o "$TMPDIR/mx-g.zst" "$TMPDIR/mx.bin" 2>/dev/null
+      cmp -s "$TMPDIR/mx-z.zst" "$TMPDIR/mx-g.zst" || mx_why+=" [$mx_args: not zstd's bytes]"
+    done
+    # A small file's window is cut to its size, which hides --long=27 shrinking
+    # --max's: a pipe of unknown size declares it (2 GiB).  --zstd= shrinks the
+    # tables, so this one costs nothing.
+    seq 1 2000000 | head -c $((6*1048576)) > "$TMPDIR/mx6.bin"
+    mx_args="--max --zstd=strat=1,hlog=12,clog=12,slog=1,lhlog=10 --long=27"
+    cat "$TMPDIR/mx6.bin" | zstd -q $mx_args -T1 -c > "$TMPDIR/mx-z.zst" 2>/dev/null
+    cat "$TMPDIR/mx6.bin" | "$GZSTD" -q $mx_args -T1 -c > "$TMPDIR/mx-g.zst" 2>/dev/null
+    cmp -s "$TMPDIR/mx-z.zst" "$TMPDIR/mx-g.zst" || mx_why+=" [$mx_args through a pipe: not zstd's bytes]"
+    # ...and a later --zstd=wlog=0 returns the window to libzstd's own for
+    # long-distance matching, 128 MiB, not 2 GiB -- whether a --long=N came
+    # before the reset or not; one after it fills the window (Codex review, twice).
+    for mx_args in "--max --zstd=strat=1,hlog=12,clog=12,slog=1,lhlog=10,wlog=0" \
+                   "--max --long=23 --zstd=strat=1,hlog=12,clog=12,slog=1,lhlog=10,wlog=0" \
+                   "--max --zstd=strat=1,hlog=12,clog=12,slog=1,lhlog=10,wlog=0 --long=23"; do
+      cat "$TMPDIR/mx6.bin" | zstd -q $mx_args -T1 -c > "$TMPDIR/mx-z.zst" 2>/dev/null
+      cat "$TMPDIR/mx6.bin" | "$GZSTD" -q $mx_args -T1 -c > "$TMPDIR/mx-g.zst" 2>/dev/null
+      cmp -s "$TMPDIR/mx-z.zst" "$TMPDIR/mx-g.zst" || mx_why+=" [$mx_args through a pipe: not zstd's bytes]"
+    done
+  fi
+  # The memory cap counts --max's shared 8 GiB long-distance table: at 10 GiB
+  # available (the hook), one worker of eight.  With no workers (a libzstd without
+  # them) nothing is capped, but at 4 GiB the stream's ~8 GiB is said.
+  if [[ $("$GZSTD" --version 2>/dev/null) == *", multithreaded]"* ]]; then
+    GZSTD_DEBUG_SW_MEM_AVAIL_MIB=10240 "$GZSTD" -vv --max -T8 -c "$TMPDIR/mx.bin" > /dev/null 2> "$TMPDIR/mx.err"
+    grep -q '\[SLIDING-WINDOW\] memory: 1 of 8 zstd worker threads fit' "$TMPDIR/mx.err" \
+      || mx_why+=" [10 GiB: $(grep -o '\[SLIDING-WINDOW\] memory: .*' "$TMPDIR/mx.err" || echo 'not capped')]"
+  else
+    GZSTD_DEBUG_SW_MEM_AVAIL_MIB=4096 "$GZSTD" -vv --max -c "$TMPDIR/mx.bin" > /dev/null 2> "$TMPDIR/mx.err"
+    grep -q "warning: this frame's compression needs about 8\.[0-9]* GiB with no worker threads" "$TMPDIR/mx.err" \
+      || mx_why+=" [4 GiB, no workers: $(grep -ao "warning: this frame[^,]*" "$TMPDIR/mx.err" || echo 'no warning')]"
+  fi
+  # Decoding: a 2 GiB window (a 6 MiB pipe at --long=31 is a frame of unknown size)
+  # needs --max or --long=31, as in zstd.
+  seq 1 2000000 | head -c $((6*1048576)) > "$TMPDIR/mx6.bin"
+  cat "$TMPDIR/mx6.bin" | "$GZSTD" -q --sliding-window -1 --long=31 -c > "$TMPDIR/mx6.zst" 2>/dev/null
+  "$GZSTD" -q -d -c "$TMPDIR/mx6.zst" > /dev/null 2> "$TMPDIR/mx.err"; rc=$?
+  [[ $rc -ne 0 ]] && grep -q 'window is 2147483648 bytes' "$TMPDIR/mx.err" || mx_why+=" [2 GiB window decoded without --max: exit $rc]"
+  "$GZSTD" -q -d -c --max "$TMPDIR/mx6.zst" 2>/dev/null | cmp -s - "$TMPDIR/mx6.bin" || mx_why+=" [-d --max]"
+  # The limit is the window named, as zstd's memLimit: --zstd=windowLog= and --max
+  # set it, and a later --long=N only when neither did (Codex review: it read
+  # --long alone).  Each answer MEASURED with zstd 1.6.0.
+  for mx_t in "0 --zstd=wlog=31" "0 --max --long=27" "1 --max --zstd=wlog=27" "1 --zstd=wlog=20 --long=31"; do
+    rc=0; "$GZSTD" -q -t ${mx_t#* } "$TMPDIR/mx6.zst" 2> "$TMPDIR/mx.err" || rc=$?
+    [[ $(( rc != 0 )) == "${mx_t%% *}" ]] || mx_why+=" [-t ${mx_t#* }: exit $rc]"
+  done
+  # A 128 MiB window: --long=23 before a reset leaves libzstd's 2^27, after it sets 2^23.
+  cat "$TMPDIR/mx6.bin" | "$GZSTD" -q --sliding-window -1 --long=27 -c > "$TMPDIR/mx27.zst" 2>/dev/null
+  "$GZSTD" -q -t --max --long=23 --zstd=wlog=0 "$TMPDIR/mx27.zst" 2>/dev/null || mx_why+=" [--long=23 then wlog=0: refused 2^27]"
+  "$GZSTD" -q -t --max --zstd=wlog=0 --long=23 "$TMPDIR/mx27.zst" 2>/dev/null && mx_why+=" [wlog=0 then --long=23: decoded 2^27]"
+  "$GZSTD" -q -t --zstd=wlog=20 --long=31 "$TMPDIR/mx6.zst" 2> "$TMPDIR/mx.err"
+  grep -q 'the limit set with --zstd=windowLog=20 is 1 MiB' "$TMPDIR/mx.err" \
+    || mx_why+=" [the refusal names: $(grep -o 'the limit set with [^.]*' "$TMPDIR/mx.err")]"
+  LAST_TEST_MS=$(( $(now_ms) - t0 ))
+  [[ -z "$mx_why" ]] && pass "--max is zstd's one frame at every limit; refused with --tar and GPU backends" \
+    || fail "--max is zstd's one frame at every limit; refused with --tar and GPU backends" "$mx_why"
+elif [[ -n "$mx_why" ]]; then
+  fail "--max is zstd's one frame at every limit; refused with --tar and GPU backends" "$mx_why"
+else
+  skip_host "--max is zstd's one frame at every limit; refused with --tar and GPU backends" \
+    "${mx_avail:-?} GiB available; --max's long-distance table alone is 8 GiB"
+fi
+rm -f "$TMPDIR"/mx*
 
 fi  # $EXTENSIVE (zstd-compat flag layer + bundled short flags)
 
@@ -19960,6 +20964,27 @@ if [[ $zm_rc1 -eq 3 && $zm_ok1 -eq 1 && $LAST_RC -eq 3 && -f "$zd/ok.zst" && ! -
 else
   fail "a missing input or a dangling link is skipped (exit 3), the rest still run" "rc=$zm_rc1/$LAST_RC"
 fi
+# 3d. A DANGLING LINK AT AN OUTPUT NAME is an existing output (v0.18.72, as zstd
+# 1.6.0, its #4906): with several inputs, that input is skipped (exit 3; zstd says
+# 1) while the rest still run, the link kept and its target never created; -f
+# replaces the link.  A decompress refuses one too.  zstd 1.5.7, and gzstd until
+# v0.18.72, wrote through it and created the target.
+rm -rf "$zd"; mkdir -p "$zd"; zd_why=""
+echo one > "$zd/a"; echo two > "$zd/b"; ln -s nowhere "$zd/a.zst"
+run_test "$GZSTD" --cpu-only -q "$zd/a" "$zd/b" 2>/dev/null
+[[ $LAST_RC -eq 3 && -L "$zd/a.zst" && ! -e "$zd/nowhere" && -f "$zd/b.zst" ]] || zd_why+=" compress:$LAST_RC"
+rm -f "$zd/b.zst"
+run_test "$GZSTD" --cpu-only -q -f "$zd/a" "$zd/b" 2>/dev/null
+[[ $LAST_RC -eq 0 && ! -L "$zd/a.zst" && ! -e "$zd/nowhere" \
+   && "$("$GZSTD" -dc "$zd/a.zst" 2>/dev/null)" == one ]] || zd_why+=" compress-f:$LAST_RC"
+mv "$zd/a.zst" "$zd/c.zst"; mv "$zd/b.zst" "$zd/d.zst"; ln -s nowhere "$zd/c"
+run_test "$GZSTD" --cpu-only -q -d "$zd/c.zst" "$zd/d.zst" 2>/dev/null
+[[ $LAST_RC -eq 3 && -L "$zd/c" && ! -e "$zd/nowhere" && "$(cat "$zd/d" 2>/dev/null)" == two ]] \
+  || zd_why+=" decompress:$LAST_RC"
+run_test "$GZSTD" --cpu-only -q -d "$zd/c.zst" 2>/dev/null
+[[ $LAST_RC -eq 3 && -L "$zd/c" && ! -e "$zd/nowhere" ]] || zd_why+=" decompress-one:$LAST_RC"
+[[ -z "$zd_why" ]] && pass "a dangling link at an output name is an existing output (-f replaces it)" \
+  || fail "a dangling link at an output name is an existing output (-f replaces it)" "failing arms:$zd_why"
 rm -rf "$zd"; zd_tree "$zd"; mkdir -p "$zd/x"; echo y > "$zd/x/y.txt"
 # Plain --rm with one output already there: that input is skipped AND KEPT, the
 # next is compressed and removed, exit 3 -- zstd's contract (it says 1).
@@ -20101,34 +21126,63 @@ else
 fi
 rm -rf "$zd"
 
-# 5. --output-dir-flat over a tree with two b.txt.  Without -f the later one is
-# skipped (exit 3: an existing output, gzstd's code for it; zstd says 1); with -f
-# the last one wins after a warning, as in zstd; with -f --rm it is refused before
-# ANY work -- zstd removed both inputs and kept one output (MEASURED: data lost).
+# 5. --output-dir-flat over a tree with two b.txt.  Since v0.18.72, as zstd 1.6.0
+# (its #4974): two inputs with one output name refuse the WHOLE run before any
+# work, with or without -f and with --rm, naming both inputs -- exit 2, gzstd's
+# usage code (zstd says 1).  Until then the later one was skipped (exit 3), or
+# with -f the last one won after a warning, as in zstd 1.5.7; and zstd 1.5.7 under
+# -f --rm removed both inputs and kept one output (MEASURED: data lost).
 zd_tree "$zd/t"; mkdir -p "$zd/out"
+zd_flat_refused() {   # zd_flat_refused: exit 2, nothing written, both inputs kept, both named
+  [[ $LAST_RC -eq 2 && -z "$(zd_files "$zd/out")" && -f "$zd/t/sub/b.txt" && -f "$zd/t/sub2/b.txt" ]] \
+    && grep -q "multiple input files map to the same output file name, so no files were processed" "$TMPDIR/zd.err" \
+    && grep -Eq "sub2?/b\.txt and .*sub2?/b\.txt map to the same output file name" "$TMPDIR/zd.err"
+}
 run_test "$GZSTD" --cpu-only -r --output-dir-flat "$zd/out" "$zd/t" 2>"$TMPDIR/zd.err"
-zd_got=$(zd_files "$zd/out")
-if [[ $LAST_RC -eq 3 && "$zd_got" == "./.hid.zst ./a.txt.zst ./b.txt.zst " ]] \
-   && grep -q "would both be written to" "$TMPDIR/zd.err"; then
-  pass "--output-dir-flat: a name clash skips the later input (exit 3)"
+if zd_flat_refused; then
+  pass "--output-dir-flat: a name clash refuses the run before any work (exit 2)"
 else
-  fail "--output-dir-flat: a name clash skips the later input (exit 3)" "rc=$LAST_RC files: $zd_got"
+  fail "--output-dir-flat: a name clash refuses the run before any work (exit 2)" "rc=$LAST_RC files: $(zd_files "$zd/out")"
 fi
 rm -rf "$zd/out"; mkdir -p "$zd/out"
 run_test "$GZSTD" --cpu-only -f -r --output-dir-flat "$zd/out" "$zd/t" 2>"$TMPDIR/zd.err"
-if [[ $LAST_RC -eq 0 ]] && grep -q "two files have the same name" "$TMPDIR/zd.err" \
-   && [[ "$(zd_files "$zd/out")" == "./.hid.zst ./a.txt.zst ./b.txt.zst " ]]; then
-  pass "--output-dir-flat -f: the last of two same-named inputs wins, with a warning"
+if zd_flat_refused; then
+  pass "--output-dir-flat -f: a name clash is refused too, as zstd 1.6.0"
 else
-  fail "--output-dir-flat -f: the last of two same-named inputs wins, with a warning" "rc=$LAST_RC"
+  fail "--output-dir-flat -f: a name clash is refused too, as zstd 1.6.0" "rc=$LAST_RC files: $(zd_files "$zd/out")"
 fi
 rm -rf "$zd/out"; mkdir -p "$zd/out"
 run_test "$GZSTD" --cpu-only -f --rm -r --output-dir-flat "$zd/out" "$zd/t" 2>"$TMPDIR/zd.err"
-if [[ $LAST_RC -eq 2 && -z "$(zd_files "$zd/out")" && -f "$zd/t/sub/b.txt" && -f "$zd/t/sub2/b.txt" ]]; then
+if zd_flat_refused; then
   pass "--output-dir-flat -f --rm with a name clash is refused before any work"
 else
   fail "--output-dir-flat -f --rm with a name clash is refused before any work" "rc=$LAST_RC"
 fi
+# The names zstd 1.6.0 compares: a MISSING input's still counts (skipped as
+# "can't stat" otherwise), -d compares the outputs (q.tar.zst and q.tzst are both
+# q.tar), and an input --exclude-compressed skips does not count -- the control
+# that the check is not over-eager.
+rm -rf "$zd/fc"; mkdir -p "$zd/fc/a" "$zd/fc/b" "$zd/fc/out"; zd_why=""
+echo x > "$zd/fc/a/x"; echo c > "$zd/fc/c"; tar cf "$zd/fc/q.tar" -C "$zd/fc" c
+"$GZSTD" -q --cpu-only "$zd/fc/a/x" -o "$zd/fc/a/x.zst"; cp "$zd/fc/a/x.zst" "$zd/fc/b/x.zst"
+"$GZSTD" -q --cpu-only "$zd/fc/q.tar" -o "$zd/fc/a/q.tar.zst"; cp "$zd/fc/a/q.tar.zst" "$zd/fc/b/q.tzst"
+run_test "$GZSTD" --cpu-only --output-dir-flat "$zd/fc/out" "$zd/fc/a/x" "$zd/fc/b/x" 2>/dev/null
+[[ $LAST_RC -eq 2 && -z "$(zd_files "$zd/fc/out")" ]] || zd_why+=" missing-input:$LAST_RC"
+ln -s nowhere "$zd/fc/b/x"   # a dangling link, followed under -f: a missing input too
+run_test "$GZSTD" --cpu-only -f --output-dir-flat "$zd/fc/out" "$zd/fc/a/x" "$zd/fc/b/x" 2>/dev/null
+[[ $LAST_RC -eq 2 && -z "$(zd_files "$zd/fc/out")" ]] || zd_why+=" dangling-input:$LAST_RC"
+rm -f "$zd/fc/b/x"
+run_test "$GZSTD" --cpu-only -d --output-dir-flat "$zd/fc/out" "$zd/fc/a/q.tar.zst" "$zd/fc/b/q.tzst" 2>/dev/null
+[[ $LAST_RC -eq 2 && -z "$(zd_files "$zd/fc/out")" ]] || zd_why+=" decompress:$LAST_RC"
+run_test "$GZSTD" --cpu-only --exclude-compressed --output-dir-flat "$zd/fc/out" \
+  "$zd/fc/a/x.zst" "$zd/fc/b/x.zst" "$zd/fc/c" 2>/dev/null
+[[ $LAST_RC -eq 0 && "$(zd_files "$zd/fc/out")" == "./c.zst " ]] || zd_why+=" exclude-compressed:$LAST_RC"
+rm -rf "$zd/fc/out"; mkdir -p "$zd/fc/out"
+run_test "$GZSTD" --cpu-only --output-dir-flat "$zd/fc/out" "$zd/fc/a/x.zst" "$zd/fc/b/x.zst" "$zd/fc/c" 2>/dev/null
+[[ $LAST_RC -eq 2 && -z "$(zd_files "$zd/fc/out")" ]] || zd_why+=" same-without-exclude:$LAST_RC"
+[[ -z "$zd_why" ]] && pass "--output-dir-flat: a missing input and -d's outputs clash too; excluded ones do not" \
+  || fail "--output-dir-flat: a missing input and -d's outputs clash too; excluded ones do not" "failing arms:$zd_why"
+rm -rf "$zd/fc"
 # A missing flat directory: zstd fails every file on its own; refused once here.
 run_test "$GZSTD" --cpu-only -r --output-dir-flat "$zd/nope" "$zd/t" 2>"$TMPDIR/zd.err"
 if [[ $LAST_RC -eq 3 && ! -e "$zd/nope" && -z "$(find "$zd/t" -name '*.zst')" ]] \
@@ -21408,6 +22462,55 @@ PYEOF
 
   rm -rf "$XS" "$XOUT" "$XARC"
 fi
+
+# -d --tar --direct WRITES A MEMBER'S LAST BYTES ONLY INTO THAT MEMBER (v0.18.72,
+# Codex round 2).  The O_DIRECT part writer reopens a member by name for its
+# sub-4 KiB tail (O_DIRECT cannot write it); a regular file put at that name since
+# got the tail.  GZSTD_DEBUG_EXTRACT_TAIL_GATE holds the writer before the reopen
+# while another file is moved over the member: exit 3, naming it, and that file
+# untouched; a fifo there instead refuses rather than blocking the open (Codex, round
+# 3: the reopen is O_NONBLOCK, after an entry check).  Control: without the move the
+# member extracts byte for byte.  Needs
+# O_DIRECT in TMPDIR (tmpfs has none: the writer is not direct there, no tail).
+if $EXTENSIVE; then
+t0=$(now_ms); tt_why=""
+TT="$TMPDIR/tt"; rm -rf "$TT"; mkdir -p "$TT/src" "$TT/d1" "$TT/d2"
+if dd if=/dev/zero of="$TT/odprobe" bs=4096 count=1 oflag=direct 2>/dev/null; then
+  head -c $((5 * 1048576 + 100)) /dev/urandom > "$TT/src/big.bin"   # > 4 MiB: part jobs; a 100-byte tail
+  "$GZSTD" -q -f --tar -o "$TT/t.tzst" -C "$TT/src" big.bin 2>/dev/null || tt_why+=" create:$?"
+  echo other > "$TT/other"
+  mkfifo "$TT/gate"
+  GZSTD_DEBUG_EXTRACT_TAIL_GATE="$TT/gate" timeout --foreground -k 10 60 \
+    "$GZSTD" -q -d --tar --direct "$TT/t.tzst" -C "$TT/d1" 2>"$TT/err" &
+  tt_pid=$!; tt_gated=0; tt_rc=0
+  timeout 30 sh -c 'exec 9>"$1" || exit 1; mv -f "$2" "$3" || exit 1; printf go >&9' \
+    sh "$TT/gate" "$TT/other" "$TT/d1/big.bin" && tt_gated=1
+  wait "$tt_pid" || tt_rc=$?
+  if [[ $tt_gated -ne 1 ]]; then tt_why+=" never-reached-the-gate"; else
+    [[ $tt_rc -eq 3 ]] && grep -q 'big.bin: replaced or removed' "$TT/err" || tt_why+=" rc=$tt_rc"
+    [[ "$(cat "$TT/d1/big.bin")" == other ]] || tt_why+=" the-tail-went-into-the-other-file"
+  fi
+  # A fifo put there instead (round 3): the reopen must not block on it.
+  rm -f "$TT/gate"; mkfifo "$TT/gate"; mkdir -p "$TT/d3"
+  GZSTD_DEBUG_EXTRACT_TAIL_GATE="$TT/gate" timeout --foreground -k 10 60 \
+    "$GZSTD" -q -d --tar --direct "$TT/t.tzst" -C "$TT/d3" 2>"$TT/err3" &
+  tt_pid=$!; tt_gated=0; tt_rc=0
+  timeout 30 sh -c 'exec 9>"$1" || exit 1; mv "$2" "$2.aside" && mkfifo "$2" || exit 1; printf go >&9' \
+    sh "$TT/gate" "$TT/d3/big.bin" && tt_gated=1
+  wait "$tt_pid" || tt_rc=$?
+  if [[ $tt_gated -ne 1 ]]; then tt_why+=" fifo:never-reached-the-gate"; else
+    [[ $tt_rc -eq 3 ]] && grep -q 'big.bin: replaced or removed' "$TT/err3" || tt_why+=" fifo:rc=$tt_rc"
+  fi
+  "$GZSTD" -q -d --tar --direct "$TT/t.tzst" -C "$TT/d2" 2>/dev/null; rc=$?
+  [[ $rc -eq 0 ]] && cmp -s "$TT/d2/big.bin" "$TT/src/big.bin" || tt_why+=" control:$rc"
+  LAST_TEST_MS=$(( $(now_ms) - t0 ))
+  [[ -z "$tt_why" ]] && pass "-d --tar --direct writes a member's tail only into that member" \
+    || fail "-d --tar --direct writes a member's tail only into that member" "failing arms:$tt_why"
+else
+  skip_host "-d --tar --direct writes a member's tail only into that member" "TMPDIR has no O_DIRECT"
+fi
+rm -rf "$TT"
+fi  # $EXTENSIVE (tar extract tail reopen)
 
 # A DEFAULT EXTRACT POOLS ITS DECODE WHEN ITS PARTITIONS CANNOT SPREAD IT (v0.18.59).
 # Inline, each partition decodes its own frames, and partitions end on member
@@ -23145,28 +24248,43 @@ PYEOF
   #     the directory's own inode is captured — so a symlink appearing at the
   #     output name and pointing INSIDE a source opened cleanly, failed the
   #     forbidden-ID check (the victim is not the directory), and was truncated.
-  #     A dangling link reproduces the same state deterministically: fs::exists()
-  #     is false, so the absent-output route runs and the open follows the link,
-  #     creating the archive INSIDE the source tree.  When sources are being
-  #     protected the output is now opened through a held parent descriptor with
-  #     O_NOFOLLOW, so there is no name left to swap.
+  #     When sources are being protected the output is now opened through a held
+  #     parent descriptor with O_NOFOLLOW, so there is no name left to change.
+  #     A dangling link used to reproduce that state deterministically (the
+  #     absent-output route followed it); since v0.18.72 a dangling link is an
+  #     existing output, refused before any open (exit 3), so the route that
+  #     still writes THROUGH a link -- one to a special file -- is the one
+  #     asserted: --tar refuses it (exit 2), where a plain compress, as zstd,
+  #     writes through it.
   rm -rf "$TMPDIR/nf"; mkdir -p "$TMPDIR/nf/root" "$TMPDIR/nf/out"
   printf 'payload\n' > "$TMPDIR/nf/root/data"
-  ln -s "$TMPDIR/nf/root/planted.zst" "$TMPDIR/nf/out/a.tar.zst"   # target absent
-  nf_ok=1
+  nf_why=""
+  ln -s /dev/null "$TMPDIR/nf/out/a.tar.zst"
   "$GZSTD" --cpu-only -o "$TMPDIR/nf/out/a.tar.zst" --tar "$TMPDIR/nf/root" \
-    >/dev/null 2>&1 && nf_ok=0                       # must refuse
-  [ -e "$TMPDIR/nf/root/planted.zst" ] && nf_ok=0    # and must not write through
-  # A plain compress still follows a symlink output — that is deliberate and the
-  # refusal above must not have leaked into it.
+    >/dev/null 2>"$TMPDIR/nf/err"; nf_rc=$?
+  { [ "$nf_rc" = 2 ] && [ -L "$TMPDIR/nf/out/a.tar.zst" ] \
+    && grep -q 'is a symlink; refusing to write through it' "$TMPDIR/nf/err"; } \
+    || nf_why+=" tar-through-devnull:$nf_rc"
+  rm -f "$TMPDIR/nf/out/a.tar.zst"
+  ln -s "$TMPDIR/nf/root/stray.zst" "$TMPDIR/nf/out/a.tar.zst"   # target absent
+  "$GZSTD" --cpu-only -o "$TMPDIR/nf/out/a.tar.zst" --tar "$TMPDIR/nf/root" \
+    >/dev/null 2>&1; nf_rc=$?
+  [ "$nf_rc" = 3 ] || nf_why+=" tar-dangling:$nf_rc"                  # an existing output
+  [ -e "$TMPDIR/nf/root/stray.zst" ] && nf_why+=" tar-dangling-wrote-through"
+  # A plain compress writes through a link to a special file, as zstd does; the
+  # --tar refusal must not have leaked into it.  A dangling link it refuses too.
   printf 'data\n' > "$TMPDIR/nf/in.txt"
+  ln -s /dev/null "$TMPDIR/nf/sink.zst"
+  "$GZSTD" --cpu-only -o "$TMPDIR/nf/sink.zst" "$TMPDIR/nf/in.txt" >/dev/null 2>&1; nf_rc=$?
+  { [ "$nf_rc" = 0 ] && [ -L "$TMPDIR/nf/sink.zst" ]; } || nf_why+=" plain-through-devnull:$nf_rc"
   ln -s "$TMPDIR/nf/real.zst" "$TMPDIR/nf/link.zst"
-  "$GZSTD" --cpu-only -o "$TMPDIR/nf/link.zst" "$TMPDIR/nf/in.txt" >/dev/null 2>&1 || nf_ok=0
-  [ -e "$TMPDIR/nf/real.zst" ] || nf_ok=0
-  if [ "$nf_ok" = 1 ]; then
+  "$GZSTD" --cpu-only -o "$TMPDIR/nf/link.zst" "$TMPDIR/nf/in.txt" >/dev/null 2>&1; nf_rc=$?
+  [ "$nf_rc" = 3 ] || nf_why+=" plain-dangling:$nf_rc"
+  [ -e "$TMPDIR/nf/real.zst" ] && nf_why+=" plain-dangling-wrote-through"
+  if [ -z "$nf_why" ]; then
     pass "--tar refuses to open its output through a symlink"
   else
-    fail "--tar output symlink refusal"
+    fail "--tar output symlink refusal" "got$nf_why"
   fi
   rm -rf "$TMPDIR/nf"
 
@@ -23184,18 +24302,20 @@ PYEOF
   #     be produced successfully, destroy nothing, and still be missing a file.
   #
   #     Deliberate asymmetries pinned down here rather than left to drift:
-  #       * plain + dangling link  -> ALLOWED, and -f/--overwrite REPLACE THE LINK
-  #         rather than creating its target. This changed when the output
-  #         transaction moved to quarantine-and-install, and it is an
-  #         improvement: dangling is now consistent with every other symlink
-  #         shape instead of being the one case that wrote to a path the user
-  #         never named. The KIND column exists because this changed while
-  #         every other assertion still passed.
-  #       * --tar + any symlink    -> REFUSED (exit 2). With sources to protect the
-  #         final component is opened O_NOFOLLOW, so a link at that name cannot be
-  #         followed at all; refusing is the price of that guarantee.
-  #       * -f / --overwrite on a symlink REPLACE THE LINK rather than writing
-  #         through it — the target is never touched.
+  #       * dangling link -> AN EXISTING OUTPUT (v0.18.72, as zstd 1.6.0 counts
+  #         one, its #4906): refused without -f (exit 3, like a link to a file),
+  #         and -f/--overwrite REPLACE THE LINK, plain and --tar alike.  Until
+  #         v0.18.72 a plain run without -f wrote THROUGH it, creating its
+  #         target (zstd 1.5.7 did too), and --tar refused it even with -f.
+  #         The KIND column exists because a correction once changed what the
+  #         name became while every other assertion still passed.
+  #       * link to a special file (/dev/null) -> plain WRITES THROUGH it, with
+  #         or without -f, as zstd writes through one (v0.18.72; -f used to
+  #         replace the link).  --tar refuses it without -f (exit 2): with
+  #         sources to protect it never writes through a symlink.  With -f it
+  #         replaces the link, as it replaces every other one.
+  #       * -f / --overwrite on a link to a regular file REPLACE THE LINK
+  #         rather than writing through it -- the target is never touched.
   om_run() {   # $1 shape  $2 mode  $3 kind -> one normalised result line
     rm -rf "$TMPDIR/om"; mkdir -p "$TMPDIR/om/root" "$TMPDIR/om/out"
     printf 'SOURCE-DATA\n'    > "$TMPDIR/om/root/data"
@@ -23207,6 +24327,7 @@ PYEOF
       link_outside) ln -s "$TMPDIR/om/victim"    "$TMPDIR/om/out/o.zst" ;;
       link_source)  ln -s "$TMPDIR/om/root/data" "$TMPDIR/om/out/o.zst" ;;
       dangling)     ln -s "$TMPDIR/om/nope"      "$TMPDIR/om/out/o.zst" ;;
+      link_special) ln -s /dev/null              "$TMPDIR/om/out/o.zst" ;;
     esac
     local mode=""; [ "$2" != none ] && mode="$2"
     local rc
@@ -23233,7 +24354,7 @@ PYEOF
   }
   om_sweep() {  # $1 kind -> every cell, one line each
     local shape mode
-    for shape in absent regular link_outside link_source dangling; do
+    for shape in absent regular link_outside link_source dangling link_special; do
       for mode in none -f --overwrite; do om_run "$shape" "$mode" "$1"; done
     done
   }
@@ -23250,12 +24371,15 @@ link_outside --overwrite 0 OK OK - file
 link_source none 3 OK OK - symlink
 link_source -f 0 OK OK - file
 link_source --overwrite 0 OK OK - file
-dangling none 0 OK OK - symlink
+dangling none 3 OK OK - symlink
 dangling -f 0 OK OK - file
-dangling --overwrite 0 OK OK - file"
+dangling --overwrite 0 OK OK - file
+link_special none 0 OK OK - symlink
+link_special -f 0 OK OK - symlink
+link_special --overwrite 0 OK OK - symlink"
   om_plain_got=$(om_sweep plain)
   if [ "$om_plain_got" = "$om_plain_want" ]; then
-    pass "output-shape matrix (plain): 15 cells"
+    pass "output-shape matrix (plain): 18 cells"
   else
     fail "output-shape matrix (plain)" "$(diff <(echo "$om_plain_want") <(echo "$om_plain_got") | head -12)"
   fi
@@ -23272,12 +24396,15 @@ link_outside --overwrite 0 OK OK complete file
 link_source none 3 OK OK - symlink
 link_source -f 0 OK OK complete file
 link_source --overwrite 0 OK OK complete file
-dangling none 2 OK OK - symlink
-dangling -f 2 OK OK - symlink
-dangling --overwrite 2 OK OK - symlink"
+dangling none 3 OK OK - symlink
+dangling -f 0 OK OK complete file
+dangling --overwrite 0 OK OK complete file
+link_special none 2 OK OK - symlink
+link_special -f 0 OK OK complete file
+link_special --overwrite 0 OK OK complete file"
   om_tar_got=$(om_sweep tar)
   if [ "$om_tar_got" = "$om_tar_want" ]; then
-    pass "output-shape matrix (--tar): 15 cells"
+    pass "output-shape matrix (--tar): 18 cells"
   else
     fail "output-shape matrix (--tar)" "$(diff <(echo "$om_tar_want") <(echo "$om_tar_got") | head -12)"
   fi
@@ -24158,8 +25285,12 @@ RMS_MATRIX
   grep -q "precious-target" "$TMPDIR/cg/real.zst" || cg_ok=0
   # ...with -f it is allowed, as before.
   "$GZSTD" --cpu-only -q -f -o "$TMPDIR/cg/link.zst" "$TMPDIR/cg/in.txt" >/dev/null 2>&1 || cg_ok=0
-  # A DANGLING link destroys nothing, so it needs no -f.
-  "$GZSTD" --cpu-only -q -o "$TMPDIR/cg/dangling.zst" "$TMPDIR/cg/in.txt" >/dev/null 2>&1 || cg_ok=0
+  # A DANGLING link is an existing output, as in zstd 1.6.0 (v0.18.72; 1.5.7 and
+  # gzstd through v0.18.71 wrote through it): refused without -f, the link left
+  # dangling, and written through with -f.
+  "$GZSTD" --cpu-only -q -o "$TMPDIR/cg/dangling.zst" "$TMPDIR/cg/in.txt" >/dev/null 2>&1 && cg_ok=0
+  [[ -L "$TMPDIR/cg/dangling.zst" && ! -e "$TMPDIR/cg/no-such" ]] || cg_ok=0
+  "$GZSTD" --cpu-only -q -f -o "$TMPDIR/cg/dangling.zst" "$TMPDIR/cg/in.txt" >/dev/null 2>&1 || cg_ok=0
   if [ "$cg_ok" = 1 ]; then
     pass "-f is required to clobber through a symlink output"
   else

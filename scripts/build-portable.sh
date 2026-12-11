@@ -37,8 +37,8 @@ NVCOMP_CACHE="${NVCOMP_CACHE:-$HOME/.cache/gzstd-build/nvcomp}"
 # Changing ZSTD_VERSION requires the matching ZSTD_SHA256 from the zstd release
 # page (zstd-X.Y.Z.tar.gz.sha256).  Its own cache directory, so the release
 # workflow can cache it apart from nvCOMP.
-ZSTD_VERSION="${ZSTD_VERSION:-1.5.7}"
-ZSTD_SHA256="${ZSTD_SHA256:-eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3}"
+ZSTD_VERSION="${ZSTD_VERSION:-1.6.0}"
+ZSTD_SHA256="${ZSTD_SHA256:-2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8}"
 ZSTD_CACHE="${ZSTD_CACHE:-$HOME/.cache/gzstd-zstd}"
 
 usage() {
