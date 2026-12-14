@@ -139,6 +139,33 @@ Before a tag that changes the build, run the workflow by hand (Actions ->
 "Build portable release binary" -> Run workflow) and try the artifact on a real host. When
 bumping zstd in the dev environment, bump `ZSTD_VERSION` and `ZSTD_SHA256` to match.
 
+## 4c. Older zstd releases
+
+gzstd supports every zstd from 1.4.4, and a user's build links whatever their distribution
+ships, but the two configurations in step 1 and the release all use one zstd (1.6.0), and the
+suite only tests the library built in. Building against older releases found five defects in
+v0.18.72 that no suite run on 1.6.0 could see, among them a SIGFPE on every library before 1.6.0
+and `-B#` ignored on 1.4.4. When a change touches the libzstd API, the zstd-compat flags or the
+one-frame writer (`--sliding-window`, `--patch-from`, `--max`), run the matrix before tagging:
+
+```bash
+scripts/zstd-matrix.sh                 # default suite, 8 releases, each beside its own zstd CLI
+scripts/zstd-matrix.sh -e 1.4.4 1.5.5  # -e on chosen releases
+scripts/zstd-matrix.sh --build-only    # builds and --version checks only, about a minute
+```
+
+The default versions are the distributions' own (RHEL 8 1.4.4, built without worker threads, as
+`1.4.4-st`; Ubuntu 22.04 1.4.8; RHEL 9 1.5.1; Debian 12 1.5.4; Ubuntu 24.04 1.5.5; Debian 13
+1.5.7) plus 1.4.4 with threads and 1.5.0. It builds from pinned, checksummed release tarballs
+(kept in `~/.cache/gzstd/zstd-matrix`), runs from a snapshot of the tracked files so the repo
+can be edited meanwhile, and refuses a build whose `--version` does not name the library it was
+built against. It is a suite run per version: ask first. The suites must show 0 failures. Only
+1.4.4 shows an expected-count note, 3 short: three cells that compare with its CLI skip, two
+because it has no `--patch-from` (1.4.5) and one because its `-B` does not change its bytes; from
+1.4.8 the count matches. The first run
+(v0.18.72) found a sixth defect, 1.4.4's shortcut in the frame-mode paths too, and four suite
+assumptions, fixed in v0.18.73.
+
 ## 5. Housekeeping
 
 - Bump `GZSTD_VERSION` — every executable build gets its own version.

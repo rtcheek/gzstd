@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.18.72  
+**Covers:** v0.9.50 → v0.18.73  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,49 @@
 
 ---
 
+
+## v0.18.73 — built against zstd 1.4.4, a frame-mode archive no longer depends on how many CPUs made it, and each frame with zstd's workers is zstd 1.4.4's own; scripts/zstd-matrix.sh builds gzstd against the older zstd releases and runs the suite on each
+
+**BUILT AGAINST ZSTD 1.4.4, A FRAME-MODE ARCHIVE DEPENDED ON THE CPU COUNT.**  v0.18.72 fixed zstd 1.4.4's
+single-pass shortcut in the one-frame writer; the frame-mode paths have it too.  A frame that takes zstd's own
+workers (v0.18.29: a small input, or a frame size the pool cannot fill) went to ZSTD_compress2, whose one call ends
+the frame with all its input in hand, and 1.4.4 compresses such a call in one pass that ignores the job size and
+cuts the input by the worker count (ZSTDMT_computeNbJobs: MIN(srcSize / jobTarget + 1, nbWorkers) jobs).  So the
+same input made different archives on 6 CPUs (2 zstd workers a frame) and 12 (4), against gzstd's rule that the
+archive does not depend on the CPU count, and no frame was zstd 1.4.4's -T -B4MiB frame.  Each such frame now goes
+through gz_compress_frame: the size pledged as ZSTD_compress2 pledges it, one byte in without ending the frame, the
+rest ending it; zstd buffers input that is not ended, so no byte changes but the cut.  1.4.8 and later keep the one
+call (1.4.5-1.4.7 are split too, unread).  On 1.4.4, both v0.18.29 cells now pass: the one-frame route and the
+pool's first frame are zstd 1.4.4's -T4 -B4MiB bytes, and 6 and 12 CPUs make one archive.  Unchanged on 1.6.0.
+
+**scripts/zstd-matrix.sh.**  RELEASING step 4c.  For each zstd release (the default list is the distributions'
+own: RHEL 8 1.4.4 without worker threads, Ubuntu 22.04 1.4.8, RHEL 9 1.5.1, Debian 12 1.5.4, Ubuntu 24.04 1.5.5,
+Debian 13 1.5.7, plus 1.4.4 with threads and 1.5.0) it builds the shared library and that release's own CLI from
+the pinned, checksummed tarball, a CPU-only gzstd against the library with CMake, checks that --version names that
+library, and runs gzstd-test.sh with that zstd first on PATH, from a snapshot of the tracked files.  Its own check
+caught the first version of it: zstd 1.4.x's shared library has no worker threads unless built as libzstd-mt
+(only 1.5.0 made them the default), so its 1.4.8 build reported single-threaded.  The first run, on v0.18.72:
+1.5.4, 1.5.5 and 1.5.7 passed; 1.4.4 through 1.5.1 failed 1 to 4 cells each -- the defect above and three test
+assumptions:
+- a corrupt block's message is libzstd's own words, "Corrupted block detected" through 1.5.1 and "Data corruption
+  detected" from 1.5.4: the named-pipe cell now takes either;
+- the default extract pool's slot holds libzstd's decoder context (ZSTD_estimateDCtxSize), 160 KB through 1.5.0
+  and 96 KB from 1.5.1, so a 128 MiB limit holds 14 slots there, not 15: the cell expects the library's count;
+- a libzstd without worker threads has none for the one frame to fail to start: the thread-limit cell's
+  --sliding-window arm needs a library with them, as its frame arm already did.
+
+The second run passed every version but 1.5.0, where the CPU-growth cell (v0.18.71) failed with the line it wanted
+printed in its own report: a check that matched and failed anyway.  The suite runs under pipefail, and a pipeline
+ending in grep -q exits at its first match; a producer still writing then dies of SIGPIPE and the pipeline fails.
+That line was 41 of a 20 KB -vv log; 24 repeats on 1.5.0 and 1.6.0 passed.  Shown directly: { echo match; sleep
+0.2; seq 200000; } | grep -q match exits 141 under pipefail.  Every one of the suite's 212 such pipelines, not only
+the cell's, now ends in grepq, a grep that reads all of its input (one inside a bash -c string is left: a function
+is not defined there, and it sits in a retry loop).
+
+Tests: no new cells; the cells above changed, and every piped grep -q.  The third run, 1.6.0 added, CPU-only,
+default suite: every version passes, 3m25s-3m44s each -- 1.4.4 without threads 415 passed, 182 skipped; 1.4.4 426
+and 171; 1.4.8 to 1.6.0 429 and 168.  1.4.4 runs 3 cells short of the count (RELEASING 4c says which).
+The GPU build's -e run: 994 passed, 0 failed, 2 skipped of 996 (34m16s).
 
 ## v0.18.72 — a compression level named above 3 keeps the default off the GPUs, which compress at one fixed level (ROADMAP 50(a)); zstd's --max; the one-frame writer runs the zstd workers the memory holds, and ends a pipe's frame as zstd does; gzstd moves to zstd 1.6.0 (the release build pins it; built and tested against every zstd from 1.4.4, four defects there fixed) and follows its CLI: --patch-apply, --jobsize/--split/--block-size, --memlimit-decompress and G sizes; ZSTD_NBTHREADS=0 is -T0; a dangling output link is an existing output, -o /dev/stdout is written through, an --output-dir-flat name clash refuses the run, and --train skips a sample it cannot stat; --single-thread under --sliding-window is zstd's frame with no worker threads; and an output written INTO (a device, a fifo, an fd link) must still be what was checked when it is opened, as must the --stats-json record and the member an O_DIRECT extract writes its last bytes into (ROADMAP 8)
 

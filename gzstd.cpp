@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.18.72";
+static constexpr const char * GZSTD_VERSION = "0.18.73";
 //
 // Architecture overview:
 //
@@ -21153,6 +21153,37 @@ static void gz_die_compress_error(size_t r)
   die_data(std::string("ZSTD error: ") + ZSTD_getErrorName(r));
 }
 
+// One frame of n bytes, as ZSTD_compress2 -- but past ZSTD 1.4.4'S SINGLE-PASS
+// SHORTCUT when the frame has zstd's own workers (v0.18.73).  1.4.4 takes a first
+// call that ends the frame with all its input in hand (ZSTD_compress2's only call)
+// in one pass that ignores the job size and cuts the input by the WORKER COUNT
+// (ZSTDMT_computeNbJobs): a frame-mode archive built against it depended on how
+// many CPUs the run had (12 CPUs and 6 made different archives of the same input),
+// and no frame was zstd 1.4.4's -T -B4MiB.  Found by scripts/zstd-matrix.sh, as the
+// one-frame writer's was (compress_cpu_sliding_window).  So the size is pledged, as
+// ZSTD_compress2 does, one byte goes in not ending the frame, and the rest ends it;
+// zstd buffers input that is not ended, so no byte changes.  1.4.8 and later (and
+// 1.4.5-1.4.7, not read) keep the one call.
+static size_t gz_compress_frame(ZSTD_CCtx * cctx, void * dst, size_t cap, const void * src, size_t n,
+                                int workers)
+{
+  if (workers <= 0 || n < 2 || ZSTD_versionNumber() >= 10408)
+    return ZSTD_compress2(cctx, dst, cap, src, n);
+  ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
+  size_t r = ZSTD_CCtx_setPledgedSrcSize(cctx, n);
+  if (ZSTD_isError(r)) return r;
+  ZSTD_outBuffer o{ dst, cap, 0 };
+  ZSTD_inBuffer i{ src, 1, 0 };
+  r = ZSTD_compressStream2(cctx, &o, &i, ZSTD_e_continue);
+  if (ZSTD_isError(r)) return r;
+  i.size = n;
+  do {
+    r = ZSTD_compressStream2(cctx, &o, &i, ZSTD_e_end);
+    if (ZSTD_isError(r)) return r;
+  } while (r != 0 && o.pos < o.size);
+  return r ? (size_t)-(int)ZSTD_error_dstSize_tooSmall : o.pos;
+}
+
 // Compresses one frame into `out` (a reusable per-thread buffer) and returns the
 // compressed size.  `out` is left sized to >= compressBound, NOT shrunk to csz —
 // the caller uses the returned size, and [csz, out.size()) is undefined padding.
@@ -21191,7 +21222,7 @@ static inline size_t compress_one_cpu_frame(const void * src, size_t src_size, i
   // default_init_allocator leaves new storage uninitialised.  Return csz without
   // shrinking `out`, so a reused buffer needs no resize on the next frame.
   if (out.size() < bound) out.resize(bound);
-  size_t csz = ZSTD_compress2(tl_cctx, out.data(), out.size(), src, src_size);
+  size_t csz = gz_compress_frame(tl_cctx, out.data(), out.size(), src, src_size, frame_workers);
   if (gz_frame_workers_refused(csz, tl_cctx, frame_workers))
     csz = ZSTD_compress2(tl_cctx, out.data(), out.size(), src, src_size);
   if (ZSTD_isError(csz)) gz_die_compress_error(csz);
@@ -28915,7 +28946,7 @@ static void compress_cpu_stream(FILE * in, FILE * out, const Options & opt, Mete
     const size_t bound = ZSTD_compressBound(n);
     if (outbuf.size() < bound) outbuf.resize(bound);
     uint64_t comp_t0 = g_perf ? now_ns() : 0;
-    size_t csz = ZSTD_compress2(cctx, outbuf.data(), outbuf.size(), inbuf.data(), n);
+    size_t csz = gz_compress_frame(cctx, outbuf.data(), outbuf.size(), inbuf.data(), n, frame_workers);
     if (gz_frame_workers_refused(csz, cctx, frame_workers)) {   // ROADMAP 46: see there
       frame_workers = 0;
       g_cpu_pass_threads.store(1, std::memory_order_relaxed);

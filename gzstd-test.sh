@@ -21,6 +21,12 @@ set -uo pipefail
 # Wrap pipe-safe operations: pipefail + head/grep on version strings causes
 # SIGPIPE exits.  Use this helper for any pipe that intentionally discards.
 pipe_safe() { "$@" || true; }
+# A pipeline's grep -q exits at its first match, and under pipefail a producer
+# still writing then dies of SIGPIPE: the check fails although it matched.  It
+# failed the CPU-growth cell once in a zstd-matrix run (v0.18.73: its line was 41 of
+# a 20 KB -vv log), and not in 24 repeats.  grepq reads all of its input; every
+# "| grep -q" is "| grepq" (except inside a bash -c string, where it is not defined).
+grepq() { grep "$@" > /dev/null; }
 
 # NOTE: We intentionally do NOT use set -e. Tests check exit codes explicitly
 # via pass/fail/expect_exit. set -e would cause silent termination on any
@@ -579,7 +585,7 @@ has_gpu() {
   if [[ -n "${CUDA_VISIBLE_DEVICES+x}" && -z "$CUDA_VISIBLE_DEVICES" ]]; then
     return 1
   fi
-  ("$GZSTD" -V 2>&1 | grep -qi "nvcomp\|gpu\|cuda") 2>/dev/null && \
+  ("$GZSTD" -V 2>&1 | grepq -i "nvcomp\|gpu\|cuda") 2>/dev/null && \
     command -v nvidia-smi &>/dev/null && \
     nvidia-smi &>/dev/null
   return $?
@@ -588,7 +594,7 @@ has_gpu() {
 # Build-time capability, not runtime: a USE_NVCOMP=OFF binary compiles out
 # apply_backend_defaults entirely, so [ADAPT] fingerprint/prior lines never
 # print there even though the profile writer itself works.
-has_nvcomp() { "$GZSTD" -V 2>&1 | grep -qi nvcomp; }
+has_nvcomp() { "$GZSTD" -V 2>&1 | grepq -i nvcomp; }
 
 # --gds-only host capability, probed ONCE and cached.
 #
@@ -616,7 +622,7 @@ gds_host_status() {
   # classifies a CPU-only build as a GDS host that merely refuses.
   if ! has_nvcomp; then
     GDS_HOST_STATUS=nogds
-  elif ! "$GZSTD" --help 2>&1 | grep -q -- '--gds-only'; then
+  elif ! "$GZSTD" --help 2>&1 | grepq -- '--gds-only'; then
     GDS_HOST_STATUS=nogds
   else
     local gp_b="$TMPDIR/.gdsprobe.bin" gp_z="$TMPDIR/.gdsprobe.zst"
@@ -1640,7 +1646,7 @@ pv_arm() {   # name, archive, extra env, extra flags; leaves stderr in pv.err
 }
 pv_line() { tr '\r' '\n' < "$TMPDIR/pv.err" | grep -aoE '\[READER\] pipe zero-copy: .*' | head -1; }
 pv_arm views "$TMPDIR/pv.zst" "" --cpu-only
-if tr '\r' '\n' < "$TMPDIR/pv.err" | grep -qa 'frames copied out of the read buffer (under 2 GiB'; then
+if tr '\r' '\n' < "$TMPDIR/pv.err" | grepq -a 'frames copied out of the read buffer (under 2 GiB'; then
   LAST_TEST_MS=$(( $(now_ms) - t0 ))
   skip_host "$pv_t" "under 2 GiB of memory left: the copying reader runs by design"
 else
@@ -1677,7 +1683,7 @@ t0=$(now_ms); why=""; np_t="a named pipe decodes: <(...), /dev/stdin, a FIFO, -t
 "$GZSTD" -q -f --cpu-only --chunk-size=1 -c "$TMPDIR/large.bin" > "$TMPDIR/np.zst" 2>/dev/null
 np_to() { timeout --foreground -k 5 120 "$@"; }
 np_to "$GZSTD" -d -v -c <(cat "$TMPDIR/np.zst") 2>"$TMPDIR/np.err" | cmp -s - "$TMPDIR/large.bin" || why+=" procsub"
-tr '\r' '\n' < "$TMPDIR/np.err" | grep -qaE '\[READER\] pipe( zero-copy:|: frames copied)' || why+=" procsub:not-the-pipe-reader"
+tr '\r' '\n' < "$TMPDIR/np.err" | grepq -aE '\[READER\] pipe( zero-copy:|: frames copied)' || why+=" procsub:not-the-pipe-reader"
 grep -qa 'sizeless' "$TMPDIR/np.err" && why+=" procsub:sizeless-route"
 cat "$TMPDIR/np.zst" | np_to "$GZSTD" -d -c /dev/stdin 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || why+=" dev-stdin"
 rm -f "$TMPDIR/np.fifo"; mkfifo "$TMPDIR/np.fifo"
@@ -1739,7 +1745,8 @@ np_first() {   # name, extra flags, wanted exit
   timeout --foreground -k 5 20 "$GZSTD" -d -c $2 "$TMPDIR/np.fifo" >/dev/null 2>"$TMPDIR/np.err" || rc=$?
   kill "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
   [[ $rc -eq $3 ]] || why+=" $1:exit-$rc(want-$3;124=waited)"
-  grep -qa 'Data corruption detected' "$TMPDIR/np.err" || why+=" $1:message"
+  # libzstd's words for it: "Corrupted block detected" through 1.5.1 (1.5.4 has the new ones).
+  grep -qaE 'Data corruption detected|Corrupted block detected' "$TMPDIR/np.err" || why+=" $1:message"
 }
 np_first first-frame "" 4
 np_first first-frame-kg "--keep-going" 7
@@ -2729,8 +2736,8 @@ if $EXTENSIVE; then
 section "Help and version (extensive)"
 
 LAST_TEST_MS=0
-("$GZSTD" -h 2>&1 || true) | grep -qi "usage\|options\|compress" && pass "-h shows help" || fail "-h shows help"
-("$GZSTD" --help 2>&1 || true) | grep -qi "usage\|options\|compress" && pass "--help shows help" || fail "--help shows help"
+("$GZSTD" -h 2>&1 || true) | grepq -i "usage\|options\|compress" && pass "-h shows help" || fail "-h shows help"
+("$GZSTD" --help 2>&1 || true) | grepq -i "usage\|options\|compress" && pass "--help shows help" || fail "--help shows help"
 # Both helps fit an 80-column terminal (v0.18.20).  wc -L counts display
 # columns only in a UTF-8 locale; a missing C.UTF-8 must not make a correct
 # help fail by counting the bytes of em dashes and arrows separately.
@@ -2748,8 +2755,8 @@ if [[ -n $hw_locale ]]; then
 else
   skip "-h and --help fit 80 columns" "no UTF-8 locale available for wc -L"
 fi
-("$GZSTD" -V 2>&1 || true) | grep -qE "[0-9]+\.[0-9]+\.[0-9]+" && pass "-V shows version" "($VERSION)" || fail "-V shows version"
-("$GZSTD" --version 2>&1 || true) | grep -qE "[0-9]+\.[0-9]+\.[0-9]+" && pass "--version shows version" || fail "--version shows version"
+("$GZSTD" -V 2>&1 || true) | grepq -E "[0-9]+\.[0-9]+\.[0-9]+" && pass "-V shows version" "($VERSION)" || fail "-V shows version"
+("$GZSTD" --version 2>&1 || true) | grepq -E "[0-9]+\.[0-9]+\.[0-9]+" && pass "--version shows version" || fail "--version shows version"
 
 # Exit codes
 rc=0; "$GZSTD" -h >/dev/null 2>&1 || rc=$?
@@ -2760,15 +2767,15 @@ rc=0; "$GZSTD" -V >/dev/null 2>&1 || rc=$?
 [[ $rc -eq 0 ]] && pass "-V exits 0" || fail "-V exits 0" "got $rc"
 
 # --help (long form) documents exit codes
-("$GZSTD" --help 2>&1 || true) | grep -qi "exit code" && pass "--help documents exit codes" || fail "--help documents exit codes"
+("$GZSTD" --help 2>&1 || true) | grepq -i "exit code" && pass "--help documents exit codes" || fail "--help documents exit codes"
 
 # -? is an alias for -h
-("$GZSTD" "-?" 2>&1 || true) | grep -qi "usage\|options\|compress" && pass "-? shows help" || fail "-? shows help"
+("$GZSTD" "-?" 2>&1 || true) | grepq -i "usage\|options\|compress" && pass "-? shows help" || fail "-? shows help"
 rc=0; "$GZSTD" "-?" >/dev/null 2>&1 || rc=$?
 [[ $rc -eq 0 ]] && pass "-? exits 0" || fail "-? exits 0" "got $rc"
 
 # --help includes at least one example
-("$GZSTD" --help 2>&1 || true) | grep -qi "example" && pass "--help includes examples" || fail "--help includes examples"
+("$GZSTD" --help 2>&1 || true) | grepq -i "example" && pass "--help includes examples" || fail "--help includes examples"
 
 rc=0; "$GZSTD" -V >/dev/null 2>&1 || rc=$?
 [[ $rc -eq 0 ]] && pass "-V exits 0" || fail "-V exits 0" "got $rc"
@@ -4523,7 +4530,7 @@ GVPY
   if [[ -n "$vr_after" ]]; then
     # `batch 4>8=0` -- grew?=0 means the ask did not exceed what the context
     # claims to hold, i.e. the failed maxima were still standing.
-    echo "$vr_after" | grep -qE 'batch [0-9]+>[0-9]+=0' && vr_promoted=1
+    echo "$vr_after" | grepq -E 'batch [0-9]+>[0-9]+=0' && vr_promoted=1
   fi
   if [[ ${vr_shrink:-0} -eq 0 ]]; then
     if [[ $(vr_engaged) -eq 0 ]]; then
@@ -5510,7 +5517,7 @@ fi
 # The refusal cannot be reproduced on a host whose BAR1 works, so the binary
 # carries a switch to force the verdict -- otherwise this gate could never be
 # seen to fire anywhere it is developed.
-if has_gpu 2>/dev/null && "$GZSTD" --help 2>&1 | grep -q -- '--gds-only'; then
+if has_gpu 2>/dev/null && "$GZSTD" --help 2>&1 | grepq -- '--gds-only'; then
   gc_z="$TMPDIR/gds-compat.zst"
   "$GZSTD" -q -k -f -3 "$TMPDIR/large.bin" -o "$gc_z" 2>/dev/null
   if [[ -s "$gc_z" ]]; then
@@ -6432,13 +6439,13 @@ dr_fcalls=$(tr '\r' '\n' < "$TMPDIR/drf.log" | sed -n 's/.*O_DIRECT preads compl
 if [[ $dr_d_rc -ne 0 || $dr_b_rc -ne 0 || $dr_f_rc -ne 0 ]]; then
   fail "--direct-read keeps the parallel reader (O_DIRECT)" \
        "decompress failed (direct rc=$dr_d_rc, buffered rc=$dr_b_rc, forced rc=$dr_f_rc)"
-elif ! printf '%s' "$dr_dline" | grep -q 'O_DIRECT'; then
+elif ! printf '%s' "$dr_dline" | grepq 'O_DIRECT'; then
   fail "--direct-read keeps the parallel reader (O_DIRECT)" \
        "the flag did not engage the parallel reader with O_DIRECT: ${dr_dline:-<no reader line>}"
 elif [[ -z "$dr_dcalls" || $dr_dcalls -le 0 ]]; then
   fail "--direct-read keeps the parallel reader (O_DIRECT)" \
        "the setup line appeared, but no successful O_DIRECT pread was reported"
-elif printf '%s' "$dr_bline" | grep -q 'O_DIRECT'; then
+elif printf '%s' "$dr_bline" | grepq 'O_DIRECT'; then
   fail "--direct-read keeps the parallel reader (O_DIRECT)" \
        "the DEFAULT path claimed O_DIRECT: $dr_bline"
 elif [[ $dr_refused -ne 1 ]]; then
@@ -6644,7 +6651,7 @@ rm -f "$TMPDIR"/zc-*.log "$TMPDIR"/zc-*.dec "$TMPDIR"/ov-*
 
 # Confirm the parallel path actually engaged (not silently single-threaded).
 if "$GZSTD" -d -k -f -v --cpu-only "$TMPDIR/mt-1.zst" -o /dev/null 2>&1 \
-     | tr '\r' '\n' | grep -q "parallel prefetch"; then
+     | tr '\r' '\n' | grepq "parallel prefetch"; then
   pass "parallel reader engaged on > 128 MiB file" "(prefetch threads active)"
 else
   fail "parallel reader engaged on > 128 MiB file" "MT path did not engage"
@@ -6652,7 +6659,7 @@ fi
 
 # --read-threads 1 must stay on the single reader.
 if "$GZSTD" -d -k -f -v --cpu-only --read-threads 1 "$TMPDIR/mt-1.zst" -o /dev/null 2>&1 \
-     | tr '\r' '\n' | grep -q "parallel prefetch"; then
+     | tr '\r' '\n' | grepq "parallel prefetch"; then
   fail "--read-threads 1 stays single-threaded" "MT engaged unexpectedly"
 else
   pass "--read-threads 1 stays single-threaded" "(single reader)"
@@ -6711,12 +6718,12 @@ if command -v zstd &>/dev/null; then
     fail "fallback round-trip" "rc=$fb_rc, match=$(files_match "$TMPDIR/fb-orig.bin" "$TMPDIR/fb-mt.dec" && echo y || echo n)"
   fi
 
-  if tr '\r' '\n' < "$TMPDIR/fb.log" | grep -q "parallel prefetch" \
-     && tr '\r' '\n' < "$TMPDIR/fb.log" | grep -qi "no content-size header"; then
+  if tr '\r' '\n' < "$TMPDIR/fb.log" | grepq "parallel prefetch" \
+     && tr '\r' '\n' < "$TMPDIR/fb.log" | grepq -i "no content-size header"; then
     pass "MT reader engaged, warned, fell back (no die)" "(parallel + warning)"
   else
     fail "MT reader engaged, warned, fell back (no die)" \
-         "engaged=$(tr '\r' '\n' < "$TMPDIR/fb.log" | grep -q 'parallel prefetch' && echo y || echo n), warned=$(tr '\r' '\n' < "$TMPDIR/fb.log" | grep -qi 'no content-size header' && echo y || echo n)"
+         "engaged=$(tr '\r' '\n' < "$TMPDIR/fb.log" | grepq 'parallel prefetch' && echo y || echo n), warned=$(tr '\r' '\n' < "$TMPDIR/fb.log" | grepq -i 'no content-size header' && echo y || echo n)"
   fi
 
   # Single-reader reference (--read-threads 1 stays single) must match the MT output.
@@ -7322,7 +7329,7 @@ LAST_TEST_MS=0
 # --cpu-batch with --cpu-only should warn and be ignored
 warn_cpub=$("$GZSTD" -k -f --cpu-only --cpu-batch=8 "$TMPDIR/medium.txt" -o "$TMPDIR/cpubatch8.zst" 2>&1)
 [[ -s "$TMPDIR/cpubatch8.zst" ]] && pass "--cpu-batch=8 (still works)" || fail "--cpu-batch=8"
-if echo "$warn_cpub" | grep -qi "ignored\|cpu-only\|note.*cpu.batch"; then
+if echo "$warn_cpub" | grepq -i "ignored\|cpu-only\|note.*cpu.batch"; then
   pass "--cpu-batch + --cpu-only warns"
 else
   # Show first 200 chars of output for debugging
@@ -7382,7 +7389,7 @@ if has_gpu 2>/dev/null; then
   # The -v banner reports the requested percentage.
   banner_out=$("$GZSTD" --hybrid --cpu-share 0.42 --chunk-size 4 -v \
     -k -f "$share_src" -o "$TMPDIR/share-banner.zst" 2>&1)
-  if echo "$banner_out" | grep -q "CPU share 42.0%"; then
+  if echo "$banner_out" | grepq "CPU share 42.0%"; then
     pass "--cpu-share banner shows percentage"
   else
     fail "--cpu-share banner shows percentage" "(no '42.0%' in -v output)"
@@ -7561,7 +7568,7 @@ os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "$asym_zst" 2>
   if [[ -z "$asym_gen" ]]; then
     # No [ASYMMETRIC] line at all — detection unavailable (NVML missing,
     # no NVIDIA card visible).  Verify the fallback path: hybrid default.
-    if echo "$asym_log" | grep -q "DECOMPRESS (hybrid"; then
+    if echo "$asym_log" | grepq "DECOMPRESS (hybrid"; then
       pass "asymmetric mode: detection unavailable → hybrid fallback"
     else
       fail "asymmetric mode: detection unavailable → hybrid fallback" \
@@ -7578,7 +7585,7 @@ os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "$asym_zst" 2>
     # Gen<4 host went cpu-only here whatever the residency; that rule was retired
     # (see apply_backend_defaults), so a cpu-only banner on a Gen3 host is the old
     # rule coming back.
-    if echo "$asym_log" | grep -q "DECOMPRESS (hybrid"; then
+    if echo "$asym_log" | grepq "DECOMPRESS (hybrid"; then
       pass "asymmetric mode: Gen$asym_gen cold decompress defaults to hybrid"
     else
       fail "asymmetric mode: Gen$asym_gen cold decompress defaults to hybrid" \
@@ -7587,7 +7594,7 @@ os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "$asym_zst" 2>
 
     # Compress always defaults to hybrid regardless of gen.
     comp_log=$("$GZSTD" -v -k -f "$asym_src" -o "$asym_zst" 2>&1)
-    if echo "$comp_log" | grep -q "COMPRESS (hybrid"; then
+    if echo "$comp_log" | grepq "COMPRESS (hybrid"; then
       pass "asymmetric mode: compress always defaults to hybrid"
     else
       fail "asymmetric mode: compress always defaults to hybrid" \
@@ -7597,10 +7604,10 @@ os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "$asym_zst" 2>
     # --hybrid override: explicit user choice silences [ASYMMETRIC].
     over_log=$("$GZSTD" -d --hybrid -v -k -f "$asym_zst" -o "$asym_out" 2>&1)
     rm -f "$asym_out"
-    if echo "$over_log" | grep -q "ASYMMETRIC"; then
+    if echo "$over_log" | grepq "ASYMMETRIC"; then
       fail "asymmetric mode: --hybrid override bypasses asymmetric" \
            "([ASYMMETRIC] log appeared despite explicit --hybrid)"
-    elif echo "$over_log" | grep -q "DECOMPRESS (hybrid"; then
+    elif echo "$over_log" | grepq "DECOMPRESS (hybrid"; then
       pass "asymmetric mode: --hybrid override bypasses asymmetric"
     else
       fail "asymmetric mode: --hybrid override bypasses asymmetric" \
@@ -7610,10 +7617,10 @@ os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "$asym_zst" 2>
     # --cpu-only override: also silences [ASYMMETRIC] (no auto-pick happens).
     cpu_log=$("$GZSTD" -d --cpu-only -v -k -f "$asym_zst" -o "$asym_out" 2>&1)
     rm -f "$asym_out"
-    if echo "$cpu_log" | grep -q "ASYMMETRIC"; then
+    if echo "$cpu_log" | grepq "ASYMMETRIC"; then
       fail "asymmetric mode: --cpu-only override bypasses asymmetric" \
            "([ASYMMETRIC] log appeared despite explicit --cpu-only)"
-    elif echo "$cpu_log" | grep -q "DECOMPRESS (cpu-only)"; then
+    elif echo "$cpu_log" | grepq "DECOMPRESS (cpu-only)"; then
       pass "asymmetric mode: --cpu-only override bypasses asymmetric"
     else
       fail "asymmetric mode: --cpu-only override bypasses asymmetric" \
@@ -7627,8 +7634,8 @@ os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "$asym_zst" 2>
   # would silently flip to cpu-only on Gen3 and drop the user's tuning.
   imp_log=$("$GZSTD" -d --gpu-batch=64 -v -k -f "$asym_zst" -o "$asym_out" 2>&1)
   rm -f "$asym_out"
-  if echo "$imp_log" | grep -q "implying --hybrid" \
-     && echo "$imp_log" | grep -q "DECOMPRESS (hybrid"; then
+  if echo "$imp_log" | grepq "implying --hybrid" \
+     && echo "$imp_log" | grepq "DECOMPRESS (hybrid"; then
     pass "asymmetric mode: --gpu-batch implies --hybrid"
   else
     fail "asymmetric mode: --gpu-batch implies --hybrid" \
@@ -7638,8 +7645,8 @@ os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "$asym_zst" 2>
   # Same for --cpu-share (hybrid-only knob)
   imp2_log=$("$GZSTD" -d --cpu-share=0.5 -v -k -f "$asym_zst" -o "$asym_out" 2>&1)
   rm -f "$asym_out"
-  if echo "$imp2_log" | grep -q "implying --hybrid" \
-     && echo "$imp2_log" | grep -q "DECOMPRESS (hybrid"; then
+  if echo "$imp2_log" | grepq "implying --hybrid" \
+     && echo "$imp2_log" | grepq "DECOMPRESS (hybrid"; then
     pass "asymmetric mode: --cpu-share implies --hybrid"
   else
     fail "asymmetric mode: --cpu-share implies --hybrid" \
@@ -7650,10 +7657,10 @@ os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "$asym_zst" 2>
   # no [ASYMMETRIC] log because backend_user_set is already true).
   ovr_log=$("$GZSTD" -d --cpu-only --gpu-batch=64 -v -k -f "$asym_zst" -o "$asym_out" 2>&1)
   rm -f "$asym_out"
-  if echo "$ovr_log" | grep -q "ASYMMETRIC"; then
+  if echo "$ovr_log" | grepq "ASYMMETRIC"; then
     fail "asymmetric mode: explicit --cpu-only beats tuning-flag promotion" \
          "([ASYMMETRIC] log appeared despite explicit --cpu-only)"
-  elif echo "$ovr_log" | grep -q "DECOMPRESS (cpu-only)"; then
+  elif echo "$ovr_log" | grepq "DECOMPRESS (cpu-only)"; then
     pass "asymmetric mode: explicit --cpu-only beats tuning-flag promotion"
   else
     fail "asymmetric mode: explicit --cpu-only beats tuning-flag promotion" \
@@ -7665,7 +7672,7 @@ os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "$asym_zst" 2>
   # --cpu-batch combined with explicit --cpu-only must still silence.
   cb_log=$("$GZSTD" -d --cpu-only --cpu-batch=8 -v -k -f "$asym_zst" -o "$asym_out" 2>&1)
   rm -f "$asym_out"
-  if echo "$cb_log" | grep -q -- "--cpu-batch is ignored in --cpu-only mode"; then
+  if echo "$cb_log" | grepq -- "--cpu-batch is ignored in --cpu-only mode"; then
     pass "asymmetric mode: --cpu-batch + explicit --cpu-only triggers silencing"
   else
     fail "asymmetric mode: --cpu-batch + explicit --cpu-only triggers silencing" \
@@ -7775,8 +7782,8 @@ if has_gpu; then
 
   # Bound well above the fixture: the gate must fire and say why.
   sg_log=$(GZSTD_DEBUG_GPU_MIN_BYTES=104857600 "$GZSTD" -v -k -f "$sg_src" -o "$sg_zst" 2>&1)
-  if echo "$sg_log" | grep -q "COMPRESS (cpu-only)" && \
-     echo "$sg_log" | grep -q "< one GPU batch"; then
+  if echo "$sg_log" | grepq "COMPRESS (cpu-only)" && \
+     echo "$sg_log" | grepq "< one GPU batch"; then
     pass "small input below one GPU batch defaults to cpu-only"
   else
     fail "small input below one GPU batch defaults to cpu-only" \
@@ -7786,7 +7793,7 @@ if has_gpu; then
   # Same fixture, bound below it: the gate must NOT fire, proving it is the
   # size that decides and not merely the flag's presence.
   sg_log2=$(GZSTD_DEBUG_GPU_MIN_BYTES=1024 "$GZSTD" -v -k -f "$sg_src" -o "$sg_zst" 2>&1)
-  if echo "$sg_log2" | grep -q "< one GPU batch"; then
+  if echo "$sg_log2" | grepq "< one GPU batch"; then
     fail "input above the bound keeps the GPU default" \
          "(gate fired on a fixture above the bound)"
   else
@@ -7795,7 +7802,7 @@ if has_gpu; then
 
   # An explicit backend outranks the gate entirely.
   sg_log3=$(GZSTD_DEBUG_GPU_MIN_BYTES=104857600 "$GZSTD" -v -k -f --hybrid "$sg_src" -o "$sg_zst" 2>&1)
-  if echo "$sg_log3" | grep -q "< one GPU batch"; then
+  if echo "$sg_log3" | grepq "< one GPU batch"; then
     fail "explicit --hybrid overrides the small-input gate" \
          "(gate fired despite an explicit backend)"
   else
@@ -7804,7 +7811,7 @@ if has_gpu; then
 
   # Decompress side: the archive, not stdin, is what gets sized.
   sg_log4=$(GZSTD_DEBUG_GPU_MIN_BYTES=104857600 "$GZSTD" -d -v -k -f "$sg_zst" -o "$TMPDIR/smallgate.out" 2>&1)
-  if echo "$sg_log4" | grep -q "DECOMPRESS (cpu-only)"; then
+  if echo "$sg_log4" | grepq "DECOMPRESS (cpu-only)"; then
     pass "small archive decompress defaults to cpu-only"
   else
     fail "small archive decompress defaults to cpu-only" \
@@ -7823,7 +7830,7 @@ if has_gpu; then
   rm -rf "$TMPDIR/smallgate-tree.out"; mkdir -p "$TMPDIR/smallgate-tree.out"
   "$GZSTD" -d --tar -C "$TMPDIR/smallgate-tree.out" \
            "$TMPDIR/smallgate-tree.tar.zst" >/dev/null 2>&1
-  if echo "$sg_log5" | grep -q "archive .* < one GPU batch" && \
+  if echo "$sg_log5" | grepq "archive .* < one GPU batch" && \
      [[ "$sg_walks" == "1" ]] && \
      diff -r "$sg_tree" "$TMPDIR/smallgate-tree.out$sg_tree" >/dev/null 2>&1; then
     pass "small --tar creation goes cpu-only, walks once, round-trips"
@@ -7843,8 +7850,8 @@ if has_gpu; then
               -o "$TMPDIR/smallgate.out" 2>&1)
   sg_log7=$(GZSTD_DEBUG_GPU_GUARD_SEC=0 "$GZSTD" -d --hybrid -vv -k -f "$sg_zst" \
               -o "$TMPDIR/smallgate.out" 2>&1)
-  if echo "$sg_log6" | grep -q "bringup sample:.*-> skip" && \
-     ! echo "$sg_log7" | grep -q "bringup sample:.*-> skip"; then
+  if echo "$sg_log6" | grepq "bringup sample:.*-> skip" && \
+     ! echo "$sg_log7" | grepq "bringup sample:.*-> skip"; then
     pass "bringup sample skips the GPU only when the job outruns cuInit"
   else
     fail "bringup sample skips the GPU only when the job outruns cuInit" \
@@ -7992,7 +7999,7 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
       "$GZSTD" -d --hybrid --direct -T 1 -vv -k -f "$TMPDIR/bh.zst" -o "$TMPDIR/bh.out" \
       2>"$TMPDIR/bh.err" || bh_why+=" sink-direct:rc=$?"
     cmp -s "$TMPDIR/bh.out" "$TMPDIR/bh.b64" || bh_why+=" sink-direct:bytes"
-    if tr '\r' '\n' < "$TMPDIR/bh.err" | grep -aq '^\[O_DIRECT\] named output using O_DIRECT'; then
+    if tr '\r' '\n' < "$TMPDIR/bh.err" | grepq -a '^\[O_DIRECT\] named output using O_DIRECT'; then
       { grep -qaE "bringup sink: the O_DIRECT output's own writes take 0\.0[0-9] GiB/s" "$TMPDIR/bh.err" \
           && grep -qaE 'bringup sink:.*the writer takes 0\.0[0-9],' "$TMPDIR/bh.err" \
           && ! grep -qa 'device(s) online' "$TMPDIR/bh.err"; } || bh_why+=" sink-direct:[$(bh_err)]"
@@ -8017,7 +8024,7 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
     "$GZSTD" --cpu-only -d -q -c "$TMPDIR/bhc.zst" 2>/dev/null | cmp -s - "$TMPDIR/bh.b64" \
       || bh_why+=" comp-direct:bytes"
     rm -f "$TMPDIR/bhc.zst"
-    if tr '\r' '\n' < "$TMPDIR/bh.err" | grep -aq '^\[O_DIRECT\] named output using O_DIRECT'; then
+    if tr '\r' '\n' < "$TMPDIR/bh.err" | grepq -a '^\[O_DIRECT\] named output using O_DIRECT'; then
       { grep -qaE "bringup sink: the O_DIRECT output's own writes take 0\.0[0-9] GiB/s" "$TMPDIR/bh.err" \
           && grep -qaE 'bringup sink:.*the writer takes 0\.0[0-9],' "$TMPDIR/bh.err" \
           && grep -qa 'bringup sample:.*the output sets the pace' "$TMPDIR/bh.err" \
@@ -8038,7 +8045,7 @@ guard0: $(echo "$sg_log7" | grep -c 'bringup sample.*skip') skip(s))"
       2>"$TMPDIR/bh.err" || bh_why+=" sparse:rc=$?"
     { head -c 67108864 /dev/zero; cat "$TMPDIR/bh.b64"; } | cmp -s - "$TMPDIR/bh.out" || bh_why+=" sparse:bytes"
     rm -f "$TMPDIR/bhs.zst"
-    if tr '\r' '\n' < "$TMPDIR/bh.err" | grep -aq '^\[O_DIRECT\] named output using O_DIRECT'; then
+    if tr '\r' '\n' < "$TMPDIR/bh.err" | grepq -a '^\[O_DIRECT\] named output using O_DIRECT'; then
       { grep -qa 'bringup sink: sparse output excludes the O_DIRECT drain' "$TMPDIR/bh.err" \
           && ! grep -qa "the O_DIRECT output's own writes" "$TMPDIR/bh.err"; } \
         || bh_why+=" sparse:[$(bh_err)]"
@@ -8679,7 +8686,7 @@ PYEOF
   cat "$TMPDIR/sg8.bin" | "$GZSTD" --sliding-window -q -c > "$TMPDIR/sgsl.zst" 2>/dev/null
   cat "$sg_zst" "$TMPDIR/sgsl.zst" | GZSTD_DEBUG_GPU_MIN_BYTES=104857600 GZSTD_DEBUG_GPU_GUARD_SEC=10 \
     "$GZSTD" -d -vv -c 2> "$TMPDIR/sgp.log" | cmp -s - <(cat "$sg_src" "$TMPDIR/sg8.bin") || sg_why+=" [sized then sizeless, piped -d: wrong bytes]"
-  tr '\r' '\n' < "$TMPDIR/sgp.log" | grep -q 'onward is too large to split or declares no size' \
+  tr '\r' '\n' < "$TMPDIR/sgp.log" | grepq 'onward is too large to split or declares no size' \
     || sg_why+=" [sized then sizeless, piped -d: the rest was not handed to the streaming decoder]"
   sg_d=$(sg_dec "$TMPDIR/sgp.log")
   [[ "$sg_d" == *"-> no GPUs" ]] || sg_why+=" [sized then sizeless, piped -d: ${sg_d:-no pipe decision}]"
@@ -8710,15 +8717,15 @@ PYEOF
     local rc=${PIPESTATUS[1]}   # gzstd's status, not cat's
     [[ $rc -eq 0 ]] || sg_why+=" [$lab exit:$rc]"
     cmp -s "$TMPDIR/sgns.out" "$TMPDIR/sg8.bin" || sg_why+=" [$lab bytes]"
-    ! tr '\r' '\n' < "$TMPDIR/sgp.log" | grep -q '\] pre-alloc batch=' \
+    ! tr '\r' '\n' < "$TMPDIR/sgp.log" | grepq '\] pre-alloc batch=' \
       || sg_why+=" [$lab: a worker pre-allocated with nothing to take]"
   }
   sg_ns plain
   tr '\r' '\n' < "$TMPDIR/sgp.log" \
-    | grep -qE 'the queue was drained before this device was set up; not starting it|file already decompressed by CPU during init; skipping GPU' \
+    | grepq -E 'the queue was drained before this device was set up; not starting it|file already decompressed by CPU during init; skipping GPU' \
     || sg_why+=" [plain: neither check declined the GPUs]"
   sg_ns hooked GZSTD_DEBUG_GPU_START_AFTER_INPUT=1
-  tr '\r' '\n' < "$TMPDIR/sgp.log" | grep -q 'the queue was drained before this device was set up; not starting it' \
+  tr '\r' '\n' < "$TMPDIR/sgp.log" | grepq 'the queue was drained before this device was set up; not starting it' \
     || sg_why+=" [hooked: no worker left unstarted]"
   # The hook must not strand real work.  Forty sized frames exceed the 32-frame
   # queue floor at batch=1 / streams=1; waiting for producer completion there
@@ -8760,7 +8767,7 @@ PYEOF
     "$GZSTD" -vv --no-profile -c > /dev/null 2> "$TMPDIR/ap.log"
   [[ "$(ap_dec "$TMPDIR/ap.log" '\[GPU\] pipe: .*')" == *"keeping up -> no GPUs" ]] \
     || sg_why+=" [default: $(ap_dec "$TMPDIR/ap.log" '\[GPU\] pipe: .*\|bringup sample: size unknown.*')]"
-  ! tr '\r' '\n' < "$TMPDIR/ap.log" | grep -q 'device workers online' \
+  ! tr '\r' '\n' < "$TMPDIR/ap.log" | grepq 'device workers online' \
     || sg_why+=" [default: GPU workers started]"
   ap_trickle | GZSTD_DEBUG_GPU_MIN_BYTES=134217728 GZSTD_DEBUG_GPU_GUARD_SEC=1 \
     "$GZSTD" -vv --adapt --no-profile -c > "$TMPDIR/ap.zst" 2> "$TMPDIR/ap.log"
@@ -8768,7 +8775,7 @@ PYEOF
   [[ $rc -eq 0 ]] || sg_why+=" [kept up: exit $rc]"
   [[ "$(ap_dec "$TMPDIR/ap.log" '\[ADAPT\] pipe: .*')" == *"keeping up -> no GPUs" ]] \
     || sg_why+=" [kept up: $(ap_dec "$TMPDIR/ap.log" '\[ADAPT\] pipe: .*\|bringup sample: size unknown.*')]"
-  ! tr '\r' '\n' < "$TMPDIR/ap.log" | grep -q 'device workers online' \
+  ! tr '\r' '\n' < "$TMPDIR/ap.log" | grepq 'device workers online' \
     || sg_why+=" [kept up: GPU workers started]"
   "$GZSTD" -d -q -c "$TMPDIR/ap.zst" 2>/dev/null | cmp -s - "$TMPDIR/ap160.bin" || sg_why+=" [kept up: bytes]"
   seq 1 20000000 | head -c $((48*1048576)) > "$TMPDIR/apseq.bin"
@@ -8799,7 +8806,7 @@ PYEOF
   rc=${PIPESTATUS[1]}
   [[ $rc -eq 0 ]] || sg_why+=" exit:$rc"
   cmp -s "$TMPDIR/ap.out" "$TMPDIR/sg8.bin" || sg_why+=" bytes"
-  tr '\r' '\n' < "$TMPDIR/ap.log" | grep -q 'done batch' && sg_why+=" [a GPU batch ran: nothing to prove]"
+  tr '\r' '\n' < "$TMPDIR/ap.log" | grepq 'done batch' && sg_why+=" [a GPU batch ran: nothing to prove]"
   grep -q '"overall_gibs_hybrid"' "$ap_x/gzstd/profile.json" 2>/dev/null || sg_why+=" [no hybrid rate]"
   grep -q '"overall_gibs_cpu"' "$ap_x/gzstd/profile.json" 2>/dev/null && sg_why+=" [filed as cpu-only]"
   [[ -z "$sg_why" ]] && pass "--adapt files a run whose GPUs got nothing as hybrid" \
@@ -9215,7 +9222,7 @@ PYEOF_GM_MASK
     gp_evicted=""
     if [[ -x "$gp_dc" ]] && command -v python3 >/dev/null 2>&1 \
        && "$gp_dc" "$TMPDIR/large.bin" >/dev/null 2>&1 \
-       && "$gp_dc" -c "$TMPDIR/large.bin" 2>/dev/null | grep -q ', 0.0%)'; then
+       && "$gp_dc" -c "$TMPDIR/large.bin" 2>/dev/null | grepq ', 0.0%)'; then
       gp_evicted=1
       gp_run evicted ""; gp_cold evicted
     fi
@@ -9434,7 +9441,7 @@ PYEOF_GM_MASK
     dr_rc2=$?
     if [[ $dr_rc2 -ne 0 ]]; then
       fail "a caller's CUDA_VISIBLE_DEVICES is never re-ranked" "compress exited $dr_rc2"
-    elif printf '%s' "$dr_log2" | grep -q -- "$dr_ranked"; then
+    elif printf '%s' "$dr_log2" | grepq -- "$dr_ranked"; then
       fail "a caller's CUDA_VISIBLE_DEVICES is never re-ranked" \
            "ranked the set anyway with a mask set"
     elif CUDA_VISIBLE_DEVICES="$dr_two" timeout --foreground -k 10 120 \
@@ -9453,7 +9460,7 @@ PYEOF_GM_MASK
     dr_log3=$(env -u CUDA_VISIBLE_DEVICES timeout --foreground -k 10 120 \
                 "$GZSTD" --gpu-only -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/rank3.zst" 2>&1) || dr_rc3=$?
     [[ $dr_rc3 -eq 0 ]] || dr_why+=" [compress rc=$dr_rc3]"
-    printf '%s' "$dr_log3" | grep -q -- "$dr_ranked" && dr_why+=" [compress ranked the set]"
+    printf '%s' "$dr_log3" | grepq -- "$dr_ranked" && dr_why+=" [compress ranked the set]"
     # --adapt --no-profile keeps the FULL device set here (v0.18.39, review):
     # without it --gpu-only on this 32 MiB input starts one card, and the
     # all-device --verify path this arm guards would go unexercised.
@@ -9461,7 +9468,7 @@ PYEOF_GM_MASK
                 "$GZSTD" --gpu-only --verify --adapt --no-profile -v -k -f "$TMPDIR/large.bin" \
                 -o "$TMPDIR/rank4.zst" 2>&1) || dr_rc3=$?
     [[ $dr_rc3 -eq 0 ]] || dr_why+=" [verify rc=$dr_rc3]"
-    printf '%s' "$dr_log4" | grep -q 'devices kept, ordered by combined' && dr_why+=" [verify ranked the set]"
+    printf '%s' "$dr_log4" | grepq 'devices kept, ordered by combined' && dr_why+=" [verify ranked the set]"
     for dr_z in rank3 rank4; do
       env -u CUDA_VISIBLE_DEVICES timeout --foreground -k 10 120 \
         "$GZSTD" -d -q -c "$TMPDIR/$dr_z.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" \
@@ -9480,9 +9487,9 @@ PYEOF_GM_MASK
                   "$GZSTD" --gpu-only --gpu-devices="$dr_n" -v -k -f \
                   "$TMPDIR/large.bin" -o "$TMPDIR/rank5.zst" 2>&1) || dr_rc5=$?
       [[ $dr_rc5 -eq 0 ]] || dr_why+=" [explicit full count rc=$dr_rc5]"
-      printf '%s' "$dr_log5" | grep -q '\[GPU\] selected' \
+      printf '%s' "$dr_log5" | grepq '\[GPU\] selected' \
         && dr_why+=" [explicit full count rewrote device order]"
-      printf '%s' "$dr_log5" | grep -q -- "$dr_ranked" \
+      printf '%s' "$dr_log5" | grepq -- "$dr_ranked" \
         && dr_why+=" [explicit full count ranked after CUDA]"
       env -u CUDA_VISIBLE_DEVICES timeout --foreground -k 10 120 \
         "$GZSTD" -d -q -c "$TMPDIR/rank5.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" \
@@ -10197,7 +10204,7 @@ PYEOF_AU
   fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC=6.1 -- --gpu-only -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl1.zst"
   fl_n=$(fl_cuda_inits "$TMPDIR/fl-ld")
   [[ $fl_rc -eq 2 ]] || fl_why+=" [--gpu-only rc=$fl_rc, want 2]"
-  printf '%s' "$fl_log" | grep -q 'but every GPU here (.*) is older than this build supports' \
+  printf '%s' "$fl_log" | grepq 'but every GPU here (.*) is older than this build supports' \
     || fl_why+=" [the refusal does not give the floor as the reason]"
   [[ -e "$TMPDIR/fl1.zst" ]] && fl_why+=" [the refused compress left an output]"
   (( fl_n == 0 )) || fl_why+=" [--gpu-only started CUDA]"
@@ -10214,7 +10221,7 @@ PYEOF_AU
   fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC=6.1 -- --gds-only -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl1g.zst"
   fl_n=$(fl_cuda_inits "$TMPDIR/fl-ld")
   [[ $fl_rc -eq 2 ]] || fl_why+=" [--gds-only rc=$fl_rc, want 2]"
-  printf '%s' "$fl_log" | grep -q 'GPU requested (--gds-only) but every GPU here' \
+  printf '%s' "$fl_log" | grepq 'GPU requested (--gds-only) but every GPU here' \
     || fl_why+=" [the --gds-only refusal does not name --gds-only and the floor]"
   (( fl_n == 0 )) || fl_why+=" [--gds-only started CUDA]"
   [[ -e "$TMPDIR/fl1g.zst" ]] && fl_why+=" [the refused --gds-only left an output]"
@@ -10232,7 +10239,7 @@ PYEOF_AU
   fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC=6.1 -- -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl2.zst"
   fl_n=$(fl_cuda_inits "$TMPDIR/fl-ld")
   [[ $fl_rc -eq 0 ]] || fl_why+=" [hybrid rc=$fl_rc]"
-  printf '%s' "$fl_log" | grep -q 'older than this build supports .*; not starting CUDA' \
+  printf '%s' "$fl_log" | grepq 'older than this build supports .*; not starting CUDA' \
     || fl_why+=" [hybrid did not say why it used no GPU]"
   (( fl_n == 0 )) || fl_why+=" [hybrid started CUDA]"
   "$GZSTD" -d -q -c "$TMPDIR/fl2.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || fl_why+=" [hybrid round-trip]"
@@ -10255,9 +10262,9 @@ PYEOF_AU
     fl_n=$(fl_cuda_inits "$TMPDIR/fl-ld")
     [[ $fl_rc -eq 2 ]] || fl_why+=" [--gpu-only rc=$fl_rc, want 2]"
     (( fl_n >= 1 )) || fl_why+=" [CUDA did not start, so the post-CUDA check was not reached]"
-    printf '%s' "$fl_log" | grep -q 'skipping CUDA GPU0 (.*compute capability 6\.1)' \
+    printf '%s' "$fl_log" | grepq 'skipping CUDA GPU0 (.*compute capability 6\.1)' \
       || fl_why+=" [no skip line for the visible card]"
-    printf '%s' "$fl_log" | grep -q 'but every visible GPU (.*) is older than this build supports' \
+    printf '%s' "$fl_log" | grepq 'but every visible GPU (.*) is older than this build supports' \
       || fl_why+=" [the refusal does not give the floor as the reason]"
     fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC="6.1@$fl_vis" -- -d --gpu-only -k -f "$TMPDIR/fl.zst" -o "$TMPDIR/fl3.dec"
     rm -f "$TMPDIR/fl-ld".*
@@ -10265,7 +10272,7 @@ PYEOF_AU
     fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC="6.1@$fl_vis" -- -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl4.zst"
     rm -f "$TMPDIR/fl-ld".*
     [[ $fl_rc -eq 0 ]] || fl_why+=" [hybrid rc=$fl_rc]"
-    printf '%s' "$fl_log" | grep -q 'no devices found; hybrid running CPU-only' \
+    printf '%s' "$fl_log" | grepq 'no devices found; hybrid running CPU-only' \
       || fl_why+=" [hybrid did not run CPU-only]"
     "$GZSTD" -d -q -c "$TMPDIR/fl4.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || fl_why+=" [hybrid round-trip]"
     [[ -z "$fl_why" ]] && pass "a card below the floor found after CUDA starts is dropped before any bringup" \
@@ -10287,7 +10294,7 @@ PYEOF_AU
   fl_log=$(CUDA_VISIBLE_DEVICES= timeout --foreground -k 10 120 \
              "$GZSTD" -d --gpu-only -k -f "$TMPDIR/fl.zst" -o "$TMPDIR/fl5.dec" 2>&1) || fl_rc=$?
   [[ $fl_rc -eq 2 ]] || fl_why+=" [rc=$fl_rc, want 2]"
-  printf '%s' "$fl_log" | grep -q 'GPU requested (--gpu-only) but no CUDA devices available' \
+  printf '%s' "$fl_log" | grepq 'GPU requested (--gpu-only) but no CUDA devices available' \
     || fl_why+=" [no --gpu-only refusal: $(printf '%s' "$fl_log" | grep -m1 -o 'ERROR: .*' | cut -c1-80)]"
   [[ -e "$TMPDIR/fl5.dec" ]] && fl_why+=" [the refused decompress left an output]"
   # The same on an archive whose frame declares no size, read from stdin: that
@@ -10343,7 +10350,7 @@ PYEOF_AU
   fl_run "$TMPDIR/fl-ld" CUDA_VISIBLE_DEVICES= -- --gpu-devices=1 -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl8.zst"
   rm -f "$TMPDIR/fl-ld".*
   [[ $fl_rc -eq 0 ]] || fl_why+=" [hybrid --gpu-devices=1 with an empty mask rc=$fl_rc]"
-  printf '%s' "$fl_log" | grep -q 'names no device; left it empty' \
+  printf '%s' "$fl_log" | grepq 'names no device; left it empty' \
     || fl_why+=" [hybrid --gpu-devices=1 replaced the empty mask]"
   # A REFUSAL MUST NOT COST THE USER A FILE.  --overwrite deletes the previous
   # output before the coder starts, so a no-device refusal after that point left
@@ -10390,7 +10397,7 @@ PYEOF_AU
              -o "$TMPDIR/fl.dict" 2>&1)
   fl_rc=$?
   [[ $fl_rc -eq 2 ]] || fl_why+=" [--train --gpu-only rc=$fl_rc, want 2]"
-  printf '%s' "$fl_log" | grep -q 'cannot be combined with --gpu-only' \
+  printf '%s' "$fl_log" | grepq 'cannot be combined with --gpu-only' \
     || fl_why+=" [--train --gpu-only was not rejected by name]"
   rm -f "$TMPDIR/fl-keep.zst" "$TMPDIR/fl-dang.zst" "$TMPDIR/fl-tgt.zst" "$TMPDIR/fl.dict"
   rm -rf "$TMPDIR/fl-tree" "$TMPDIR/fl-x" "$TMPDIR/fl.tzst" "$TMPDIR/fl7.zst" "$TMPDIR/fl8.zst"
@@ -10406,9 +10413,9 @@ PYEOF_AU
   fl_log=$(GZSTD_DEBUG_NVCOMP_REFUSE=1 timeout --foreground -k 10 120 \
              "$GZSTD" --gpu-only -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl6.zst" 2>&1) || fl_rc=$?
   [[ $fl_rc -eq 0 ]] || fl_why+=" [rc=$fl_rc]"
-  printf '%s' "$fl_log" | grep -q 'skipping device: nvCOMP refused even batch=1 (.*status 1000' \
+  printf '%s' "$fl_log" | grepq 'skipping device: nvCOMP refused even batch=1 (.*status 1000' \
     || fl_why+=" [the skip line does not report nvCOMP's refusal]"
-  printf '%s' "$fl_log" | grep -qi 'insufficient VRAM\|VRAM insufficient\|VRAM-fit' \
+  printf '%s' "$fl_log" | grepq -i 'insufficient VRAM\|VRAM insufficient\|VRAM-fit' \
     && fl_why+=" [a VRAM shortage was reported]"
   "$GZSTD" -d -q -c "$TMPDIR/fl6.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || fl_why+=" [round-trip]"
   [[ -z "$fl_why" ]] && pass "nvCOMP refusing a device is reported as a refusal, not a VRAM shortage" \
@@ -10442,7 +10449,7 @@ PYEOF_AU
       fl_done=$(printf '%s' "$fl_log" | command tr '\r' '\n' | grep -o '\[GPU[0-9]*[]/][^ ]* done batch' \
                   | grep -o 'GPU[0-9]*' | sort | uniq -c | tr -s ' ' | tr '\n' ' ')
       [[ $fl_rc -eq 0 ]] || fl_why+=" [$fl_arm rc=$fl_rc]"
-      printf '%s' "$fl_log" | grep -q 'skipping CUDA GPU0 (.*compute capability 6\.1)' \
+      printf '%s' "$fl_log" | grepq 'skipping CUDA GPU0 (.*compute capability 6\.1)' \
         || fl_why+=" [$fl_arm: no skip line for the old card]"
       [[ "$fl_done" == *GPU1* ]] || fl_why+=" [$fl_arm: the new card did no batch ($fl_done)]"
       [[ "$fl_done" == *GPU0* ]] && fl_why+=" [$fl_arm: the old card did work ($fl_done)]"
@@ -10471,7 +10478,7 @@ PYEOF_AU
                    GZSTD_DEBUG_GPU_MASK_GUESS=$(( fl_guess - 1 )) \
                    timeout --foreground -k 10 120 "$GZSTD" --gpu-only --gpu-devices=1 -vv -k -f \
                    "$TMPDIR/large.bin" -o "$TMPDIR/fl-sub.zst" 2>&1) || fl_rc=$?
-        printf '%s' "$fl_log" | grep -q 'could not read GPU load before choosing' || break
+        printf '%s' "$fl_log" | grepq 'could not read GPU load before choosing' || break
         fl_log=""
       done
       if [[ -z "$fl_log" ]]; then fl_unexercised+=" ${fl_keep:0:12}"; continue; fi
@@ -10512,7 +10519,7 @@ PYEOF_AU
     fl_log=$(env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_NVML_DROP="${fl_cards[0]}" GZSTD_DEBUG_GPU_GUARD_SEC=100000 \
                timeout --foreground -k 10 120 "$GZSTD" --gpu-devices="$fl_proc_n" --gpu-order=ranked -v -k -f \
                "$TMPDIR/large.bin" -o "$TMPDIR/fl-sub.zst" 2>&1) || fl_why+=" [ranked full fleet: rc=$?]"
-    printf '%s' "$fl_log" | grep -q 'checking all CUDA devices' \
+    printf '%s' "$fl_log" | grepq 'checking all CUDA devices' \
       || fl_why+=" [ranked full fleet shrank to the NVML sample: $(printf '%s' "$fl_log" | grep -o '\[GPU\] selected [^(]*' | head -1 | cut -c1-60)]"
     if [[ -n "$fl_why" ]]; then
       fail "a GPU subset never guesses or ranks a card below the floor" "$fl_why"
@@ -10635,7 +10642,7 @@ rm -f "$TMPDIR/ultra-low.zst" "$TMPDIR/empty-stdin"*
 # Compressing a .zst file should warn
 "$GZSTD" -k -f --cpu-only "$TMPDIR/small.txt" -o "$TMPDIR/warn-test.zst" 2>/dev/null
 warn_output=$("$GZSTD" -k -f --cpu-only "$TMPDIR/warn-test.zst" -o "$TMPDIR/warn-test.zst.zst" 2>&1 || true)
-if echo "$warn_output" | grep -qi "already.*\.zst\|did you mean.*decompress"; then
+if echo "$warn_output" | grepq -i "already.*\.zst\|did you mean.*decompress"; then
   pass "warn on compressing .zst file"
 else
   fail "warn on compressing .zst file" "no warning in: $(echo "$warn_output" | head -1)"
@@ -10770,14 +10777,14 @@ section "Verbose output validation"
 stderr_v=$("$GZSTD" -d -k -f -v --cpu-only "$TMPDIR/verbose-src.zst" -o "$TMPDIR/verbose-v.dec" 2>&1 || true)
 
 # Should contain a GiB/s or MiB/s rate
-if echo "$stderr_v" | grep -qiE "[0-9]+\.[0-9]+ [GM]iB/s"; then
+if echo "$stderr_v" | grepq -iE "[0-9]+\.[0-9]+ [GM]iB/s"; then
   pass "-v shows throughput rate"
 else
   fail "-v shows throughput rate" "no rate found in: $(echo "$stderr_v" | tail -1)"
 fi
 
 # Should show file sizes (not 0 B or 0.00 B for the actual data)
-if echo "$stderr_v" | grep -qE "[1-9][0-9]*(\.[0-9]+)? [GMK]iB"; then
+if echo "$stderr_v" | grepq -E "[1-9][0-9]*(\.[0-9]+)? [GMK]iB"; then
   pass "-v shows non-zero sizes"
 else
   fail "-v shows non-zero sizes" "$(echo "$stderr_v" | tail -1)"
@@ -10789,14 +10796,14 @@ stderr_vv=$("$GZSTD" -d -k -f -vv --cpu-only "$TMPDIR/verbose-src.zst" -o "$TMPD
 # -vv should show worker-level detail that -v doesn't
 # (Note: -vv disables the progress bar, so total output may be shorter than -v.
 #  We check for specific -vv content instead of comparing length.)
-if echo "$stderr_vv" | grep -qiE "thread|worker|CPU-D|online|batch|stream"; then
+if echo "$stderr_vv" | grepq -iE "thread|worker|CPU-D|online|batch|stream"; then
   pass "-vv shows worker-level detail"
 else
   fail "-vv shows worker-level detail"
 fi
 
 # Should show thread count or worker info
-if echo "$stderr_vv" | grep -qiE "thread|worker|CPU-D|online"; then
+if echo "$stderr_vv" | grepq -iE "thread|worker|CPU-D|online"; then
   pass "-vv shows thread/worker info"
 else
   fail "-vv shows thread/worker info"
@@ -10813,7 +10820,7 @@ else
 fi
 
 # Should contain PERFORMANCE BREAKDOWN header
-if echo "$stderr_vvv" | grep -qi "PERFORMANCE BREAKDOWN"; then
+if echo "$stderr_vvv" | grepq -i "PERFORMANCE BREAKDOWN"; then
   pass "-vvv shows PERFORMANCE BREAKDOWN"
 else
   fail "-vvv shows PERFORMANCE BREAKDOWN"
@@ -10823,7 +10830,7 @@ fi
 reader_line=$(echo "$stderr_vvv" | grep -i "Reader:" || true)
 if [[ -n "$reader_line" ]]; then
   # Check for 0.00 GiB (bad) vs non-zero
-  if echo "$reader_line" | grep -qE "0\.00 GiB.*0\.00 GiB/s"; then
+  if echo "$reader_line" | grepq -E "0\.00 GiB.*0\.00 GiB/s"; then
     fail "-vvv Reader stats non-zero" "got: $reader_line"
   else
     pass "-vvv Reader stats non-zero" "$(echo "$reader_line" | sed 's/^ *//')"
@@ -10835,7 +10842,7 @@ fi
 # Writer I/O line should have non-zero values
 writer_line=$(echo "$stderr_vvv" | grep -i "Writer I/O:" || true)
 if [[ -n "$writer_line" ]]; then
-  if echo "$writer_line" | grep -qE "0\.00 GiB.*0\.00 GiB/s"; then
+  if echo "$writer_line" | grepq -E "0\.00 GiB.*0\.00 GiB/s"; then
     fail "-vvv Writer I/O stats non-zero" "got: $writer_line"
   else
     pass "-vvv Writer I/O stats non-zero" "$(echo "$writer_line" | sed 's/^ *//')"
@@ -10848,7 +10855,7 @@ fi
 # CPU compute should show non-zero chunks
 cpu_line=$(echo "$stderr_vvv" | grep -i "CPU compute:" || true)
 if [[ -n "$cpu_line" ]]; then
-  if echo "$cpu_line" | grep -q "0 chunks"; then
+  if echo "$cpu_line" | grepq "0 chunks"; then
     fail "-vvv CPU compute non-zero" "got: $cpu_line"
   else
     pass "-vvv CPU compute non-zero" "$(echo "$cpu_line" | sed 's/^ *//')"
@@ -10860,7 +10867,7 @@ fi
 # --- Check no garbled output (progress bar overlapping text) ---
 # At -vvv, progress bar is disabled, so look for signs of overlapping lines:
 # a line containing both a percentage bracket and a summary stat
-if echo "$stderr_vvv" | grep -qE '^in:[0-9]+\.[0-9]+%.*out:[0-9]+\.[0-9]+%'; then
+if echo "$stderr_vvv" | grepq -E '^in:[0-9]+\.[0-9]+%.*out:[0-9]+\.[0-9]+%'; then
   fail "-vvv progress bar overlaps content"
 else
   pass "-vvv output clean"
@@ -10870,7 +10877,7 @@ fi
 stderr_cv=$("$GZSTD" -k -f -vvv --cpu-only "$TMPDIR/large.bin" -o "$TMPDIR/verbose-comp.zst" 2>&1 || true)
 
 # Compress -vvv should show non-zero ratio
-if echo "$stderr_cv" | grep -qiE "[1-9][0-9]*\.[0-9]+ [GM]iB"; then
+if echo "$stderr_cv" | grepq -iE "[1-9][0-9]*\.[0-9]+ [GM]iB"; then
   pass "-vvv compress shows sizes"
 else
   fail "-vvv compress shows sizes"
@@ -10878,7 +10885,7 @@ fi
 
 # Completion line should not show "0.00 B" for the output
 comp_summary=$(echo "$stderr_cv" | tail -3 || true)
-if echo "$comp_summary" | grep -q "0\.00 B"; then
+if echo "$comp_summary" | grepq "0\.00 B"; then
   fail "-vvv compress summary no 0.00 B" "$(echo "$comp_summary" | head -1)"
 else
   pass "-vvv compress summary no 0.00 B"
@@ -10892,7 +10899,7 @@ if has_gpu 2>/dev/null; then
   stderr_gvvv=$("$GZSTD" -d -k -f -vvv --hybrid "$TMPDIR/gv-src.zst" -o "$TMPDIR/gv-dec.bin" 2>&1 || true)
 
   # Should show GPU-related lines
-  if echo "$stderr_gvvv" | grep -qiE "GPU|H2D|D2H|kernel|CUDA"; then
+  if echo "$stderr_gvvv" | grepq -iE "GPU|H2D|D2H|kernel|CUDA"; then
     pass "-vvv hybrid shows GPU stats"
   else
     fail "-vvv hybrid shows GPU stats"
@@ -10901,7 +10908,7 @@ if has_gpu 2>/dev/null; then
   # H2D transfers should be non-zero
   h2d_line=$(echo "$stderr_gvvv" | grep -i "H2D" || true)
   if [[ -n "$h2d_line" ]]; then
-    if echo "$h2d_line" | grep -qE "0\.00 GiB.*0\.00 GiB/s"; then
+    if echo "$h2d_line" | grepq -E "0\.00 GiB.*0\.00 GiB/s"; then
       fail "-vvv H2D non-zero" "got: $h2d_line"
     else
       pass "-vvv H2D non-zero"
@@ -10928,16 +10935,16 @@ LAST_TEST_MS=0
 # Compress summary: should show "input => output, ratio @ rate"
 summary_c=$("$GZSTD" -k -f --cpu-only "$TMPDIR/large.bin" -o "$TMPDIR/summ-comp.zst" 2>&1 || true)
 # Look for the => pattern and a rate
-if echo "$summary_c" | grep -qE "=>.*@.*[GM]iB/s"; then
+if echo "$summary_c" | grepq -E "=>.*@.*[GM]iB/s"; then
   pass "compress summary format" "(in => out @ rate)"
-elif echo "$summary_c" | grep -qiE "[GM]iB/s"; then
+elif echo "$summary_c" | grepq -iE "[GM]iB/s"; then
   pass "compress summary has rate"
 else
   fail "compress summary format" "$(echo "$summary_c" | tail -1)"
 fi
 
 # Should not show 0.00 B for either side
-if echo "$summary_c" | grep -q "0\.00 B =>"; then
+if echo "$summary_c" | grepq "0\.00 B =>"; then
   fail "compress summary no 0.00 B input" "$(echo "$summary_c" | tail -1)"
 else
   pass "compress summary non-zero input"
@@ -10945,9 +10952,9 @@ fi
 
 # Decompress summary
 summary_d=$("$GZSTD" -d -k -f --cpu-only "$TMPDIR/summ-comp.zst" -o "$TMPDIR/summ-dec.bin" 2>&1 || true)
-if echo "$summary_d" | grep -qE "=>.*@.*[GM]iB/s"; then
+if echo "$summary_d" | grepq -E "=>.*@.*[GM]iB/s"; then
   pass "decompress summary format" "(in => out @ rate)"
-elif echo "$summary_d" | grep -qiE "[GM]iB/s"; then
+elif echo "$summary_d" | grepq -iE "[GM]iB/s"; then
   pass "decompress summary has rate"
 else
   fail "decompress summary format" "$(echo "$summary_d" | tail -1)"
@@ -10955,21 +10962,21 @@ fi
 
 # Test mode summary: should show "OK" and ratio
 summary_t=$("$GZSTD" -t --cpu-only "$TMPDIR/summ-comp.zst" 2>&1 || true)
-if echo "$summary_t" | grep -qi "OK"; then
+if echo "$summary_t" | grepq -i "OK"; then
   pass "test summary shows OK"
 else
   fail "test summary shows OK" "$(echo "$summary_t" | tail -1)"
 fi
 
 # Test mode should not show 0.00 B for decompressed size
-if echo "$summary_t" | grep -qE "=> 0\.00 B|=> 0 B"; then
+if echo "$summary_t" | grepq -E "=> 0\.00 B|=> 0 B"; then
   fail "test summary non-zero decomp size" "$(echo "$summary_t" | tail -1)"
 else
   pass "test summary non-zero decomp size"
 fi
 
 # Test mode should show a reasonable ratio (not 0.0%)
-if echo "$summary_t" | grep -q "ratio: 0\.0%"; then
+if echo "$summary_t" | grepq "ratio: 0\.0%"; then
   fail "test summary non-zero ratio" "$(echo "$summary_t" | tail -1)"
 else
   pass "test summary reasonable ratio"
@@ -10990,7 +10997,7 @@ LAST_TEST_MS=0
 # at -v level.  If the window was being silently clamped, this line would be absent.
 ultra_wlog_out=$("$GZSTD" -k -f --cpu-only -T1 -v --ultra -22 \
   "$TMPDIR/small.txt" -o "$TMPDIR/ultra-wlog.zst" 2>&1 || true)
-if echo "$ultra_wlog_out" | grep -qE "windowLog=27|128 MiB window"; then
+if echo "$ultra_wlog_out" | grepq -E "windowLog=27|128 MiB window"; then
   pass "--ultra -22 sets windowLog=27"
 else
   fail "--ultra -22 sets windowLog=27" "no windowLog message in verbose output"
@@ -11018,7 +11025,7 @@ rm -f "$TMPDIR/ultra-t4.zst" "$TMPDIR/ultra-t4.dec"
 # --- Small --chunk-size warns but still produces correct output ---
 ultra_warn_out=$("$GZSTD" -k -f --cpu-only --ultra -22 --chunk-size=4 \
   "$TMPDIR/small.txt" -o "$TMPDIR/ultra-smallchunk.zst" 2>&1 || true)
-if echo "$ultra_warn_out" | grep -qi "warning.*chunk\|chunk.*warning"; then
+if echo "$ultra_warn_out" | grepq -i "warning.*chunk\|chunk.*warning"; then
   pass "--ultra -22 --chunk-size=4 warns"
 else
   fail "--ultra -22 --chunk-size=4 warns" "no warning in: $(echo "$ultra_warn_out" | head -1)"
@@ -11035,12 +11042,12 @@ rm -f "$TMPDIR/ultra-smallchunk.zst" "$TMPDIR/ultra-smallchunk.dec"
 prog_out=$("$GZSTD" -k -f --cpu-only --progress \
   "$TMPDIR/medium.txt" -o "$TMPDIR/ultra-prog.zst" 2>&1 || true)
 prog_clean=$(echo "$prog_out" | sed 's/\x1b\[[0-9;]*m//g; s/\r/\n/g')
-if echo "$prog_clean" | grep -qE "^in:[0-9]"; then
+if echo "$prog_clean" | grepq -E "^in:[0-9]"; then
   pass "progress bar shows in:XX.X%"
 else
   skip "progress bar shows in:XX.X%" "file too small/fast for progress tick"
 fi
-if echo "$prog_clean" | grep -qE "out:[0-9]|out:---"; then
+if echo "$prog_clean" | grepq -E "out:[0-9]|out:---"; then
   pass "progress bar shows out:"
 else
   skip "progress bar shows out:" "file too small/fast for progress tick"
@@ -11061,7 +11068,7 @@ nc_why=""
   2>"$TMPDIR/nc-log.err"
 [[ $(nc_sgr "$TMPDIR/nc-log.err") -eq 0 ]] || nc_why+=" [log: $(nc_sgr "$TMPDIR/nc-log.err") colour codes]"
 grep -aq 'medium.txt : ' "$TMPDIR/nc-log.err" || nc_why+=" [log: no summary line]"
-tr '\r' '\n' < "$TMPDIR/nc-log.err" | grep -aq '^in:' || nc_why+=" [log: the progress bar never drew]"
+tr '\r' '\n' < "$TMPDIR/nc-log.err" | grepq -a '^in:' || nc_why+=" [log: the progress bar never drew]"
 if command -v script >/dev/null 2>&1; then
   for nc_case in plain flag env empty; do
     nc_pre=""; nc_fl=""
@@ -11069,7 +11076,7 @@ if command -v script >/dev/null 2>&1; then
     script -qec "env $nc_pre $(printf %q "$GZSTD") -k -f --cpu-only -v $nc_fl $(printf %q "$TMPDIR/medium.txt") -o $(printf %q "$TMPDIR/nc.zst")" \
       /dev/null > "$TMPDIR/nc-$nc_case.tty" 2>&1 < /dev/null || nc_why+=" [$nc_case: exit $?]"
     n=$(nc_sgr "$TMPDIR/nc-$nc_case.tty")
-    sed $'s/\033\[[0-9;]*[mK]//g' "$TMPDIR/nc-$nc_case.tty" | grep -aq 'medium.txt : ' \
+    sed $'s/\033\[[0-9;]*[mK]//g' "$TMPDIR/nc-$nc_case.tty" | grepq -a 'medium.txt : ' \
       || nc_why+=" [$nc_case: no summary line]"
     case $nc_case in
       plain|empty) [[ $n -gt 0 ]] || nc_why+=" [$nc_case: no colour on a terminal]";;
@@ -11312,7 +11319,7 @@ grep -q '\[ADAPT\] profile not updated: the run took [0-9.]* s, under the 600.0 
 env XDG_CACHE_HOME="$at_x" GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=0 "$GZSTD" --adapt -v --cpu-only -k -f \
   "$TMPDIR/large.bin" -o "$TMPDIR/adapt-t.zst" 2>"$TMPDIR/adapt-t-s2.err" || at_why+=" [run 2 exit $?]"
 grep -E '^\[ADAPT\] profile updated \(compress, regime [a-z-]+; [0-9.]+ GiB/s end-to-end' \
-  "$TMPDIR/adapt-t-s2.err" | grep -Eq 'under 4 s: not filed in the backend pair|filed as cpu-only' \
+  "$TMPDIR/adapt-t-s2.err" | grepq -E 'under 4 s: not filed in the backend pair|filed as cpu-only' \
   || at_why+=" [run 2: $(grep -a 'ADAPT\] profile' "$TMPDIR/adapt-t-s2.err" | head -1 | cut -c1-110)]"
 [[ -z "$at_why" ]] && pass "--adapt -v says why a run left the profile alone, and what a save filed" \
   || fail "--adapt -v says why a run left the profile alone, and what a save filed" "$at_why"
@@ -12095,10 +12102,10 @@ PYEOF
 )
     hc_tar=$(awk '$1 ~ /^tar_w1_a[0-9]+q[0-9]+_d1_f1_l15_/ && $2 == "4.333" {print $1}' <<< "$hc_keys")
     [[ -n "$hc_tar" ]] || hc_why+=" [no --tar record]"
-    awk '$1 ~ /^pread_w1_/ && $2 == "4.333"' <<< "$hc_keys" | grep -q . || hc_why+=" [no --no-mmap record]"
+    awk '$1 ~ /^pread_w1_/ && $2 == "4.333"' <<< "$hc_keys" | grepq . || hc_why+=" [no --no-mmap record]"
     # FILE as named: mmap, or (no mmap on this kernel) the --no-mmap class's own key.
-    { awk '$1 ~ /^mmap_w1_/ && $2 == "4.333"' <<< "$hc_keys" | grep -q . \
-        || grep -qa 'hybrid price (--no-mmap): the same reader and key as a class above' "$HC/c.err"; } \
+    { awk '$1 ~ /^mmap_w1_/ && $2 == "4.333"' <<< "$hc_keys" | grepq . \
+        || grepq -a 'hybrid price (--no-mmap): the same reader and key as a class above' "$HC/c.err"; } \
       || hc_why+=" [FILE as named: $(tr '\r' '\n' < "$HC/c.err" | grep -a 'hybrid price (FILE' | tail -1)]"
     grep -qa 'hybrid price (--tar): start the GPUs above 4.33 s of CPU work left' "$HC/c.err" \
       || hc_why+=" [no --tar price line]"
@@ -12150,7 +12157,7 @@ PYEOF
     hdc_tkey=$(awk '$1 ~ /^t_pread[0-9]+w_w1_a[0-9]+q[0-9]+_d1_f1048576b_x0_/ && $2 == "4.333" && $3 == "none" {print $1}' <<< "$hdc_keys")
     [[ -n "$hdc_tkey" ]] || hdc_why+=" [no -t record]"
     awk '$1 ~ /^d_pread[0-9]+w_w1_a[0-9]+q[0-9]+_d1_f1048576b_x0_/ && $2 == "4.333" && $3 == "null"' <<< "$hdc_keys" \
-      | grep -q . || hdc_why+=" [no -d record]"
+      | grepq . || hdc_why+=" [no -d record]"
     grep -qa 'hybrid decode price (-t): start the GPUs above 4.33 s of CPU work left' "$HDC/c.err" \
       || hdc_why+=" [no -t price line]"
     # The prefix arms decoded about half the archive, each paired with its own decline:
@@ -13482,7 +13489,7 @@ else
       || cg_why+=" $tag:bytes"
     return 0
   }
-  cg_has() { tr '\r' '\n' < "$TMPDIR/cg-$1.err" | sed 's/\x1b\[K//g' | grep -qaE "$2"; }
+  cg_has() { tr '\r' '\n' < "$TMPDIR/cg-$1.err" | sed 's/\x1b\[K//g' | grepq -aE "$2"; }
   cg_threads() { grep -o '"cpu": { "threads": [0-9]*' "$TMPDIR/cg-$1.json" 2>/dev/null | grep -o '[0-9]*$'; }
 
   # 1. Kept steps open 2 -> 3 -> 4, each opened worker bringing its share of the
@@ -14273,7 +14280,7 @@ ex_sig() {   # $1 = prefix command ("" or nohup); sets ex_rc, leaves files in $e
   $1 "$GZSTD" --cpu-only -q -f --no-direct -19 -o "$ex/s/out.zst" "$ex/big.bin" >/dev/null 2>&1 &
   local pid=$! n=0
   while [ $n -lt 300 ]; do
-    ls "$ex/s" 2>/dev/null | grep -q 'gzstd\.' && break
+    ls "$ex/s" 2>/dev/null | grepq 'gzstd\.' && break
     kill -0 $pid 2>/dev/null || break
     sleep 0.05; n=$((n+1))
   done
@@ -14568,7 +14575,7 @@ cmp -s "$so/o4b" "$so/ab" || so_why+=" [-dc a.zst b.zst > f: $(stat -c %s "$so/o
 rc=0
 { ( trap '' XFSZ; ulimit -f 2048; exec "$GZSTD" --cpu-only --direct -q -c "$so/rnd" ) || rc=$?
   printf 'AFTER\n' || echo "the next command could not write" >&2; } > "$so/o5" 2> "$so/e5"
-if [[ $rc -ne 3 ]] || grep -aq "could not write\|write error" "$so/e5"; then
+if [[ $rc -ne 3 ]] || grepq -a "could not write\|write error" "$so/e5"; then
   fail "a failed -c run hands stdout back without O_DIRECT set" "exit $rc; $(grep -a 'write' "$so/e5" | head -1 | cut -c1-90)"
 elif [[ "$(tail -c 6 "$so/o5")" != "AFTER" || $(stat -c %s "$so/o5") -le 6 ]]; then
   fail "a failed -c run hands stdout back without O_DIRECT set" \
@@ -16138,8 +16145,8 @@ for swd_n in $((8*1048576)) $((8*1048576 + 4097)) 1; do
   if [[ $rc_b -ne 0 || $rc_d -ne 0 ]]; then swd_why+=" [$swd_n: exit $rc_b buffered, $rc_d O_DIRECT]"
   elif ! cmp -s "$swd/b.zst" "$swd/d.zst"; then swd_why+=" [$swd_n: the O_DIRECT run wrote different bytes]"
   elif [[ "$swd_cnt" != "$swd_n $swd_n" ]]; then swd_why+=" [$swd_n: O_DIRECT read ${swd_cnt:-<no count line>}, want all of it]"
-  elif tr '\r' '\n' < "$swd/d.log" | grep -qiE 'refused an O_DIRECT|could not engage'; then swd_why+=" [$swd_n: degraded to buffered]"
-  elif tr '\r' '\n' < "$swd/b.log" | grep -q 'with O_DIRECT'; then swd_why+=" [$swd_n: the --no-direct-read run claimed O_DIRECT]"
+  elif tr '\r' '\n' < "$swd/d.log" | grepq -iE 'refused an O_DIRECT|could not engage'; then swd_why+=" [$swd_n: degraded to buffered]"
+  elif tr '\r' '\n' < "$swd/b.log" | grepq 'with O_DIRECT'; then swd_why+=" [$swd_n: the --no-direct-read run claimed O_DIRECT]"
   fi
 done
 [[ -z "$swd_why" ]] && pass "--sliding-window --direct-read reads O_DIRECT and writes the same frame" \
@@ -16155,7 +16162,7 @@ done
 swc_dc="$(cd "$(dirname "$0")" && pwd)/scripts/drop_cache"; swc_why=""
 head -c $((8*1048576 + 4097)) "$swd/r" > "$swd/cold"
 swc_evict() { "$swc_dc" "$swd/cold" >/dev/null 2>&1 \
-                && "$swc_dc" -c "$swd/cold" 2>/dev/null | grep -q ', 0.0%)'; }
+                && "$swc_dc" -c "$swd/cold" 2>/dev/null | grepq ', 0.0%)'; }
 if [[ -x "$swc_dc" ]] && swc_evict; then
   rc=0; "$GZSTD" --sliding-window -v -f "$swd/cold" -o "$swd/c.zst" 2>"$swd/c.log" || rc=$?
   swc_log=$(tr '\r' '\n' < "$swd/c.log")
@@ -16225,7 +16232,7 @@ cat "$sfd/r.bin" | "$GZSTD" --sliding-window -q -c > "$sfd/s.zst" 2>/dev/null   
 sfd_sz=$(stat -c %s "$sfd/s.zst")
 rc=0; "$GZSTD" -d -v -f "$sfd/s.zst" -o "$sfd/b.out" 2>"$sfd/b.log" || rc=$?
 [[ $rc -eq 0 ]] && files_match "$sfd/r.bin" "$sfd/b.out" || sfd_why+=" [buffered -d: exit $rc or wrong bytes]"
-tr '\r' '\n' < "$sfd/b.log" | grep -q 'with O_DIRECT' && sfd_why+=" [the DEFAULT run claimed O_DIRECT]"
+tr '\r' '\n' < "$sfd/b.log" | grepq 'with O_DIRECT' && sfd_why+=" [the DEFAULT run claimed O_DIRECT]"
 for sfd_m in d t; do
   rc=0
   if [[ $sfd_m == d ]]; then "$GZSTD" -d --direct-read -v -f "$sfd/s.zst" -o "$sfd/d.out" 2>"$sfd/d.log" || rc=$?
@@ -16234,7 +16241,7 @@ for sfd_m in d t; do
   if [[ $rc -ne 0 ]]; then sfd_why+=" [-$sfd_m --direct-read: exit $rc]"
   elif [[ $sfd_m == d ]] && ! files_match "$sfd/r.bin" "$sfd/d.out"; then sfd_why+=" [-d --direct-read: wrong bytes]"
   elif [[ "$sfd_cnt" != "$sfd_sz" ]]; then sfd_why+=" [-$sfd_m: O_DIRECT read ${sfd_cnt:-<no count line>} of $sfd_sz bytes]"
-  elif tr '\r' '\n' < "$sfd/d.log" | grep -qiE 'refused an O_DIRECT|could not engage'; then sfd_why+=" [-$sfd_m: degraded to buffered]"
+  elif tr '\r' '\n' < "$sfd/d.log" | grepq -iE 'refused an O_DIRECT|could not engage'; then sfd_why+=" [-$sfd_m: degraded to buffered]"
   fi
 done
 [[ -z "$sfd_why" ]] && pass "the single-frame decoder reads O_DIRECT under --direct-read (-d and -t)" \
@@ -16290,9 +16297,9 @@ SFDPY
   if [[ $rcb -ne 7 || $rcd -ne 7 ]]; then sfd_why+=" [exit $rcb buffered, $rcd O_DIRECT; want 7 and 7]"
   elif ! cmp -s "$sfd/kb.out" "$sfd/kd.out"; then
     sfd_why+=" [recovered $(stat -c %s "$sfd/kd.out" 2>/dev/null) bytes O_DIRECT, $(stat -c %s "$sfd/kb.out" 2>/dev/null) buffered, or different bytes]"
-  elif ! tr '\r' '\n' < "$sfd/kd.log" | grep -q 'single-frame stream: O_DIRECT input'; then
+  elif ! tr '\r' '\n' < "$sfd/kd.log" | grepq 'single-frame stream: O_DIRECT input'; then
     sfd_why+=" [the --keep-going run did not read O_DIRECT]"
-  elif tr '\r' '\n' < "$sfd/kd.log" | grep -q 'single-frame stream: read'; then
+  elif tr '\r' '\n' < "$sfd/kd.log" | grepq 'single-frame stream: read'; then
     sfd_why+=" [the O_DIRECT reader read on past the broken block]"
   fi
   [[ -z "$sfd_why" ]] && pass "single-frame decoder, --direct-read --keep-going recovers what the buffered run does" \
@@ -17531,7 +17538,7 @@ rc=0; GZSTD_DEBUG_ZSTD_VERSION=10600 GZSTD_DEBUG_SW_MEM_AVAIL_MIB=96 "$GZSTD" -v
 # and warns.  1.5.5's rule ignores the rate, and 1.6.0's gives the smallest table
 # (Codex review).  Not against a real 1.5.7: it would allocate the 8 GiB.
 head -c $((512*1024)) "$TMPDIR/swm64.bin" > "$TMPDIR/swm512k.bin"
-if ! "$GZSTD" --version 2>&1 | grep -q 'zstd 1\.5\.7'; then
+if ! "$GZSTD" --version 2>&1 | grepq 'zstd 1\.5\.7'; then
   for swm_v in 10505 10507 10600; do
     rc=0; GZSTD_DEBUG_ZSTD_VERSION=$swm_v GZSTD_DEBUG_SW_MEM_AVAIL_MIB=256 "$GZSTD" -vv --sliding-window --long=27 \
       --zstd=lhrlog=20 -3 -T8 -c "$TMPDIR/swm512k.bin" 2> "$TMPDIR/swm.err" > /dev/null || rc=$?
@@ -17633,7 +17640,7 @@ out=$("$GZSTD" -k -f --sliding-window \
 rc=$?
 # The warning is about the GPU path, so only a build that has one prints it
 # (v0.17.91; the CPU-only build used to print it on every run).
-if "$GZSTD" --version 2>/dev/null | grep -q "CPU-only"; then sw_want_warn=false; else sw_want_warn=true; fi
+if "$GZSTD" --version 2>/dev/null | grepq "CPU-only"; then sw_want_warn=false; else sw_want_warn=true; fi
 sw_has_warn=false; grep -q "implies --cpu-only" <<< "$out" && sw_has_warn=true
 if [[ $rc -eq 0 && $sw_has_warn == "$sw_want_warn" ]]; then
   pass "--sliding-window implies --cpu-only (warning)"
@@ -17966,8 +17973,8 @@ if has_gpu 2>/dev/null && command -v python3 >/dev/null 2>&1 && command -v tasks
     # 1. Compress: staged ([STAGE] and the exact [DSTAGE] count), right bytes.
     why=""
     [[ $bs_rc -eq 0 ]] || why+=" [exit $bs_rc]"
-    bs_lines "$bs_log" | grep -aq "^\[STAGE\] $bs_ncpu CPUs allowed" || why+=" [no STAGE line]"
-    bs_lines "$bs_log" | grep -aq "^\[DSTAGE\] $bs_frames frames" || why+=" [DSTAGE: $(bs_lines "$bs_log" | grep -a -o '^\[DSTAGE\] [0-9]* frames' | head -1)]"
+    bs_lines "$bs_log" | grepq -a "^\[STAGE\] $bs_ncpu CPUs allowed" || why+=" [no STAGE line]"
+    bs_lines "$bs_log" | grepq -a "^\[DSTAGE\] $bs_frames frames" || why+=" [DSTAGE: $(bs_lines "$bs_log" | grep -a -o '^\[DSTAGE\] [0-9]* frames' | head -1)]"
     "$GZSTD" -d -q -c "$bs_out" 2>/dev/null | cmp -s - "$bs_src" || why+=" [bytes]"
     # Its CPU pool compresses from the staging slots beside the GPU (v0.18.38), and
     # the queue's depth leaves each worker its slot, or a GPU stream's capacity
@@ -17985,7 +17992,7 @@ if has_gpu 2>/dev/null && command -v python3 >/dev/null 2>&1 && command -v tasks
     fi
     "${bs_env[@]}" GZSTD_DEBUG_DSTAGE_NO_CPU=1 taskset -c "$bs_lo" "$GZSTD" -v -f -c "$bs_src" 2> "$bs_log" \
       | "$GZSTD" -d -q -c 2>/dev/null | cmp -s - "$bs_src" || why+=" [NO_CPU bytes]"
-    bs_lines "$bs_log" | grep -aq 'CPU workers\? compress from the staging slots' && why+=" [NO_CPU still pooled]"
+    bs_lines "$bs_log" | grepq -a 'CPU workers\? compress from the staging slots' && why+=" [NO_CPU still pooled]"
     [[ -z "$why" ]] && pass "a small CPU budget compresses through the GPU by default" \
       || fail "a small CPU budget compresses through the GPU by default" "$why"
     # 2. Decompress keeps the default on the same budget: with the cold-archive
@@ -17994,7 +18001,7 @@ if has_gpu 2>/dev/null && command -v python3 >/dev/null 2>&1 && command -v tasks
     why=""
     "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -d -f -c "$bs_zst" > "$bs_out" 2> "$bs_log" || why+=" [exit $?]"
     grep -aq 'does not stage: decompression keeps the default' "$bs_log" || why+=" [no decline reason]"
-    bs_lines "$bs_log" | grep -aq '^\[STAGE\] [0-9]* CPUs allowed' && why+=" [staged]"
+    bs_lines "$bs_log" | grepq -a '^\[STAGE\] [0-9]* CPUs allowed' && why+=" [staged]"
     cmp -s "$bs_out" "$bs_src" || why+=" [bytes]"
     [[ -z "$why" ]] && pass "a small CPU budget decompresses by the default (not staged)" \
       || fail "a small CPU budget decompresses by the default (not staged)" "$why"
@@ -18009,7 +18016,7 @@ if has_gpu 2>/dev/null && command -v python3 >/dev/null 2>&1 && command -v tasks
       [[ $rc -eq 0 ]] || why+=" [$hk exit $rc]"
       # The report names the cause: a GPU that could not carry it, or the setup
       # step that failed (the pool, the O_DIRECT reopen) -- either way a CPU rebuild.
-      bs_lines "$bs_log" | grep -aqE 'rebuilding CPU-only|CPU-only rebuild' || why+=" [$hk: no rebuild report]"
+      bs_lines "$bs_log" | grepq -aE 'rebuilding CPU-only|CPU-only rebuild' || why+=" [$hk: no rebuild report]"
       "$GZSTD" -d -q -c "$bs_out" 2>/dev/null | cmp -s - "$bs_src" || why+=" [$hk bytes]"
     done
     [[ -z "$why" ]] && pass "the default's staging finishes on the CPU when the GPU cannot carry it" \
@@ -18060,10 +18067,10 @@ with open(sys.argv[1], 'w') as f:
 PYEOF
       d=$(bs_decide); [[ "$d" == *"the default was recently unmeasurable; using hybrid"* ]] || why+=" [unmeasurable static arm: $d]"
       bs_seed 1.0 2.0 3.0;   d=$(bs_decide); [[ "$d" == *"the default holds: staged"* ]] || why+=" [staged best: $d]"
-      bs_lines "$bs_log" | grep -aq "^\[STAGE\] $bs_ncpu CPUs allowed" || why+=" [staged best but not staged]"
+      bs_lines "$bs_log" | grepq -a "^\[STAGE\] $bs_ncpu CPUs allowed" || why+=" [staged best but not staged]"
       bs_seed 1.0 3.1 3.0;   d=$(bs_decide); [[ "$d" == *"the default holds: staged"* ]] || why+=" [within 5%: $d]"
       bs_seed 1.0 4.0 3.0;   d=$(bs_decide); [[ "$d" == *"measured fastest: hybrid"* ]] || why+=" [hybrid best: $d]"
-      bs_lines "$bs_log" | grep -aq '^\[STAGE\] [0-9]* CPUs allowed' && why+=" [hybrid best but staged]"
+      bs_lines "$bs_log" | grepq -a '^\[STAGE\] [0-9]* CPUs allowed' && why+=" [hybrid best but staged]"
     fi
     [[ -z "$why" ]] && pass "--adapt's budget prior: the default runs, then each backend is tried" \
       || fail "--adapt's budget prior: the default runs, then each backend is tried" "$why"
@@ -18084,9 +18091,9 @@ PYEOF
     [[ -n "$bs_filed_slot" ]] && grep -q "\"budget_staged_${bs_filed_slot}\"" "$bs_x/gzstd/profile.json" 2>/dev/null \
       || why+=" [no budget_staged_${bs_filed_slot:-unknown}]"
     grep -q '"overall_gibs_hybrid"\|"overall_gibs_cpu"' "$bs_x/gzstd/profile.json" 2>/dev/null && why+=" [filed in the cpu/hybrid pair]"
-    bs_lines "$bs_log" | grep -aqE '^\[DSTAGE\] [1-9][0-9]* CPU workers? compress from the staging slots' \
+    bs_lines "$bs_log" | grepq -aE '^\[DSTAGE\] [1-9][0-9]* CPU workers? compress from the staging slots' \
       || why+=" [no staged CPU pool]"
-    bs_lines "$bs_log" | grep -aqE '^\[GPU[0-9]+/S[0-9]+\] take batch=[1-9]' \
+    bs_lines "$bs_log" | grepq -aE '^\[GPU[0-9]+/S[0-9]+\] take batch=[1-9]' \
       || why+=" [no GPU work: NOT TESTED]"
     bs_made=$(bs_lines "$bs_log" | grep -aoE '\[GPU[0-9]+/S[0-9]+\] subchunk=' | sort -u | wc -l)
     python3 -I - "$bs_x/gzstd/profile.json" "$bs_hash" "$bs_made" <<'PYEOF'
@@ -18126,7 +18133,7 @@ PYEOF
             | cut -d/ -f1 | uniq -c | sort -rn | awk 'NR==1{print $1}')
     bs_gf=$(bs_lines "$bs_log" | grep -aoE '^\[DSTAGE\] [0-9]+ frames.*: [0-9]+ host -> VRAM' \
             | grep -oE '[0-9]+ host' | grep -oE '[0-9]+')
-    bs_lines "$bs_log" | grep -aqE '^\[DSTAGE\] [1-9][0-9]* CPU workers? compress from the staging slots' \
+    bs_lines "$bs_log" | grepq -aE '^\[DSTAGE\] [1-9][0-9]* CPU workers? compress from the staging slots' \
       || why+=" [no staged CPU pool]"
     # The cap is the slots less the workers (1 here; 2 under a two-CPU quota): the
     # cell needs only that it is far under what the old rule asked for (31+).
@@ -18134,7 +18141,7 @@ PYEOF
     [[ -n "$bs_qc" && "$bs_qc" -le 3 ]] || why+=" [queue cap ${bs_qc:-none}, not 3 or fewer]"
     # The KNOWN-SIZE arm decided, not the capacity escape a sizeless input takes
     # (without compress's set_source_bytes the cell would pass on that alone).
-    bs_lines "$bs_log" | grep -aqE '^\[ADAPT\] gpu[0-9]+ ranked intake counts the input not read yet: .* -> take' \
+    bs_lines "$bs_log" | grepq -aE '^\[ADAPT\] gpu[0-9]+ ranked intake counts the input not read yet: .* -> take' \
       || why+=" [the ranked rule never counted unread input]"
     if [[ -z "$why" && -n "$bs_st" ]] && (( 8 + 12 * bs_st > 64 )); then
       skip_host "--adapt: a GPU ranked under the staged CPU pool takes frames while input is unread" "$bs_st streams a device: the rule wants more frames than the fixture has"
@@ -18183,7 +18190,7 @@ PYEOF
       rm -f "$bs_gate"
       if [[ $arm == auto ]]; then
         [[ $rc -eq 0 ]] || why+=" [auto exit $rc]"
-        bs_lines "$bs_log" | grep -aq 'input changed during staged compression' || why+=" [auto: no report]"
+        bs_lines "$bs_log" | grepq -a 'input changed during staged compression' || why+=" [auto: no report]"
         "$GZSTD" -d -q -c "$bs_gz" 2>/dev/null | cmp -s - "$bs_g" || why+=" [auto: not every byte]"
       else
         [[ $rc -eq 3 ]] || why+=" [explicit exit $rc]"
@@ -18206,11 +18213,11 @@ PYEOF
     "${bs_env[@]}" timeout --foreground -k 10 120 taskset -c "$bs_lo" \
       "$GZSTD" -v -f -c "$bs_src" "$bs_t/d/a.bin" > "$bs_out" 2> "$bs_log"; rc=$?
     [[ $rc -eq 0 ]] || why+=" [two inputs exit $rc]"
-    bs_lines "$bs_log" | grep -aq "^\[STAGE\] $bs_ncpu CPUs allowed" || why+=" [two inputs: no STAGE line]"
+    bs_lines "$bs_log" | grepq -a "^\[STAGE\] $bs_ncpu CPUs allowed" || why+=" [two inputs: no STAGE line]"
     bs_n=$(bs_lines "$bs_log" | grep -ac "^\[DSTAGE\] $bs_frames frames")
     [[ $bs_n -eq 2 ]] || why+=" [two inputs: $bs_n staged]"
     # The second input takes the first's pinned pool instead of pinning its own.
-    bs_lines "$bs_log" | grep -aq "^\[DSTAGE\] staging: .*, the previous input's)" \
+    bs_lines "$bs_log" | grepq -a "^\[DSTAGE\] staging: .*, the previous input's)" \
       || why+=" [two inputs: the staging pool was pinned twice]"
     "$GZSTD" -d -q -c "$bs_out" 2>/dev/null | cmp -s - <(cat "$bs_src" "$bs_t/d/a.bin") || why+=" [two inputs bytes]"
     # A cache is already charged to MemAvailable/cgroup headroom.  With 128 MiB
@@ -18283,10 +18290,10 @@ PYEOF
         "$GZSTD" --tar -v -f -o "$bs_out" -C "$bs_t" d 2> "$bs_log"; rc=$?
       [[ $rc -eq 0 ]] || why+=" [--tar $hk exit $rc]"
       if [[ $hk == none ]]; then
-        bs_lines "$bs_log" | grep -aq "^\[STAGE\] $bs_ncpu CPUs allowed" || why+=" [--tar: no STAGE line]"
-        bs_lines "$bs_log" | grep -aq '^\[DSTAGE\] --tar: [0-9]* frames' || why+=" [--tar: not staged]"
+        bs_lines "$bs_log" | grepq -a "^\[STAGE\] $bs_ncpu CPUs allowed" || why+=" [--tar: no STAGE line]"
+        bs_lines "$bs_log" | grepq -a '^\[DSTAGE\] --tar: [0-9]* frames' || why+=" [--tar: not staged]"
       else
-        bs_lines "$bs_log" | grep -aqE 'rebuilding CPU-only|CPU-only rebuild' || why+=" [--tar $hk: no rebuild report]"
+        bs_lines "$bs_log" | grepq -aE 'rebuilding CPU-only|CPU-only rebuild' || why+=" [--tar $hk: no rebuild report]"
       fi
       "$GZSTD" -d -q --tar "$bs_out" -C "$bs_t/x" 2>/dev/null
       cmp -s "$bs_t/x/d/a.bin" "$bs_src" || why+=" [--tar $hk bytes]"
@@ -18325,7 +18332,7 @@ PYEOF
   "${bs_env[@]}" GZSTD_DEBUG_AUTO_STAGE=0 taskset -c "$bs_lo" "$GZSTD" -vv -f -c "$bs_src" 2> "$bs_log" > /dev/null
   grep -aq 'does not stage: switched off' "$bs_log" || why+=" [switch]"
   "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv --hybrid -f -c "$bs_src" 2> "$bs_log" > /dev/null
-  bs_lines "$bs_log" | grep -aq '^\[STAGE\] [0-9]* CPUs allowed' && why+=" [--hybrid staged]"
+  bs_lines "$bs_log" | grepq -a '^\[STAGE\] [0-9]* CPUs allowed' && why+=" [--hybrid staged]"
   "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -d -f -c "$bs_zst" 2> "$bs_log" > /dev/null
   grep -aq 'does not stage: decompression keeps the default' "$bs_log" || why+=" [-d]"
   [[ -z "$why" ]] && pass "a level, a pipe, --hybrid, -d or enough CPUs keep the default" \
@@ -18338,7 +18345,7 @@ PYEOF
   if [[ -n "$bs_no" ]]; then
     timeout --foreground -k 10 120 "$GZSTD" --direct-stage -v -d -c "$bs_zst" > "$bs_out" 2> "$bs_log"
     bs_probe_rc=$?
-    if [[ $bs_probe_rc -ne 0 ]] || ! bs_lines "$bs_log" | grep -aq "^\[DSTAGE\] $bs_frames frames"; then
+    if [[ $bs_probe_rc -ne 0 ]] || ! bs_lines "$bs_log" | grepq -a "^\[DSTAGE\] $bs_frames frames"; then
       bs_explicit_no=$(bs_lines "$bs_log" | grep -aE 'no CUDA devices available|older than this build|cannot reopen.*O_DIRECT|Invalid argument|Operation not supported' | head -1)
     fi
   fi
@@ -18433,7 +18440,7 @@ if [[ -x "$crd_dc" ]] && command -v python3 >/dev/null 2>&1 && command -v taskse
   ( set +o pipefail; head -c $((140*1048576)) /dev/urandom | base64 -w 76 | head -c $((186*1048576 + 777)) > "$crd_src" )
   "$GZSTD" -q -f --cpu-only "$crd_src" -o "$crd_zst" 2>/dev/null
 fi
-crd_evict() { "$crd_dc" "$crd_zst" >/dev/null 2>&1 && "$crd_dc" -c "$crd_zst" 2>/dev/null | grep -q ', 0.0%)'; }
+crd_evict() { "$crd_dc" "$crd_zst" >/dev/null 2>&1 && "$crd_dc" -c "$crd_zst" 2>/dev/null | grepq ', 0.0%)'; }
 crd_lines() { tr '\r' '\n' < "$crd_log" | sed 's/\x1b\[K//g'; }
 crd_line() { crd_lines | grep -a -o 'parallel prefetch: .*' | head -1; }
 crd_allowance() {
@@ -18450,7 +18457,7 @@ if [[ $crd_tools -eq 1 ]] && crd_evict; then
   # A successful open alone is insufficient, and default fallback is legitimate.
   taskset -c "$crd4" "$GZSTD" -v --cpu-only --direct-read -d -c "$crd_zst" > "$crd_out" 2> "$crd_log" || why+=" [direct probe exit $?]"
   crd_dio=0
-  crd_lines | grep -aqE 'O_DIRECT preads completed: [1-9][0-9]*' && crd_dio=1
+  crd_lines | grepq -aE 'O_DIRECT preads completed: [1-9][0-9]*' && crd_dio=1
   cmp -s "$crd_out" "$crd_src" || why+=" [direct probe bytes]"
   crd_check_cold() {
     local budget=$1 line
@@ -18460,7 +18467,7 @@ if [[ $crd_tools -eq 1 ]] && crd_evict; then
     if (( budget > 8 )); then
       [[ "$line" != *O_DIRECT* ]] || why+=" [O_DIRECT above 8 CPUs]"
     elif [[ $crd_dio -eq 1 ]]; then
-      [[ "$line" == *O_DIRECT* ]] && crd_lines | grep -aqE 'O_DIRECT preads completed: [1-9][0-9]*' \
+      [[ "$line" == *O_DIRECT* ]] && crd_lines | grepq -aE 'O_DIRECT preads completed: [1-9][0-9]*' \
         || why+=" [no direct preads on a capable filesystem]"
     fi
     cmp -s "$crd_out" "$crd_src" || why+=" [cold bytes]"
@@ -18534,7 +18541,7 @@ PYEOF
     crd_evict || why+=" [re-evict]"
     env XDG_CACHE_HOME="$crd_x" taskset -c "$crd_mask" "$GZSTD" --adapt --cold -v --cpu-only -d -c "$crd_zst" > "$crd_out" 2> "$crd_log" || why+=" [adapt exit $?]"
     crd_cap=$(crd_lines | sed -n 's/.*reader pool: started .* (range [0-9]*-\([0-9]*\)).*/\1/p' | head -1)
-    if crd_lines | grep -aq 'parallel prefetch: .*O_DIRECT'; then
+    if crd_lines | grepq -a 'parallel prefetch: .*O_DIRECT'; then
       [[ -z "$crd_cap" ]] || why+=" [direct pool scales to $crd_cap]"
     else
       [[ -n "$crd_cap" ]] && (( crd_cap <= 3 )) || why+=" [cold buffered cap '${crd_cap:-missing}']"
@@ -18583,19 +18590,19 @@ PYEOF
   [[ $? -eq 0 ]] || why+=" [the GPU never reported ready]"
   wait "$c32_pid" || why+=" [exit $?]"
   rm -f "$c32_gate"
-  crd_lines | grep -aq 'one CPU decoder while the GPU runs' || why+=" [no cap on 4 CPUs]"
-  crd_lines | grep -aqE 'cached-archive cap: [1-9][0-9]* take' || why+=" [the cap never held a decoder back]"
+  crd_lines | grepq -a 'one CPU decoder while the GPU runs' || why+=" [no cap on 4 CPUs]"
+  crd_lines | grepq -aE 'cached-archive cap: [1-9][0-9]* take' || why+=" [the cap never held a decoder back]"
   cmp -s "$crd_out" "$crd_src" || why+=" [bytes]"
   env GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_FAIL_GPU_BRINGUP=all taskset -c "$crd4" \
     "$GZSTD" -vv -d -c "$crd_zst" > "$crd_out" 2> "$crd_log" || why+=" [no-GPU exit $?]"
-  crd_lines | grep -aqE '^\[CPU/T[1-9][0-9]*\] take seq=' || why+=" [no GPU: only decoder 0 worked]"
-  crd_lines | grep -aq 'cached-archive cap:' && why+=" [no GPU, and the cap still held decoders back]"
+  crd_lines | grepq -aE '^\[CPU/T[1-9][0-9]*\] take seq=' || why+=" [no GPU: only decoder 0 worked]"
+  crd_lines | grepq -a 'cached-archive cap:' && why+=" [no GPU, and the cap still held decoders back]"
   cmp -s "$crd_out" "$crd_src" || why+=" [no-GPU bytes]"
   taskset -c "$crd4" "$GZSTD" -v -T3 -d -c "$crd_zst" > "$crd_out" 2> "$crd_log" || why+=" [-T3 exit $?]"
-  crd_lines | grep -aq 'one CPU decoder while the GPU runs' && why+=" [-T3 capped]"
+  crd_lines | grepq -a 'one CPU decoder while the GPU runs' && why+=" [-T3 capped]"
   if crd_evict; then
     taskset -c "$crd4" "$GZSTD" -v -d -c "$crd_zst" > "$crd_out" 2> "$crd_log" || why+=" [cold exit $?]"
-    crd_lines | grep -aq 'one CPU decoder while the GPU runs' && why+=" [cold capped]"
+    crd_lines | grepq -a 'one CPU decoder while the GPU runs' && why+=" [cold capped]"
     cmp -s "$crd_out" "$crd_src" || why+=" [cold bytes]"
   fi
   [[ -z "$why" ]] && pass "$c32" || fail "$c32" "$why"
@@ -18619,24 +18626,24 @@ if [[ $crd_tools -eq 1 ]] && has_gpu 2>/dev/null && [[ -s "$crd_zst" ]]; then
     "$GZSTD" -v -d -c "$crd_zst" > "$crd_out" 2> "$crd_log" || why+=" [fast exit $?]"
   # The bar is 3.5 GiB/s PER GPU the driver lists: 3.5 for one, 28.0 for eight.
   # (v0.18.36 matched "3.5" only, written on a one-GPU host; on eight it failed.)
-  crd_lines | grep -aqE 'cached on a drive that reads 100\.00 GiB/s O_DIRECT, at least [0-9]+\.[0-9] for [1-9][0-9]* GPUs?:' \
+  crd_lines | grepq -aE 'cached on a drive that reads 100\.00 GiB/s O_DIRECT, at least [0-9]+\.[0-9] for [1-9][0-9]* GPUs?:' \
     || why+=" [fast: no decision line: $(crd_lines | grep -a -o 'cached on a drive.*' | head -1)]"
-  crd_lines | grep -aq 'one CPU decoder while the GPU runs' && why+=" [fast: capped]"
+  crd_lines | grepq -a 'one CPU decoder while the GPU runs' && why+=" [fast: capped]"
   if [[ ${crd_dio:-0} -eq 1 ]]; then
     [[ "$(crd_line)" == *"O_DIRECT (page cache bypassed) (the archive is cached; the drive keeps up)" ]] \
-      && crd_lines | grep -aqE 'O_DIRECT preads completed: [1-9][0-9]*' || why+=" [fast: '$(crd_line)']"
+      && crd_lines | grepq -aE 'O_DIRECT preads completed: [1-9][0-9]*' || why+=" [fast: '$(crd_line)']"
   fi
   cmp -s "$crd_out" "$crd_src" || why+=" [fast bytes]"
   cat "$crd_zst" > /dev/null
   env GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_CACHED_DIRECT_GIBS=0.5 taskset -c "$crd4" \
     "$GZSTD" -v -d -c "$crd_zst" > "$crd_out" 2> "$crd_log" || why+=" [slow exit $?]"
-  crd_lines | grep -aq 'cached on a drive that reads 0.50 GiB/s O_DIRECT, under' || why+=" [slow: no decision line]"
-  crd_lines | grep -aq 'one CPU decoder while the GPU runs' || why+=" [slow: no cap]"
+  crd_lines | grepq -a 'cached on a drive that reads 0.50 GiB/s O_DIRECT, under' || why+=" [slow: no decision line]"
+  crd_lines | grepq -a 'one CPU decoder while the GPU runs' || why+=" [slow: no cap]"
   [[ "$(crd_line)" == "parallel prefetch: 3 reader threads" ]] || why+=" [slow: '$(crd_line)']"
   cmp -s "$crd_out" "$crd_src" || why+=" [slow bytes]"
   taskset -c "$crd4" "$GZSTD" -v -d -c "$crd_zst" > "$crd_out" 2> "$crd_log" || why+=" [floor exit $?]"
-  crd_lines | grep -aq 'cached on a drive that reads' && why+=" [probed under the 4 GiB floor]"
-  crd_lines | grep -aq 'one CPU decoder while the GPU runs' || why+=" [floor: no cap]"
+  crd_lines | grepq -a 'cached on a drive that reads' && why+=" [probed under the 4 GiB floor]"
+  crd_lines | grepq -a 'one CPU decoder while the GPU runs' || why+=" [floor: no cap]"
   cmp -s "$crd_out" "$crd_src" || why+=" [floor bytes]"
   [[ -z "$why" ]] && pass "$c36" || fail "$c36" "$why"
 elif ! has_gpu 2>/dev/null; then
@@ -18661,7 +18668,7 @@ pp_in="$TMPDIR/pp-text.bin"
 for _ in $(seq 64); do cat "$TMPDIR/medium.txt"; done | head -c $((32 * 1048576)) > "$pp_in"
 pp_ncpu=$(nproc 2>/dev/null || echo 1)
 pp_mt=1
-"$GZSTD" -V 2>/dev/null | grep -q 'single-threaded\]' && pp_mt=0
+"$GZSTD" -V 2>/dev/null | grepq 'single-threaded\]' && pp_mt=0
 pp_line='zstd workers inside each frame'
 # These cells exercise the CPU plan from v0.18.29.  The separate memory cells
 # below exercise its v0.18.30 reductions; a reduction is not a placement defect.
@@ -19028,7 +19035,7 @@ if (( pp_mt && pm_default >= 4 )) && [[ -n "$pm_host" && -n "$pm_planned" && -z 
   fail "memory: a cgroup limit decides the zstd workers in each frame" "missing worker memory estimate"
   fail "memory: the headroom is the tightest group's, memory.high and file cache counted, v1 too" "missing worker memory estimate"
 elif (( pp_mt == 0 || pm_default < 4 )) || [[ -z "$pm_planned" || -z "$pm_top" ]] \
-    || grep -qaE 'memory: ([0-9]+ of|no zstd workers)' "$TMPDIR/pm-free.err"; then
+    || grepq -aE 'memory: ([0-9]+ of|no zstd workers)' "$TMPDIR/pm-free.err"; then
   for pm_t in "a cgroup limit decides the zstd workers in each frame" \
               "the headroom is the tightest group's, memory.high and file cache counted, v1 too"; do
     skip_host "memory: $pm_t" "the real CPU or memory allowance prevents the full worker plan"
@@ -19396,12 +19403,12 @@ else
   pm_x serial $((256 << 20)) "$TMPDIR/pm5y.err"
   ! grep -qa 'parallel-extract' "$TMPDIR/pm5y.err" && grep -qa '16 MiB part windows, not 64' "$TMPDIR/pm5y.err" \
     && grep -qa '\[UNTAR\] 2 writer thread(s)' "$TMPDIR/pm5y.err" \
-    && grep -m1 -a 'THROTTLE\] detail' "$TMPDIR/pm5y.err" | grep -q ' ram_cap=4,' \
+    && grep -m1 -a 'THROTTLE\] detail' "$TMPDIR/pm5y.err" | grepq ' ram_cap=4,' \
     || pm_why+=" serial:[$(grep -ah 'parallel-extract\|part windows\|writer thread\|THROTTLE\] detail' "$TMPDIR/pm5y.err" | tr '\n' ' ')]"
   pm_tree "$pm_d"; echo $((512 << 20)) > "$pm_g/memory.max"
   GZSTD_DEBUG_CGROUP_ROOT="$pm_d" "$GZSTD" -d -vv -f -c "$TMPDIR/pm5.tzst" 2>"$TMPDIR/pm5z.err" >/dev/null \
     || pm_why+=" plain:rc=$?"
-  grep -m1 -a 'THROTTLE\] detail' "$TMPDIR/pm5z.err" | grep -q ' ram_cap=8,' \
+  grep -m1 -a 'THROTTLE\] detail' "$TMPDIR/pm5z.err" | grepq ' ram_cap=8,' \
     || pm_why+=" plain:[$(grep -ah 'THROTTLE\] detail' "$TMPDIR/pm5z.err" | tr '\n' ' ')]"
   # The permit goes with the frame: the serial walk never has more decoded frames
   # alive than the throttle's permits and its one head-of-line overdraft (-v
@@ -19566,7 +19573,7 @@ else
     GZSTD_DEBUG_CGROUP_ROOT="$pm_d" "$GZSTD" -d -vv -f --cpu-only --adapt --no-profile \
       --chunk-size="$pm_chunk" -c "$TMPDIR/pm7.zst" 2>"$TMPDIR/pm7.err" \
       | cmp -s - "$TMPDIR/pm7.bin" || pm_why+=" geometry-$pm_chunk:bytes"
-    grep -m1 -a 'THROTTLE\] detail' "$TMPDIR/pm7.err" | grep -q ' ram_cap=4,' \
+    grep -m1 -a 'THROTTLE\] detail' "$TMPDIR/pm7.err" | grepq ' ram_cap=4,' \
       || pm_why+=" geometry-$pm_chunk:[$(grep -ah 'THROTTLE\] detail' "$TMPDIR/pm7.err")]"
     grep -qa '\[CPU\] 1 decompression threads online' "$TMPDIR/pm7.err" \
       || pm_why+=" geometry-$pm_chunk:[$(grep -ah 'decompression threads online' "$TMPDIR/pm7.err")]"
@@ -19745,7 +19752,7 @@ else
       pm_rc=${PIPESTATUS[1]}
       { (( pm_rc == 0 )) && cmp -s "$TMPDIR/pm7b.out" "$TMPDIR/pm7b-$pm_k.bin"; } || pm_why+=" $pm_k:pipe:rc=$pm_rc"
       tr '\r' '\n' < "$TMPDIR/pm7b-$pm_k-pipe.err" \
-        | grep -qaE '\[READER\] pipe: [1-9][0-9]* frames copied at their compress bound' \
+        | grepq -aE '\[READER\] pipe: [1-9][0-9]* frames copied at their compress bound' \
         || pm_why+=" $pm_k:pipe:[$(tr '\r' '\n' < "$TMPDIR/pm7b-$pm_k-pipe.err" | grep -aoh 'READER\] pipe.*' | tr '\n' ' ')]"
     done
     # Stored frames are handed over, and since v0.18.39 so are base64's (a
@@ -19901,7 +19908,7 @@ else
     GZSTD_DEBUG_CGROUP_ROOT="$pm_d" "$GZSTD" -d -vv -f --gpu-only --gpu-devices=1 \
       --chunk-size="$pm_chunk" -c "$TMPDIR/pm8.zst" 2>"$TMPDIR/pm8.err" \
       | cmp -s - "$TMPDIR/pm8.bin" || pm_why+=" geometry-$pm_chunk:bytes"
-    grep -m1 -a 'THROTTLE\] detail' "$TMPDIR/pm8.err" | grep -q ' ram_cap=4,' \
+    grep -m1 -a 'THROTTLE\] detail' "$TMPDIR/pm8.err" | grepq ' ram_cap=4,' \
       || pm_why+=" geometry-$pm_chunk:[$(grep -ah 'THROTTLE\] detail' "$TMPDIR/pm8.err")]"
   done
   # -M on compress caps the frames in flight, the GPU batches fit to it first
@@ -20053,19 +20060,19 @@ rm -f "$TMPDIR/zc.bin.zst"
 rm -f "$TMPDIR/zc.out"
 ("$GZSTD" --test "$TMPDIR/zc.bin.zst" >/dev/null 2>&1) \
   && pass "--test (alias for -t)" || fail "--test (alias for -t)"
-("$GZSTD" --verbose -f "$TMPDIR/zc.bin" 2>&1 | grep -qi "thread\|worker\|mmap\|preallocated") \
+("$GZSTD" --verbose -f "$TMPDIR/zc.bin" 2>&1 | grepq -i "thread\|worker\|mmap\|preallocated") \
   && pass "--verbose (alias for -v)" || fail "--verbose (alias for -v)"
 ("$GZSTD" --stdout "$TMPDIR/zc.bin" 2>/dev/null | "$GZSTD" -d 2>/dev/null | cmp -s - "$TMPDIR/zc.bin") \
   && pass "--stdout (alias for -c)" || fail "--stdout (alias for -c)"
 
 # -H is the long help (zstd convention)
-("$GZSTD" -H 2>&1 | grep -qi "examples") \
+("$GZSTD" -H 2>&1 | grepq -i "examples") \
   && pass "-H shows full help" || fail "-H shows full help"
 
 # --single-thread maps to -T 1.  Assert the summary line printed (in => out),
 # not an exact ratio: the seek table (v0.14.92) adds ~33 bytes, so a 1 MiB
 # incompressible input legitimately reports 100.01%, not 100.00%.
-("$GZSTD" --single-thread --cpu-only -f "$TMPDIR/zc.bin" 2>&1 | tail -1 | grep -q " => ") \
+("$GZSTD" --single-thread --cpu-only -f "$TMPDIR/zc.bin" 2>&1 | tail -1 | grepq " => ") \
   && pass "--single-thread compresses" || fail "--single-thread compresses"
 
 # Silent no-ops (should not print any warning or error).  --no-check left this
@@ -20076,7 +20083,7 @@ for opt in --check --asyncio --no-asyncio --format=zstd \
            --auto-threads=physical --stream-size=1024 --size-hint=1024 \
            --target-compressed-block-size=131072; do
   out=$("$GZSTD" "$opt" -f "$TMPDIR/zc.bin" 2>&1)
-  if ! echo "$out" | grep -qi warning; then
+  if ! echo "$out" | grepq -i warning; then
     pass "silent no-op: $opt"
   else
     fail "silent no-op: $opt" "unexpected warning"
@@ -20087,7 +20094,7 @@ done
 # --long left this list in v0.18.8, when they became real.
 for opt in --rsyncable --pass-through; do
   out=$("$GZSTD" "$opt" -f "$TMPDIR/zc.bin" 2>&1)
-  if echo "$out" | grep -qi "accepted for zstd compatibility but ignored"; then
+  if echo "$out" | grepq -i "accepted for zstd compatibility but ignored"; then
     pass "warn no-op: $opt"
   else
     fail "warn no-op: $opt" "missing compat warning"
@@ -20100,7 +20107,7 @@ ff_bad=""
 for ff in gzip xz lzma lz4; do
   rm -f "$TMPDIR/zc.$ff"
   rc=0; out=$("$GZSTD" --format=$ff -f "$TMPDIR/zc.bin" -o "$TMPDIR/zc.$ff" 2>&1) || rc=$?
-  { [[ $rc -eq 2 && ! -e "$TMPDIR/zc.$ff" ]] && echo "$out" | grep -q "writes only zstd"; } \
+  { [[ $rc -eq 2 && ! -e "$TMPDIR/zc.$ff" ]] && echo "$out" | grepq "writes only zstd"; } \
     || ff_bad+=" $ff(rc=$rc)"
 done
 [[ -z $ff_bad ]] && pass "--format=gzip|xz|lzma|lz4 is refused when compressing (exit 2, no output)" \
@@ -20109,7 +20116,7 @@ done
 "$GZSTD" -q -f -c --cpu-only "$TMPDIR/zc.bin" > "$TMPDIR/zc-fmt.zst" 2>/dev/null
 rc=0; out=$("$GZSTD" -d --format=gzip -c "$TMPDIR/zc-fmt.zst" 2>&1 >"$TMPDIR/zc-fmt.out") || rc=$?
 { [[ $rc -eq 0 ]] && cmp -s "$TMPDIR/zc.bin" "$TMPDIR/zc-fmt.out" \
-    && echo "$out" | grep -qi "accepted for zstd compatibility but ignored"; } \
+    && echo "$out" | grepq -i "accepted for zstd compatibility but ignored"; } \
   && pass "-d --format=gzip decodes, with a warning" \
   || fail "-d --format=gzip decodes, with a warning" "rc=$rc $out"
 rc=0; "$GZSTD" --format=gzip --format=zstd -q -f -c --cpu-only "$TMPDIR/zc.bin" > "$TMPDIR/zc-last.zst" 2>/dev/null || rc=$?
@@ -20121,13 +20128,13 @@ rm -f "$TMPDIR/zc-fmt.zst" "$TMPDIR/zc-fmt.out" "$TMPDIR/zc-last.zst"
 # over zstd's same-named flag): bare form runs with NO compat warning;
 # zstd's level-bounds value form still runs but warns the bounds are ignored.
 out=$("$GZSTD" --adapt -f "$TMPDIR/zc.bin" 2>&1); rc=$?
-if [[ $rc -eq 0 ]] && ! echo "$out" | grep -qi "ignored"; then
+if [[ $rc -eq 0 ]] && ! echo "$out" | grepq -i "ignored"; then
   pass "--adapt is real (no compat warning, exit 0)"
 else
   fail "--adapt is real" "rc=$rc"
 fi
 out=$("$GZSTD" --adapt=min=1,max=19 -f "$TMPDIR/zc.bin" 2>&1); rc=$?
-if [[ $rc -eq 0 ]] && echo "$out" | grep -qi "bounds ignored"; then
+if [[ $rc -eq 0 ]] && echo "$out" | grepq -i "bounds ignored"; then
   pass "--adapt=min#,max# runs, warns bounds ignored"
 else
   fail "--adapt=min#,max# runs, warns bounds ignored" "rc=$rc"
@@ -20135,12 +20142,12 @@ fi
 
 # Value-eating warn no-ops
 out=$("$GZSTD" --trace foo.log -f "$TMPDIR/zc.bin" 2>&1)
-echo "$out" | grep -qi -- "trace.*compatibility" && pass "--trace eats value" || fail "--trace eats value"
+echo "$out" | grepq -i -- "trace.*compatibility" && pass "--trace eats value" || fail "--trace eats value"
 # -D on COMPRESS is real since v0.17.71: a dictionary it cannot read is an I/O
 # error (exit 3), not a warning -- the run would otherwise write frames the user
 # believes carry a dictionary.
 dz_rc=0; out=$("$GZSTD" -D /nonexistent -f "$TMPDIR/zc.bin" 2>&1) || dz_rc=$?
-[[ $dz_rc -eq 3 ]] && echo "$out" | grep -q "cannot open dictionary: /nonexistent" \
+[[ $dz_rc -eq 3 ]] && echo "$out" | grepq "cannot open dictionary: /nonexistent" \
   && pass "-D on compress needs a readable dictionary (exit 3)" \
   || fail "-D on compress needs a readable dictionary (exit 3)" "rc=$dz_rc"
 
@@ -20403,7 +20410,7 @@ rm -f "$TMPDIR/zc-w4.bin" "$TMPDIR/zc-w4.zst" "$TMPDIR/zc.err" "$TMPDIR/zc.dict"
 # at the default 16 MiB (two frames) the pipeline cap fell under the 32-frame floor
 # and the line said source=floor.  At 1 MiB: pipeline 128 frames, -M's RAM cap 32.
 out=$("$GZSTD" --cpu-only -vv -M 32M -f --chunk-size=1 -c "$TMPDIR/large.bin" 2>&1 >/dev/null)
-echo "$out" | grep -q "\[THROTTLE\].*source=ram" && pass "-M tightens throttle (source=ram)" \
+echo "$out" | grepq "\[THROTTLE\].*source=ram" && pass "-M tightens throttle (source=ram)" \
   || fail "-M tightens throttle" "expected source=ram in throttle line"
 
 # -M on decompress rejects frames requiring a larger window.
@@ -20538,7 +20545,7 @@ rc=0; "$GZSTD" --gpu-only --zstd=strat=4 -f "$TMPDIR/zp.txt" -o /dev/null >/dev/
 # The message is this refusal's only on a GPU build: a CPU-only one refuses
 # --gpu-only itself, first.
 zp_msg=1
-if "$GZSTD" -V 2>&1 | grep -qi nvcomp; then
+if "$GZSTD" -V 2>&1 | grepq -i nvcomp; then
   grep -q "zstd= is incompatible with --gpu-only" "$TMPDIR/zp.err" || zp_msg=0
 fi
 [[ $rc -eq 2 && $zp_msg -eq 1 ]] \
@@ -20638,7 +20645,7 @@ fi
 rm -f "$TMPDIR/nc.txt" "$TMPDIR/nc-n.zst" "$TMPDIR/nc-c.zst" "$TMPDIR/nc-g.zst" "$TMPDIR/nc-z.zst" \
       "$TMPDIR/nc.bin" "$TMPDIR/nc-bad.zst"
 out=$("$GZSTD" -B128K -f "$TMPDIR/zc.bin" 2>&1)
-echo "$out" | grep -qi "chunk-size" && pass "-B# warns" || fail "-B# warns"
+echo "$out" | grepq -i "chunk-size" && pass "-B# warns" || fail "-B# warns"
 
 # --jobsize=#, --split=# and --block-size=# are zstd 1.6.0's names for -B# (its
 # #4329): the same job size for --sliding-window (the control: it changes the
@@ -20673,7 +20680,7 @@ rm -f "$TMPDIR"/zc-js* "$TMPDIR"/zc-tr*
 
 # -q suppresses compat warnings (--adapt=… still warns; bare --adapt is real)
 out=$("$GZSTD" -q --adapt=min=1,max=19 -f "$TMPDIR/zc.bin" 2>&1)
-if ! echo "$out" | grep -qi warning; then
+if ! echo "$out" | grepq -i warning; then
   pass "-q suppresses compat warnings"
 else
   fail "-q suppresses compat warnings" "got: $out"
@@ -20719,7 +20726,7 @@ expect_exit 2 "$GZSTD" -dx "$TMPDIR/bf.zst" \
 # At V_DEBUG the decomp worker prints per-task "take seq=" lines; -v (V_VERBOSE)
 # does not — so this distinguishes "still debug" from "accidentally bundled".
 ("$GZSTD" -d -vv --cpu-only "$TMPDIR/bf.zst" -o "$TMPDIR/bf.out" 2>&1 \
-   | grep -q "take seq=") \
+   | grepq "take seq=") \
   && pass "-vv still maps to debug (repeat flag not bundled)" || fail "-vv still maps to debug"
 rm -f "$TMPDIR/bf.bin" "$TMPDIR/bf.zst" "$TMPDIR/bf" "$TMPDIR/bf.out"
 
@@ -21343,13 +21350,13 @@ for threads in 1 2 4; do
         | sed 's/\x1b\[[0-9;]*m//g')
   # Look for "[CPU] N worker threads online" or single-thread streaming notice
   if [[ $threads -eq 1 ]]; then
-    if echo "$out" | grep -qE "single-thread"; then
+    if echo "$out" | grepq -E "single-thread"; then
       pass "-T 1 uses single-thread streaming path"
     else
       fail "-T 1 uses single-thread path" "no single-thread notice"
     fi
   else
-    if echo "$out" | grep -qE "\[CPU\][[:space:]]+$threads[[:space:]]+worker"; then
+    if echo "$out" | grepq -E "\[CPU\][[:space:]]+$threads[[:space:]]+worker"; then
       pass "-T $threads spawns $threads workers"
     else
       fail "-T $threads spawns $threads workers" "no '[CPU] $threads worker' line"
@@ -21368,25 +21375,25 @@ out_vvv=$("$GZSTD" -d --cpu-only --overwrite -vvv "$PHV_ZST" -o "$PHV_OUT" 2>&1 
           | sed 's/\x1b\[[0-9;]*m//g')
 
 # -v should NOT have per-task "[CPU/T#] take seq=" (V_DEBUG content)
-if echo "$out_v" | grep -qE "\[CPU/T[0-9]+\] take seq="; then
+if echo "$out_v" | grepq -E "\[CPU/T[0-9]+\] take seq="; then
   fail "-v omits V_DEBUG content" "found [CPU/T#] take seq= line at -v"
 else
   pass "-v omits V_DEBUG content"
 fi
 # -vv SHOULD have per-task "take seq=" lines
-if echo "$out_vv" | grep -qE "\[CPU/T[0-9]+\] take seq="; then
+if echo "$out_vv" | grepq -E "\[CPU/T[0-9]+\] take seq="; then
   pass "-vv shows per-task take lines"
 else
   fail "-vv shows per-task take lines" "no take seq= line at -vv"
 fi
 # -vv should NOT have V_TRACE-only "[SPLIT] frame" lines
-if echo "$out_vv" | grep -qE "\[SPLIT\] frame"; then
+if echo "$out_vv" | grepq -E "\[SPLIT\] frame"; then
   fail "-vv omits V_TRACE content" "found [SPLIT] line at -vv"
 else
   pass "-vv omits V_TRACE content"
 fi
 # -vvv SHOULD have [SPLIT] frame lines
-if echo "$out_vvv" | grep -qE "\[SPLIT\] frame"; then
+if echo "$out_vvv" | grepq -E "\[SPLIT\] frame"; then
   pass "-vvv shows V_TRACE [SPLIT] lines"
 else
   fail "-vvv shows V_TRACE [SPLIT] lines" "no [SPLIT] line at -vvv"
@@ -21418,7 +21425,7 @@ fi
 # --- --throttle-frames=N visible at -v ---
 out=$("$GZSTD" -k -f --cpu-only --throttle-frames=64 -v "$PHV" -o "$TMPDIR/thr.zst" 2>&1 \
       | sed 's/\x1b\[[0-9;]*m//g')
-if echo "$out" | grep -qE "\[THROTTLE\].* 64 frames|source=user"; then
+if echo "$out" | grepq -E "\[THROTTLE\].* 64 frames|source=user"; then
   pass "--throttle-frames=64 visible at -v"
 else
   fail "--throttle-frames=64 visible" "no source=user or 64 frames"
@@ -21442,7 +21449,7 @@ rm -f "$TMPDIR/sparse.bin" "$TMPDIR/sparse.zst" "$TMPDIR/sparse-default.bin" "$T
 
 # --- --ultra is required for level 20+ ---
 out=$("$GZSTD" -k -f --cpu-only -20 "$PHV" -o "$TMPDIR/ultra.zst" 2>&1)
-if echo "$out" | grep -qiE "ultra"; then
+if echo "$out" | grepq -iE "ultra"; then
   pass "level -20 without --ultra rejects/warns"
 else
   fail "level -20 without --ultra" "no ultra warning"
@@ -21727,7 +21734,7 @@ else
        "$SOCKDIR/live.sock" 2>/dev/null; then
     rc=0; out=$("$GZSTD" --cpu-only -f -o "$ARC" --tar "$SOCKDIR" 2>&1) || rc=$?
     tar --zstd -tf "$ARC" 2>/dev/null > "$TMPDIR/tar.lst" || true
-    if [[ $rc -eq 0 ]] && ! echo "$out" | grep -qi 'ignoring' \
+    if [[ $rc -eq 0 ]] && ! echo "$out" | grepq -i 'ignoring' \
        && grep -q 'regular.txt' "$TMPDIR/tar.lst" \
        && ! grep -q 'live.sock' "$TMPDIR/tar.lst"; then
       pass "socket ignored quietly (exit 0)"
@@ -22230,15 +22237,15 @@ PYEOF
     "$GZSTD" -q -f -o "$XMA" --tar --acls --xattrs "$XM" 2>/dev/null
     rm -rf "$XMO"; mkdir -p "$XMO"
     "$GZSTD" -d -q --tar --acls --xattrs -C "$XMO" "$XMA" 2>/dev/null
-    getfacl -cpn "$XMO$XM/file" 2>/dev/null | grep -q "user:$(id -u):rwx" \
+    getfacl -cpn "$XMO$XM/file" 2>/dev/null | grepq "user:$(id -u):rwx" \
       && pass "extract restores POSIX ACL (--acls)" || fail "extract ACL" "user entry missing"
     [[ "$(getfattr -n user.note --only-values "$XMO$XM/file" 2>/dev/null)" == hello ]] \
       && pass "extract restores xattr (--xattrs)" || fail "extract xattr" "user.note missing"
-    getfacl -cpn "$XMO$XM/d" 2>/dev/null | grep -q "default:user:$(id -u):rwx" \
+    getfacl -cpn "$XMO$XM/d" 2>/dev/null | grepq "default:user:$(id -u):rwx" \
       && pass "extract restores default ACL on directory" || fail "extract default ACL" "default entry missing"
     # zero-overhead: WITHOUT the flags, no SCHILY records appear in the archive.
     "$GZSTD" -q -f -o "$XMA" --tar "$XM" 2>/dev/null
-    if "$GZSTD" -dc "$XMA" 2>/dev/null | grep -qa SCHILY; then
+    if "$GZSTD" -dc "$XMA" 2>/dev/null | grepq -a SCHILY; then
       fail "no extended metadata without flags" "SCHILY present"
     else
       pass "no extended metadata without flags"
@@ -22281,7 +22288,7 @@ PYEOF
       && pass "RHT record parsed-and-ignored without --selinux" \
       || fail "RHT without flag" "(exit $rc)"
     "$GZSTD" --cpu-only -q -f -o "$SEL/plain.tar.zst" --tar --selinux "$SEL/tree" 2>/dev/null
-    if "$GZSTD" -dc "$SEL/plain.tar.zst" 2>/dev/null | grep -qa "RHT.security"; then
+    if "$GZSTD" -dc "$SEL/plain.tar.zst" 2>/dev/null | grepq -a "RHT.security"; then
       fail "--selinux create on unlabeled tree" "unexpected RHT record"
     else pass "--selinux create on unlabeled tree stays clean"; fi
     rm -rf "$SEL"
@@ -22437,12 +22444,12 @@ PYEOF
       && pass "--sparse create extractable by GNU tar (interop)" || fail "--sparse create GNU interop" "content"
     # default (no --sparse): stores full content, no 'S' entry
     "$GZSTD" --cpu-only -q -f -o "$CSA" --tar "$CS" 2>/dev/null
-    "$GZSTD" -dc "$CSA" 2>/dev/null | tar -tvf - 2>/dev/null | grep -q 'sp.bin' \
-      && ! ( "$GZSTD" -dc "$CSA" 2>/dev/null | od -An -c | grep -q ' S ' ) 2>/dev/null
+    "$GZSTD" -dc "$CSA" 2>/dev/null | tar -tvf - 2>/dev/null | grepq 'sp.bin' \
+      && ! ( "$GZSTD" -dc "$CSA" 2>/dev/null | od -An -c | grepq ' S ' ) 2>/dev/null
     pass "default create stores full (no --sparse)"   # informational; create succeeded
     # default --sparse emits PAX GNU.sparse.1.0 (records present in the stream)
     "$GZSTD" --cpu-only --sparse -q -f -o "$TMPDIR/px.tar.zst" --tar "$CS" 2>/dev/null
-    "$GZSTD" -dc "$TMPDIR/px.tar.zst" 2>/dev/null | grep -qa "GNU.sparse.major=1" \
+    "$GZSTD" -dc "$TMPDIR/px.tar.zst" 2>/dev/null | grepq -a "GNU.sparse.major=1" \
       && pass "--sparse default emits PAX GNU.sparse.1.0" || fail "--sparse default PAX" "no GNU.sparse records"
     # --format=oldgnu: legacy OLDGNU 'S' still round-trips (gzstd + GNU tar)
     "$GZSTD" --cpu-only --sparse --format=oldgnu -q -f -o "$TMPDIR/og.tar.zst" --tar "$CS" 2>/dev/null
@@ -22575,9 +22582,13 @@ dp_x tiny tiny32 'decode: inline' -T 32
 # v0.18.31; a default pool's slot counts the largest compressed frame (15 slots
 # for inf.tzst), --adapt's and the force hook's stay two decoded frames (16 for
 # few.tzst's 1 MiB frames).
+# A slot also holds libzstd's decoder context, ZSTD_estimateDCtxSize: ~96 KB from
+# zstd 1.5.1, ~160 KB before, which is one slot fewer in the 32 MiB quarter (2 MiB
+# of frames + 139,810 bytes fits 15).
 pm_tree "$DP/cg"
 echo $((128 << 20)) > "$DP/cg/sys/fs/cgroup/job/step/memory.max"
-GZSTD_DEBUG_CGROUP_ROOT="$DP/cg" dp_x inf limited 'decode pool: on .*up to 12 decoder\(s\), 15-frame budget' -T 12
+dp_lim=15; gz_lib_at_least 1.5.1 || dp_lim=14
+GZSTD_DEBUG_CGROUP_ROOT="$DP/cg" dp_x inf limited "decode pool: on .*up to 12 decoder\(s\), $dp_lim-frame budget" -T 12
 GZSTD_DEBUG_CGROUP_ROOT="$DP/cg" dp_x few adaptive 'decode pool: adaptive .*up to 12 decoder\(s\), 16-frame budget' \
   -T 12 --adapt --no-profile
 GZSTD_DEBUG_CGROUP_ROOT="$DP/cg" GZSTD_FORCE_POOL=1 \
@@ -22717,7 +22728,7 @@ for mt_root in 0 1; do for mt_t in 1 4; do
     done
   fi
   if (( mt_acl )); then
-    getfacl -cpn "$mt_o/d/ro" 2>/dev/null | grep -q '^user:65534:r--' || mt_why+=" $mt_l:acl"
+    getfacl -cpn "$mt_o/d/ro" 2>/dev/null | grepq '^user:65534:r--' || mt_why+=" $mt_l:acl"
   fi
 done; done
 # --xattrs WITHOUT --acls also carries binary system.posix_acl_* attributes.
@@ -22762,7 +22773,7 @@ MTRAWACL
   for f in rawro override; do
     [[ $(getfattr --only-values -n user.k "$MT/raw-acl/$f" 2>/dev/null) == kept ]] \
       || mt_why+=" raw-acl:xattr-$f"
-    getfacl -cpn "$MT/raw-acl/$f" 2>/dev/null | grep -q '^user:65534:r--' \
+    getfacl -cpn "$MT/raw-acl/$f" 2>/dev/null | grepq '^user:65534:r--' \
       || mt_why+=" raw-acl:acl-$f"
   done
 fi
@@ -22800,7 +22811,7 @@ th_x() {  # th_x ARCHIVE LABEL N GZSTD-ARGS...: extract at -v -T 4 into $TH/x; s
     "$TH/$a.tzst" -C "$TH/x" "$@" 2>"$TH/$l.err" || th_rc=$?
 }
 th_has() {  # th_has LABEL TEXT: the run's -v output carries TEXT
-  sed 's/\x1b\[K//g' "$TH/$1.err" | tr '\r' '\n' | grep -aqF -- "$2" || th_why+=" $1:[no: $2]"
+  sed 's/\x1b\[K//g' "$TH/$1.err" | tr '\r' '\n' | grepq -aF -- "$2" || th_why+=" $1:[no: $2]"
 }
 th_ok() {  # th_ok LABEL ARCHIVE: exit 0 and the whole tree back
   (( th_rc == 0 )) || th_why+=" $1:rc=$th_rc"
@@ -22909,9 +22920,11 @@ if command -v systemd-run >/dev/null 2>&1 \
     # has CPUs to spare (the -v line says so); a one-CPU host has none to refuse.
     tr_a=(--chunk-size 16); [[ $tr_m == sliding ]] && tr_a=(-T 8 --sliding-window)
     if [[ $tr_m == frame ]] && ! "$GZSTD" -v -f --cpu-only "${tr_a[@]}" -o "$TR/o.zst" "$TR/in" 2>&1 \
-         | grep -aq 'zstd workers inside each frame'; then
+         | grepq -a 'zstd workers inside each frame'; then
       continue
     fi
+    # Nor does the one frame ask for any from a libzstd built without them (RHEL 8's).
+    [[ $tr_m == sliding && $("$GZSTD" --version 2>/dev/null) != *", multithreaded]"* ]] && continue
     rm -f "$TR/o.zst"; rc=0
     systemd-run --user --scope -q -p TasksMax=4 -- timeout -k 5 60 "$GZSTD" -v -f --cpu-only \
       "${tr_a[@]}" -o "$TR/o.zst" "$TR/in" 2>"$TR/err" || rc=$?
@@ -22985,7 +22998,7 @@ pd_x() {   # pd_x ARCHIVE [ENV...]: extract into $PD/x, which the caller prepare
   local arc="$1"; shift
   env GZSTD_DEBUG_TAR_DIR_DELAY_MS=300 "$@" "$GZSTD" -v -d -f --cpu-only --tar "$arc" -C "$PD/x" \
     >/dev/null 2>"$PD/err" || pd_why+=" $pd_l:exit$?"
-  tr '\r' '\n' < "$PD/err" | grep -aq 'parallel-extract: [0-9]* partitions' || pd_why+=" $pd_l:not-parallel"
+  tr '\r' '\n' < "$PD/err" | grepq -a 'parallel-extract: [0-9]* partitions' || pd_why+=" $pd_l:not-parallel"
   [[ -z $(find "$PD/x" -name '.gzstd-aside-*' 2>/dev/null) ]] || pd_why+=" $pd_l:aside-left"
 }
 pd_ok() {  # the tree every case must end with
@@ -23036,7 +23049,7 @@ mkdir -p "$PD/s2/p"; head -c 3000000 /dev/urandom | base64 > "$PD/s2/f1"; cp "$P
 chmod 0000 "$PD/s2/p"
 "$GZSTD" -q -f --cpu-only --chunk-size 1 --tar -C "$PD/s2" -o "$PD/p.tzst" p f1 f2 2>/dev/null
 chmod 0755 "$PD/s2/p"
-"$GZSTD" -l --tar "$PD/p.tzst" 2>/dev/null | grep -q '^d--------- .* p/$' || pd_why+=" claimdeep:fixture"
+"$GZSTD" -l --tar "$PD/p.tzst" 2>/dev/null | grepq '^d--------- .* p/$' || pd_why+=" claimdeep:fixture"
 pd_l=claimdeep; pd_reset; mkdir -p "$PD/x/p/u"; chmod 0500 "$PD/x/p/u"
 pd_x "$PD/p.tzst" GZSTD_DEBUG_TAR_CLAIM_DIR=p/u
 pd_m=$(stat -c %a "$PD/x/p"); chmod 0700 "$PD/x/p"
@@ -23305,7 +23318,7 @@ touch -d '2020-05-04 03:02:01' "$SX/t/sub/deep" "$SX/t/sub/b.txt"
 rm -rf "$SX/x1" "$SX/x2"; mkdir -p "$SX/x1" "$SX/x2"
 sline=$("$GZSTD" -d --cpu-only -v --tar -C "$SX/x1" "$SX/s.tar.zst" t/sub/b.txt 2>&1 | grep 'seek-extract' || true)
 "$GZSTD" -d --cpu-only -q --tar -C "$SX/x2" "$SX/sno.tar.zst" t/sub/b.txt 2>/dev/null
-if [[ -n "$sline" ]] && ! echo "$sline" | grep -q "of 4 frames.*100" \
+if [[ -n "$sline" ]] && ! echo "$sline" | grepq "of 4 frames.*100" \
    && cmp -s "$SX/x1/t/sub/b.txt" "$SX/t/sub/b.txt" \
    && [[ "$(stat -c '%a %Y' "$SX/x1/t/sub/b.txt")" == "$(stat -c '%a %Y' "$SX/x2/t/sub/b.txt")" ]]; then
   pass "seek path engages; bytes + metadata match the walk"
@@ -23361,7 +23374,7 @@ c=$("$GZSTD" -d --cpu-only -v --tar -C "$SX/x9" "$SX/dbl.tar.zst" t/a.txt 2>&1 |
 # 8. Unmatched member: 'Not found in archive', non-zero exit, empty tree.
 rm -rf "$SX/xa"; mkdir -p "$SX/xa"
 rc=0; msg=$("$GZSTD" -d --cpu-only --tar -C "$SX/xa" "$SX/s.tar.zst" nosuch 2>&1) || rc=$?
-if [[ $rc -ne 0 ]] && echo "$msg" | grep -q "Not found in archive" \
+if [[ $rc -ne 0 ]] && echo "$msg" | grepq "Not found in archive" \
    && [[ -z "$(ls -A "$SX/xa")" ]]; then
   pass "unmatched member: Not-found error, nothing written"
 else fail "unmatched member" "rc=$rc msg=$msg"; fi
@@ -24348,7 +24361,7 @@ PYEOF
     elif [ -f "$TMPDIR/om/out/o.zst" ]; then kind=file; fi
     if [ "$3" = tar ] && [ "$rc" = 0 ]; then
       if "$GZSTD" --cpu-only -l --tar "$TMPDIR/om/out/o.zst" 2>/dev/null \
-           | grep -q "root/data"; then arc=complete; else arc=INCOMPLETE; fi
+           | grepq "root/data"; then arc=complete; else arc=INCOMPLETE; fi
     fi
     printf '%s %s %s %s %s %s %s\n' "$1" "$2" "$rc" "$vic" "$src" "$arc" "$kind"
   }
@@ -24523,8 +24536,8 @@ link_special --overwrite 0 OK OK complete file"
   wait $ov_pid 2>/dev/null
   [ "$ov_mid" -le 5 ] || ov_ok=0
   # and the trade is documented where a user would look
-  "$GZSTD" --help 2>&1 | grep -qi "NOT ATOMIC" || ov_ok=0
-  "$GZSTD" -h 2>&1 | grep -qi "overwrite" || ov_ok=0
+  "$GZSTD" --help 2>&1 | grepq -i "NOT ATOMIC" || ov_ok=0
+  "$GZSTD" -h 2>&1 | grepq -i "overwrite" || ov_ok=0
   if [ "$ov_ok" = 1 ]; then
     pass "--overwrite is unlink-first, releases the old inode, and is documented"
   else
@@ -24558,7 +24571,7 @@ link_special --overwrite 0 OK OK complete file"
   si_pid=$!
   si_wait=0
   while [ $si_wait -lt 300 ]; do
-    ls "$TMPDIR/si" 2>/dev/null | grep -q 'gzstd\.' && break
+    ls "$TMPDIR/si" 2>/dev/null | grepq 'gzstd\.' && break
     kill -0 $si_pid 2>/dev/null || break        # it exited before we saw a temp
     sleep 0.05; si_wait=$((si_wait+1))
   done
@@ -24607,7 +24620,7 @@ link_special --overwrite 0 OK OK complete file"
   lf_pid=$!
   lf_wait=0
   while [ $lf_wait -lt 300 ]; do
-    ls "$TMPDIR/leaf" 2>/dev/null | grep -q 'gzstd\.' && break
+    ls "$TMPDIR/leaf" 2>/dev/null | grepq 'gzstd\.' && break
     kill -0 $lf_pid 2>/dev/null || break
     sleep 0.05; lf_wait=$((lf_wait+1))
   done
@@ -25310,7 +25323,7 @@ RMS_MATRIX
   ( cd "$TMPDIR/sy" && "$GZSTD" --cpu-only --overwrite -o real/a.tar.zst --tar link \
       >/dev/null 2>&1 ) || sy_ok=0                   # must be ALLOWED
   "$GZSTD" --cpu-only -l --tar "$TMPDIR/sy/real/a.tar.zst" 2>/dev/null \
-    | grep -q -- "link -> real" || sy_ok=0           # and store the link itself
+    | grepq -- "link -> real" || sy_ok=0           # and store the link itself
   if [ "$sy_ok" = 1 ]; then
     pass "--tar protects a symlink source as the link, not its target"
   else
@@ -25327,7 +25340,7 @@ RMS_MATRIX
   printf 'x\n' > "$TMPDIR/rso/a"
   ( cd "$TMPDIR" && "$GZSTD" --cpu-only --tar rso > rso/self.tar.zst 2>/dev/null )
   if "$GZSTD" --cpu-only -l --tar "$TMPDIR/rso/self.tar.zst" 2>/dev/null \
-       | grep -q "self.tar.zst"; then
+       | grepq "self.tar.zst"; then
     fail "--tar excludes a redirected-stdout archive from its own walk"
   else
     pass "--tar excludes a redirected-stdout archive from its own walk"
@@ -25366,7 +25379,7 @@ RMS_MATRIX
   dang_ok=1
   "$GZSTD" --cpu-only -f -o "$TMPDIR/dang.tar.zst" --tar "$TMPDIR/dang" >/dev/null 2>&1 || dang_ok=0
   "$GZSTD" --cpu-only -l --tar "$TMPDIR/dang.tar.zst" 2>/dev/null \
-    | grep -q -- "link -> no-such-target" || dang_ok=0
+    | grepq -- "link -> no-such-target" || dang_ok=0
   "$GZSTD" --cpu-only -f -o "$TMPDIR/gone.tar.zst" --tar "$TMPDIR/definitely-not-here" \
     >/dev/null 2>&1 && dang_ok=0
   if [ "$dang_ok" = 1 ]; then

@@ -35,6 +35,7 @@ defects, including four versions where it did not compile at all.
 ./gzstd-test.sh ./build/gzstd         # the default run
 ./gzstd-test.sh ./build-cpu/gzstd     # CPU-only build (USE_NVCOMP=OFF) — cheap, ~2-3 min
 ./gzstd-test.sh -e ./build/gzstd      # OPT-IN, see below
+scripts/zstd-matrix.sh                # older zstd releases, 1.4.4-1.5.7 (RELEASING 4c)
 ```
 
 **ASK BEFORE STARTING A SUITE. It is not a reflex before commits, and never was worth what it
@@ -65,6 +66,12 @@ default's tests for another 10-20 min of nothing.
 selection. `USE_NVCOMP=OFF` compiles ~50 conditional regions the other way, which no number
 of tests against the GPU build can reach. It is also the cheapest of the three, and the
 configuration where defects hide.
+
+**The zstd matrix is orthogonal again** — a different *library*: `scripts/zstd-matrix.sh` builds
+CPU-only gzstd against each older zstd release (the distributions' own, from 1.4.4) and runs the
+suite beside that release's own zstd CLI. Every other run links 1.6.0, and five defects in v0.18.72
+showed only on older libraries. Run it when a change touches the libzstd API, the zstd-compat
+flags or the one-frame writer; it is a suite per version, so ask.
 
 GPU tests are automatically skipped if no GPU is detected, so the CPU-only run reports a
 lower total (skips, not failures).
