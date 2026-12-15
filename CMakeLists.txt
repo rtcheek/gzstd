@@ -214,9 +214,9 @@ if(USE_NVCOMP)
   endif()
 endif()
 
-# Enable the CUDA compiler only for the GPU build — the one custom kernel
-# (gpuverify.cu, the --verify byte compare) is compiled by nvcc.  The CPU-only
-# build stays LANGUAGES CXX (no nvcc required).
+# Enable the CUDA compiler only for the GPU build — its own kernels (gpuverify.cu,
+# the --verify byte compare and checksums; gzenc.cu, the GPU zstd encoder) are
+# compiled by nvcc.  The CPU-only build stays LANGUAGES CXX (no nvcc required).
 if(HAVE_NVCOMP)
   # Record whether the user pinned architectures explicitly
   # (-DCMAKE_CUDA_ARCHITECTURES=...).  This MUST be checked BEFORE
@@ -324,8 +324,12 @@ endif()
 if(HAVE_NVCOMP)
   target_compile_definitions(gzstd PRIVATE HAVE_NVCOMP)
   target_include_directories(gzstd PRIVATE ${NVCOMP_INCLUDE_DIR})
-  # The GPU-verify byte-compare kernel (nvcc-compiled).
-  target_sources(gzstd PRIVATE gpuverify.cu)
+  # The GPU-verify byte-compare kernel and, from v0.18.74, gzstd's own GPU zstd
+  # encoder (gzenc.cu, which replaced nvCOMP's batched compressor); both nvcc-compiled.
+  target_sources(gzstd PRIVATE gpuverify.cu gzenc.cu)
+  # gzenc.cu is C++17 (as the host code is); nvcc's own default has moved between releases.
+  set_property(TARGET gzstd PROPERTY CUDA_STANDARD 17)
+  set_property(TARGET gzstd PROPERTY CUDA_STANDARD_REQUIRED ON)
 
   # nvcc's half of "the tools the tree was configured with" (see the linker pin
   # above, and where GZSTD_NVCC_PREPEND_FLAGS is recorded): replay it on every

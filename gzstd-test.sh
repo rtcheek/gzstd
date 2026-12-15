@@ -680,8 +680,14 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=634
-$EXTENSIVE && EXPECTED_TESTS=996
+EXPECTED_TESTS=637
+$EXTENSIVE && EXPECTED_TESTS=999
+# v0.18.74 (the GPUs compress with gzstd's own encoder): +3 default GPU cells (a tuner
+# window spans a whole stream cycle, rated between completions; a compress walk too
+# short to repay a halving keeps its start; a GPU whose bring-up failed has no share
+# of a halving's budget): 634 -> 637, -e 996 -> 999; no-GPU deltas +3 (a CPU-only
+# build skips them).  The refusal cell is renamed (the
+# GPU backend, GZSTD_DEBUG_GPU_REFUSE), not added.
 # v0.18.72 (zstd 1.6.0): +11 -e cells, no GPU (--patch-apply; --jobsize/--split/--block-size
 # as -B#; --memlimit-decompress and the G suffixes; --train skips a sample it cannot stat;
 # --sliding-window --single-thread is zstd's frame with no workers; -o /dev/stdout is
@@ -1154,8 +1160,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=205   # + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=291   # + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=208   # + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=294   # + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -10404,22 +10410,24 @@ PYEOF_AU
   [[ -z "$fl_why" ]] && pass "--gpu-only with no usable GPU refuses at exit 2 on every route" \
     || fail "--gpu-only with no usable GPU refuses at exit 2 on every route" "$fl_why"
 
-  # A REFUSAL BY nvCOMP IS NOT A VRAM SHORTAGE.  nvCOMP's workspace query
+  # A REFUSAL BY THE GPU BACKEND IS NOT A VRAM SHORTAGE.  A workspace query
   # allocates nothing, so when it fails no batch size can help -- and on the
-  # GTX 1080 Ti with 11 GiB free the skip line said "insufficient VRAM".
-  # GZSTD_DEBUG_NVCOMP_REFUSE=1 answers as nvCOMP did there (status 1000).
+  # GTX 1080 Ti with 11 GiB free (nvCOMP's encoder had no code for it) the skip
+  # line said "insufficient VRAM".  Since v0.18.74 the compress workspace is the
+  # GPU encoder's (gzenc.cu); GZSTD_DEBUG_GPU_REFUSE=1 makes its query answer as
+  # nvCOMP did there (status 1000).
   fl_why=""
   fl_rc=0
-  fl_log=$(GZSTD_DEBUG_NVCOMP_REFUSE=1 timeout --foreground -k 10 120 \
+  fl_log=$(GZSTD_DEBUG_GPU_REFUSE=1 timeout --foreground -k 10 120 \
              "$GZSTD" --gpu-only -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl6.zst" 2>&1) || fl_rc=$?
   [[ $fl_rc -eq 0 ]] || fl_why+=" [rc=$fl_rc]"
-  printf '%s' "$fl_log" | grepq 'skipping device: nvCOMP refused even batch=1 (.*status 1000' \
-    || fl_why+=" [the skip line does not report nvCOMP's refusal]"
+  printf '%s' "$fl_log" | grepq 'skipping device: the GPU backend refused even batch=1 (.*status 1000' \
+    || fl_why+=" [the skip line does not report the backend's refusal]"
   printf '%s' "$fl_log" | grepq -i 'insufficient VRAM\|VRAM insufficient\|VRAM-fit' \
     && fl_why+=" [a VRAM shortage was reported]"
   "$GZSTD" -d -q -c "$TMPDIR/fl6.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || fl_why+=" [round-trip]"
-  [[ -z "$fl_why" ]] && pass "nvCOMP refusing a device is reported as a refusal, not a VRAM shortage" \
-    || fail "nvCOMP refusing a device is reported as a refusal, not a VRAM shortage" "$fl_why"
+  [[ -z "$fl_why" ]] && pass "a GPU backend refusing a device is reported as a refusal, not a VRAM shortage" \
+    || fail "a GPU backend refusing a device is reported as a refusal, not a VRAM shortage" "$fl_why"
   rm -f "$TMPDIR/fl5.dec" "$TMPDIR/fl6.zst"
 
   # MIXED GENERATIONS.  With an old card and a new one visible, the work goes to
@@ -10573,7 +10581,7 @@ else
   skip "every card below the compute-capability floor: CUDA never starts, --gpu-only refuses" "no GPU"
   skip "a card below the floor found after CUDA starts is dropped before any bringup" "no GPU"
   skip "--gpu-only with no usable GPU refuses at exit 2 on every route" "no GPU"
-  skip "nvCOMP refusing a device is reported as a refusal, not a VRAM shortage" "no GPU"
+  skip "a GPU backend refusing a device is reported as a refusal, not a VRAM shortage" "no GPU"
   skip "mixed card generations: only the card new enough does GPU work" "no GPU"
   skip "a GPU subset never guesses or ranks a card below the floor" "no GPU"
   skip "--gpu-streams" "no GPU"
@@ -12682,10 +12690,201 @@ if has_gpu 2>/dev/null; then
   cat "$TUN/gsrc" | gate_run "$TUN/gC.err" 0.01 -c - > /dev/null || why+=" C:rc=$?"
   grep -q 'not exploring' "$TUN/gC.err" && why+=" C-refused"
   grep -q 'GPU0 f1: settled 256,' "$TUN/gC.err" || why+=" C-not-256($(grep -o 'f1: settled [0-9]*' "$TUN/gC.err"))"
-  rm -f "$TUN/gsrc"
   LAST_TEST_MS=$(( $(now_ms) - t0 ))
   [[ -z "$why" ]] && pass "compress pays the tuner's cost gate for a size never run (a pipe does not)" \
     || fail "compress pays the tuner's cost gate for a size never run (a pipe does not)" "got$why"
+
+  # 4b. A window spans a whole stream cycle and is rated between completions
+  #     (v0.18.74).  A window was rated from its first batch's POP, which waited
+  #     behind the device's other streams, so it charged one pipeline latency:
+  #     on one card (six streams) 32 frames of 16 MiB read 2.6 GB/s and 8 read
+  #     9.4, and the walk settled at 3-8, slower and costlier in host CPU than
+  #     32.  Now a window holds one batch more than the streams and its rate is
+  #     the bytes after its first completion over [first, last completion].
+  #     Real timing, no FAST (FAST decides per batch and bypasses the window), the
+  #     cost-gate input above, one device, six streams, start 128 (H100 L2).
+  #     A: every -vv window has at least streams + 1 batches, and the rate the
+  #        tuner used is its bytes over its completion span.
+  #     B: GZSTD_DEBUG_TUNE_WINDOW=pop rates the old window from the first pop.
+  #        A short control window shows that this run exercised the cycle floor.
+  t0=$(now_ms); why=""
+  cyc_name="a tuner window spans a whole stream cycle, rated between completions"
+  cyc_run() {   # cyc_run LOG [env...]
+    local log=$1; shift
+    env -u GZSTD_DEBUG_TUNE_FAST -u GZSTD_DEBUG_TUNE_CURVE -u GZSTD_DEBUG_TUNE_WINDOW \
+      "$@" GZSTD_DEBUG_TUNE_L2=52428800 "$GZSTD" -vv --no-progress -f --gpu-only --gpu-devices=1 \
+      --gpu-streams=6 --chunk-size=1 --mmap=on -c "$TUN/gsrc" 2>"$log" > /dev/null
+  }
+  # Prints: windows, short windows, bad rates, streams, completed GPU batches.
+  cyc_scan() {
+    awk -v timing="$2" '
+         /\[GPU[0-9]+\/S[0-9]+\] subchunk=/ { streams++ }
+         /\[GPU[0-9]+\/S[0-9]+\] done batch=/ { done++ }
+         /\[AUTO-TUNE\] GPU[0-9]+ window: / {
+           n++; b = s = by = ns = pop_by = pop_ns = r = 0
+           for (i = 1; i <= NF; i++) {
+             if ($i == "window:") b = $(i + 1)
+             if ($i == "streams,") { s = $(i - 1); by = $(i + 1) }
+             if ($i == "ns,") { ns = $(i - 1); pop_by = $(i + 1) }
+             if ($i == "ns" && $(i + 1) == "from") pop_ns = $(i - 1)
+             if ($i == "GB/s") r = $(i - 1)
+           }
+           if (b < s + 1) short++
+           if (timing == "pop") { by = pop_by; ns = pop_ns }
+           want = (ns > 0) ? by / ns : -1
+           # The diagnostic rounds GB/s to six decimal places.
+           if (want <= 0 || r - want > 0.000000501 || want - r > 0.000000501) bad++
+         }
+         END { printf "%d %d %d %d %d", n, short, bad, streams, done }' "$1"
+  }
+  cyc_run "$TUN/cA.err" || why+=" A:rc=$?"
+  cyc_run "$TUN/cB.err" GZSTD_DEBUG_TUNE_WINDOW=pop || why+=" B:rc=$?"
+  read -r cyc_na cyc_sa cyc_ba cyc_sta cyc_da <<<"$(cyc_scan "$TUN/cA.err" completion)"
+  read -r cyc_nb cyc_sb cyc_bb cyc_stb cyc_db <<<"$(cyc_scan "$TUN/cB.err" pop)"
+  LAST_TEST_MS=$(( $(now_ms) - t0 ))
+  (( cyc_da > 0 && cyc_db > 0 )) || why+=" no-GPU-batches(A=$cyc_da B=$cyc_db)"
+  (( cyc_sa == 0 )) || why+=" A-short($cyc_sa of $cyc_na)"
+  (( cyc_ba == 0 )) || why+=" A-rate-not-completion-span($cyc_ba of $cyc_na)"
+  (( cyc_bb == 0 )) || why+=" B-rate-not-pop-span($cyc_bb of $cyc_nb)"
+  if (( cyc_sta == cyc_stb && cyc_sb > 0 && cyc_na == 0 )); then
+    why+=" A-no-window"
+  fi
+  if [[ -n "$why" ]]; then
+    fail "$cyc_name" "got$why"
+  elif (( cyc_sta != cyc_stb || cyc_sb == 0 )); then
+    skip_host "$cyc_name" "streams A=$cyc_sta B=$cyc_stb, short control windows $cyc_sb of $cyc_nb"
+  else
+    pass "$cyc_name"
+  fi
+
+  # 4c. A compress halving is a trial the run must repay (v0.18.74).  The walk's
+  #     first step halves its start and spends a window there; a doubling paid the
+  #     cost gate for that, a halving did not, and on eight H100s, where each card's
+  #     share was a few windows, every walk spent one at 16 before settling back at
+  #     32: 7.18-7.93 s against 6.27-6.67 pinned.  Now compress halves only if a
+  #     window at the half reads at most the exploration fraction of the device's
+  #     share left.  Real timing (FAST keeps the old walk); the input above, one
+  #     device, one stream, start 128: a window at 64 costs 320 MiB (4 kept + 1
+  #     warm-up batch), more than a tenth of even the whole 3 GiB input.
+  #     A: the first decision keeps 128. B: lifting the fraction admits 64 and
+  #     the first tick with an eligible window decides immediately. Long batches
+  #     can close at 2 or 3, and a busy drain can make the worker miss a tick.
+  #     Hold the first warm-up drain past the time floor so the first baseline
+  #     decision happens while the mmap intake still has enough frames for B.
+  t0=$(now_ms); why=""
+  hg_name="a compress walk too short to repay a halving keeps its start"
+  hg_run() {   # hg_run LOG DEVICES [env...]
+    local log=$1 devices=$2; shift 2
+    env -u GZSTD_DEBUG_TUNE_FAST -u GZSTD_DEBUG_TUNE_CURVE -u GZSTD_DEBUG_TUNE_WINDOW \
+      -u GZSTD_DEBUG_TUNE_EXPLORE_FRACTION -u GZSTD_DEBUG_FAIL_GPU_BRINGUP -u GZSTD_DEBUG_GPU_ALL_READY \
+      "$@" GZSTD_DEBUG_TUNE_L2=52428800 \
+      GZSTD_DEBUG_ADAPT_STALL=-1:1 "$GZSTD" -vv --no-progress -f --gpu-only --gpu-devices="$devices" \
+      --gpu-streams=1 --throttle-frames=512 --chunk-size=1 --mmap=on -c "$TUN/gsrc" 2>"$log" > /dev/null
+  }
+  hg_trial() {
+    awk '
+      /\[AUTO-TUNE\] GPU[0-9]+ halving window eligible: [0-9]+ batches of 64( |$)/ {
+        if (eligible) { result = "deferred"; exit }
+        eligible = $6; before_floor = ($10 == "before"); next
+      }
+      eligible && /\[GPU[0-9]+\/S0\] take batch=/ { result = "deferred"; exit }
+      /\[AUTO-TUNE\] GPU[0-9]+ window: [0-9]+ batches of 64 on 1 streams,/ {
+        result = $4 != eligible ? "missing-eligible-tick" : before_floor ? "closed" : "after-floor"
+        exit
+      }
+      END { print result ? result : "missing-window" }' "$1"
+  }
+  hg_limit() {
+    local cap
+    cap=$(sed -nE 's/.*\[GPU[0-9]+\/S0\] subchunk=1MiB batch=([0-9]+)$/\1/p' "$1" | head -1)
+    [[ -n "$cap" ]] || return 0
+    if (( cap < 128 )); then
+      printf 'GPU batch ceiling %s' "$cap"
+    elif ! grepq -F '[MMAP] using zero-copy reader' "$1"; then
+      printf 'mmap unavailable'
+    fi
+  }
+  hg_run "$TUN/hA.err" 1 || why+=" A:rc=$?"
+  hg_run "$TUN/hB.err" 1 GZSTD_DEBUG_TUNE_EXPLORE_FRACTION=100 || why+=" B:rc=$?"
+  hg_ms=$(( $(now_ms) - t0 ))
+  # 4d. A GPU whose bring-up failed has no share of a halving's budget (v0.18.74).
+  #     The share divided what is left by the devices SELECTED, so a pass whose
+  #     second card failed to come up held its survivor to half the budget it
+  #     carries alone.  Two cards, the second failed by GZSTD_DEBUG_FAIL_GPU_BRINGUP
+  #     (CUDA index 1 in the mask). The ready barrier counts the failure before
+  #     GPU0 starts taking work. Count its 1 MiB frames from the take lines up to
+  #     the refusal. The mmap path credits those bytes before printing each line.
+  hf_name="a GPU whose bring-up failed has no share of a halving's budget"
+  hf_why=""; hf_ms=0
+  if (( ${#tune_cards[@]} >= 2 )); then
+    t0=$(now_ms)
+    hg_run "$TUN/hC.err" 2 CUDA_VISIBLE_DEVICES="${tune_cards[0]},${tune_cards[1]}" \
+      GZSTD_DEBUG_FAIL_GPU_BRINGUP=1 GZSTD_DEBUG_GPU_ALL_READY=1 || hf_why+=" rc=$?"
+    hf_ms=$(( $(now_ms) - t0 ))
+  fi
+  rm -f "$TUN/gsrc"
+  LAST_TEST_MS=$hg_ms
+  hg_limit_a=$(hg_limit "$TUN/hA.err")
+  hg_limit_b=$(hg_limit "$TUN/hB.err")
+  hg_note=""
+  if [[ -z "$hg_limit_a" ]]; then
+    grepq -E 'GPU[0-9]+ f1: starting at 128$' "$TUN/hA.err" || why+=" A-start"
+    grepq "a window at 64 would read ~320 MiB of this device's ~[0-9]* MiB share left; not halving" "$TUN/hA.err" \
+      || why+=" A-did-not-refuse"
+    grepq 'baseline=128 ([0-9.]* GiB/s) -> try 64' "$TUN/hA.err" && why+=" A-halved"
+    grepq -F 'settled at batch=128 (' "$TUN/hA.err" || why+=" A-did-not-keep-128"
+  fi
+  if [[ -z "$hg_limit_b" ]]; then
+    grepq 'baseline=128 ([0-9.]* GiB/s) -> try 64' "$TUN/hB.err" || why+=" B-did-not-halve"
+    hg_trial_result=$(hg_trial "$TUN/hB.err")
+    case $hg_trial_result in
+      closed) ;;
+      after-floor) hg_note="64 became eligible after the time floor" ;;
+      *) why+=" B-trial-window($hg_trial_result)" ;;
+    esac
+  fi
+  if [[ -n "$why" ]]; then
+    fail "$hg_name" "got$why"
+  elif [[ -n "$hg_limit_a" || -n "$hg_limit_b" ]]; then
+    skip_host "$hg_name" "${hg_limit_a:+A: $hg_limit_a }${hg_limit_b:+B: $hg_limit_b}"
+  else
+    pass "$hg_name" "$hg_note"
+  fi
+  LAST_TEST_MS=$hf_ms
+  if (( ${#tune_cards[@]} < 2 )); then
+    skip_host "$hf_name" "needs two GPUs"
+  else
+    hg_limit_c=$(hg_limit "$TUN/hC.err")
+    if [[ -z "$hf_why" && -z "$hg_limit_c" ]] &&
+       grepq -E 'skipping CUDA GPU[01] .*: this build needs compute capability' "$TUN/hC.err"; then
+      hg_limit_c="needs two GPUs supported by this build"
+    fi
+    if [[ -z "$hf_why" && -z "$hg_limit_c" ]]; then
+      grepq -F '[AUTO-TUNE] GPU0 f1: starting at 128' "$TUN/hC.err" || hf_why+=" survivor-start"
+      grepq -F '[AUTO-TUNE] GPU1 f1: starting at 128' "$TUN/hC.err" || hf_why+=" second-start"
+      grepq -F '[GPU1] bringup failed (cudaSetDevice: out of memory (GZSTD_DEBUG_FAIL_GPU_BRINGUP))' "$TUN/hC.err" \
+        || hf_why+=" no-bringup-failure"
+      read -r hf_share hf_left <<< "$(awk '
+        /\[GPU0\/S0\] take batch=/ { taken += substr($3, 7) }
+        /\[AUTO-TUNE\] GPU0 a window at 64 would read ~320 MiB .* ~[0-9]+ MiB share left; not halving$/ {
+          print substr($(NF - 5), 2), 3072 - taken; exit
+        }' "$TUN/hC.err")"
+      if [[ ! "$hf_share" =~ ^[0-9]+$ ]]; then
+        hf_why+=" no-refusal"
+      elif (( hf_left == 0 && hf_share == 0 )); then
+        hg_limit_c="no input left when the survivor decided"
+      elif (( hf_share != hf_left )); then
+        hf_why+=" share(C=$hf_share of $hf_left MiB left)"
+      fi
+    fi
+    if [[ -n "$hf_why" ]]; then
+      fail "$hf_name" "got$hf_why"
+    elif [[ -n "$hg_limit_c" ]]; then
+      skip_host "$hf_name" "$hg_limit_c"
+    else
+      pass "$hf_name"
+    fi
+  fi
   # 5. Decompress on steep evidence, and a compressible archive's start (v0.18.60,
   #    ROADMAP 41).  On text a GPU batch's time hardly depends on its size (one
   #    H100: 440-480 ms at 16 and 32 frames), so the walk halved, measured the start
@@ -12719,6 +12918,9 @@ else
   skip "each GPU tunes its own batch (two devices, two peaks)" "no GPU"
   skip "a small-L2 card starts compress lower; pins and decompress keep their start" "no GPU"
   skip "compress pays the tuner's cost gate for a size never run (a pipe does not)" "no GPU"
+  skip "a tuner window spans a whole stream cycle, rated between completions" "no GPU"
+  skip "a compress walk too short to repay a halving keeps its start" "no GPU"
+  skip "a GPU whose bring-up failed has no share of a halving's budget" "no GPU"
   skip "decompress doubles at once on a steep halving; a compressible archive starts higher" "no GPU"
 fi
 

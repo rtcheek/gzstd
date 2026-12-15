@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.18.73  
+**Covers:** v0.9.50 → v0.18.74  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,124 @@
 
 ---
 
+
+## v0.18.74 — the GPUs compress with gzstd's own zstd encoder, not nvCOMP's: 12% and 5% more ratio, within 1.6% and 0.2% of zstd -3, and faster on eight cards; a GPU batch tuner window spans a whole stream cycle, so one card no longer settles at 3-8 frames; and a compress walk too short to repay a halving keeps its start
+
+**THE GPUs COMPRESS WITH GZSTD'S OWN ENCODER.**  gzenc.cu (1,087 lines of CUDA, new) replaces nvCOMP's batched zstd
+compressor on every GPU compress path: the ordinary one, --direct-stage and --gds-only.  Each chunk (up to 16 MiB)
+becomes one standard zstd frame made entirely on the card: a 2 MiB window, 128 KiB blocks, matches from independent
+4 KiB parses over a hash table that keeps the newest eligible hit anywhere in the window, Huffman-coded literals and
+FSE-coded sequences with fresh tables in every block, and raw or RLE blocks where those are smaller.  It writes no
+checksum; gzstd stamps the XXH64 trailer as it did for nvCOMP's frames.  The GPUs still compress at one fixed level 3,
+so ROADMAP 50(a)'s rule stands (a level named above 3 is --cpu-only).  Measured on the 8-H100 server against v0.18.73
+on 64 GiB of binaries and 64 GiB of text from tmpfs, -3 --gpu-only to /dev/null, two alternating rounds (ABBA):
+
+| | v0.18.73 (nvCOMP) | v0.18.74 | zstd -3 |
+|---|---|---|---|
+| ratio, binaries / text | 2.895 / 2.545 | 3.248 / 2.684 | 3.301 / 2.690 |
+| eight cards, GB/s | 8.40 / 7.94 | 9.53 / 8.75 | |
+| eight cards, host core-s/GB | 0.80 / 0.84 | 0.72 / 0.79 | |
+| one card, GB/s | 7.11 / 6.86 | 7.37 / 7.15 | |
+| one card, host core-s/GB | 0.84 / 0.89 | 0.92 / 0.98 | |
+
+One card's host CPU rose; that was the batch tuner, not the encoder (the next part).  The same eight-card command
+ran 5.5 s in one session and 6.8-7.1 s in another with the same code, on a quiet host, so only comparisons from one
+session are quoted.  The frames decode with stock zstd from 1.4.4 on: the command-line tools of 1.4.4, 1.4.8, 1.5.0,
+1.5.1, 1.5.4, 1.5.5, 1.5.7 and 1.6.0 round-trip both corpora and the edge inputs (empty, one byte, 4,097 bytes,
+16 MiB + 1, 16 MiB of zeros at 30,448:1, 40 MiB of random bytes, short and far-match inputs), and nvCOMP's decoder
+reads them under -d, -t, --verify, --gpu-only and --hybrid.  The bytes do not depend on the card, the stream, the
+batch or the number of cards: a 6 GiB archive came out identical from one card, all eight, two at batch 3, and the
+card capped at 200 W at batch 7.  The workspace is 182.6 MB a frame at 16 MiB and stops at eight frames a stream (a
+larger batch runs in waves of eight), so bigger batches fit: one card's six streams held 131-252 frames each, where
+nvCOMP's held 78-144.  Decoding is still nvCOMP's, as is the GPU --verify and the build option (USE_NVCOMP), and -V
+still says nvCOMP.  The encoder was developed outside this tree, where its CPU reference path (byte-identical to the
+card), round-trip tests and golden digests live.
+
+Renamed with it: the test hook GZSTD_DEBUG_NVCOMP_REFUSE is GZSTD_DEBUG_GPU_REFUSE, and a device whose backend
+refuses even one frame is skipped with "the GPU backend refused even batch=1".  Messages that said nvCOMP compresses
+now say the GPU encoder: the banner, -D, --long and --zstd= (the encoder takes none of them; a dictionary decode still
+names nvCOMP), --no-check, and --gpu-mem-frac's floor (about 0.2 GiB a stream at 16 MiB frames, most of it workspace).
+
+Found in review (GPT-Sol, round 1), all fixed:
+- under --direct-stage and --gds-only the XXH64 kernel runs on a side stream, and its launch was never checked.  A
+  failed launch left its error for the encoder's launch check, which took it as its own; the retry after releasing
+  the VRAM reserve then succeeded and the drain stamped the previous batch's checksums.  It is checked at once, and
+  a failure takes the abort path before any frame of the batch is written;
+- handled CUDA errors were left for the next check to find: a pinned-host allocation that fell back to pageable
+  memory, a free-VRAM query that failed, a batch size refused during bring-up.  The encoder's first launch check
+  reported them, and with no reserve to release a healthy pass was aborted.  Each is consumed where it is handled;
+- gzenc.cu did not compile for targets below Volta (__match_any_sync), so a GPU build with a CUDA architecture list
+  such as all failed (sm_52 and sm_61 checked).  Those targets compute the same peer mask with warp ballots; the
+  runtime floor is still Volta;
+- the encoder refused batches above 256 frames, so --gpu-batch 512 at 1 MiB frames ran at 256.  It takes any batch
+  the caller sizes; its workspace still stops at eight frames.
+
+**A GPU BATCH TUNER WINDOW SPANS A WHOLE STREAM CYCLE, RATED BETWEEN COMPLETIONS.**  Found asking why one card's
+host CPU rose with the encoder.  A tuner window's rate was its bytes over [first batch's pop, last batch's
+completion].  Its first batch was popped while the device's other streams were in flight and waited behind them, so
+every window carried one pipeline latency: the rate read about n / (n - 1 + streams) of the truth, n being the
+window's batches.  At 16 MiB frames a 0.3 s window holds about 3 batches of 32 and 13 of 8, so on one card, which runs
+six streams, 32 read 2.6 GB/s and 8 read 9.4, and the walk settled at 3-8.  Timing completions alone is no better on
+a short window: six streams finish in bunches, and three batches of 32 completed 22 ms apart (49 GB/s).  So a window
+now holds at least one batch more than the device has streams, which spans a whole cycle, and its rate is the bytes
+completed after its first completion over [first completion, last completion].  The exploration cost gate charges
+that window.  GZSTD_DEBUG_TUNE_WINDOW=pop restores the old window, as the A/B control.  Same binary, -3 --gpu-only
+64 GiB, three rotated rounds; one card is card 1 pinned by UUID, on the corpus's NUMA node:
+
+| | new window | old window | --gpu-batch 32 |
+|---|---|---|---|
+| one card, binaries: GB/s, host core-s/GB, settled | 7.68-7.76, 0.77-0.80, 32 32 32 | 6.95-7.29, 0.83-0.96, 4 16 8 | 7.82-8.04, 0.75-0.78 |
+| one card, text | 6.78-7.27, 0.86-0.92, 24 32 16 | 6.02-6.92, 1.00-1.03, 4 3 7 | 7.57-7.90, 0.81-0.88 |
+| eight cards, binaries | 12.1-12.5, 0.76-0.78 | 12.4-12.7, 0.75-0.78 | 13.3-14.6, 0.73-0.76 |
+
+Eight cards, which run fewer streams each, tie, and so does nvCOMP's decompress, on one card and on the three that
+its automatic count chose (both settle at 256; three cards are bimodal, 128 or 256, in both arms).  Small batches
+were slower on one card as well as costlier: pinned at 8 it ran 6.26-6.65 GB/s at 0.92-0.94 core-s/GB.  Most of
+their extra host CPU was kernel time in the twelve readers, about 0.6 s each for the same bytes, plus 1.4 s of user
+time in the GPU worker.  Not from TLB shootdowns: a steady run had about as many at batch 4 as at 32.  The readers'
+own mechanism is not pinned down.  Two leads that were not it: the one-card runs of the first A/B had landed on
+cards on the other NUMA node from the corpus (all on node 0), which is why the new A/B pins one; and --stats-json
+costs nothing.
+
+**A COMPRESS WALK TOO SHORT TO REPAY A HALVING KEEPS ITS START.**  Eight cards' automatic run still trailed a pinned
+32 by 7-12% in both windows.  Each card's share of 64 GiB is a few windows (1-4 valid), and every walk spent one of
+them at 16 before settling back at 32: the walk's first step halves its start, and a doubling paid the cost gate
+for its window but a halving did not.  Now compress halves only if a window at the half reads at most the
+exploration fraction of this device's share of what is left; otherwise the start stands, and the settled state's
++/-25% probes still look either side.  The share excludes GPUs whose bring-up failed.  An admitted halving decides
+at its first eligible window so the 0.3 s cadence cannot stretch the trial beyond its batch-count estimate.
+Decompress keeps its walk, since its steep climb starts from a halving, and
+so does FAST.  Eight cards, three rotated rounds, against the gates lifted (GZSTD_DEBUG_TUNE_EXPLORE_FRACTION=100)
+and a pinned 32: 6.48-6.66 s (plus 7.67 for the first run after the cards idled) against 6.93-7.34 and
+6.44-6.58, at 0.67-0.72 host core-s/GB against 0.72-0.75 and 0.67-0.69; all eight cards settled at 32 every
+time, where the open walk left 1-5 of them at 16 or 8.  One card still halves (its share repays it) and
+settles at 32: 9.04-9.15 s against 9.37-9.69 open and 8.87-8.98 pinned.  A known limit, not changed: the share
+counts input not yet READ, so a source the readers run far ahead of (tmpfs here) reads as nearly done while
+the cards still have work; that makes both gates refuse more, which errs toward the start.
+
+Tests: three new default cells on the cost-gate cell's 3 GiB input, starting at 128 frames,
+with real timing (FAST decides per batch and bypasses both changes):
+- a tuner window spans a whole stream cycle, rated between completions: it requests six streams.  Every -vv window
+  holds at least streams + 1 batches and rates its bytes over its completion span.  The control arm, the old window, must
+  be rated over its pop span.  The run must complete GPU batches.  It skips (as a host that cannot exercise it) when
+  the arms ran different stream counts or the control never closed a short window: then the host cannot tell the
+  two apart;
+- a compress walk too short to repay a halving keeps its start: one stream with the first warm-up drain held past
+  the timer floor.  The default first decision keeps 128.  Lifting the fraction admits 64 at that decision, and
+  the first eligible tick closes the trial before another batch is taken.  The -vv log identifies that tick,
+  including whether it fell before the time floor.  An arm with a lower VRAM ceiling or without the mmap reader
+  cannot exercise this fixture;
+- a GPU whose bring-up failed has no share of a halving's budget: two cards, the second failed at bring-up
+  (GZSTD_DEBUG_FAIL_GPU_BRINGUP).  The surviving card waits for that failure before intake.  Its refusal must
+  print the exact remainder calculated from the 1 MiB frames it took in that run (2304 MiB here).  Dividing by
+  the selected devices printed 1152.  This fixture needs two supported GPUs.
+
+The initial fixtures passed every run (the window cell: 7 batches of 128 against the control's 4; the halving cell:
+four runs, each trial window 4 batches).  Mutants caught: the cycle rule removed (A-short), the rate reverted to the
+pop span (A-rate-not-completion-span), the halving gate removed (A-did-not-refuse A-halved), a halving left to the
+0.3 s floor (6 batches), the share divided by the selected devices (1152 of 2304 MiB), and, for the renamed
+refusal cell, the old hook name.  Counts: 634 -> 637, -e 996 -> 999, no-GPU deltas +3.  The CPU-only build compiles
+warning-free and decodes a GPU archive.
 
 ## v0.18.73 — built against zstd 1.4.4, a frame-mode archive no longer depends on how many CPUs made it, and each frame with zstd's workers is zstd 1.4.4's own; scripts/zstd-matrix.sh builds gzstd against the older zstd releases and runs the suite on each
 

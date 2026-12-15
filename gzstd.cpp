@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.18.73";
+static constexpr const char * GZSTD_VERSION = "0.18.74";
 //
 // Architecture overview:
 //
@@ -196,6 +196,7 @@ static int gz_try_pool(std::vector<std::thread> & v, int n, F && start)
 #ifdef HAVE_NVCOMP
  #include <cuda_runtime.h>
  #include <nvcomp/zstd.h>
+ #include "gzenc.h"      // gzstd's own GPU zstd encoder (gzenc.cu, v0.18.74)
 
 /*======================================================================
  THE OLDEST GPU THIS BUILD RUNS ON (v0.17.77)
@@ -6268,7 +6269,7 @@ static void print_help_long()
 "     especially above about 128 KB or at levels 5 and 7: sometimes\n"
 "     smaller, sometimes larger.\n"
 "     FILE must be a regular file of at most 32 MiB, as in zstd.\n"
-"     Implies --cpu-only: nvCOMP takes no dictionary, so --gpu-only,\n"
+"     Implies --cpu-only: the GPUs take no dictionary, so --gpu-only,\n"
 "     --hybrid, --gds-only and --direct-stage are refused.\n"
 "\n"
 "  --patch-from=OLD, --patch-from OLD    [compress, decompress, test]\n"
@@ -6384,9 +6385,9 @@ static void print_help_long()
 "     Fraction of free VRAM per device to allocate (0.1..0.95,\n"
 "     default: 0.60).  Split evenly across --gpu-streams.\n"
 "     A TARGET, WITH A FLOOR UNDER IT: one frame\'s buffers plus the\n"
-"     nvCOMP workspace are the smallest thing a stream can run, and\n"
+"     encoder's workspace are the smallest thing a stream can run, and\n"
 "     that floor wins if the fraction lands below it (at 16 MiB frames\n"
-"     it is around 1.1 GiB, most of it workspace).  A device is refused\n"
+"     it is around 0.2 GiB, most of it workspace).  A device is refused\n"
 "     only if even that does not fit.  Free VRAM is also sampled per\n"
 "     stream in turn, so with --gpu-streams 2 the second stream sizes\n"
 "     itself against what the first has already taken.\n"
@@ -6632,8 +6633,8 @@ static void print_help_long()
 "\n"
 "  --long[=N] (v0.18.8; was accepted and ignored), N = 10..31, default 27:\n"
 "     compress: long-distance matching with a 2^N-byte window, as zstd's.\n"
-"                  Implies --cpu-only (nvCOMP has none; --gpu-only and the\n"
-"                  other GPU backends are refused), and frames grow to the\n"
+"                  Implies --cpu-only (the GPU encoder has none; --gpu-only and\n"
+"                  the other GPU backends are refused), and frames grow to the\n"
 "                  window unless --chunk-size is given -- as --ultra's do --\n"
 "                  so a match can reach as far back as in zstd; fewer, larger\n"
 "                  frames mean less parallelism on small inputs.\n"
@@ -6655,7 +6656,7 @@ static void print_help_long()
 "     ldmHashLog/lhlog, ldmMinMatch/lmml, ldmBucketSizeLog/lblog,\n"
 "     ldmHashRateLog/lhrlog; 0 leaves one at the level's value.  Its\n"
 "     windowLog beats --long's, and grows the frames as --long does.\n"
-"     Implies --cpu-only (nvCOMP takes none of them); --sliding-window\n"
+"     Implies --cpu-only (the GPU encoder takes none of them); --sliding-window\n"
 "     --zstd=... is byte-identical to zstd's.  A bad key or form, or a\n"
 "     value outside the linked zstd's range, is refused before any work.\n"
 "\n"
@@ -6669,8 +6670,9 @@ static void print_help_long()
 "     compress:    frames compressed on the CPU carry no checksum;\n"
 "                  --sliding-window --no-check is byte-identical to zstd.\n"
 "                  PARTIAL: a frame compressed on a GPU keeps the checksum\n"
-"                  gzstd adds to nvCOMP's output (4 bytes a frame, hashed on\n"
-"                  otherwise idle cores).  Use --cpu-only for none at all.\n"
+"                  gzstd adds to the GPU encoder's output (4 bytes a frame,\n"
+"                  hashed on otherwise idle cores).  Use --cpu-only for none\n"
+"                  at all.\n"
 "     --verify cannot be combined with it: the round trip is judged by\n"
 "     the checksums it leaves out.\n"
 "\n"
@@ -43780,10 +43782,29 @@ struct DeviceTune {
   // counts overlapping streams twice, so a size whose batches overlap well looked
   // SLOWER than one whose batches ran back to back: MEASURED, a correct start at
   // 1024 on 1 MiB frames halved its way to 384 and lost 1.6 s of a 10 s run.
+  //
+  // BETWEEN COMPLETIONS, OVER A WHOLE STREAM CYCLE (v0.18.74).  That span
+  // still charged each window one pipeline latency: its first batch was popped
+  // while the device's other streams were in flight, so it waited behind them,
+  // and the rate read about n / (n - 1 + streams) of the truth.  At 16 MiB frames
+  // a 0.3 s window holds ~3 batches of 32 but ~13 of 8, so on one card (six
+  // streams) 32 read 2.6 GB/s and 8 read 9.4, and the walk settled at 3-8 --
+  // MEASURED with the GPU encoder, one H100 PCIe pinned, 64 GiB of tmpfs:
+  // 5.98-6.99 GB/s and 0.83-0.97 host core-s/GB, against 7.50-7.85 and
+  // 0.73-0.80 pinned at 32-64 (8 pinned: 6.26-6.65 and 0.92-0.94).  Simply
+  // timing completions is no better on a short window: six streams finish in
+  // bunches, and three batches of 32 completed 22 ms apart (49 GB/s).  So a
+  // window now holds one batch more than the device has streams, which spans
+  // a whole cycle, and its rate is the bytes completed after its first
+  // completion over [first completion, last completion].  Same runs: 7.41-7.53
+  // GB/s, 0.77-0.81, settled at 32 every time.  GZSTD_DEBUG_TUNE_WINDOW=pop
+  // restores the old window (the A/B control).
   uint64_t window_bytes = 0;
   uint64_t window_full_bytes = 0; // input bytes from full batches only, for probe cost
   uint64_t window_first_ns = UINT64_MAX;
   uint64_t window_last_ns = 0;
+  uint64_t window_done0_ns = 0;     // the window's first counted completion...
+  uint64_t window_done0_bytes = 0;  // ...and its bytes, left out of the rate
   uint32_t window_batches = 0;
   uint32_t window_full = 0;  // batches that ran at the full proposal
   // Batches that finished under a newer proposal than the one they were popped
@@ -43814,6 +43835,7 @@ struct DeviceTune {
   bool     source_held = false;          // discard the next closure (see SOURCE); inert after a sink latch
   bool     explore_blocked = false;      // an exploration allocation failed
   size_t   explored_from = 0;            // ceiling before the current exploration
+  bool     budgeted_halving = false;      // use the batch-count window priced by the gate
   // The last step between two sizes moved the rate nearly in proportion to the
   // batch (TUNE_STEEP): the time per batch is flat, so the next doubling is
   // expected to pay.  Tick thread only.
@@ -43883,6 +43905,16 @@ static uint32_t gz_debug_tune_source_hold() {
     return e ? (uint32_t)std::strtoul(e, nullptr, 10) : 0u;
   }();
   return k;
+}
+// Test-only (GZSTD_DEBUG_TUNE_WINDOW=pop): the window before v0.18.74 -- closed
+// after MIN_BATCHES (two once they span TUNE_SEC) and rated from its first pop --
+// as the A/B control for the stream-cycle window (see DeviceTune's window note).
+static bool gz_debug_tune_pop_window() {
+  static const bool on = [] {
+    const char * e = ::getenv("GZSTD_DEBUG_TUNE_WINDOW");
+    return e && std::strcmp(e, "pop") == 0;
+  }();
+  return on;
 }
 // Test-only (GZSTD_DEBUG_TUNE_FAST=1): decide after every batch, not every
 // 0.3 s / 4 batches, so a small input reaches a verdict.
@@ -44080,7 +44112,10 @@ static size_t tune_decomp_start(size_t frame_bytes, uint64_t input_bytes, int de
 // both run best near 512 MiB.  The three cards' L2 caches (5.5, 50 and 60 MiB)
 // track that, as VRAM does and SM count does not; L2 is a judgement, not a
 // measurement -- the slowdown is inside the kernel, where a cache plausibly
-// sets the cost and capacity does not.  So a card with less L2 than the
+// sets the cost and capacity does not.  ALL OF THIS WAS nvCOMP's ENCODER.  Its
+// replacement (gzenc.cu, v0.18.74) runs a batch in waves of eight frames and
+// was measured only on H100s, where 32-64 frames of 16 MiB still run best
+// (7.5-7.9 GB/s on one card, 6.3-6.7 at 8); the small-card rule is unverified.  So a card with less L2 than the
 // reference starts proportionally lower.  A GUIDE fitted to two
 // architectures, never above the H100's target: starting low is the cheap
 // error, since the tuner's windows grow with the batch and a climb pays only
@@ -44260,6 +44295,7 @@ static inline void tune_propose(DeviceTune & T, size_t p) {
   p = std::max<size_t>(1, p);
   if (T.batch_size.load(std::memory_order_relaxed) != p) {
     T.batch_size.store(p, std::memory_order_relaxed);
+    T.budgeted_halving = false;
     const uint8_t pending = gz_debug_tune_fast() ? 0 : 1;
     std::fill(T.warm_pending.begin(), T.warm_pending.end(), pending);
     T.warm_left = pending ? (uint32_t)T.warm_pending.size() : 0;
@@ -44304,6 +44340,9 @@ static inline void device_tune_record(DeviceTune * T, size_t stream_index,
     T->warm_dropped.fetch_add(1, std::memory_order_relaxed);
     return;
   }
+  // The drain records in completion order, so the first record is the
+  // window's first completion: the start of its rate span.
+  if (T->window_batches == 0) { T->window_done0_ns = done_ns; T->window_done0_bytes = bytes; }
   T->window_bytes += bytes;
   T->window_first_ns = std::min(T->window_first_ns, pop_ns);
   T->window_last_ns = std::max(T->window_last_ns, done_ns);
@@ -44363,7 +44402,8 @@ static double tune_sink_busy(const Meter * m, bool decompress, double wall_s,
 // One tuning decision for one device (see the STATE TABLE).  Worker thread.
 // Returns the ceiling it wants explored, or 0.  The caller grows the device's
 // cap to it; the next pop allocates.
-static size_t device_tune_tick(DeviceTune & T, const Options & opt, const Meter * m) {
+static size_t device_tune_tick(DeviceTune & T, const Options & opt, const Meter * m,
+                               const std::atomic<int> * gpu_failures = nullptr) {
   TuneRun & R = *T.run;
   if (R.locked.load(std::memory_order_relaxed)) return 0;
   // No run-wide lock: freeze_reason is the latch (one CAS).  A device already
@@ -44412,17 +44452,25 @@ static size_t device_tune_tick(DeviceTune & T, const Options & opt, const Meter 
   // Short batches still need four (their rate is noisier batch to batch).
   const bool long_window = T.window_batches >= 2 && T.window_last_ns > T.window_first_ns
       && double(T.window_last_ns - T.window_first_ns) / 1e9 >= DeviceTune::TUNE_SEC;
+  // ...and never fewer than a whole stream cycle (see the window's note).
+  const bool pop_window = gz_debug_tune_pop_window();
+  const uint32_t cycle = pop_window ? 0u : T.streams + 1;
   if (T.window_batches < (fast ? 1u : DeviceTune::MIN_BATCHES) && !(!fast && long_window))
     return 0;
+  if (!fast && T.window_batches < cycle) return 0;
   const auto now = std::chrono::steady_clock::now();
   const double secs = std::chrono::duration_cast<std::chrono::duration<double>>(
       now - T.last_tune).count();
-  // An exploration was admitted on the cost of MIN_BATCHES new batches.  Decide
-  // as soon as those batches finish; the normal time floor could otherwise
-  // collect extra exploratory batches and exceed the admitted cost.
+  // Show the first tick that could decide, even if it defers to the timer.
+  if (opt.verbosity >= V_DEBUG && !R.decompress && !fast && T.phase == DeviceTune::Phase::HALVE)
+    vlog(V_DEBUG, opt, tag + "halving window eligible: " + std::to_string(T.window_batches)
+         + " batches of " + std::to_string(T.batch_size.load(std::memory_order_relaxed))
+         + (secs < DeviceTune::TUNE_SEC ? " before the time floor\n" : "\n"));
+  // A budgeted trial was admitted on its batch count. Decide on the first
+  // eligible window, since the time floor can collect many more batches.
   const bool exploring = T.explored_from && T.phase == DeviceTune::Phase::DOUBLE
                       && T.batch_size.load(std::memory_order_relaxed) > T.explored_from;
-  if (!fast && !exploring && secs < DeviceTune::TUNE_SEC) return 0;
+  if (!fast && !exploring && !T.budgeted_halving && secs < DeviceTune::TUNE_SEC) return 0;
   T.last_tune = now;
   const uint32_t batches = std::exchange(T.window_batches, 0u);
   const uint32_t full = std::exchange(T.window_full, 0u);
@@ -44432,9 +44480,25 @@ static size_t device_tune_tick(DeviceTune & T, const Options & opt, const Meter 
   const uint64_t last = std::exchange(T.window_last_ns, uint64_t(0));
   if (batches == 0) return 0;
   ++T.proposal_epoch; // batches already in flight belong to the old window
+  const uint64_t done0 = std::exchange(T.window_done0_ns, uint64_t(0));
+  const uint64_t done0_bytes = std::exchange(T.window_done0_bytes, uint64_t(0));
   const uint64_t span = (last > first && first != UINT64_MAX) ? last - first : 0;
   double cur_thr = span ? double(bytes) / (double(span) / 1e9) / 1e9 : 0.0;
+  // Between completions when the window has two or more (a FAST window of one
+  // keeps the pop span).
+  const uint64_t dspan = last > done0 ? last - done0 : 0;
+  if (!pop_window && batches >= 2 && dspan && bytes > done0_bytes)
+    cur_thr = double(bytes - done0_bytes) / (double(dspan) / 1e9) / 1e9;
   const size_t cur = T.batch_size.load();
+  if (opt.verbosity >= V_DEBUG) {
+    std::ostringstream os;
+    os << tag << "window: " << batches << " batches of " << cur << " on " << T.streams
+       << " streams, " << (bytes > done0_bytes ? bytes - done0_bytes : 0) << " bytes after the "
+       << "first completion in " << dspan << " ns, " << bytes << " bytes in " << span
+       << " ns from the first pop, " << std::fixed << std::setprecision(6)
+       << cur_thr << " GB/s\n";
+    vlog(V_DEBUG, opt, os.str());
+  }
   const size_t C = std::max<size_t>(1, T.ceiling.load() ? T.ceiling.load() : HARD_BATCH_CAP);
   if (const size_t peak = gz_debug_tune_peak(T.device)) {
     // Doublings away from the peak, without log2: glibc 2.29 gave log2 (and
@@ -44506,6 +44570,7 @@ static size_t device_tune_tick(DeviceTune & T, const Options & opt, const Meter 
     return 0;
   }
   ++T.valid_windows;
+  T.budgeted_halving = false;
   T.measured_max = std::max(T.measured_max, cur);
   // A valid window above the pre-exploration ceiling: that allocation held.
   if (T.explored_from && cur > T.explored_from) T.explored_from = 0;
@@ -44536,15 +44601,56 @@ static size_t device_tune_tick(DeviceTune & T, const Options & opt, const Meter 
                            / double(std::max<size_t>(1, cur));
     // ...plus the warm-up batches a change of size leaves out in normal runs.
     // FAST skips per-change warm-up, so its cost gate must skip that charge.
+    // A window holds at least a whole stream cycle, one batch more than the
+    // streams (v0.18.74, see DeviceTune's window note).
     const size_t streams = std::max<size_t>(1, T.streams);
     const size_t min_batches = fast ? 1u : DeviceTune::MIN_BATCHES;
-    const size_t probe_batches = (1 + (min_batches - 1) / streams) * streams
-                               + (fast ? 0 : streams);
+    const size_t kept = fast || pop_window ? (1 + (min_batches - 1) / streams) * streams
+                                           : std::max(min_batches, streams + 1);
+    const size_t probe_batches = kept + (fast ? 0 : streams);
     return double(probe_batches) * double(next) * per_frame;
   };
   // What ONE batch at `next` reads, at the same bytes per frame.
   auto one_batch = [&](size_t next) -> double {
     return double(next) * double(full_bytes) / double(full) / double(std::max<size_t>(1, cur));
+  };
+  // A COMPRESS HALVING IS A TRIAL TOO (v0.18.74).  The walk's first step halves
+  // the start and spends a window there; a doubling pays the cost gate for that,
+  // a halving did not.  On a short run a card's whole share is a few windows:
+  // MEASURED, the GPU encoder on eight H100s, 64 GiB of binaries, each card had
+  // 1-4 valid windows, every walk spent one at 16 before settling back at 32,
+  // and the automatic run took 7.18-7.93 s against 6.27-6.67 pinned at 32 and
+  // 6.70-7.04 with no halving (0.72-0.76 host core-s/GB against 0.68-0.70).  So
+  // compress halves only if a window at the half reads at most the exploration
+  // fraction of this device's share of what is left; otherwise the start
+  // stands, and the settled state's +/-25% probes still look either side.
+  // Decompress keeps its walk: its steep climb starts from a halving.  FAST
+  // (test-only, a decision per batch) keeps it too, so the deterministic walks
+  // the suite asserts are unchanged; the gate is checked on real timing.
+  auto try_halving = [&](size_t half) -> bool {
+    if (half >= cur) return false;
+    bool known = false;
+    if (!R.decompress && !fast) {
+      double left = 0.0;
+      const double cost = window_cost(half, &left, &known);
+      if (known) {
+        // A device that failed bring-up has no share of the surviving pass.
+        const int failed = gpu_failures ? gpu_failures->load(std::memory_order_relaxed) : 0;
+        const double share = left / double(std::max(1, R.devices - failed));
+        const double budget = tune_explore_fraction() * share;
+        if (!(cost <= budget)) {
+          if (opt.verbosity >= V_VERBOSE)
+            vlog(V_VERBOSE, opt, tag + "a window at " + std::to_string(half) + " would read ~"
+                 + std::to_string((uint64_t)(cost / ONE_MIB)) + " MiB of this device's ~"
+                 + std::to_string((uint64_t)(share / ONE_MIB)) + " MiB share left; not halving\n");
+          return false;
+        }
+      }
+    }
+    tune_propose(T, half);
+    T.budgeted_halving = known;
+    T.phase = DeviceTune::Phase::HALVE;
+    return true;
   };
   // A DECOMPRESS CLIMB ON STEEP EVIDENCE PAYS FROM ITS FIRST BATCH (v0.18.60,
   // ROADMAP 41).  When halving cut the rate by TUNE_STEEP or more, or a doubling
@@ -44598,15 +44704,15 @@ static size_t device_tune_tick(DeviceTune & T, const Options & opt, const Meter 
     T.best_batch = cur; T.best_thr = cur_thr;
     T.prev_batch = cur; T.prev_thr = cur_thr;
     const size_t half = std::max<size_t>(1, cur / 2);
-    if (half < cur) {
-      tune_propose(T, half);
-      T.phase = DeviceTune::Phase::HALVE;
+    if (try_halving(half)) {
       if (opt.verbosity >= V_VERBOSE) {
         std::ostringstream os;
         os << tag << "baseline=" << cur << " (" << std::fixed << std::setprecision(2)
            << cur_thr << " GiB/s) -> try " << half;
         vlog(V_VERBOSE, opt, os.str() + "\n");
       }
+    } else if (half < cur) {
+      settle("settled at");
     } else if (std::min(cur * 2, C) > cur) {
       tune_propose(T, std::min(cur * 2, C));
       T.phase = DeviceTune::Phase::DOUBLE;
@@ -44618,8 +44724,7 @@ static size_t device_tune_tick(DeviceTune & T, const Options & opt, const Meter 
     if (cur_thr >= T.prev_thr * 0.98) {
       T.prev_thr = cur_thr; T.prev_batch = cur;
       const size_t half = std::max<size_t>(1, cur / 2);
-      if (half < cur) tune_propose(T, half);
-      else settle("settled at");
+      if (!try_halving(half)) settle("settled at");
     } else {
       T.steep = cur_thr > 0.0 && T.prev_thr >= cur_thr * TUNE_STEEP;
       T.prev_thr = T.best_thr; T.prev_batch = T.best_batch;
@@ -44802,26 +44907,33 @@ struct StatsSink {
   explicit StatsSink(int n) : per_dev(size_t(n)) {}
 };
 
-using GetTempBytesSig = nvcompStatus_t (*)(size_t, size_t, nvcompBatchedZstdCompressOpts_t, size_t *, size_t);
-using GetTempStreamSig= nvcompStatus_t (*)(size_t, size_t, nvcompBatchedZstdCompressOpts_t, size_t *, cudaStream_t);
-static constexpr bool NVCOMP_GETTEMP_USES_BYTES = std::is_same<decltype(&nvcompBatchedZstdCompressGetTempSizeAsync), GetTempBytesSig>::value;
-
-template<bool UsesBytes>
-static inline nvcompStatus_t call_get_temp_size_async(size_t chunks, size_t gpu_chunk, nvcompBatchedZstdCompressOpts_t comp_opts, size_t * temp_out, cudaStream_t stream)
+// THE GPU ENCODER IS gzstd's OWN (v0.18.74): gzenc.cu, in place of nvCOMP's batched
+// zstd compressor, with the whole frame (Huffman literals, FSE sequences) coded on
+// the card.  MEASURED, 64 GiB of binaries / text from tmpfs, -3 --gpu-only to
+// /dev/null, against v0.18.73 (nvCOMP) on the 8-H100 server: eight cards 8.40 ->
+// 9.53 / 7.94 -> 8.75 GB/s at 0.80 -> 0.72 / 0.84 -> 0.79 host core-s/GB; ratio
+// 2.895 -> 3.248 / 2.545 -> 2.684 (zstd -3: 3.301 / 2.690).  One card gained less
+// (7.11 -> 7.37 / 6.86 -> 7.15) at MORE host CPU, which was the batch tuner settling
+// at 3-8 frames, not the encoder: see DeviceTune's window note.  Its frames are plain zstd frames from 1.4.4 on, without
+// the content checksum, which gpu_frame_set_checksum stamps as it did for nvCOMP's.
+// Its workspace is per stream and stops growing at 8 frames (182.6 MB each at
+// 16 MiB): a batch beyond 8 runs in waves of 8 on the stream.
+//
+// The workspace query.  The encoder answers zero for an empty batch or a chunk
+// above 16 MiB -- a refusal, not a VRAM shortage, which
+// allocate_stream_buffers keeps apart (StreamCtx::backend_refused).
+static inline size_t get_enc_temp_size(size_t chunks, size_t gpu_chunk)
 {
-  if constexpr (UsesBytes) { (void)stream; return nvcompBatchedZstdCompressGetTempSizeAsync(chunks, gpu_chunk, comp_opts, temp_out, chunks*gpu_chunk); }
-  else { return nvcompBatchedZstdCompressGetTempSizeAsync(chunks, gpu_chunk, comp_opts, temp_out, stream); }
-}
-static inline size_t get_nvcomp_temp_size(size_t chunks, size_t gpu_chunk, nvcompBatchedZstdCompressOpts_t comp_opts, cudaStream_t stream)
-{
-  // GZSTD_DEBUG_NVCOMP_REFUSE=1: answer as nvCOMP does on a card it has no code
-  // for (status 1000, measured on a GTX 1080 Ti), so the suite can see the
+  // GZSTD_DEBUG_GPU_REFUSE=1: answer as a backend with no code for the card does
+  // (status 1000, as nvCOMP answered on a GTX 1080 Ti), so the suite can see the
   // refusal reported as one rather than as a VRAM shortage.
-  static const bool refuse = std::getenv("GZSTD_DEBUG_NVCOMP_REFUSE") != nullptr;
+  static const bool refuse = std::getenv("GZSTD_DEBUG_GPU_REFUSE") != nullptr;
   if (refuse)
-    throw std::runtime_error("nvcompBatchedZstdCompressGetTempSizeAsync failed (status 1000)");
-  size_t t=0; nvcompStatus_t st = call_get_temp_size_async<NVCOMP_GETTEMP_USES_BYTES>(chunks, gpu_chunk, comp_opts, &t, stream);
-  if (st != nvcompSuccess) throw std::runtime_error("nvcompBatchedZstdCompressGetTempSizeAsync failed (status " + std::to_string(int(st)) + ")");
+    throw std::runtime_error("the GPU encoder refused its workspace (status 1000)");
+  const size_t t = gzenc_temp_bytes(chunks, gpu_chunk);
+  if (t == 0)
+    throw std::runtime_error("the GPU encoder refused a batch of " + std::to_string(chunks)
+                             + " x " + std::to_string(gpu_chunk) + " bytes");
   return t;
 }
 
@@ -44987,14 +45099,14 @@ struct StreamCtx {
   // Device memory: contiguous buffers split into per-subchunk slots
   void * d_in_base   = nullptr;   // input data (N * gpu_chunk bytes)
   void * d_out_base  = nullptr;   // compressed output (N * max_out_chunk bytes)
-  void * d_temp      = nullptr;   // nvCOMP temporary workspace
+  void * d_temp      = nullptr;   // the encoder's workspace (gzenc_temp_bytes)
 
-  // Device arrays: pointers and sizes for nvCOMP batched API
+  // Device arrays: pointers and sizes for the encoder's batched call
   void **         d_in_ptrs    = nullptr;
   void **         d_out_ptrs   = nullptr;
   size_t *        d_in_sizes   = nullptr;
   size_t *        d_comp_sizes = nullptr;
-  nvcompStatus_t* d_stats      = nullptr;
+  int *           d_stats      = nullptr;   // the encoder's per-frame status (0 = written)
   size_t          temp_bytes_used = 0;
 
   // --verify (gpu-only): decompress this batch back in VRAM and raw-byte-compare
@@ -45072,17 +45184,19 @@ struct StreamCtx {
   // shared GdsStagePool -- see the region producer in compress_nvcomp.)
   static constexpr size_t DSTAGE_MAX_READERS = 8;   // mirrors rd_threads' cap
   bool   host_pin_failed = false;    // could not pin even ONE staging slot
-  // nvCOMP REFUSED to size its workspace (v0.17.77).  That is not a memory
-  // shortage -- the query allocates nothing -- so halving the batch cannot fix
-  // it, and "insufficient VRAM" would be false.  MEASURED on a GTX 1080 Ti with
-  // 11 GiB free, which nvCOMP has no code for.  Holds nvCOMP's own message.
-  std::string nvcomp_refused;
+  // A GPU BACKEND REFUSED to size its workspace (v0.17.77).  That is not a memory
+  // shortage -- the query allocates nothing -- so "insufficient VRAM" would be
+  // false.  MEASURED on a GTX 1080 Ti with 11 GiB free, which nvCOMP had no code
+  // for.  Since v0.18.74 the compress workspace is the encoder's (gzenc.cu), which
+  // refuses only a batch or chunk outside its limits; --verify's decompression
+  // workspace is still nvCOMP's.  Holds the refusing call's own message.
+  std::string backend_refused;
 
   // Host-side vectors (mirroring device arrays for readback)
   std::vector<size_t>         h_in_sizes;
   std::vector<size_t>         h_comp_sizes;
   std::vector<uint32_t>       h_checksums;   // XXH64-low32 of each chunk's uncompressed data
-  std::vector<nvcompStatus_t> h_stats;
+  std::vector<int>            h_stats;
   std::vector<Task>           batch;
 
   // Configuration and state
@@ -45165,7 +45279,7 @@ struct StreamCtx {
   uint64_t pop_tune_epoch = 0;
 };
 
-static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size_t gpu_chunk, size_t max_out_chunk, nvcompBatchedZstdCompressOpts_t comp_opts, const Options & opt)
+static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size_t gpu_chunk, size_t max_out_chunk, const Options & opt)
 {
   C.per_stream_batch = per_stream_batch;
   C.gpu_chunk = gpu_chunk;
@@ -45180,18 +45294,18 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
 
-    // Get actual temp workspace size from nvCOMP (can be very large for big batches)
+    // The encoder's workspace for this batch (it stops growing at 8 frames).
     try {
-      temp_bytes = get_nvcomp_temp_size(per_stream_batch, gpu_chunk, comp_opts, C.stream);
+      temp_bytes = get_enc_temp_size(per_stream_batch, gpu_chunk);
     } catch (const std::exception & e) {
-      C.nvcomp_refused = e.what();   // see StreamCtx::nvcomp_refused
+      C.backend_refused = e.what();   // see StreamCtx::backend_refused
       return false;
     }
 
     size_t est_needed = per_stream_batch * gpu_chunk        // input
                       + per_stream_batch * max_out_chunk    // output
-                      + temp_bytes                          // nvCOMP temp workspace
-                      + per_stream_batch * (sizeof(void*)*2 + sizeof(size_t)*2 + sizeof(nvcompStatus_t));
+                      + temp_bytes                          // the encoder's workspace
+                      + per_stream_batch * (sizeof(void*)*2 + sizeof(size_t)*2 + sizeof(int));
     if (opt.gpu_verify) {
       // + decompressed buffer + ITS OWN decompression workspace.  This used to
       // add `temp_est`, the COMPRESSION workspace already counted above, which is
@@ -45204,8 +45318,8 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
       const nvcompStatus_t st = nvcompBatchedZstdDecompressGetTempSizeAsync(
           per_stream_batch, gpu_chunk, vopts, &vtb, per_stream_batch * gpu_chunk);
       if (st != nvcompSuccess) {
-        C.nvcomp_refused = "nvcompBatchedZstdDecompressGetTempSizeAsync failed (status "
-                           + std::to_string(int(st)) + ")";
+        C.backend_refused = "nvcompBatchedZstdDecompressGetTempSizeAsync failed (status "
+                            + std::to_string(int(st)) + ")";
         return false;
       }
       est_needed += per_stream_batch * gpu_chunk + vtb;
@@ -45258,7 +45372,7 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
   if (cudaMalloc(&C.d_out_ptrs,   sizeof(void*)          * C.per_stream_batch) != cudaSuccess) return false;
   if (cudaMalloc(&C.d_in_sizes,   sizeof(size_t)         * C.per_stream_batch) != cudaSuccess) return false;
   if (cudaMalloc(&C.d_comp_sizes, sizeof(size_t)         * C.per_stream_batch) != cudaSuccess) return false;
-  if (cudaMalloc(&C.d_stats,      sizeof(nvcompStatus_t) * C.per_stream_batch) != cudaSuccess) return false;
+  if (cudaMalloc(&C.d_stats,      sizeof(int) * C.per_stream_batch) != cudaSuccess) return false;
   if (g_gds_cout_active.load(std::memory_order_relaxed) && C.pack_owner) {
     // Sized to hold a whole batch's worth of worst-case output plus slack, so a
     // flush is rare relative to frames.  Registered once; registration is what
@@ -45371,6 +45485,7 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
     const uint64_t pin_t0 = now_ns();
     if (cudaHostAlloc(&C.h2d_pinned_base, pin_h2d_bytes,
                       cudaHostAllocDefault) != cudaSuccess) {
+      cudaGetLastError();   // handled by the pageable fallback
       C.h2d_pinned_base = nullptr;
       release_pinned(pin_h2d_bytes, opt);
       if (opt.verbosity >= V_VERBOSE) {
@@ -45871,7 +45986,7 @@ static bool gz_retake_vram_reserve(void ** reserve, size_t * reserve_bytes,
 
   1. WORKER (intake/submit): waits for an idle stream, pops a batch from
      the task queue (wait WITHOUT permits -> acquire -> non-blocking pop,
-     the v0.14.58 invariant), uploads H2D, launches the nvCOMP kernel
+     the v0.14.58 invariant), uploads H2D, launches the encoder (gzenc.cu)
      (+ the in-VRAM verify chain), records ev_done, and pushes the stream
      onto a FIFO for the drain thread.  Every wait is a CV or an OS-level
      block — there is no cudaStreamQuery poll and no yield spin.
@@ -45895,7 +46010,8 @@ static bool gz_retake_vram_reserve(void ** reserve, size_t * reserve_bytes,
   protocol itself so a worker blocked in intake is guaranteed to wake.
 ----------------------------------------------------------------------*/
 
-// nvCOMP's batched zstd compressor does NOT add the per-frame content checksum
+// The GPU encoder does NOT add the per-frame content checksum (nvCOMP's did not
+// either; gzenc.cu, its replacement since v0.18.74, leaves the flag clear for this)
 // that the CPU path emits (ZSTD_c_checksumFlag), so GPU/hybrid archives were not
 // self-verifying.  We add it ourselves: zstd's content checksum is the low 32
 // bits of XXH64(uncompressed_frame, 0), computed by the local xxh:: implementation.
@@ -46386,7 +46502,7 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
   // H2D, kernel and D2H measured as three SERIAL stages summing to 98 ms/batch
   // instead of overlapping, and why --gpu-streams=2 bought nothing: a second
   // context cannot overlap anything through a device-wide barrier.
-  checkCuda(cudaMemcpyAsync(C.h_stats.data(), C.d_stats, sizeof(nvcompStatus_t)*C.filled, cudaMemcpyDeviceToHost, C.stream), "cudaMemcpyAsync(D2H statuses)");
+  checkCuda(cudaMemcpyAsync(C.h_stats.data(), C.d_stats, sizeof(int)*C.filled, cudaMemcpyDeviceToHost, C.stream), "cudaMemcpyAsync(D2H statuses)");
   checkCuda(cudaMemcpyAsync(C.h_comp_sizes.data(), C.d_comp_sizes, sizeof(size_t)*C.filled, cudaMemcpyDeviceToHost, C.stream), "cudaMemcpyAsync(D2H comp_sizes)");
   checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(D2H meta)");
   gpu_verify_check(C, opt);
@@ -46408,7 +46524,9 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
   // Throwing from inside the readback window below would unwind with a transfer
   // still in flight into a frame buffer the unwind is about to release.
   for (size_t i=0;i<C.filled;++i)
-    if (C.h_stats[i] != nvcompSuccess) throw std::runtime_error("nvCOMP per-chunk status != nvcompSuccess");
+    if (C.h_stats[i] != 0)
+      throw std::runtime_error("the GPU encoder failed frame " + std::to_string(C.batch[i].seq)
+                               + " (status " + std::to_string(C.h_stats[i]) + ")");
 
   // ---- PURE PEER-TO-PEER OUTPUT: pack in VRAM, write VRAM -> NVMe ----------
   // No D2H, no host buffer, no ResultStore, no writer thread.  Frames are
@@ -46799,7 +46917,7 @@ static void gpu_worker(
     uint64_t probe_ns = 0, malloc_ns = 0;  // accumulated across streams
     const size_t host_chunk_bytes = std::max<size_t>(1, opt.chunk_mib) * ONE_MIB;
     const size_t gpu_chunk = std::min(host_chunk_bytes, GPU_SUBCHUNK_MAX);
-    nvcompBatchedZstdCompressOpts_t comp_opts = nvcompBatchedZstdCompressDefaultOpts; size_t max_out_chunk=0;
+    size_t max_out_chunk = 0;   // the encoder's bound on one frame, set below
     {
       // One device at a time — see g_gpu_ctx_init_m.  The lock covers ONLY
       // context creation: cudaSetDevice is lazy, so cudaFree(0) is what forces
@@ -46833,7 +46951,10 @@ static void gpu_worker(
     const size_t tune_alloc_want = tune ? tune->alloc_want : size_t(0);
     gz_gpu_watch_enter(watch.get(), "setting up its buffers and streams", "setup");
     if (watch) gz_gpu_hang_hook(*watch, "setup");
-    checkNvcomp(nvcompBatchedZstdCompressGetMaxOutputChunkSize(gpu_chunk, comp_opts, &max_out_chunk), "nvcompBatchedZstdCompressGetMaxOutputChunkSize");
+    max_out_chunk = gzenc_max_output_bytes(gpu_chunk);   // without the 4-byte trailer
+    if (max_out_chunk == 0)
+      throw std::runtime_error("the GPU encoder has no output bound for a "
+                               + std::to_string(gpu_chunk) + "-byte chunk");
     const uint64_t ctx_done_ns = now_ns();  // cudaSetDevice forced context creation
     size_t stream_count = std::max<size_t>(1, opt.gpu_streams);
     // SIX STREAMS ONLY WHERE A THIRD WOULD FIT (v0.18.36, DEFAULT_GPU_WIDE_STREAMS).
@@ -46842,20 +46963,22 @@ static void gpu_worker(
     // trimmed to two afterwards would leave those two a third of the batch the
     // two-stream default gives them (review, v0.18.36).  The third stream sees
     // what the first two left -- at most two shares -- and must hold
-    // WIDE_EXTRA_STREAM_MIN_BATCH frames: input, output and nvCOMP's workspace,
+    // WIDE_EXTRA_STREAM_MIN_BATCH frames: input, output and the encoder's workspace,
     // and --verify's slab.  The guard in the loop below stays as the backstop
     // for what this does not model (the peer-to-peer pack).
     if (opt.gpu_streams_wide && !opt.gpu_streams_user_set && !opt.gpu_batch_user_set
         && stream_count > DEFAULT_GPU_STREAMS) {
       size_t free_b = 0, total_b = 0;
       bool fits = false;
-      if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > 0) {
+      const cudaError_t mem_status = cudaMemGetInfo(&free_b, &total_b);
+      if (mem_status != cudaSuccess) cudaGetLastError();   // handled by staying at two streams
+      if (mem_status == cudaSuccess && free_b > 0) {
         try {
           const size_t n = WIDE_EXTRA_STREAM_MIN_BATCH;
           const double frac = std::max(0.05, std::min(0.95, opt.gpu_mem_fraction / double(stream_count)));
           double need = double(n) * double(gpu_chunk + max_out_chunk)
-                      + double(get_nvcomp_temp_size(n, gpu_chunk, comp_opts, cudaStream_t{}))
-                      + double(n) * (sizeof(void*) * 2 + sizeof(size_t) * 2 + sizeof(nvcompStatus_t));
+                      + double(get_enc_temp_size(n, gpu_chunk))
+                      + double(n) * (sizeof(void*) * 2 + sizeof(size_t) * 2 + sizeof(int));
           if (opt.region_staged()) need += double(n) * sizeof(unsigned int);
           if (opt.gpu_verify) {
             // --verify's slab and its own decompression workspace, as the search counts them.
@@ -46870,7 +46993,7 @@ static void gpu_worker(
           }
           fits = need <= double(free_b) * (1.0 - 2.0 * frac) * frac;
         } catch (const std::exception &) {
-          fits = false;                   // nvCOMP would not size it: stay at two
+          fits = false;                   // the encoder would not size it: stay at two
         }
       }
       if (!fits) {
@@ -46951,17 +47074,18 @@ static void gpu_worker(
                   "cudaEventCreate(checksum)");
       }
       // Calculate how many subchunks this stream can hold based on free VRAM.
-      // nvCOMP temp workspace can be very large (e.g., 5 GiB for batch=200),
-      // so we use binary search to find the largest batch that fits in VRAM.
+      // The workspace was nvCOMP's until v0.18.74 (5 GiB at batch=200); the
+      // encoder's stops at 8 frames' worth, but the search is the same.
       const uint64_t probe_t0 = now_ns();
       size_t free_b = 0, total_b = 0;
       if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b == 0) {
+        cudaGetLastError();   // handled by trying one frame
         C.per_stream_batch = 1;
       } else {
         // Binary search for largest batch that fits
         size_t lo = 1, hi = std::min(per_stream_cap, HARD_BATCH_CAP);
         size_t best = 1;
-        bool sized_any = false;         // nvCOMP answered for at least one size
+        bool sized_any = false;         // the encoder answered for at least one size
         bool fit_any = false;           // at least one answered size passed the VRAM check
         bool vram_rejected = false;
         bool verify_refused = false;
@@ -46970,14 +47094,14 @@ static void gpu_worker(
           size_t mid = lo + (hi - lo) / 2;
           // Estimate total VRAM for this batch size
           size_t temp_est = 0;
-          try { temp_est = get_nvcomp_temp_size(mid, gpu_chunk, comp_opts, C.stream); }
+          try { temp_est = get_enc_temp_size(mid, gpu_chunk); }
           catch (const std::exception & e) { refused = e.what(); hi = mid - 1; continue; }
           sized_any = true;
           size_t est = mid * (gpu_chunk + max_out_chunk)
                      + temp_est
-                     + mid * (sizeof(void*)*2 + sizeof(size_t)*2 + sizeof(nvcompStatus_t));
+                     + mid * (sizeof(void*)*2 + sizeof(size_t)*2 + sizeof(int));
           // COUNT WHAT THE CONSUMER WILL ALSO ALLOCATE.  This estimate covered
-          // input, output, nvCOMP temp and the base metadata, and then bringup
+          // input, output, the encoder's temp and the base metadata, and then bringup
           // allocated two more things it never modelled -- so "the largest batch
           // that fits" was chosen against a number that was not the footprint.
           // It does not overrun (a failed allocation still halves the batch),
@@ -47040,7 +47164,7 @@ static void gpu_worker(
           // Not a fit at all: batch=1 below is the search's starting value, not
           // a size anything confirmed.  The allocation reports the refusal.
           vlog(V_VERBOSE, opt, "[GPU" + std::to_string(device_id) + "/S" + std::to_string(s)
-               + "] nvCOMP could not size any batch (" + refused + ")\n");
+               + "] the GPU encoder could not size any batch (" + refused + ")\n");
         } else if (fit_any && best < per_stream_cap) {
           // Always report when user explicitly set batch size; otherwise only at -v
           int min_verb = opt.gpu_batch_user_set ? V_NORMAL : V_VERBOSE;
@@ -47051,7 +47175,7 @@ static void gpu_worker(
                      ? "VRAM-fit" : "batch limit")
                << ": batch=" << best << " (requested " << per_stream_cap
                << ", free=" << (free_b / ONE_MIB) << " MiB)";
-            if (!refused.empty()) os << "; nvCOMP refused larger candidates (" << refused << ")";
+            if (!refused.empty()) os << "; the GPU encoder refused larger candidates (" << refused << ")";
             if (verify_refused) os << "; nvCOMP verify workspace query refused larger candidates";
             if (vram_rejected && (!refused.empty() || verify_refused))
               os << "; VRAM also rejected candidates";
@@ -47073,13 +47197,14 @@ static void gpu_worker(
       // VRAM was exhausted, and that there is no CPU fallback -- the middle one
       // being false.
       bool host_pin_hopeless = false;
-      std::string nvcomp_refused;     // the last attempt's refusal, if it was one
-      while (!allocate_stream_buffers(C, C.per_stream_batch, gpu_chunk, max_out_chunk, comp_opts, opt)) {
+      std::string backend_refused;    // the last attempt's refusal, if it was one
+      while (!allocate_stream_buffers(C, C.per_stream_batch, gpu_chunk, max_out_chunk, opt)) {
         // Free any partial allocations from the failed attempt
         const bool pin_hopeless = C.host_pin_failed;
-        nvcomp_refused = C.nvcomp_refused;
-        C.nvcomp_refused.clear();
+        backend_refused = C.backend_refused;
+        C.backend_refused.clear();
         free_stream_buffers_only(C, opt);
+        cudaGetLastError();   // handled by reducing the batch or dropping the stream
         if (pin_hopeless) {
           // See host_pin_failed: halving the batch cannot change a fixed host
           // pinning request, so stop instead of spending six more attempts
@@ -47114,16 +47239,16 @@ static void gpu_worker(
           if (C.stream) { cudaStreamDestroy(C.stream); C.stream = nullptr; }
           break;
         }
-        // Keep halving even on a refusal: a batch too large for nvCOMP's limits
-        // is refused too, and a smaller one may then be accepted.
+        // Keep halving even on a refusal: --verify's nvCOMP query may still
+        // succeed at a smaller batch.
         C.per_stream_batch = std::max<size_t>(1, C.per_stream_batch/2);
         {
           int min_verb = opt.gpu_batch_user_set ? V_NORMAL : V_VERBOSE;
           if (opt.verbosity >= min_verb) {
             std::ostringstream os;
             os << "[GPU" << device_id << "/S" << s << "] "
-               << (nvcomp_refused.empty() ? "VRAM insufficient"
-                                          : "nvCOMP refused the batch (" + nvcomp_refused + ")")
+               << (backend_refused.empty() ? "VRAM insufficient"
+                                           : "the GPU backend refused the batch (" + backend_refused + ")")
                << ", reducing batch to " << C.per_stream_batch;
             vlog(min_verb, opt, os.str() + "\n");
           }
@@ -47137,9 +47262,9 @@ static void gpu_worker(
           std::string skip_msg = host_pin_hopeless
               ? "[GPU" + std::to_string(device_id)
                 + "] skipping device: no host staging buffer could be pinned"
-              : !nvcomp_refused.empty()
-              ? "[GPU" + std::to_string(device_id) + "] skipping device: nvCOMP refused "
-                "even batch=1 (" + nvcomp_refused + "); not a VRAM shortage"
+              : !backend_refused.empty()
+              ? "[GPU" + std::to_string(device_id) + "] skipping device: the GPU backend refused "
+                "even batch=1 (" + backend_refused + "); not a VRAM shortage"
               : "[GPU" + std::to_string(device_id)
                 + "] insufficient VRAM for even 1 stream at batch=1  skipping device"
               + (opt.gds_only ? "  (under --gds-only this is usually the BAR1"
@@ -47268,7 +47393,7 @@ static void gpu_worker(
       vlog(V_VERBOSE, opt, "[GPU" + std::to_string(device_id)
            + "] freeing VRAM reserve (" + std::to_string(vram_reserve_bytes / ONE_MIB)
            + " MiB) " + why + "\n");
-      cudaFree(vram_reserve);
+      checkCuda(cudaFree(vram_reserve), "cudaFree(compress VRAM reserve)");
       vram_reserve = nullptr;
       vram_reserve_bytes = 0;
       return true;
@@ -47457,7 +47582,7 @@ static void gpu_worker(
       // a run (TuneRun::explore_ok is false here); the --adapt profile moves
       // the next run's allocation instead.
       if (tune) {
-        (void)device_tune_tick(*tune, opt, m);
+        (void)device_tune_tick(*tune, opt, m, gpu_failures);
         if (sched) sched->set_gpu_batch_size(tune->batch_size.load(std::memory_order_relaxed),
                                              device_id);
       }
@@ -48046,7 +48171,7 @@ static void gpu_worker(
         checkCuda(cudaMemcpyAsync(C.d_in_sizes, C.h_in_sizes.data(), sizeof(size_t)*C.filled, cudaMemcpyHostToDevice, C.stream), "cudaMemcpyAsync(d_in_sizes)");
         // Recorded AFTER the d_in_sizes copy: the checksum kernel reads those
         // sizes, and ck_stream orders itself against this event.
-        cudaEventRecord(C.ev_h2d_end, C.stream);
+        checkCuda(cudaEventRecord(C.ev_h2d_end, C.stream), "cudaEventRecord(H2D done)");
         // --gds-only: the content checksum the host used to compute during
         // staging.  MUST follow the d_in_sizes copy above — the kernel reads
         // those sizes — and both are on C.stream, which is what orders them.
@@ -48060,11 +48185,13 @@ static void gpu_worker(
           // batch -- roughly 2 s of a 4.2 s run.  The host hashing it replaces
           // runs on idle cores while the copy is in flight and costs nothing.
           // ck_stream waits for the input to be staged, then runs ALONGSIDE
-          // nvCOMP, which only reads the same buffer.
+          // the encoder, which only reads the same buffer.
           checkCuda(cudaStreamWaitEvent(C.ck_stream, C.ev_h2d_end, 0),
                     "cudaStreamWaitEvent(checksum <- staging)");
           gzx_launch_xxh64(C.d_in_base, C.gpu_chunk, C.d_in_sizes, C.filled,
                            C.d_checksums, C.ck_stream);
+          // Check the side-stream launch here. An encoder retry cannot fill d_checksums.
+          checkCuda(cudaGetLastError(), "gzx_xxh64 launch (compress checksum)");
           checkCuda(cudaMemcpyAsync(C.h_ck_pinned, C.d_checksums,
                                     sizeof(unsigned int) * C.filled,
                                     cudaMemcpyDeviceToHost, C.ck_stream),
@@ -48072,7 +48199,7 @@ static void gpu_worker(
           checkCuda(cudaEventRecord(C.ck_done, C.ck_stream), "cudaEventRecord(checksum)");
           // NOTE: C.stream is joined to ck_done AFTER the compressor is enqueued,
           // not here.  Waiting at this point would order the join ahead of the
-          // nvCOMP launch in program order and serialise them again -- which is
+          // encoder's launch in program order and serialise them again -- which is
           // exactly what the first attempt did, buying 0.3 s of an expected 2 s.
         }
 
@@ -48108,8 +48235,8 @@ static void gpu_worker(
         // copy, but the bytes this launch reads live in d_in_base, and a second
         // launch just overwrites d_out_base.  So surrender the reserve and go
         // again before letting the throw abort the output and rebuild on CPU.
-        auto launch_compress = [&]() {
-          return nvcompBatchedZstdCompressAsync(
+        auto launch_compress = [&]() -> cudaError_t {
+          return static_cast<cudaError_t>(gzenc_compress_async(
             (const void * const *)C.d_in_ptrs,
             (const size_t *)C.d_in_sizes,
             C.gpu_chunk,
@@ -48118,19 +48245,18 @@ static void gpu_worker(
             C.temp_bytes_used,
             (void * const *)C.d_out_ptrs,
             C.d_comp_sizes,
-            nvcompBatchedZstdCompressDefaultOpts,
             C.d_stats,
-            C.stream);
+            C.stream));
         };
-        nvcompStatus_t cst = launch_compress();
+        cudaError_t cst = launch_compress();
         if ((g_debug_fail_compress_launch.load(std::memory_order_relaxed) != 0
              || g_debug_fail_compress_launch_after.load(std::memory_order_relaxed) >= 0)
             && gz_debug_compress_launch_miss())
-          cst = nvcompErrorCudaError;          // test-only, see the global
-        if (cst != nvcompSuccess
+          cst = cudaErrorMemoryAllocation;     // test-only, see the global
+        if (cst != cudaSuccess
             && surrender_vram_reserve("to retry the compress launch"))
-          cst = launch_compress();
-        checkNvcomp(cst, "nvcompBatchedZstdCompressAsync");
+          cst = launch_compress();             // (the encoder takes its launch error off the thread)
+        checkCuda(cst, "gzenc_compress_async (the GPU encoder's launch)");
         // --gds-only: the checksum kernel has been running on ck_stream since
         // the input was staged.  Join it now that the compressor is enqueued:
         // both read d_in_base and neither writes it, so they overlap, and the
@@ -49263,7 +49389,7 @@ static void compress_nvcomp(FILE * in, FILE * out, const Options & opt, Meter * 
 
   if (opt.verbosity >= V_VERBOSE && (opt.level_user_set || opt.fast_flag || opt.best_flag))
     vlog(V_VERBOSE, opt,
-         "note: GPU uses fixed compression; CPU frames honor level "
+         "note: the GPUs compress at a fixed level 3; CPU frames honor level "
          + std::to_string(opt.level) + "\n");
 
   // ---- Determine chunk size ----
@@ -49271,7 +49397,7 @@ static void compress_nvcomp(FILE * in, FILE * out, const Options & opt, Meter * 
   size_t chosen_mib = opt.chunk_user_set ? opt.chunk_mib : 16;
 
   // Ultra levels need chunk >= window size for CPU workers in hybrid mode.
-  // GPU workers use nvCOMP (fixed level), but CPU rescue/hybrid workers use zstd.
+  // GPU workers use gzstd's encoder (a fixed level 3), CPU rescue/hybrid workers zstd.
   {
     size_t ultra_min = ultra_min_chunk_mib(opt.level, opt.ultra);
     if (ultra_min > 0 && chosen_mib < ultra_min && !opt.gpu_only) {
@@ -63009,11 +63135,11 @@ static int gzstd_main(int argc, char ** argv)
       os << "compression level: " << opt.level
          << (opt.ultra && opt.level >= 20 ? " (ultra)" : "");
     } else if (opt.gpu_only) {
-      os << "compression: GPU (nvCOMP, fixed level)";
+      os << "compression: GPU (gzstd's encoder, fixed level 3)";
     } else {
       os << "compression level: " << opt.level
          << (opt.ultra && opt.level >= 20 ? " (ultra)" : "")
-         << " (CPU frames); GPU uses fixed nvCOMP level";
+         << " (CPU frames); the GPUs compress at a fixed level 3";
     }
 #else
     os << "compression level: " << opt.level
@@ -69282,15 +69408,15 @@ static Options parse_args(int argc, char ** argv)
     }
     opt.ultra = true;   // as zstd's CLI: --patch-from allows levels 20-22 without --ultra
   }
-  // --long and --zstd= on COMPRESSION are CPU work, the -D rule below: nvCOMP
-  // has neither long-distance matching nor zstd's parameters, and a frame from
-  // it would silently lack what was asked for.  On decompression --long only
+  // --long and --zstd= on COMPRESSION are CPU work, the -D rule below: the GPU
+  // encoder has neither long-distance matching nor zstd's parameters, and a frame
+  // from it would silently lack what was asked for.  On decompression --long only
   // sets the window limit, and --zstd= means nothing (zstd ignores it there too).
   if ((opt.long_wlog || opt.zparams_set) && opt.mode == Mode::COMPRESS) {
     const std::string flag = opt.max_flag ? "--max" : opt.long_wlog ? "--long" : "--zstd=";
     const std::string why = opt.long_wlog && !opt.max_flag
-                          ? " (nvCOMP has no long-distance matching)"
-                          : " (nvCOMP takes none of zstd's parameters)";
+                          ? " (the GPU encoder has no long-distance matching)"
+                          : " (the GPU encoder takes none of zstd's parameters)";
     if (opt.gds_only)     die_usage(flag + " is incompatible with --gds-only" + why);
     if (opt.direct_stage) die_usage(flag + " is incompatible with --direct-stage" + why);
     if (opt.gpu_only)     die_usage(flag + " is incompatible with --gpu-only" + why);
@@ -69303,13 +69429,15 @@ static Options parse_args(int argc, char ** argv)
     opt.backend_user_set = true;
   }
   if (!opt.dict_path.empty() || !opt.patch_from.empty()) {
-    // nvCOMP takes no dictionary in either direction, so this is CPU work.  A
+    // The GPUs take no dictionary in either direction (the encoder has none, and
+    // nvCOMP decodes without one), so this is CPU work.  A
     // backend the user NAMED is refused rather than overridden (the
     // --sliding-window precedent); otherwise it picks CPU-only, and
     // backend_user_set keeps apply_backend_defaults from undoing that.
     const std::string flag = opt.dict_path.empty() ? "--patch-from" : "-D";
-    const std::string why = std::string(" (nvCOMP cannot ")
-        + (opt.mode == Mode::COMPRESS ? "compress" : "decode") + " with a dictionary)";
+    const std::string why = opt.mode == Mode::COMPRESS
+        ? std::string(" (the GPU encoder cannot compress with a dictionary)")
+        : std::string(" (nvCOMP cannot decode with a dictionary)");
     if (opt.gds_only)     die_usage(flag + " is incompatible with --gds-only" + why);
     if (opt.direct_stage) die_usage(flag + " is incompatible with --direct-stage" + why);
     if (opt.gpu_only)     die_usage(flag + " is incompatible with --gpu-only" + why);

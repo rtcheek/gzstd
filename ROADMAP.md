@@ -1341,7 +1341,7 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     (a) ~~**A hybrid compress's CPU pool is not gated.**~~  DONE v0.18.72, by the other route: measured, a bigger
     hybrid pool is WORSE at -19 (-T254 15.7-17.1 s against 11.7-14.3 at 96, 8 GiB of /usr, 8 H100s): more workers
     take more slow frames, and the CPU had taken 132 before the first GPU batch.  The GPUs' frames are about -3's
-    (nvCOMP's one fixed level), so hybrid gives a level above 3 neither its ratio nor GPU speed.  The owner chose:
+    (the GPU encoder's one fixed level: nvCOMP's, and from v0.18.74 gzstd's own at the same level), so hybrid gives a level above 3 neither its ratio nor GPU speed.  The owner chose:
     a level named above 3 with no backend is --cpu-only (option A of three; B, a GPU backup copy of the CPU's
     in-flight frames with cancellation, was not taken).  What would change this: a GPU encoder at zstd's levels
     (the GPU-encoder idea), which no library offers.
@@ -1499,7 +1499,8 @@ split one PCIe link).
   - Run 3 predicted 21.5 s on 2 cards, chose 2, and ran 17.7 s.
 
   One caveat: run 1's rate was depressed by the source latch fixed in v0.18.1.
-- The kernel is nvCOMP's. Chunk size and batch shape are the only levers we own.
+- The kernel was nvCOMP's, so chunk size and batch shape were the only levers we owned.  Since
+  v0.18.74 the compress kernel is gzstd's own (gzenc.cu); decode is still nvCOMP's.
 
 ### The decision this section exists to force
 
