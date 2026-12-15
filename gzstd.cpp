@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.18.74";
+static constexpr const char * GZSTD_VERSION = "0.18.75";
 //
 // Architecture overview:
 //
@@ -195,8 +195,8 @@ static int gz_try_pool(std::vector<std::thread> & v, int n, F && start)
 
 #ifdef HAVE_NVCOMP
  #include <cuda_runtime.h>
- #include <nvcomp/zstd.h>
  #include "gzenc.h"      // gzstd's own GPU zstd encoder (gzenc.cu, v0.18.74)
+ #include "gzdec.h"      // gzstd's own GPU zstd decoder (gzdec.cu, v0.18.75)
 
 /*======================================================================
  THE OLDEST GPU THIS BUILD RUNS ON (v0.17.77)
@@ -18834,6 +18834,132 @@ struct default_init_allocator : frame_allocator<T> {
 using FrameVec = std::vector<char, default_init_allocator<char>>;
 using FrameBuf = std::shared_ptr<FrameVec>;
 
+#ifdef HAVE_NVCOMP
+/*---- Registered output slots for the GPU decoders (v0.18.75) ------------------
+ A decoded frame's D2H into an ordinary FrameVec goes through the driver's bounce
+ buffer and holds the calling thread: 23 GB/s on a PCIe Gen5 card, measured with
+ 2 GiB copies.  Into page-locked memory the same copy runs at 55.6 GB/s.  A
+ pinned staging slab plus a host copy into the FrameVec (--pinned) LOSES, at
+ 14.6 GB/s, because the copy costs more than the DMA saves.  So the decoders
+ register the output buffers themselves, once each, and the writer consumes them
+ in place with no copy at all.  -d --gpu-only on 64 GiB: one card 8.9 -> 11.7
+ GB/s, the default three cards 12.3 -> 15.7, with less host CPU per byte.
+
+ NEVER UNREGISTERED AND NEVER GIVEN BACK TO FrameMem.  A slot's last owner (often
+ the writer thread) returns it to the idle list below.  Two reasons:
+  - FrameMem evicts a cached block with MADV_DONTNEED or munmap.  The address then
+    gets fresh pages while the driver keeps DMAing into the old pinned ones -- a
+    D2H that lands nowhere the writer reads, after the device checksum passed.
+  - Unregistering is a driver call, and the writer must make none: a card that
+    stops answering (the case the decompress reclaimer exists for) would hang it.
+ So every CUDA call here runs on a GPU worker thread, at registration.  The bytes
+ retained are capped at an eighth of the RAM available at first use (the
+ --direct-stage lanes' share) and serve every later stream, file and archive of
+ the run.  Not charged to the --pinned budget, which governs that flag's slab.
+------------------------------------------------------------------------------*/
+static constexpr size_t GZ_PINNED_SLOT_BYTES = GPU_SUBCHUNK_MAX;
+struct GzPinnedSlot { FrameVec v; char * base = nullptr; size_t bytes = 0; };
+struct GzPinnedSlots {
+  std::mutex m;
+  // Capacity reserved at each registration, so the return path never allocates.
+  std::vector<GzPinnedSlot *> idle;
+  uint64_t registered = 0;   // bytes registered, ever; never unregistered
+  uint64_t cap = 0;          // set at first use
+  size_t   slots = 0;        // slots registered, ever
+  bool     refused = false;  // a registration failed, or a slot moved: stop
+  const char * why = nullptr; // why refused, for -vv (a static string)
+};
+static GzPinnedSlots & g_pinned_slots = *new GzPinnedSlots;   // leaked: see above
+
+struct GzPinnedSlotRelease {
+  bool reuse = true;
+
+  void operator()(GzPinnedSlot * s) const noexcept {
+    if (!reuse) return;
+    std::lock_guard<std::mutex> lk(g_pinned_slots.m);
+    if (s->v.data() != s->base || s->v.capacity() != s->bytes) {
+      // The vector changed storage. Keep this slot out of circulation.
+      g_pinned_slots.refused = true;
+      g_pinned_slots.why = "a slot's storage moved";
+      return;
+    }
+    s->v.clear();                       // keeps the storage
+    g_pinned_slots.idle.push_back(s);   // within the reserved capacity: no throw
+  }
+};
+
+// The stream failed before confirming that its host destination was safe.
+// Retire the registration before dropping the producer's reference. The slot
+// is still charged to the process cap, and its address stays live for CUDA.
+static void gz_retire_pinned_slot(const FrameBuf & buf) noexcept {
+  if (auto * release = std::get_deleter<GzPinnedSlotRelease>(buf))
+    release->reuse = false;
+}
+
+// A registered output buffer, empty, with GZ_PINNED_SLOT_BYTES of capacity; or null
+// (the cap is reached, or a registration failed) and the caller uses an ordinary
+// FrameVec.  Call on a GPU worker thread, with its device current.  A slot must
+// never grow: resize it only up to GZ_PINNED_SLOT_BYTES.
+static FrameBuf gz_pinned_out_slot() {
+  GzPinnedSlots & P = g_pinned_slots;
+  GzPinnedSlot * s = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(P.m);
+    if (!P.idle.empty()) { s = P.idle.back(); P.idle.pop_back(); }
+    else {
+      if (P.refused) return nullptr;
+      if (P.cap == 0) {
+        const uint64_t avail = get_available_ram_bytes();
+        P.cap = (avail ? avail : uint64_t(8) << 30) / 8;
+      }
+      if (P.registered + GZ_PINNED_SLOT_BYTES > P.cap) return nullptr;
+      try { P.idle.reserve(P.slots + 1); } catch (...) { return nullptr; }
+      P.registered += GZ_PINNED_SLOT_BYTES;   // claimed now; given back on failure
+      ++P.slots;
+    }
+  }
+  if (!s) {
+    // Pin outside the lock: 16 MiB takes milliseconds.  Portable: a slot one device
+    // registered serves every device's later streams.
+    GzPinnedSlot * ns = nullptr;
+    bool ok = false;
+    const char * why = "out of host memory";
+    try {
+      ns = new GzPinnedSlot;
+      ns->v.reserve(GZ_PINNED_SLOT_BYTES);
+      ns->base = ns->v.data();
+      ns->bytes = ns->v.capacity();
+      const cudaError_t st = cudaHostRegister(ns->base, ns->bytes, cudaHostRegisterPortable);
+      ok = st == cudaSuccess;
+      if (!ok) { why = cudaGetErrorString(st); (void)cudaGetLastError(); }
+    } catch (...) {}
+    if (!ok) {
+      delete ns;                              // never registered: FrameMem may have it
+      std::lock_guard<std::mutex> lk(P.m);
+      P.registered -= GZ_PINNED_SLOT_BYTES; --P.slots;
+      P.refused = true;
+      P.why = why;
+      return nullptr;
+    }
+    s = ns;
+  }
+  // The owner returns the slot; the FrameBuf aliases its vector.  If the control
+  // block cannot be allocated, the constructor itself calls the release.
+  std::shared_ptr<GzPinnedSlot> owner(s, GzPinnedSlotRelease{});
+  return FrameBuf(owner, &s->v);
+}
+
+// For -vv: "N in the process", and why registration stopped if it did.
+static std::string gz_pinned_slot_summary() {
+  std::lock_guard<std::mutex> lk(g_pinned_slots.m);
+  std::string s = std::to_string(g_pinned_slots.slots) + " in the process";
+  if (g_pinned_slots.refused)
+    s += std::string(" (registration stopped: ")
+         + (g_pinned_slots.why ? g_pinned_slots.why : "unknown") + ")";
+  return s;
+}
+#endif
+
 /*---- -D / --patch-from: the run's dictionary --------------------------------
  Loaded ONCE in gzstd_main (load_dictionaries), before any thread exists, and
  never freed: everything here lives exactly as long as the process.  die() ends
@@ -31776,9 +31902,34 @@ static Containment fd_containment(int start_fd,
 #ifdef HAVE_NVCOMP
 // Defined with the other GPU machinery far below (global scope, internal
 // linkage); forward-declared here so tarx::PoolGpuDecoder can reuse the same
-// throw-on-error CUDA/nvCOMP checks.
+// throw-on-error CUDA checks.
 static void checkCuda(cudaError_t st, const char * msg);
-static void checkNvcomp(nvcompStatus_t st, const char * msg);
+// gzstd's own GPU decoder (gzdec.cu, v0.18.75; nvCOMP's until then) takes at most
+// GZ_DEC_MAX_BATCH frames a launch.  A larger batch (--gpu-batch reaches 1024) runs
+// as consecutive launches on the same stream, which share one workspace sized for
+// the largest launch.  Every GPU decode path calls these two.
+static constexpr size_t GZ_DEC_MAX_BATCH = 512;
+// The workspace a batch of n frames of at most max_out bytes needs: host arithmetic,
+// no device query and no wait.  0 when the decoder refuses the shape (no frames, or
+// a frame above 16 MiB, which the readers never send it).
+static inline size_t gz_dec_temp_bytes(size_t n, size_t max_out, size_t total_out) {
+  const size_t k = std::min(n, GZ_DEC_MAX_BATCH);
+  if (k == 0) return 0;
+  return gzdec_temp_bytes(k, max_out, std::min(total_out, k * max_out));
+}
+static inline cudaError_t gz_dec_async(const void * const * d_in, const size_t * d_in_sizes,
+                                       const size_t * d_caps, size_t * d_out_sizes, size_t n,
+                                       void * d_temp, size_t temp_bytes, void * const * d_out,
+                                       int * d_statuses, cudaStream_t stream) {
+  for (size_t i = 0; i < n; i += GZ_DEC_MAX_BATCH) {
+    const size_t k = std::min(GZ_DEC_MAX_BATCH, n - i);
+    const cudaError_t e = gzdec_decompress_async(d_in + i, d_in_sizes + i, d_caps + i,
+                                                 d_out_sizes + i, k, d_temp, temp_bytes,
+                                                 d_out + i, d_statuses + i, stream);
+    if (e != cudaSuccess) return e;
+  }
+  return cudaSuccess;
+}
 // The device content-checksum kernel (gpuverify.cu), which the pool decoder
 // shares with the streaming decompressor (v0.18.69).
 extern "C" void gzx_launch_xxh64(const void * base, size_t stride,
@@ -36015,22 +36166,21 @@ static FrameBuf decode_seek_frame(int fd,
 // {FrameBufs} on a GPU-rich box whose few CPU decoders would otherwise leave the
 // streams idle.  Its checksum and its waits are the streaming worker's, though
 // (v0.18.69): see d_ck.
-// nvCOMP zstd decode is capped at GPU_SUBCHUNK_MAX per chunk, so the caller
+// GPU zstd decode is capped at GPU_SUBCHUNK_MAX per chunk, so the caller
 // must route any frame with a larger decompressed size to the CPU path; this
 // decoder assumes every k it is handed decompresses to <= GPU_SUBCHUNK_MAX.
 struct PoolGpuDecoder {
   int device_id = -1;
   cudaStream_t stream{};
-  size_t cap_batch    = 0;   // most frames per nvCOMP call (VRAM-fit clamped)
+  size_t cap_batch    = 0;   // most frames per batch (VRAM-fit clamped)
   size_t stride_comp  = 0;   // per-slot compressed-input bytes (256-aligned)
   size_t stride_decomp = 0;  // per-slot decompressed-output bytes (256-aligned)
-  size_t max_usz      = 0;   // the largest frame, as nvCOMP's temp query wants it
-  size_t temp_bytes   = 0;   // current nvCOMP workspace size (grows on demand)
+  size_t temp_bytes   = 0;
 
   void *  d_comp = nullptr, * d_decomp = nullptr, * d_temp = nullptr;
   void ** d_comp_ptrs = nullptr, ** d_decomp_ptrs = nullptr;
   size_t * d_comp_sizes = nullptr, * d_decomp_sizes = nullptr, * d_actual = nullptr;
-  nvcompStatus_t * d_stats = nullptr;
+  int * d_stats = nullptr;            // per-frame GZDEC_* status
   // THE CONTENT CHECKSUM IS HASHED ON THE DEVICE (v0.18.69, ROADMAP 49(b)), as the
   // streaming decompressor has done all along: until then every frame this
   // decoder brought back was hashed again on the host, a pass over its bytes on
@@ -36051,7 +36201,7 @@ struct PoolGpuDecoder {
   cudaEvent_t done_ev{};
 
   std::vector<size_t> h_comp_sizes, h_decomp_sizes, h_actual;
-  std::vector<nvcompStatus_t> h_stats;
+  std::vector<int> h_stats;
   std::vector<unsigned int> h_ck, h_expect;
   std::vector<char> h_has_ck;
   std::string last_error;
@@ -36066,7 +36216,7 @@ struct PoolGpuDecoder {
     // slot's base, and the DMA engines like the alignment.
     auto a256 = [](size_t v) { return (std::max<size_t>(1, v) + 255) & ~size_t(255); };
     device_id = dev; stride_comp = a256(sc); stride_decomp = a256(sd);
-    max_usz = std::max<size_t>(1, sd);
+    const size_t max_usz = std::max<size_t>(1, sd);
     // Each failure names its call, for the caller's "unavailable" line.
     auto ok = [&](cudaError_t st, const char * what) {
       if (st == cudaSuccess) return true;
@@ -36081,23 +36231,42 @@ struct PoolGpuDecoder {
     for (; b >= 1; b /= 2) {
       size_t free_b = 0, total_b = 0;
       if (!ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo")) return false;
+      const size_t scratch_bytes = gz_dec_temp_bytes(b, max_usz, b * max_usz);
+      if (!scratch_bytes) { last_error = "the GPU decoder refused the frame size"; return false; }
       size_t est = b * stride_comp + b * stride_decomp
-                 + b * (sizeof(void*) * 2 + sizeof(size_t) * 3 + sizeof(nvcompStatus_t)
+                 + b * (sizeof(void*) * 2 + sizeof(size_t) * 3 + sizeof(int)
                         + sizeof(unsigned int))
-                 + (size_t)256 * ONE_MIB;   // nvCOMP temp headroom (queried per batch)
-      if ((double)est <= (double)free_b * frac) break;
+                 + scratch_bytes;
+      if ((double)est <= (double)free_b * frac) {
+        // A stream on this device can take VRAM after the fit query. Treat
+        // every allocation for this batch as one attempt, including scratch.
+        cudaError_t st = cudaSuccess;
+        const char * failed = nullptr;
+        auto alloc = [&](auto & ptr, size_t bytes, const char * what) {
+          st = cudaMalloc(&ptr, bytes);
+          if (st != cudaSuccess) failed = what;
+          return st == cudaSuccess;
+        };
+        if (alloc(d_temp,            scratch_bytes,            "cudaMalloc(decode workspace)")
+            && alloc(d_comp,         b * stride_comp,          "cudaMalloc(input)")
+            && alloc(d_decomp,       b * stride_decomp,        "cudaMalloc(output)")
+            && alloc(d_comp_ptrs,    b * sizeof(void*),        "cudaMalloc(input pointers)")
+            && alloc(d_decomp_ptrs,  b * sizeof(void*),        "cudaMalloc(output pointers)")
+            && alloc(d_comp_sizes,   b * sizeof(size_t),       "cudaMalloc(input sizes)")
+            && alloc(d_decomp_sizes, b * sizeof(size_t),       "cudaMalloc(output capacities)")
+            && alloc(d_actual,       b * sizeof(size_t),       "cudaMalloc(decoded sizes)")
+            && alloc(d_stats,        b * sizeof(int),          "cudaMalloc(decode statuses)")
+            && alloc(d_ck,           b * sizeof(unsigned int), "cudaMalloc(checksums)")) {
+          temp_bytes = scratch_bytes;
+          break;
+        }
+        if (st != cudaErrorMemoryAllocation) return ok(st, failed);
+        (void)cudaGetLastError();
+        free_buffers();
+      }
       if (b == 1) { last_error = "not enough free VRAM for one frame"; return false; }
     }
     cap_batch = b;
-    if (!ok(cudaMalloc(&d_comp,        cap_batch * stride_comp),   "cudaMalloc(input)")) return false;
-    if (!ok(cudaMalloc(&d_decomp,      cap_batch * stride_decomp), "cudaMalloc(output)")) return false;
-    if (!ok(cudaMalloc(&d_comp_ptrs,   cap_batch * sizeof(void*)),  "cudaMalloc")) return false;
-    if (!ok(cudaMalloc(&d_decomp_ptrs, cap_batch * sizeof(void*)),  "cudaMalloc")) return false;
-    if (!ok(cudaMalloc(&d_comp_sizes,   cap_batch * sizeof(size_t)), "cudaMalloc")) return false;
-    if (!ok(cudaMalloc(&d_decomp_sizes, cap_batch * sizeof(size_t)), "cudaMalloc")) return false;
-    if (!ok(cudaMalloc(&d_actual,       cap_batch * sizeof(size_t)), "cudaMalloc")) return false;
-    if (!ok(cudaMalloc(&d_stats, cap_batch * sizeof(nvcompStatus_t)), "cudaMalloc")) return false;
-    if (!ok(cudaMalloc(&d_ck, cap_batch * sizeof(unsigned int)), "cudaMalloc")) return false;
     // The slot pointer arrays are fixed for the buffer's lifetime, so upload
     // them once here rather than every batch.
     std::vector<void*> hcp(cap_batch), hdp(cap_batch);
@@ -36133,7 +36302,7 @@ struct PoolGpuDecoder {
               std::vector<char> & rescue) {
     const size_t n = comps.size();
     // The CPU seek decoders check each frame's window against -M themselves.
-    // This batch can succeed entirely on nvCOMP, so check its inputs here,
+    // This batch can succeed entirely on the GPU decoder, so check its inputs here,
     // before any transfer (see gz_enforce_window_limit).
     for (size_t i = 0; i < n; ++i) gz_enforce_window_limit(comps[i], cszs[i]);
     out.assign(n, nullptr);
@@ -36149,7 +36318,7 @@ struct PoolGpuDecoder {
       // Each frame's own content checksum, from its trailer: Frame_Header_Descriptor
       // bit 2 (Content_Checksum_flag) set, the frame's last four bytes are XXH64 of
       // its content, low 32 bits, little-endian.  A frame without it is checked as
-      // the CPU path checks it: by nvCOMP's status and size alone.
+      // the CPU path checks it: by the decoder's status and size alone.
       bool any_ck = false;
       for (size_t i = 0; i < n; ++i) {
         h_comp_sizes[i] = cszs[i]; h_decomp_sizes[i] = uszs[i];
@@ -36157,19 +36326,6 @@ struct PoolGpuDecoder {
                       && (static_cast<unsigned char>(comps[i][4]) & 0x04);
         h_expect[i] = h_has_ck[i] ? rd_le32(comps[i] + cszs[i] - 4) : 0;
         any_ck = any_ck || h_has_ck[i];
-      }
-      // The same workspace bound as the streaming decoder: no device input and
-      // no pre-query wait or synchronous inspection of every compressed batch.
-      // Query for this n (including a short last batch), using the unpadded frame
-      // maximum.  Allocate before queuing work that references host buffers.
-      nvcompBatchedZstdDecompressOpts_t opts{};
-      size_t needed_temp = 0;
-      checkNvcomp(nvcompBatchedZstdDecompressGetTempSizeAsync(
-          n, max_usz, opts, &needed_temp, n * max_usz), "pool-gpu: decompress temp bound");
-      if (needed_temp > temp_bytes) {
-        if (d_temp) { checkCuda(cudaFree(d_temp), "pool-gpu: temp free"); d_temp = nullptr; temp_bytes = 0; }
-        checkCuda(cudaMalloc(&d_temp, needed_temp), "pool-gpu: temp alloc");
-        temp_bytes = needed_temp;
       }
       // H2D straight from the reader's owned buffers -- they stay stable until the
       // wait below, so no staging copy is needed (each cszs[i] <= the stride the
@@ -36181,10 +36337,9 @@ struct PoolGpuDecoder {
                                 cudaMemcpyHostToDevice, stream), "pool-gpu: H2D comp sizes");
       checkCuda(cudaMemcpyAsync(d_decomp_sizes, h_decomp_sizes.data(), n * sizeof(size_t),
                                 cudaMemcpyHostToDevice, stream), "pool-gpu: H2D decomp sizes");
-      checkNvcomp(nvcompBatchedZstdDecompressAsync(
-          (const void * const *)d_comp_ptrs, d_comp_sizes, d_decomp_sizes,
-          d_actual, n, d_temp, temp_bytes, (void * const *)d_decomp_ptrs,
-          opts, d_stats, stream), "pool-gpu: decompress");
+      checkCuda(gz_dec_async((const void * const *)d_comp_ptrs, d_comp_sizes, d_decomp_sizes,
+                             d_actual, n, d_temp, temp_bytes, (void * const *)d_decomp_ptrs,
+                             d_stats, stream), "pool-gpu: decompress");
       // GZSTD_DEBUG_POOL_GPU_CORRUPT=1: flip the first byte of the FIRST frame this
       // decoder produces, in VRAM and before the hash, as a GPU mis-decode of the
       // right size would.  The check below must catch it and hand the frame to the
@@ -36201,8 +36356,8 @@ struct PoolGpuDecoder {
         }
       }
       // THE CONTENT CHECKSUM, before these bytes are published (v0.17.87; on the
-      // device since v0.18.69).  nvCOMP does not verify it: a frame the GPU
-      // mis-decoded to the RIGHT SIZE with nvcompSuccess went to disk as good data
+      // device since v0.18.69).  The GPU decoder does not verify it, nor did nvCOMP: a frame
+      // the GPU mis-decoded to the RIGHT SIZE with nvCOMP's success went to disk as good data
       // (one flipped bit in a 4 GiB tar archive, extracted through this pool,
       // exited 0 with wrong bytes in 9 of 20 trials).  A mismatch is handed to the
       // CPU rescue, whose decoder verifies the checksum itself and reports the
@@ -36217,7 +36372,7 @@ struct PoolGpuDecoder {
       }
       // On this stream, never the null stream: a null-stream copy is a device-wide
       // barrier, and --gpu-streams N puts N of these on one device.
-      checkCuda(cudaMemcpyAsync(h_stats.data(), d_stats, n * sizeof(nvcompStatus_t),
+      checkCuda(cudaMemcpyAsync(h_stats.data(), d_stats, n * sizeof(int),
                                 cudaMemcpyDeviceToHost, stream), "pool-gpu: D2H statuses");
       checkCuda(cudaMemcpyAsync(h_actual.data(), d_actual, n * sizeof(size_t),
                                 cudaMemcpyDeviceToHost, stream), "pool-gpu: D2H actual sizes");
@@ -36231,11 +36386,14 @@ struct PoolGpuDecoder {
         // (corrupt input / transient fault); flag those for CPU rescue rather than
         // trust them, mirroring the streaming worker's guard -- and a checksum that
         // does not match.
-        if (h_stats[i] != nvcompSuccess || h_actual[i] != uszs[i]
+        if (h_stats[i] != GZDEC_OK || h_actual[i] != uszs[i]
             || (h_has_ck[i] && h_ck[i] != h_expect[i])) { rescue[i] = 1; continue; }
         // Own the destination before enqueueing: if any later allocation, copy or
-        // event call throws, the catch drains the stream before clearing out.
-        out[i] = std::make_shared<FrameVec>(uszs[i]);
+        // event call throws, the catch drains the stream before clearing out.  A
+        // registered slot where it fits (see gz_pinned_out_slot).
+        if (uszs[i] <= GZ_PINNED_SLOT_BYTES) out[i] = gz_pinned_out_slot();
+        if (out[i]) out[i]->resize(uszs[i]);
+        else        out[i] = std::make_shared<FrameVec>(uszs[i]);
         checkCuda(cudaMemcpyAsync(out[i]->data(), (char*)d_decomp + i * stride_decomp, uszs[i],
                                   cudaMemcpyDeviceToHost, stream), "pool-gpu: D2H output");
         output_queued = true;
@@ -36245,7 +36403,7 @@ struct PoolGpuDecoder {
       if (output_queued) wait_stream("pool-gpu: D2H output sync");
       return true;
     } catch (const std::exception & e) {
-      // Whole-stream CUDA/nvCOMP fault: hand every frame to the CPU rescue path
+      // Whole-stream CUDA fault: hand every frame to the CPU rescue path
       // and let the caller retire this worker (a wedged GPU stays wedged —
       // see the Turing fault-rebuild history).
       // Event record/wait itself can fail after copies were accepted.  Drain
@@ -36253,6 +36411,8 @@ struct PoolGpuDecoder {
       // Use the stream directly here because the event can be the failed call;
       // a hung cleanup remains inside the caller's watched Batch phase.
       const cudaError_t drained = stream_active ? cudaStreamSynchronize(stream) : cudaSuccess;
+      if (drained != cudaSuccess)
+        for (const auto & frame : out) gz_retire_pinned_slot(frame);
       last_error = e.what();
       if (drained != cudaSuccess)
         last_error += std::string("; stream drain: ") + cudaGetErrorString(drained);
@@ -36261,11 +36421,7 @@ struct PoolGpuDecoder {
     }
   }
 
-  // Free the device buffers and the stream.  Its own call, not only the
-  // destructor's, so the pool can run it inside a watched phase: freeing on a
-  // hung device can block like any other call.
-  void release() {
-    if (device_id >= 0) cudaSetDevice(device_id);
+  void free_buffers() {
     if (d_comp)        cudaFree(d_comp);
     if (d_decomp)      cudaFree(d_decomp);
     if (d_temp)        cudaFree(d_temp);
@@ -36276,14 +36432,21 @@ struct PoolGpuDecoder {
     if (d_actual)      cudaFree(d_actual);
     if (d_stats)       cudaFree(d_stats);
     if (d_ck)          cudaFree(d_ck);
-    if (done_ev)       cudaEventDestroy(done_ev);
-    done_ev = cudaEvent_t{};
-    if (stream)        cudaStreamDestroy(stream);
     d_comp = d_decomp = d_temp = nullptr;
     d_comp_ptrs = d_decomp_ptrs = nullptr;
     d_comp_sizes = d_decomp_sizes = d_actual = nullptr;
     d_stats = nullptr;
     d_ck = nullptr;
+    temp_bytes = 0;
+  }
+
+  // The pool releases its stream inside a watched phase.
+  void release() {
+    if (device_id >= 0) cudaSetDevice(device_id);
+    free_buffers();
+    if (done_ev)       cudaEventDestroy(done_ev);
+    done_ev = cudaEvent_t{};
+    if (stream)        cudaStreamDestroy(stream);
     stream = cudaStream_t{};
     device_id = -1;
   }
@@ -44944,7 +45107,8 @@ static inline size_t get_enc_temp_size(size_t chunks, size_t gpu_chunk)
 // setting *mismatch=1 on any difference.  Launched on `stream` after the
 // verify-decompress.
 extern "C" void gzv_launch_compare(const void * a, const void * b,
-                                   const size_t * sizes, size_t n_chunks,
+                                   const size_t * decoded_sizes, const size_t * sizes,
+                                   size_t n_chunks,
                                    size_t stride, int * mismatch, cudaStream_t stream);
 // Probe whether the compare kernel has a usable image for the current device
 // (1=yes, 0=no compatible image, -1=probe could not run); lets the verify-engine
@@ -45114,11 +45278,11 @@ struct StreamCtx {
   void *          d_verify_base   = nullptr;  // decompressed output (N * gpu_chunk)
   void **         d_verify_ptrs   = nullptr;
   size_t *        d_verify_actual = nullptr;  // actual decompressed sizes (output)
-  nvcompStatus_t* d_verify_stats  = nullptr;  // per-chunk decompress status
+  int *           d_verify_stats  = nullptr;  // per-frame GZDEC_* decompress status
   void *          d_verify_temp   = nullptr;
   size_t          verify_temp_bytes = 0;
   int *           d_verify_mismatch = nullptr; // device flag: 0 ok, 1 = bytes differ
-  std::vector<nvcompStatus_t> h_verify_stats;  // host readback of decompress status
+  std::vector<int> h_verify_stats;             // host readback of decompress status
 
   // --gds-only: d_in_base registered with cuFile (this is what pins the slab
   // into BAR1 so the NVMe can DMA into it), plus the device-side output of the
@@ -45313,18 +45477,15 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
       // the decompression one at batch 16.  Substituting one for the other made
       // this "estimate total VRAM" pre-check wrong by their difference, which is
       // the whole quantity it exists to catch before cudaMalloc can hang.
-      nvcompBatchedZstdDecompressOpts_t vopts{};
-      size_t vtb = 0;
-      const nvcompStatus_t st = nvcompBatchedZstdDecompressGetTempSizeAsync(
-          per_stream_batch, gpu_chunk, vopts, &vtb, per_stream_batch * gpu_chunk);
-      if (st != nvcompSuccess) {
-        C.backend_refused = "nvcompBatchedZstdDecompressGetTempSizeAsync failed (status "
-                            + std::to_string(int(st)) + ")";
+      const size_t vtb = gz_dec_temp_bytes(per_stream_batch, gpu_chunk, per_stream_batch * gpu_chunk);
+      if (vtb == 0) {
+        C.backend_refused = "the GPU decoder refused the verify workspace for a batch of "
+                            + std::to_string(per_stream_batch);
         return false;
       }
       est_needed += per_stream_batch * gpu_chunk + vtb;
-      est_needed += per_stream_batch * (sizeof(void*) + sizeof(size_t)
-                                        + sizeof(unsigned int)) + sizeof(unsigned int);
+      est_needed += per_stream_batch * (sizeof(void*) + sizeof(size_t) + sizeof(int))
+                  + sizeof(int);
     }
     // The peer-to-peer pack buffer and the staged checksum array, on the same
     // resolved predicates the outer search uses -- omitted here while the outer
@@ -45541,17 +45702,14 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
   // gpu-only mode, where every frame flows through the GPU worker (hybrid/cpu-only
   // keep the CPU VerifyPool, which also covers their CPU-produced frames).
   if (opt.gpu_verify) {
-    nvcompBatchedZstdDecompressOpts_t decomp_opts{};
-    size_t vtb = 0;
-    if (nvcompBatchedZstdDecompressGetTempSizeAsync(
-            per_stream_batch, gpu_chunk, decomp_opts, &vtb,
-            per_stream_batch * gpu_chunk) != nvcompSuccess) return false;
+    const size_t vtb = gz_dec_temp_bytes(per_stream_batch, gpu_chunk, per_stream_batch * gpu_chunk);
+    if (vtb == 0) return false;
     C.verify_temp_bytes = vtb;
     if (cudaMalloc(&C.d_verify_base, per_stream_batch * gpu_chunk) != cudaSuccess) return false;
     if (vtb > 0 && cudaMalloc(&C.d_verify_temp, vtb) != cudaSuccess) return false;
     if (cudaMalloc(&C.d_verify_ptrs,     sizeof(void*)          * per_stream_batch) != cudaSuccess) return false;
     if (cudaMalloc(&C.d_verify_actual,   sizeof(size_t)         * per_stream_batch) != cudaSuccess) return false;
-    if (cudaMalloc(&C.d_verify_stats,    sizeof(nvcompStatus_t) * per_stream_batch) != cudaSuccess) return false;
+    if (cudaMalloc(&C.d_verify_stats,    sizeof(int)            * per_stream_batch) != cudaSuccess) return false;
     if (cudaMalloc(&C.d_verify_mismatch, sizeof(int))                                != cudaSuccess) return false;
     std::vector<void*> h_verify_ptrs(per_stream_batch);
     for (size_t i = 0; i < per_stream_batch; ++i)
@@ -45912,12 +46070,6 @@ static void checkCuda(cudaError_t st, const char * msg)
     throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(st));
 }
 
-static void checkNvcomp(nvcompStatus_t st, const char * msg)
-{
-  if (st != nvcompSuccess)
-    throw std::runtime_error(std::string(msg) + " (nvCOMP status " + std::to_string(int(st)) + ")");
-}
-
 // Re-arm a surrendered VRAM reserve once the pressure that took it has passed.
 //
 // THE RESERVE IS A RETRY BUDGET, AND IT USED TO BE SPENDABLE ONCE.  Both GPU
@@ -46047,14 +46199,14 @@ static void gpu_verify_check(StreamCtx & C, const Options & opt)
   if (!opt.verify || !C.d_verify_base) return;
   // On C.stream, not the null stream — see the barrier note in gpu_drain_batch.
   checkCuda(cudaMemcpyAsync(C.h_verify_stats.data(), C.d_verify_stats,
-                            sizeof(nvcompStatus_t) * C.filled, cudaMemcpyDeviceToHost, C.stream),
+                            sizeof(int) * C.filled, cudaMemcpyDeviceToHost, C.stream),
             "cudaMemcpyAsync(D2H verify statuses)");
   int v_mism = 0;
   checkCuda(cudaMemcpyAsync(&v_mism, C.d_verify_mismatch, sizeof(int), cudaMemcpyDeviceToHost, C.stream),
             "cudaMemcpyAsync(D2H verify mismatch)");
   checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(D2H verify)");
   for (size_t i = 0; i < C.filled; ++i)
-    if (C.h_verify_stats[i] != nvcompSuccess)
+    if (C.h_verify_stats[i] != GZDEC_OK)
       throw std::runtime_error("GPU verify: a frame failed to decompress (compressed output is corrupt)");
   if (v_mism)
     throw std::runtime_error("GPU verify: decompressed output != input (the GPU corrupted the data)");
@@ -46982,14 +47134,12 @@ static void gpu_worker(
           if (opt.region_staged()) need += double(n) * sizeof(unsigned int);
           if (opt.gpu_verify) {
             // --verify's slab and its own decompression workspace, as the search counts them.
-            nvcompBatchedZstdDecompressOpts_t vopts{};
-            size_t vtb = 0;
-            if (nvcompBatchedZstdDecompressGetTempSizeAsync(n, gpu_chunk, vopts, &vtb, n * gpu_chunk)
-                != nvcompSuccess)
+            const size_t vtb = gz_dec_temp_bytes(n, gpu_chunk, n * gpu_chunk);
+            if (vtb == 0)
               throw std::runtime_error("cannot size the verify workspace");
             need += double(n) * double(gpu_chunk) + double(vtb)
-                  + double(n) * (sizeof(void*) + sizeof(size_t) + sizeof(unsigned int))
-                  + sizeof(unsigned int);
+                  + double(n) * (sizeof(void*) + sizeof(size_t) + sizeof(int))
+                  + sizeof(int);
           }
           fits = need <= double(free_b) * (1.0 - 2.0 * frac) * frac;
         } catch (const std::exception &) {
@@ -47133,21 +47283,17 @@ static void gpu_worker(
             // much, so the search accepted a batch the allocator then had to
             // halve up to five times.  Queried exactly as the consumer queries it.
             est += mid * gpu_chunk;
-            nvcompBatchedZstdDecompressOpts_t vopts{};
-            size_t vtb = 0;
-            // A STATUS THIS SEARCH CANNOT READ IS NOT A ZERO-BYTE WORKSPACE.
-            // The consumer returns false on a non-success status, so accepting
-            // the candidate here on the same status would choose a batch that
-            // bringup then refuses.  Reject it the way the compression-temp
-            // query above already does.
-            if (nvcompBatchedZstdDecompressGetTempSizeAsync(
-                    mid, gpu_chunk, vopts, &vtb, mid * gpu_chunk) != nvcompSuccess) {
+            // A REFUSED SHAPE IS NOT A ZERO-BYTE WORKSPACE.  The consumer
+            // returns false on a refusal, so accepting the candidate here would
+            // choose a batch that bringup then refuses.  Reject it the way the
+            // compression-temp query above already does.
+            const size_t vtb = gz_dec_temp_bytes(mid, gpu_chunk, mid * gpu_chunk);
+            if (vtb == 0) {
               verify_refused = true;
               hi = mid - 1; continue;
             }
             est += vtb;
-            est += mid * (sizeof(void*) + sizeof(size_t) + sizeof(unsigned int))
-                 + sizeof(unsigned int);
+            est += mid * (sizeof(void*) + sizeof(size_t) + sizeof(int)) + sizeof(int);
           }
           if (opt.region_staged()) est += sizeof(unsigned int) * mid;  // d_checksums
           if (est <= static_cast<size_t>(free_b * per_stream_frac)) {
@@ -47176,7 +47322,7 @@ static void gpu_worker(
                << ": batch=" << best << " (requested " << per_stream_cap
                << ", free=" << (free_b / ONE_MIB) << " MiB)";
             if (!refused.empty()) os << "; the GPU encoder refused larger candidates (" << refused << ")";
-            if (verify_refused) os << "; nvCOMP verify workspace query refused larger candidates";
+            if (verify_refused) os << "; the GPU decoder refused the verify workspace for larger candidates";
             if (vram_rejected && (!refused.empty() || verify_refused))
               os << "; VRAM also rejected candidates";
             vlog(min_verb, opt, os.str() + "\n");
@@ -48273,13 +48419,13 @@ static void gpu_worker(
         // failure or byte mismatch throws → the gpu_worker catch aborts and the
         // driver rebuilds CPU-only (same response as a hard GPU fault).
         if (opt.verify && C.d_verify_base) {
-          cudaMemsetAsync(C.d_verify_mismatch, 0, sizeof(int), C.stream);
+          checkCuda(cudaMemsetAsync(C.d_verify_mismatch, 0, sizeof(int), C.stream),
+                    "clear GPU verify mismatch");
           // Test-only: corrupt the compressed output in VRAM once, so the verify
           // below must catch it (flip a byte well past the frame header).
           if (g_debug_gpu_corrupt.exchange(false))
             cudaMemsetAsync(static_cast<char*>(C.d_out_base) + 64, 0xFF, 1, C.stream);
-          nvcompBatchedZstdDecompressOpts_t v_opts{};
-          checkNvcomp(nvcompBatchedZstdDecompressAsync(
+          checkCuda(gz_dec_async(
             (const void * const *)C.d_out_ptrs,   // compressed = the compress output
             C.d_comp_sizes,                       // its compressed sizes (device)
             C.d_in_sizes,                          // expected decompressed sizes = input sizes
@@ -48288,11 +48434,11 @@ static void gpu_worker(
             C.d_verify_temp,
             C.verify_temp_bytes,
             (void * const *)C.d_verify_ptrs,       // decompressed output
-            v_opts,
             C.d_verify_stats,
-            C.stream), "nvcompBatchedZstdDecompressAsync(verify)");
-          gzv_launch_compare(C.d_verify_base, C.d_in_base, C.d_in_sizes,
+            C.stream), "GPU decoder (verify)");
+          gzv_launch_compare(C.d_verify_base, C.d_in_base, C.d_verify_actual, C.d_in_sizes,
                              C.filled, C.gpu_chunk, C.d_verify_mismatch, C.stream);
+          checkCuda(cudaGetLastError(), "GPU verify compare launch");
           cudaEventRecord(C.ev_d2h_end, C.stream);   // mark end of verify (for -v timing)
         }
         // ---- 5) Hand the batch to the drain thread ----
@@ -51628,26 +51774,13 @@ gds_cout_declined:
 /*======================================================================
  GPU decompression worker
 ======================================================================*/
-// Each batch: upload compressed frames to GPU, call nvCOMP batched decompress,
-// download decompressed data.  Similar structure to gpu_worker for compression
-// but using the decompress API.
-// nvCOMP's decompress workspace for a given batch and slot size.  SHARED, not a
-// lambda per site: it is asked at bringup, on every VRAM halving, and again when
-// the reserve retry rebuilds -- and when the retry site kept its own `nb * 1024`
-// guess while the others asked nvCOMP, the rebuild handed the next batch an
-// allocation ~50,000x short that it had to discard and re-register.  One
-// question deserves one answer.
-//
-// The old `nb * 1024` guess is kept only as a floor, so a query failure degrades
-// to the previous behaviour rather than to zero.
+// Bring-up and reserve rebuilds size scratch from the initial slot geometry.
+// A refused initial hint keeps a small allocation until the actual batch is known.
 static size_t gds_decomp_temp_for(size_t nb, size_t max_decomp)
 {
   size_t est = nb * 1024;
-  nvcompBatchedZstdDecompressOpts_t eopts{};
-  size_t etb = 0;
-  if (nvcompBatchedZstdDecompressGetTempSizeAsync(
-          nb, max_decomp, eopts, &etb, nb * max_decomp) == nvcompSuccess && etb > est)
-    est = etb;
+  const size_t etb = gz_dec_temp_bytes(nb, max_decomp, nb * max_decomp);
+  if (etb > est) est = etb;
   return est;
 }
 
@@ -52235,7 +52368,7 @@ static void gpu_decomp_worker(
     unsigned int * d_verify_ck = nullptr;
     // --gds-only: where each staged frame really ends (gzx_launch_extent).
     unsigned long long * d_extent = nullptr;
-    nvcompStatus_t * d_statuses = nullptr;
+    int * d_statuses = nullptr;              // per-frame GZDEC_* status
 
     // Host-side arrays
     std::vector<void*> h_comp_ptrs, h_decomp_ptrs;
@@ -52244,7 +52377,7 @@ static void gpu_decomp_worker(
     std::vector<unsigned long long> h_extent; // walked, device-side (--gds-only)
     std::vector<unsigned int> h_expect_ck;    // from each frame's trailer
     std::vector<unsigned char> h_has_ck;      // frame carries a content checksum
-    std::vector<nvcompStatus_t> h_statuses;
+    std::vector<int> h_statuses;
 
     // Pinned host buffer for D2H decompressed output (faster cudaMemcpy
     // than to pageable memory).  Sized batch_n * max_decomp; reused across
@@ -52259,6 +52392,7 @@ static void gpu_decomp_worker(
     // recycled slots keep their resident pages, so the steady state stops
     // faulting.  Grows lazily up to a cap; never preallocated.
     std::vector<FrameBuf> out_pool;
+    FrameBuf empty_out;                  // shared by empty results, outside the D2H pool
     uint64_t out_pool_waits = 0;
 
     // Acquire a recycled output buffer.  Grows the pool up to `cap` slots, then
@@ -52272,12 +52406,20 @@ static void gpu_decomp_worker(
     // halves were wrong: the ascending-seq premise holds only WITHIN one stream,
     // and that premise stated in four places and enforced in none is exactly
     // what hid the multi-reader deadlock for months.
-    FrameBuf acquire_out_buf(size_t cap, FrameThrottle * bp) {
-      (void)bp;
+    FrameBuf acquire_out_buf(size_t cap, size_t actual) {
+      if (actual == 0) {
+        if (!empty_out) empty_out = std::make_shared<FrameVec>();
+        return empty_out;
+      }
       for (auto & b : out_pool)
         if (b.use_count() == 1) return b;
+      // A new buffer is a registered slot while the process cap allows (see
+      // gz_pinned_out_slot): the D2H then runs at the page-locked rate.
+      FrameBuf nb;
+      if (!h_decomp_pinned) nb = gz_pinned_out_slot();
+      if (!nb) nb = std::make_shared<FrameVec>();
       if (out_pool.size() < cap) {
-        out_pool.push_back(std::make_shared<FrameVec>());
+        out_pool.push_back(std::move(nb));
         return out_pool.back();
       }
       // Past the cap: OVERDRAFT rather than wait — see the compress worker's
@@ -52285,7 +52427,7 @@ static void gpu_decomp_worker(
       // one stream; the writer needs the global minimum unwritten seq, which may
       // be the very frame a blocked worker is trying to emit.
       ++out_pool_waits;                    // now: overdrafts (pool misses)
-      return std::make_shared<FrameVec>();
+      return nb;
     }
 
     void free_device() {
@@ -52455,7 +52597,7 @@ static void gpu_decomp_worker(
       if (cudaMalloc(&d_comp_sizes,   batch_n * sizeof(size_t))  != cudaSuccess) { cudaGetLastError(); return false; }
       if (cudaMalloc(&d_decomp_sizes, batch_n * sizeof(size_t))  != cudaSuccess) { cudaGetLastError(); return false; }
       if (cudaMalloc(&d_actual_sizes, batch_n * sizeof(size_t))  != cudaSuccess) { cudaGetLastError(); return false; }
-      if (cudaMalloc(&d_statuses,     batch_n * sizeof(nvcompStatus_t)) != cudaSuccess) { cudaGetLastError(); return false; }
+      if (cudaMalloc(&d_statuses,     batch_n * sizeof(int))     != cudaSuccess) { cudaGetLastError(); return false; }
       if (cudaMalloc(&d_verify_ck,    batch_n * sizeof(unsigned int)) != cudaSuccess) { cudaGetLastError(); return false; }
       // Only cuFile-staged input uses the device extent walk.  Ordinary decode
       // and --direct-stage must not pay an extra CUDA allocation per resize.
@@ -52711,12 +52853,25 @@ static void gpu_decomp_worker(
     ctxs.resize(stream_count);
     // The resolved decision, not opt.gds_only: an archive whose frames are not
     // 4 KiB-aligned runs the ordinary delivery path even under --gds-only.
+    const bool gds_out = g_gds_out_active.load(std::memory_order_relaxed);
+    const bool gds_read = g_gds_read_active.load(std::memory_order_relaxed);
     for (auto & C : ctxs) {
-      C.gds_only    = g_gds_out_active.load(std::memory_order_relaxed);
-      C.gds_read    = g_gds_read_active.load(std::memory_order_relaxed);
+      C.gds_only    = gds_out;
+      C.gds_read    = gds_read;
       C.dstage      = C.gds_read && opt.direct_stage;
       C.gds_reg_log = (opt.verbosity >= V_VERBOSE);
     }
+    // Slot sizes for every stream's bring-up, rebuild and reserve.  NOT the chunk
+    // size for the input: an incompressible frame is STORED, and its block headers
+    // make it LARGER than its input -- measured 16,785,408 bytes against a
+    // 16,777,216-byte chunk, enough to force a full free/alloc/re-register of a
+    // 4 GiB slab on the first batch.  decomp_comp_slot is compressBound (0.3% over
+    // at 16 MiB) plus the aligned-window headroom a staged reader needs; the budget
+    // divisor and the --adapt pin use the same expressions, so none can disagree.
+    // The reserve (half a batch of these, see below) uses the same per-frame cost.
+    const size_t init_comp = decomp_comp_slot(opt, gds_read);
+    const size_t init_decomp = decomp_out_slot(host_chunk_bytes, gds_out);
+    reserve_per_frame = init_comp + init_decomp + 4096;
     for (size_t s = 0; s < stream_count; ++s) {
       auto & C = ctxs[s];
       checkCuda(cudaStreamCreate(&C.stream), "cudaStreamCreate");
@@ -52725,100 +52880,56 @@ static void gpu_decomp_worker(
       C.batch.reserve(per_stream_cap);
       C.stream_index = s;
 
-      // Pre-allocate for the common case: batch_cap frames of chunk_size
-      // The temp size query needs device pointers, so we estimate conservatively.
-      // We'll resize later if a batch has larger frames.
-      // NOT host_chunk_bytes.  That line read "compressed <= original chunk",
-      // which is false and was the last of the three reasons this pipeline
-      // re-registered BAR1 at startup: an incompressible frame is STORED, and a
-      // stored frame carries block headers, so it comes out LARGER than its
-      // input.  MEASURED on a real archive: max compressed frame 16,785,408
-      // bytes against a 16,777,216-byte chunk -- over by 8 KiB, which is enough
-      // to force a full free/alloc/re-register of a 4 GiB slab.
-      // ZSTD_compressBound is the guaranteed ceiling; it over-reserves ~57 KiB
-      // per slot, which against 16 MiB slots is 0.3%.
-      // The same expression the budget divisor and the --adapt pin use, so the
-      // three cannot disagree: compressBound for a stored frame, plus the
-      // aligned-window headroom a staged reader demands (without which the first
-      // batch reallocates and re-registers purely to add two pages).
-      size_t init_comp = decomp_comp_slot(opt, C.gds_read);
-      size_t init_decomp = decomp_out_slot(host_chunk_bytes,
-                                           g_gds_out_active.load(std::memory_order_relaxed));
       // Pre-allocate device buffers.  If batch size is too large for VRAM,
       // halve it until it fits.  This handles --gpu-batch=256 on GPUs with
       // limited VRAM (e.g., 10 GiB consumer GPUs vs 80+ GiB datacenter GPUs).
       bool stream_init_failed = false;
       {
         size_t try_batch = per_stream_cap;
-        // ASK, DO NOT GUESS.  This was `per_stream_cap * 1024` -- 256 KiB at
-        // batch 256 -- and the comment below already said it "models none of"
-        // the allocations that follow.  MEASURED against nvCOMP's own answer for
-        // the same shape: 13,112,180,736 bytes.  Being ~50,000x low did not just
-        // under-reserve; it guaranteed that the FIRST batch's exact query would
-        // exceed it and force a full reallocation, which is where the repeated
-        // "registering VRAM with cuFile" came from.
-        //
-        // Same call the per-batch path makes, so bringup and steady state agree
-        // on the shape.  A failure here is NOT fatal: this is a starting size,
-        // the per-batch query still runs and still throws if it cannot answer,
-        // so fall back to the old estimate rather than refusing to bring up.
-        //
-        // RE-ASKED ON EVERY HALVING, not computed once.  The loop below shrinks
-        // try_batch to fit VRAM, and the workspace scales with it -- pinning the
-        // batch-256 answer (13.1 GB) while offering the card a batch of 8 would
-        // reserve for a shape this stream is no longer going to run, and on a
-        // small card would drive the halving all the way to 1 for no reason.
         auto temp_for = [&](size_t nb) { return gds_decomp_temp_for(nb, init_decomp); };
-        size_t est_temp = temp_for(try_batch);
         int vram_retries = 0;
         // HEADROOM, NOT JUST FIT.  The halving loop below only reacts to a
-        // cudaMalloc that FAILS, and on a card with just enough VRAM for the
-        // batch buffers alone every cudaMalloc here SUCCEEDS -- so the loop
-        // never fires and the shortfall lands later, on an allocation nobody
-        // is watching.  Measured on an 11 GiB consumer card (10817 MiB free,
-        // 16 MiB chunks): batch=192 runs; batch=224 wants 7168 MiB of buffers
-        // plus a 3584 MiB reserve, which is 10752 of 10817 MiB, and dies at the
-        // first device-checksum launch with 65 MiB left --
-        // "gzx_xxh64 launch (decompress verify): out of memory".  Every
-        // GPU decompress then finished on the CPU at exit 0 -- correct output,
-        // feature silently gone, visible only at -vv.
-        //
-        // Three allocations come AFTER this fit test and must be budgeted for:
-        // the VRAM reserve below (a HALF-batch of comp+decomp+metadata, i.e.
-        // half again as much as the buffers), nvCOMP's temp workspace, and the
-        // verify kernel's own scratch.  est_temp above is per_stream_cap*1024
-        // -- 256 KiB at batch 256 -- which models none of them.
-        //
-        // The compress bringup already caps itself at 80% of free VRAM via
-        // cudaMemGetInfo; this is that cap, mirrored, with the reserve added to
-        // the per-slot cost.  Queried per stream, so stream 1 sees the VRAM
-        // stream 0 already took.  cudaMemGetInfo is cheap and lag-free (unlike
-        // NVML utilization, which reads 0% on a busy device).
+        // cudaMalloc that FAILS, and on a card with just enough VRAM for the batch
+        // buffers alone every cudaMalloc here succeeds, so the shortfall lands later
+        // on an allocation nobody watches.  Measured on an 11 GiB card (10817 MiB
+        // free, 16 MiB chunks): batch=224 wanted 7168 MiB of buffers plus a 3584
+        // MiB reserve and died at the first device-checksum launch with 65 MiB left;
+        // every frame then decoded on the CPU at exit 0, visible only at -vv.  So
+        // the fit counts what comes after it -- the VRAM reserve (a half-batch of
+        // comp+decomp), the per-frame metadata, and the decoder's workspace, which
+        // grows with the batch and plateaus at its cap (v0.18.75) -- against 80% of
+        // free VRAM, as compress caps itself.  Queried per stream, so stream 1 sees
+        // what stream 0 took.
         {
           size_t free_b = 0, total_b = 0;
-          const size_t slot_buffers = init_comp + init_decomp;
-          const size_t slot_reserve = (init_comp + init_decomp + 4096) / 2;
-          const size_t per_slot     = slot_buffers + slot_reserve;
-          const bool   mem_known    = per_slot > 0
-                                   && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
-          if (per_slot > 0 && !mem_known)
-            cudaGetLastError();   // handled (no cap) -- consume; see ensure_buffers()
-          if (mem_known && free_b > 0) {
-            const size_t vram_cap =
-                std::max<size_t>(1, size_t(double(free_b) * 0.8) / per_slot);
-            if (vram_cap < try_batch) {
+          const size_t slot_buffers = init_comp + init_decomp
+              + sizeof(void *) * 2 + sizeof(size_t) * 3 + sizeof(int) + sizeof(unsigned int)
+              + (C.gds_read && !C.dstage ? sizeof(unsigned long long) : 0);
+          if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void)cudaGetLastError();   // allocation retries still handle VRAM misses
+          } else if (free_b > 0) {
+            const size_t budget = size_t(double(free_b) * 0.8);
+            size_t lo = 1, hi = try_batch;
+            while (lo < hi) {
+              const size_t mid = lo + (hi - lo + 1) / 2;
+              const size_t reserve = std::max<size_t>(1, mid / 2) * reserve_per_frame;
+              if (mid * slot_buffers + temp_for(mid) + reserve <= budget) lo = mid;
+              else hi = mid - 1;
+            }
+            if (lo < try_batch) {
               int min_verb = opt.gpu_batch_user_set ? V_NORMAL : V_VERBOSE;
               if (opt.verbosity >= min_verb) {
                 std::ostringstream os;
                 os << "[GPU" << device_id << "/S" << s
                    << "] VRAM headroom: reducing batch " << try_batch << " -> "
-                   << vram_cap << " (" << (free_b / ONE_MIB) << " MiB free)";
+                   << lo << " (" << (free_b / ONE_MIB) << " MiB free)";
                 vlog(min_verb, opt, os.str() + "\n");
               }
-              try_batch = vram_cap;
+              try_batch = lo;
             }
           }
         }
+        size_t est_temp = temp_for(try_batch);
         while (!C.ensure_buffers(try_batch, init_comp, init_decomp,
                                  gz_debug_count_down(g_debug_real_bringup_oom)
                                      ? GZ_DEBUG_IMPOSSIBLE_BYTES : est_temp)
@@ -52942,18 +53053,6 @@ static void gpu_decomp_worker(
     // all; if it still does, give VRAM back instead of noting the failure and
     // carrying on at a batch the card has already refused.
     {
-      // Reserve = half-batch worth of (comp + decomp + overhead) per stream
-      // comp + decomp + metadata.  `comp` is compressBound, NOT the chunk: an
-      // incompressible frame is stored and comes out larger than its input, so
-      // `host_chunk_bytes * 2` under-modelled the half-batch reserve by
-      // (compressBound - chunk) per frame -- 8,388,608 bytes at batch 256, on a
-      // reserve whose whole job is to stop the device-checksum kernel finding
-      // the card full the expensive way.
-      const size_t per_frame = decomp_comp_slot(opt, ctxs[0].gds_read)
-                             + decomp_out_slot(host_chunk_bytes,
-                                   g_gds_out_active.load(std::memory_order_relaxed))
-                             + 4096;
-      reserve_per_frame = per_frame;   // kept for the mid-run re-arm
       // NO RETRY COUNTER HERE ON PURPOSE.  Every iteration strictly halves
       // per_stream_cap, so the batch<=1 floor below already bounds this loop at
       // log2(batch) passes -- a counter can only stop it EARLY.  The first
@@ -52963,7 +53062,7 @@ static void gpu_decomp_worker(
       // exactly the hardware the cap was supposed to protect.
       for (;;) {
         const size_t half_batch = std::max<size_t>(1, per_stream_cap / 2);
-        vram_reserve_bytes = half_batch * per_frame;
+        vram_reserve_bytes = half_batch * reserve_per_frame;
         // See g_debug_fail_vram_reserve: claim the failure BEFORE allocating, so
         // a forced miss consumes nothing and the reduction path is what runs.
         bool forced_miss = false;
@@ -53028,14 +53127,10 @@ static void gpu_decomp_worker(
             // 1,000,003 bytes rebuilt a 1,000,003-byte stride against a consumer
             // that strides 1,003,520 -- 3,517 bytes a slot, and one more full
             // free/alloc/re-register cycle on the first batch.
-            const size_t reb_decomp =
-                decomp_out_slot(host_chunk_bytes,
-                                g_gds_out_active.load(std::memory_order_relaxed));
-            if (!C.ensure_buffers(reduced, decomp_comp_slot(opt, C.gds_read),
-                                  reb_decomp,
+            if (!C.ensure_buffers(reduced, init_comp, init_decomp,
                                   gz_debug_count_down(g_debug_real_rebuild_oom)
                                       ? GZ_DEBUG_IMPOSSIBLE_BYTES
-                                      : gds_decomp_temp_for(reduced, reb_decomp)))
+                                      : gds_decomp_temp_for(reduced, init_decomp)))
               { restored = false; break; }
           }
           if (restored || reduced <= 1) break;
@@ -53507,64 +53602,14 @@ static void gpu_decomp_worker(
           vlog(V_DEBUG, opt, os.str() + "\n");
         }
 
-        // TEMP WORKSPACE, SIZED FROM THE SHAPE RATHER THAN THE DATA.
-        //
-        // nvCOMP offers two ways to ask.  The Sync form inspects the compressed
-        // frames already on the device, so it returns an exact size but costs a
-        // cudaStreamSynchronize on every batch -- and when its answer grew, the
-        // slab was freed and reallocated and every staged frame had to be READ
-        // FROM THE DRIVE AGAIN (measured: 192 reads for 128 frames, ~50%
-        // redundant read traffic).  The Async form takes only (chunks,
-        // max_uncompressed_chunk_bytes) and returns a conservative bound with no
-        // device access and no sync at all; it is what the verify path has always
-        // used to size its own workspace before any data exists.
-        //
-        // Sizing from the bound up front means the temp always fits, so the
-        // per-batch query and its sync are skipped entirely and the grow path
-        // (with its re-read) never fires.
-        //
-        // AND THE EXACT QUERY BELOW IS UNREACHABLE ON THIS PATH, which this text
-        // used to deny ("remains below as a fallback for a shape the bound does
-        // not cover").  There is no such shape: `ensure_buffers(..., temp_bound)`
-        // is called with this same bound and THROWS if it cannot satisfy it, so
-        // by the time the guard `C.temp_bytes >= temp_bound` is evaluated it is
-        // necessarily true and the Sync query cannot run.  A shape the bound does
-        // not cover grows the allocation to the bound or fails before reaching
-        // the fallback.  Kept rather than deleted because the guard is one bool
-        // and the call is the documented escape if the bound is ever loosened --
-        // but it is dead today, and saying otherwise hid that.
-        // THE SHAPE-DERIVED BOUND IS NOT AN OPTIMISATION; IT IS THE ONLY PATH
-        // THAT WORKS AT THESE BATCH SIZES.  A/B on the real 65 GiB archive, one
-        // device, batch 256 -- bound vs the pre-v0.17.18 exact-per-batch query:
-        //
-        //   bound            25.76-25.94 s   sys   12.2 s   RSS  17.0 GB
-        //   exact per-batch  29.25-29.33 s   sys 1625.0 s   RSS 138.0 GB
-        //
-        // and those numbers understate it, because the second arm is not a slower
-        // GPU run at all: it FAULTS THE DEVICE ("cudaStreamSynchronize(decomp):
-        // an illegal memory access") after ~256 frames and finishes the archive
-        // on 96 CPU threads.  It exits 0 with correct output only because the
-        // CPU rescue catches it.  v0.17.18 was measured on a 1 GiB corpus and
-        // filed as a 5-10% win; at real batch sizes it is load-bearing.
-        size_t temp_bound = C.temp_bytes;
-        {
-          nvcompBatchedZstdDecompressOpts_t bopts{};
-          size_t tb = 0;
-          const nvcompStatus_t bst = nvcompBatchedZstdDecompressGetTempSizeAsync(
-              C.filled, max_decomp, bopts, &tb, C.filled * max_decomp);
-          // DO NOT FALL THROUGH TO THE EXACT QUERY IF THIS FAILS.  That path is
-          // still below (it is what runs when the bound does not cover a shape),
-          // and it is the one measured to fault the device.  Reaching it because
-          // the bound could not be computed would turn a diagnosable condition
-          // into an illegal memory access and a silent 96-thread CPU fallback.
-          if (bst != nvcompSuccess)
-            throw std::runtime_error(
-                "GPU decomp: nvcompBatchedZstdDecompressGetTempSizeAsync failed (status "
-                + std::to_string((int)bst) + ") -- cannot size the decompress "
-                "workspace for a batch of " + std::to_string(C.filled)
-                + "; re-run with a smaller --gpu-batch or without --gds-only");
-          if (tb > temp_bound) temp_bound = tb;
-        }
+        // The required scratch depends only on the batch shape. Size it
+        // before queuing any uploads, while a resize can still replace the slabs.
+        const size_t temp_bound = gz_dec_temp_bytes(C.filled, max_decomp, C.filled * max_decomp);
+        if (!temp_bound)
+          throw std::runtime_error(
+              "GPU decomp: the GPU decoder refused a batch of " + std::to_string(C.filled)
+              + " frames of up to " + std::to_string(max_decomp) + " bytes -- cannot size the "
+              "decompress workspace; re-run with a smaller --gpu-batch or without --gds-only");
         // See g_debug_real_decomp_temp_oom: an impossible ask fails the
         // allocation ITSELF, leaving the context's grow-only maxima describing
         // memory that was never allocated -- the state a reported miss cannot
@@ -54172,20 +54217,6 @@ static void gpu_decomp_worker(
                                   C.filled * sizeof(size_t),
                                   cudaMemcpyHostToDevice, C.stream), "H2D sizes");
 
-        // Compute total uncompressed bytes for this batch
-        size_t total_decomp = 0;
-        for (size_t i = 0; i < C.filled; ++i)
-          total_decomp += C.h_decomp_sizes[i];
-
-        nvcompBatchedZstdDecompressOpts_t decomp_opts{};
-        size_t needed_temp = 0;
-        // The bound above already covers this batch in the ordinary case, so the
-        // exact query -- and the synchronise it requires -- is skipped.  This was
-        // 38% of the batch loop, more than the decompress kernel itself.
-        const bool temp_preallocated = (C.temp_bytes >= temp_bound && temp_bound > 0);
-        if (!temp_preallocated) {
-          checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(pre-temp)");
-        }
         uint64_t h2d_elapsed_ns = (h2d_t0 > 0) ? now_ns() - h2d_t0 : 0;
         double h2d_ms_v = double(h2d_elapsed_ns) / 1e6;
         rc_commit_delivery([&] {   // ownership after the uploads; counters belong to the run
@@ -54195,100 +54226,6 @@ static void gpu_decomp_worker(
             g_perf->h2d_count.fetch_add(1);
           }
         });
-        if (!temp_preallocated) {
-          nvcompStatus_t tst = nvcompBatchedZstdDecompressGetTempSizeSync(
-              (const void * const *)C.d_comp_ptrs,
-              C.d_comp_sizes,
-              C.filled,
-              max_decomp,
-              &needed_temp,
-              total_decomp,
-              decomp_opts,
-              C.d_statuses,
-              C.stream);
-          if (tst != nvcompSuccess)
-            throw std::runtime_error("nvcompBatchedZstdDecompressGetTempSizeSync failed (status "
-                                     + std::to_string(int(tst)) + ")");
-        }
-
-        // Re-ensure buffers if temp grew
-        if (needed_temp > C.temp_bytes) {
-          // See g_debug_real_decomp_temp_oom: an impossible ask makes the
-          // allocation itself fail, which is a different state from a reported
-          // miss.  Consumed per ATTEMPT, so =2 fails the retry below too.
-          const size_t ask_temp =
-              gz_debug_count_down(g_debug_real_decomp_temp_oom)
-                  ? GZ_DEBUG_IMPOSSIBLE_BYTES : needed_temp;
-          bool grew = C.ensure_buffers(C.filled, max_comp, max_decomp, ask_temp)
-                      && !gz_debug_alloc_miss();
-          if (!grew)
-            // Free the VRAM reserve and retry -- the reserve exists for exactly
-            // this, and temp growth is the allocation that actually varies at
-            // run time (nvCOMP sizes it from the batch's real decompressed
-            // sizes, which is why decompress can need more mid-run and compress
-            // cannot).
-            grew = surrender_vram_reserve("to grow temp buffer")
-                   && C.ensure_buffers(C.filled, max_comp, max_decomp,
-                                       gz_debug_count_down(g_debug_real_decomp_temp_oom)
-                                           ? GZ_DEBUG_IMPOSSIBLE_BYTES : needed_temp)
-                   && !gz_debug_alloc_miss();
-          if (!grew) {
-            // Still short.  Halve the pop and hand this batch back instead of
-            // throwing: the frames are intact (inputs are not released until
-            // delivery), the next pop re-enters with a smaller batch, and the
-            // temp requirement scales down with it.  Throwing here would drop
-            // the whole device to the CPU rescue over a transient shortfall.
-            if (per_stream_cap <= 1)
-              throw std::runtime_error(
-                  "GPU decomp: failed to grow temp buffer for a single frame");
-            // Still published while the last driver call can block.
-            C.free_device();
-            // Handing the batch back: unpublish first, or park if it was taken.
-            if (!gz_decomp_unpublish(device_id)) gz_decomp_park_forever();
-            per_stream_cap = std::max<size_t>(1, per_stream_cap / 2);
-            // Tell the tuner; if this ends an exploration, stop the regrow from
-            // climbing back into the size that just failed.
-            if (const size_t back = device_tune_set_ceiling(tune, per_stream_cap))
-              batch_cap_ceiling = std::min(batch_cap_ceiling, back);
-            // Same failed-allocation reset and cadence accounting as the
-            // buffer-growth shrink above.
-            batch_regrow_streak = 0;
-            if (batch_regrew_since_pressure
-                && batch_regrow_at <= GZ_BATCH_REGROW_MAX / 2)
-              batch_regrow_at *= 2;
-            batch_regrew_since_pressure = false;
-            vlog(V_VERBOSE, opt, "[GPU" + std::to_string(device_id)
-                 + "] temp buffer would not grow; batch -> "
-                 + std::to_string(per_stream_cap) + ", returning "
-                 + std::to_string(C.batch.size()) + " frames to the queue\n");
-            int held = (int)C.batch.size();
-            queue->re_enqueue(C.batch);
-            if (bp) bp->release(held);
-            continue;
-          }
-          // Re-upload pointer/size arrays since ensure_buffers may have reallocated.
-          // Staged frames are re-READ here, not re-copied: their bytes only ever
-          // existed in the slab that was just freed.
-          for (size_t i = 0; i < C.filled; ++i) place_frame(i);
-          // Same boundary as above: this re-read loop is always sequential, so
-          // the fan-out's post-join check cannot report a failure for it.
-          check_table_extent();
-          if (!rd_err.empty()) throw std::runtime_error(rd_err);
-          checkCuda(cudaMemcpyAsync(C.d_comp_ptrs, C.h_comp_ptrs.data(),
-                                    C.filled * sizeof(void*),
-                                    cudaMemcpyHostToDevice, C.stream),
-                    "H2D comp ptrs (re-upload)");
-          C.ptrs_shifted = staged_batch;
-          checkCuda(cudaMemcpyAsync(C.d_comp_sizes, C.h_comp_sizes.data(),
-                                    C.filled * sizeof(size_t),
-                                    cudaMemcpyHostToDevice, C.stream), "H2D sizes");
-          checkCuda(cudaMemcpyAsync(C.d_decomp_sizes, C.h_decomp_sizes.data(),
-                                    C.filled * sizeof(size_t),
-                                    cudaMemcpyHostToDevice, C.stream), "H2D sizes");
-          checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(re-upload)");
-          rc_bail_if_reclaimed();
-        }
-
         // Launch batched decompression
         uint64_t kern_t0 = opt.verbosity >= V_DEBUG ? now_ns() : 0;
 
@@ -54309,7 +54246,7 @@ static void gpu_decomp_worker(
         }
         // (C.delivered was zeroed at intake -- see the comment there.)
 
-        checkNvcomp(nvcompBatchedZstdDecompressAsync(
+        checkCuda(gz_dec_async(
             (const void * const *)C.d_comp_ptrs,
             C.d_comp_sizes,
             C.d_decomp_sizes,
@@ -54318,9 +54255,8 @@ static void gpu_decomp_worker(
             C.d_temp,
             C.temp_bytes,
             (void * const *)C.d_decomp_ptrs,
-            decomp_opts,
             C.d_statuses,
-            C.stream), "nvcompBatchedZstdDecompressAsync");
+            C.stream), "GPU decoder");
 
         cudaEventRecord(C.ev_end, C.stream);
 
@@ -54373,19 +54309,19 @@ static void gpu_decomp_worker(
         // the same defect the compress drain had, and the reason extra
         // --gpu-streams bought nothing there.
         checkCuda(cudaMemcpyAsync(C.h_statuses.data(), C.d_statuses,
-                                  C.filled * sizeof(nvcompStatus_t),
+                                  C.filled * sizeof(int),
                                   cudaMemcpyDeviceToHost, C.stream), "D2H statuses");
         checkCuda(cudaMemcpyAsync(C.h_actual.data(), C.d_actual_sizes,
                                   C.filled * sizeof(size_t),
                                   cudaMemcpyDeviceToHost, C.stream), "D2H actual sizes");
         // Recompute each frame's content checksum ON THE DEVICE, over the bytes
-        // nvCOMP just produced.  Output frames sit at a uniform stride, so this
+        // the GPU decoder just produced.  Output frames sit at a uniform stride, so this
         // is one launch per batch and no extra host traffic.  Ordered on
         // C.stream after the decompress, and read back with the other metadata.
         //
         // HASH THE DECLARED SIZES, NOT d_actual_sizes.  This launch is queued
         // BEFORE the stream synchronise below, so no status has been inspected
-        // yet -- and for a chunk nvCOMP failed on, its produced-size slot holds
+        // yet -- and for a chunk the decoder failed on, its produced-size slot holds
         // nothing we are entitled to trust.  A large or unspecified value there
         // makes the kernel read past d_decomp_buf and raise an illegal memory
         // access, which poisons the CUDA context before the ordinary per-chunk
@@ -54398,7 +54334,7 @@ static void gpu_decomp_worker(
         for (size_t i = 0; i < C.filled; ++i)
           if (C.h_has_ck[i]) { any_content_ck = true; break; }
         // A checksumless zstd batch has nothing for this pass to validate.
-        // nvCOMP status and produced-size checks still run below; hashing every
+        // decoder status and produced-size checks still run below; hashing every
         // decoded byte and copying back results that no branch can consume was
         // pure work on foreign/stock archives built with checksums disabled.
         const uint64_t ck_t0 = (any_content_ck && (C.gds_read || C.gds_only))
@@ -54417,7 +54353,7 @@ static void gpu_decomp_worker(
         // next frame reads a trailer that matches (see dstage_one_frame, which
         // closed this for --direct-stage on its host copy).  --gds-only has no
         // host copy, but the frame is already in VRAM: walk its block headers
-        // there (gzx_launch_extent), on the pointers and claimed sizes nvCOMP was
+        // there (gzx_launch_extent), on the pointers and claimed sizes the decoder was
         // given, and read the result back with the other metadata.  The claim is
         // never read past, so a lying size cannot send the walk out of the slot.
         const bool walk_extents = staged_batch && !C.dstage;
@@ -54465,17 +54401,19 @@ static void gpu_decomp_worker(
         // the whole batch before issuing a large write, while the ordinary path
         // validates immediately before each per-frame write/delivery.
         auto checked_actual = [&](size_t i) -> size_t {
-          if (C.h_statuses[i] != nvcompSuccess)
-            throw std::runtime_error("nvCOMP decompress per-chunk status != success");
+          if (C.h_statuses[i] != GZDEC_OK)
+            throw std::runtime_error("GPU decompress: frame " + std::to_string(batch_seqs[i])
+                                     + " status " + std::to_string(C.h_statuses[i])
+                                     + " (1 corrupt, 2 larger than declared, 3 unsupported)");
           const size_t actual = C.h_actual[i];
           if (actual != C.batch[i].decomp_size)
             throw std::runtime_error(
                 "GPU decompress size mismatch at frame "
                 + std::to_string(batch_seqs[i]) + ": header declared "
                 + std::to_string(C.batch[i].decomp_size)
-                + " bytes, nvCOMP produced " + std::to_string(actual)
+                + " bytes, the GPU decoder produced " + std::to_string(actual)
                 + " (corrupt input?)");
-          // THREE CHECKS, TWO RESPONSES.  nvCOMP can report success yet produce
+          // THREE CHECKS, TWO RESPONSES.  The decoder can report success yet produce
           // a size that disagrees with the header's declared content size (corrupt
           // input, or a transient device fault).  The CPU path gets that check for
           // free -- ZSTD_decompressDCtx rejects such a frame -- and without it the
@@ -54878,36 +54816,43 @@ static void gpu_decomp_worker(
             delivery_committed = true;
           } else {
             size_t out_pool_cap = std::max<size_t>(2, C.alloc_batch) * 2;
-            auto h_out = C.acquire_out_buf(out_pool_cap, bp);
+            // All output vectors can hold a GPU frame without growing a
+            // registered slot, including when a staging slab is in use.
+            if (actual > GZ_PINNED_SLOT_BYTES)
+              throw std::runtime_error("GPU decompress: frame of " + std::to_string(actual)
+                                       + " bytes exceeds the GPU decoder's 16 MiB");
+            auto h_out = C.acquire_out_buf(out_pool_cap, actual);
             const void * d_src = static_cast<char*>(C.d_decomp_buf) + i * C.alloc_decomp;
-            if (C.h_decomp_pinned) {
+            if (actual == 0) {
+              // Publish the sequence without transferring any bytes.
+            } else if (C.h_decomp_pinned) {
               // Device -> pinned host slot, then copy pinned -> output vector.
               // Pinned cudaMemcpy uses a faster DMA path than pageable.
               void * pin_slot = static_cast<char*>(C.h_decomp_pinned)
                                 + i * C.alloc_decomp;
               // Async on C.stream + an immediate sync: identical host-side
               // behaviour to the blocking copy this replaces (the frame must land
-              // before the assign below, and the slot is reused next iteration),
+              // before the copy below, and the slot is reused next iteration),
               // but it no longer barriers the whole device.  The per-frame
               // delivery documented above is deliberate and is preserved.
               checkCuda(cudaMemcpyAsync(pin_slot, d_src, actual,
                                         cudaMemcpyDeviceToHost, C.stream), "D2H decomp pinned");
               checkCuda(cudaStreamSynchronize(C.stream), "D2H decomp pinned sync");
               rc_bail_if_reclaimed();
-              // assign() copies from the pinned slot without the resize() zero-fill
-              // the copy would immediately overwrite — and here `actual` is a FULL
-              // decompressed frame (~16 MiB), so the saved memset is far from tiny
-              // when the pool buffer has to grow (variable-frame-size input).
-              h_out->assign(static_cast<char*>(pin_slot),
-                            static_cast<char*>(pin_slot) + actual);
+              h_out->resize(actual);   // FrameVec does not zero-fill
+              std::memcpy(h_out->data(), pin_slot, actual);
             } else {
               h_out->resize(actual);  // direct D2H needs the dst pre-sized
               // Async on C.stream + immediate sync — see the pinned branch above.
               // The frame must have landed before push_to_slot hands it to the
               // writer, so the sync stays inside the loop.
-              checkCuda(cudaMemcpyAsync(h_out->data(), d_src, actual,
-                                        cudaMemcpyDeviceToHost, C.stream), "D2H decomp data");
-              checkCuda(cudaStreamSynchronize(C.stream), "D2H decomp data sync");
+              auto check_output = [&](cudaError_t status, const char * what) {
+                if (status != cudaSuccess) gz_retire_pinned_slot(h_out);
+                checkCuda(status, what);
+              };
+              check_output(cudaMemcpyAsync(h_out->data(), d_src, actual,
+                                           cudaMemcpyDeviceToHost, C.stream), "D2H decomp data");
+              check_output(cudaStreamSynchronize(C.stream), "D2H decomp data sync");
               rc_bail_if_reclaimed();
             }
 
@@ -55087,6 +55032,9 @@ static void gpu_decomp_worker(
         vlog(V_DEBUG, opt, "[GPU" + std::to_string(device_id) + "/S" + std::to_string(C.stream_index)
              + "] output buffers: " + std::to_string(C.out_pool.size() + C.out_pool_waits)
              + " allocated\n");
+      if (opt.verbosity >= V_DEBUG)
+        vlog(V_DEBUG, opt, "[GPU" + std::to_string(device_id) + "/S" + std::to_string(C.stream_index)
+             + "] registered output slots: " + gz_pinned_slot_summary() + "\n");
     }
     // The device's buffers are freed at the end, after this worker's exit is
     // accounted for (GzGpuCallWatch).
@@ -69429,15 +69377,15 @@ static Options parse_args(int argc, char ** argv)
     opt.backend_user_set = true;
   }
   if (!opt.dict_path.empty() || !opt.patch_from.empty()) {
-    // The GPUs take no dictionary in either direction (the encoder has none, and
-    // nvCOMP decodes without one), so this is CPU work.  A
+    // The GPUs take no dictionary in either direction (neither the encoder nor the
+    // decoder has one), so this is CPU work.  A
     // backend the user NAMED is refused rather than overridden (the
     // --sliding-window precedent); otherwise it picks CPU-only, and
     // backend_user_set keeps apply_backend_defaults from undoing that.
     const std::string flag = opt.dict_path.empty() ? "--patch-from" : "-D";
     const std::string why = opt.mode == Mode::COMPRESS
         ? std::string(" (the GPU encoder cannot compress with a dictionary)")
-        : std::string(" (nvCOMP cannot decode with a dictionary)");
+        : std::string(" (the GPU decoder cannot decode with a dictionary)");
     if (opt.gds_only)     die_usage(flag + " is incompatible with --gds-only" + why);
     if (opt.direct_stage) die_usage(flag + " is incompatible with --direct-stage" + why);
     if (opt.gpu_only)     die_usage(flag + " is incompatible with --gpu-only" + why);

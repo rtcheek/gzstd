@@ -14,8 +14,8 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 
-// Compare the first `sizes[chunk]` bytes of each chunk of `a` against `b`, where
-// chunk N's data starts at `N * stride`.  On any mismatch, set *mismatch = 1.
+// Compare each decoded length and its bytes against the original chunk.
+// Chunk N starts at `N * stride`. On any mismatch, set *mismatch = 1.
 //
 // WRITTEN WITH atomicExch, NOT A PLAIN STORE.  Several blocks can find corruption
 // at once, and this used to argue the race was benign because every writer stores
@@ -26,11 +26,16 @@
 // nothing on a healthy run.
 __global__ void gzv_compare_kernel(const unsigned char * __restrict__ a,
                                    const unsigned char * __restrict__ b,
+                                   const size_t * __restrict__ decoded_sizes,
                                    const size_t * __restrict__ sizes,
                                    size_t stride, int * mismatch)
 {
     const size_t chunk = blockIdx.y;                 // one chunk per block-row
     const size_t len   = sizes[chunk];
+    if (decoded_sizes[chunk] != len) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) atomicExch(mismatch, 1);
+        return;
+    }
     const unsigned char * pa = a + chunk * stride;
     const unsigned char * pb = b + chunk * stride;
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -42,7 +47,8 @@ __global__ void gzv_compare_kernel(const unsigned char * __restrict__ a,
 // Launch the compare on `stream` (ordered after the verify-decompress on the same
 // stream).  `mismatch` is a device int the caller pre-zeroes and reads back.
 extern "C" void gzv_launch_compare(const void * a, const void * b,
-                                   const size_t * sizes, size_t n_chunks,
+                                   const size_t * decoded_sizes, const size_t * sizes,
+                                   size_t n_chunks,
                                    size_t stride, int * mismatch,
                                    cudaStream_t stream)
 {
@@ -51,7 +57,8 @@ extern "C" void gzv_launch_compare(const void * a, const void * b,
     const unsigned gx    = 256;   // blocks per chunk; threads stride across the chunk
     dim3 grid(gx, (unsigned)n_chunks, 1);
     gzv_compare_kernel<<<grid, block, 0, stream>>>(
-        (const unsigned char *)a, (const unsigned char *)b, sizes, stride, mismatch);
+        (const unsigned char *)a, (const unsigned char *)b, decoded_sizes, sizes,
+        stride, mismatch);
 }
 
 // One-shot capability probe for the current device: can this binary actually
@@ -82,7 +89,7 @@ extern "C" int gzv_kernel_available(void)
         return -1;
     }
     cudaMemset(d_sizes, 0, sizeof(size_t));   // sizes[0] = 0 -> kernel does no work
-    gzv_compare_kernel<<<dim3(1, 1, 1), 1>>>(nullptr, nullptr, d_sizes, 0, d_mismatch);
+    gzv_compare_kernel<<<dim3(1, 1, 1), 1>>>(nullptr, nullptr, d_sizes, d_sizes, 0, d_mismatch);
     cudaError_t launch = cudaGetLastError();
     cudaError_t sync   = (launch == cudaSuccess) ? cudaDeviceSynchronize() : launch;
     cudaFree(d_sizes);

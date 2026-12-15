@@ -324,10 +324,11 @@ endif()
 if(HAVE_NVCOMP)
   target_compile_definitions(gzstd PRIVATE HAVE_NVCOMP)
   target_include_directories(gzstd PRIVATE ${NVCOMP_INCLUDE_DIR})
-  # The GPU-verify byte-compare kernel and, from v0.18.74, gzstd's own GPU zstd
-  # encoder (gzenc.cu, which replaced nvCOMP's batched compressor); both nvcc-compiled.
-  target_sources(gzstd PRIVATE gpuverify.cu gzenc.cu)
-  # gzenc.cu is C++17 (as the host code is); nvcc's own default has moved between releases.
+  # The GPU-verify byte-compare kernel and gzstd's own GPU zstd encoder (gzenc.cu,
+  # v0.18.74) and decoder (gzdec.cu, v0.18.75), which replaced nvCOMP's batched
+  # compressor and decompressor; all nvcc-compiled.
+  target_sources(gzstd PRIVATE gpuverify.cu gzenc.cu gzdec.cu)
+  # gzenc.cu and gzdec.cu are C++17 (as the host code is); nvcc's own default has moved between releases.
   set_property(TARGET gzstd PROPERTY CUDA_STANDARD 17)
   set_property(TARGET gzstd PROPERTY CUDA_STANDARD_REQUIRED ON)
 

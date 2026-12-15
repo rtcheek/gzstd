@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.18.74  
+**Covers:** v0.9.50 → v0.18.75  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,128 @@
 
 ---
 
+
+## v0.18.75 — the GPUs decode with gzstd's own zstd decoder, not nvCOMP's: 1.8-2.6 times as fast on one card at 28-48% less host CPU, and the decoded frames land in registered host buffers the writer takes as they are
+
+**THE GPUs DECODE WITH GZSTD'S OWN DECODER.**  gzdec.cu (new) replaces nvCOMP's batched zstd decompressor at every
+GPU decode site: plain -d and -t, --direct-stage and --gds-only, the --tar extract's decode pool, and the in-VRAM
+--verify-engine=gpu check of a --gpu-only compress.  nvCOMP's decoder runs each frame as one serial lane.  Its kernel
+time is flat from 64 to 256 frames a batch, and a 16 MiB frame decodes at 35-60 MB/s, below one CPU core.  It suits
+thousands of small chunks, not gzstd's 16 MiB frames.  gzdec works inside a frame:
+- every block's literals and sequences are entropy-decoded at once, one small CTA a block;
+- the sequences then execute across many CTAs a frame, in ordered 8 KiB output pages;
+- a page that waits too long for its predecessor is replayed by a later kernel instead of spinning.
+
+It reads any dictionary-free frame with a declared content size of at most 16 MiB, which is every frame the GPU
+paths are given; the rest still go to the CPU, as before.  It does not check the content checksum, so the device
+XXH64 check that guarded nvCOMP's output guards gzdec's too.  The decoder was developed outside this tree; its host
+reference path and tests are kept there.  Decoder alone, one H100, 512 frames (8 GiB of content) a corpus, every
+frame compared with libzstd's output:
+
+| GB/s, batch 128 | gzdec | nvCOMP | gzdec, batch 32 |
+|---|---|---|---|
+| text, gzstd's encoder | 45.7 | 7.8 | 34.6 |
+| binaries, gzstd's encoder | 31.6 | 4.4 | 27.0 |
+| text, zstd -3 | 36.2 | | 26.4 |
+| binaries, zstd -3 | 28.9 | 5.4 | 23.9 |
+| text, zstd -19 | 43.6 | 7.4 | 32.8 |
+| binaries, zstd -19 | 26.8 | 4.8 | 21.9 |
+
+The workspace is host arithmetic, so plain -d no longer queries nvCOMP for it and waits on the stream first (that
+query, when the bound did not cover a batch, was 38% of the batch loop when it was measured).  It is 137 MB at
+batch 8, 547 MB at 32 and 1.34 GB from 128.  A batch above 512 frames runs as consecutive launches sharing one
+workspace.
+
+**DECODED FRAMES LAND IN REGISTERED HOST BUFFERS.**  With the faster kernel, the copy back to the host became the
+limit.  Into an ordinary buffer it runs at 23 GB/s on this card, through the driver's bounce buffer, and holds the
+calling thread.  Into page-locked memory it runs at 55.6 GB/s.  --pinned's staging buffer followed by a host copy
+reaches only 14.6 GB/s, which is why that flag is off by default.  So the decoders now register their recycled
+output buffers themselves, once each, with cudaHostRegister, and the writer takes them as they are, with no copy.
+A registered buffer is never unregistered and never returned to the frame allocator.  Its last owner, often the
+writer thread, puts it on a process-wide idle list that later streams, files and archives reuse.  Two reasons:
+- the frame allocator evicts a cached block with MADV_DONTNEED or munmap, which gives the address fresh pages while
+  the driver would go on writing into the old ones;
+- unregistering is a driver call, and the writer makes none, so a card that stops answering cannot hang it.
+
+The registered bytes are capped at an eighth of the RAM available at first use, the --direct-stage lanes' share,
+and are not charged to the --pinned budget.  Past the cap, or after a refused registration, buffers are ordinary.
+-vv prints the count after each stream's output-buffer line.
+
+Measured on the 8-H100 server, gzstd -d --gpu-only to /dev/null from tmpfs, two rounds in alternating order, the
+same session.  nvCOMP's rows are this version before the change; default is gzstd's choice of three cards for 22 GiB
+of input (one card for each 8 GiB):
+
+| GB/s (host core-s/GB) | nvCOMP, one card | gzdec, one card | nvCOMP, default | gzdec, default |
+|---|---|---|---|---|
+| 64 GiB of binaries, gzstd's encoder | 4.37-4.40 (0.30) | 11.21-11.38 (0.16-0.17) | 6.61-7.89 | 14.08-15.94 |
+| 64 GiB of text, gzstd's encoder | 5.79-5.93 (0.26-0.27) | 12.05-12.14 (0.18) | 7.74-9.38 | 14.55-14.68 |
+| 64 GiB of binaries, zstd -3 | 4.99-5.01 (0.28) | 11.07-11.08 (0.17) | 6.89-8.79 | 14.05-16.64 |
+| 64 GiB of text, zstd -3 | 5.83-5.93 (0.26-0.27) | 11.35-11.43 (0.19) | 8.43-9.01 | 14.04-15.42 |
+| 8 GiB of binaries, zstd -19 | 2.12-2.15 (0.53) | 4.01-4.91 (0.27-0.28) | | |
+| 8 GiB of text, zstd -19 | 2.63-2.64 (0.45-0.46) | 4.88 (0.28-0.29) | | |
+
+The registered buffers alone took one card from 8.9 to 11.7 GB/s on the text archive from gzstd's encoder,
+measured with an earlier revision of the decoder and nothing else changed.  The 8 GiB archives are dominated by about a second of CUDA start-up.  The CPU decoders still
+win on this server (51-69 GB/s on 256 cores at about 1 core-s/GB), and the default -d still chooses them.  What the
+GPUs offer is host CPU: 0.16-0.19 core-s/GB on one card, a fifth or less of the CPU path's.  A card is now held
+back by its pipeline, not its kernel.  Each 2 GiB batch runs H2D 38 ms, kernel ~47 ms and D2H 52 ms in series on
+one thread, and --gpu-streams adds nothing, because that thread runs each stream's batch to completion.  Overlapping
+them is ROADMAP 1.11, blocked on the stuck-GPU reclaim registry holding one batch per card.
+
+Checked by hand, besides the suites:
+- -d --gpu-only on one card is byte-identical to the source for archives from gzstd's encoder and from zstd -19,
+  with no frame rescued to the CPU;
+- a --tar extract through the GPU decode pool is identical to the source tree (28,304 entries, 31 frames on the GPU);
+- --verify-engine=gpu checked 385 frames in VRAM;
+- a byte flipped at each of three places exits 4, as the CPU-only build does, with output ending at the damaged
+  frame's boundary.  Two were caught by gzdec's own status, one by the device checksum.
+
+Found in review (GPT-Sol, round 1), all fixed:
+- --verify-engine=gpu compared a frame's bytes but not how many the decoder produced.  A decode that stopped short
+  but reported success, into a slot whose leftover bytes from the previous batch matched the input, passed, and the
+  frame was published at exit 0.  This predates the change (nvCOMP's sizes were not compared either).  The compare
+  kernel now flags a decoded length that differs from the input's.  A CUDA harness confirms it: one byte short, or
+  nothing decoded, with every remaining byte equal, now sets the mismatch;
+- a registered buffer could go back into circulation while a copy into it might still be in flight: after a failed
+  D2H on the streaming path, or a failed stream drain in the --tar pool.  Those buffers are now retired.  They stay
+  registered and charged to the cap, and are never handed out again;
+- the workspace bound was not monotonic in the batch (at 16 MiB frames, 128 frames asked 912 bytes more than 179),
+  so a short batch could force every device buffer to be rebuilt and re-registered.  It now rises with the batch and
+  stops at the decoder's cap.  The streaming bring-up's VRAM fit counts the workspace for each candidate batch, and
+  the --tar pool reserves its workspace at bring-up instead of growing it under load.  The mid-batch grow path,
+  unreachable since the workspace became host arithmetic, is gone;
+- with --pinned's staging buffer in use, a new output buffer was registered and then filled by a host copy, which
+  pays for a registration that gains nothing.  Only a direct D2H registers now.
+
+Round 2, all fixed:
+- the --tar decode pool's bring-up allocated its workspace inside the halving loop and everything else after it, so
+  an input or output allocation that met another stream's claim ended the stream instead of halving.  Every
+  allocation of a batch is now one attempt: a miss frees what it took and halves;
+- the streaming bring-up's fit charged the reserve as half a frame per frame, where the allocator reserves
+  max(1, batch / 2) frames, so odd batches near the limit were refused (batch 3 at 230 MiB free).  The two now agree;
+- an empty frame could seed a stream's output pool with an unregistered buffer that later frames kept reusing.
+  Empty results share one separate buffer and copy nothing.  An archive with empty frames before, between and
+  after 16 MiB ones decodes byte-identical on one card.
+
+Round 3: SAFE.  Its stub tests failed each of the --tar pool's ten allocations and both pointer uploads in turn.
+
+Tests: the -e cell for a batched GPU decode's output buffers also requires at least one registered output slot,
+since a build that stopped registering decodes correctly, only slower.  The -vv line now says why registration
+stopped, if it did.  A refusal by the host (cudaHostRegister failing) prints a note and passes, but a slot whose
+storage moved is gzstd's own defect and fails.  Mutation-tested: a build that never registers fails the cell, and one
+whose registrations all fail passes with the note.  Counts are unchanged (637, -e 999).  Suites: the GPU -e run
+passed 998 of 999 (one skip this host cannot exercise, 32m42s), and the CPU-only build passed 429 of 600, with the rest
+skipped as needing a GPU.  Both ran on the binary before the cell's change.  The cell was then run on its own
+against the rebuilt binary and passed.
+
+The binary still links nvCOMP but calls nothing in it.  A scratch build with the CMake search removed (the GPU
+backend enabled on the CUDA toolkit alone) links no nvCOMP.  Its GPU compress, --verify-engine=gpu (the archive is
+byte-identical to the nvCOMP-linked build's), GPU -d, the --tar decode pool and -t all pass.  The build change is
+0.19.0.
+
+What still says nvCOMP: the build option (USE_NVCOMP), -V, and the CMake search, which still finds and links the
+library though gzstd.cpp no longer includes its header.  A dictionary decode refused on a GPU backend now says the
+GPU decoder cannot decode with one.
 
 ## v0.18.74 — the GPUs compress with gzstd's own zstd encoder, not nvCOMP's: 12% and 5% more ratio, within 1.6% and 0.2% of zstd -3, and faster on eight cards; a GPU batch tuner window spans a whole stream cycle, so one card no longer settles at 3-8 frames; and a compress walk too short to repay a halving keeps its start
 

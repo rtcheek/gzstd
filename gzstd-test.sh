@@ -8630,8 +8630,14 @@ PYEOF
   # slot self-test checks the wake deterministically; this cell checks that the
   # real GPU path reports its buffer count, runs full batches and preserves bytes.  -e:
   # 768 MiB, 48 frames.
+  # AND THE BUFFERS ARE REGISTERED (v0.18.75).  The decoders page-lock their output
+  # buffers once each, so the D2H runs at 55.6 GB/s instead of 23 through the
+  # driver's bounce buffer (one card 8.9 -> 11.7 GB/s).  A build that stopped
+  # registering would still decode correctly, only slower, so the count is checked
+  # here: at least one slot, or the reason the HOST refused (a slot whose storage
+  # moved is gzstd's own defect, and fails).
   if $EXTENSIVE; then
-    wk_t="a batched GPU decode reports its output buffers and preserves bytes"
+    wk_t="a batched GPU decode reports and registers its output buffers and preserves bytes"
     wk_why=""
     { head -c 536870912 /dev/zero; head -c 201326592 /dev/urandom | base64 -w0 | head -c 268435456; } \
       > "$TMPDIR/wk.bin" 2>/dev/null
@@ -8643,6 +8649,15 @@ PYEOF
     wk_b=$(tr '\r' '\n' < "$TMPDIR/wk.err" | grep -ac 'done batch=16 ')
     [[ -n "$wk_n" ]] && (( wk_n > 0 && wk_b >= 3 )) \
       || wk_why+=" buffers/batches:${wk_n:-none}/${wk_b}b"
+    wk_rl=$(tr '\r' '\n' < "$TMPDIR/wk.err" | grep -a '\[GPU0/S0\] registered output slots: ' | tail -1)
+    wk_r=$(echo "$wk_rl" | grep -o 'slots: [0-9]*' | grep -o '[0-9]*')
+    if [[ "$wk_rl" == *"storage moved"* ]]; then
+      wk_why+=" registered:[${wk_rl#*] }]"
+    elif [[ -z "$wk_r" ]] || { (( wk_r == 0 )) && [[ "$wk_rl" != *"registration stopped"* ]]; }; then
+      wk_why+=" registered:[${wk_rl:-no line}]"
+    elif (( wk_r == 0 )); then
+      echo "  note: the host refused to page-lock output buffers: ${wk_rl#*] }"
+    fi
     timeout --foreground -k 10 120 "$GZSTD" "${wk_args[@]}" -o "$TMPDIR/wk.out" 2>/dev/null || wk_why+=" file:rc=$?"
     cmp -s "$TMPDIR/wk.out" "$TMPDIR/wk.bin" || wk_why+=" bytes"
     rm -f "$TMPDIR/wk.bin" "$TMPDIR/wk.zst" "$TMPDIR/wk.out" "$TMPDIR/wk.err"

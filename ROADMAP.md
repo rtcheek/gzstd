@@ -1500,7 +1500,7 @@ split one PCIe link).
 
   One caveat: run 1's rate was depressed by the source latch fixed in v0.18.1.
 - The kernel was nvCOMP's, so chunk size and batch shape were the only levers we owned.  Since
-  v0.18.74 the compress kernel is gzstd's own (gzenc.cu); decode is still nvCOMP's.
+  v0.18.74 the compress kernel is gzstd's own (gzenc.cu), and since v0.18.75 the decode kernel (gzdec.cu).
 
 ### The decision this section exists to force
 
@@ -2544,6 +2544,17 @@ Decompress is out of scope: its GPU worker synchronizes inline per batch (requir
 
 ### 1.11 Decompress GPU Pipelining
 **Priority: Low (Gen4+ only) | Complexity: High | Status: EVALUATE — premise narrowed by v0.15.2** — the Gen4+ decompress default is now residency-informed (warm inputs run cpu-only, where the GPU path isn't used at all), so this optimization only matters for cold/hybrid decompress; profile there before investing. (v0.17.86: warm inputs default to hybrid as well; the GPU path is still unused there whenever hybrid's bringup check skips it.)
+
+**v0.18.75 MEASURED (8-H100 server, 64 GiB from tmpfs, `-d --gpu-only` to /dev/null): THIS IS NOW
+THE LEVER.**  With gzstd's own decoder (gzdec.cu) and registered output buffers, one card's 2 GiB
+batch is H2D 38 ms + kernel ~47 ms + D2H 52 ms, all in series: 11-12 GB/s a card.  Overlapped, the
+batch would cost about its longest stage, ~55 ms, roughly 2.5× a card.  `--gpu-streams 2` and `3`
+measured no gain (8.6-9.3 GB/s either way before the registered buffers): one thread per card runs
+each stream's body to completion, so S0 and S1 alternate.  **The blocker is the reclaim registry**:
+`GzDecompInflight` holds ONE in-flight batch per device, so two batches in flight on one card (two
+streams, or one thread submitting while it delivers) need it per stream, with the reclaimer,
+demotion and exit accounting to match.  Item 2 below is DONE in v0.18.75: the decoder's workspace
+is host arithmetic, so there is no query and no sync.
 
 The decompress GPU worker is deliberately simple, not optimal: each batch runs
 H2D → `GetTempSizeSync` (forced mid-submission sync) → kernel → sync → per-frame D2H,
