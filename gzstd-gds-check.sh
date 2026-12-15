@@ -105,11 +105,12 @@ case "$GZ" in
   /*) GZ_RUN="$GZ" ;;
   *)  GZ_RUN="$(pwd -P)/$GZ" ;;
 esac
-if "$GZ" -V 2>&1 | grep -qi nvcomp; then
-  ok "built with nvCOMP (GPU support compiled in)"
+# "(MT-CPU + GPU + Hybrid)" since v0.19.0; "+ nvCOMP +" before it.
+if "$GZ" -V 2>&1 | grep -qE '\+ (GPU|nvCOMP) \+'; then
+  ok "built with the GPU backend (GPU support compiled in)"
 else
-  diag_no "this binary is CPU-only (built with USE_NVCOMP=OFF) -- --gds-only cannot work"
-  info "Rebuild with -DUSE_NVCOMP=ON, or use a GPU build."
+  diag_no "this binary is CPU-only (built with USE_GPU=OFF or without CUDA) -- --gds-only cannot work"
+  info "Rebuild with the CUDA toolkit (USE_GPU=ON, the default), or use a GPU build."
 fi
 
 # ------------------------------------------------------------ gate 1: BAR1

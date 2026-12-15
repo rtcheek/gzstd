@@ -13,7 +13,7 @@ because it caught a real bug, not because it seemed prudent.
 
 ```bash
 cmake -B build            && cmake --build build -j$(nproc)                # GPU (default)
-cmake -B build-cpu -DUSE_NVCOMP=OFF && cmake --build build-cpu -j$(nproc)  # CPU-only
+cmake -B build-cpu -DUSE_GPU=OFF && cmake --build build-cpu -j$(nproc)  # CPU-only
 ```
 
 **Do not skip the CPU-only build.** It is the configuration nobody compiles, and it has
@@ -21,13 +21,13 @@ hidden two separate defects in two days:
 
 - **v0.15.32** — it did not *compile at all*, and hadn't since v0.15.28. A helper added
   for the GPU-engagement guard read an `Options` member that lives inside
-  `#ifdef HAVE_NVCOMP`. Four versions shipped broken in that config.
+  `#ifdef GZSTD_GPU` (`HAVE_NVCOMP` through v0.18.75). Four versions shipped broken in that config.
 - **v0.15.34** — GPU flags were handled backwards: `--gpu-only` was silently swallowed
   (so a script asking for the GPU got CPU compression and **exit 0**, and two conflict
   checks could never fire), while `--pinned` died as an unknown option. Separated-value
   args like `--gpu-batch 8` also left `8` behind as a positional.
 
-The portable release bundles nvCOMP, so CPU-only is not what ships — but driver-less
+The portable release carries the GPU backend, so CPU-only is not what ships — but driver-less
 hosts are real and the configuration is supported.
 
 ## 2. Test suites
@@ -88,7 +88,7 @@ sections. Re-measured on the 256-thread box 2026-09-18: **default 7.0 min, exten
 CPU-only 1.6 min** — the 2026-08-06 figures (9.5 / 14 / 1.4) are superseded, and the arc that
 removed fixed costs is why (teardown sleeps in v0.17.55, GPU ordering in v0.17.63). The extensive
 run was timed while another tenant held six of eight GPUs at 100%: this suite is dominated by
-kernel I/O, not GPU time (2m25s user against 8m10s sys), so GPU contention barely moves it. **The CPU-only run stays**: it is a different binary (~50 `HAVE_NVCOMP`
+kernel I/O, not GPU time (2m25s user against 8m10s sys), so GPU contention barely moves it. **The CPU-only run stays**: it is a different binary (~50 `GZSTD_GPU`
 conditional regions compile the other way), so `-e` cannot substitute for it at any test
 count, and it is the cheapest of the three.
 
@@ -135,8 +135,13 @@ directory, and every release through v0.18.2 shipped one, because the workflow s
 binary and CMake's build-tree RPATH ended in it. Since v0.18.22 the workflow also STARTS the binary in a `rockylinux/rockylinux:8.10` container
 (glibc 2.28, the floor the script checks statically) and round-trips a file, `-t`, `--sliding-window`,
 a pipe and `--tar` there; the Rocky 8 machine that caught the 2.29 break has moved to Rocky 9.
+Since v0.19.0 both the script and the workflow also fail unless CMake enabled the GPU
+backend and the binary reports `(MT-CPU + GPU + Hybrid)`: the runners have no GPU, so every
+other check passes on a CPU-only binary. The release's GPU kernels (`gzenc.cu`, `gzdec.cu`) are
+compiled by the container's nvcc (12.6, with Ubuntu 20.04's gcc 9), not the dev build's.
 Before a tag that changes the build, run the workflow by hand (Actions ->
-"Build portable release binary" -> Run workflow) and try the artifact on a real host. When
+"Build portable release binary" -> Run workflow) and try the artifact on a real host -- one with
+a GPU when the GPU code changed: a `--gpu-only` compress and decompress, compared byte for byte. When
 bumping zstd in the dev environment, bump `ZSTD_VERSION` and `ZSTD_SHA256` to match.
 
 ## 4c. Older zstd releases

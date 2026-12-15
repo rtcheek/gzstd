@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.18.75";
+static constexpr const char * GZSTD_VERSION = "0.19.0";
 //
 // Architecture overview:
 //
@@ -13,7 +13,8 @@ static constexpr const char * GZSTD_VERSION = "0.18.75";
 //   Input is read in large chunks and split into tasks (one Zstd frame each).
 //   Tasks are enqueued in a TaskQueue and processed by parallel workers:
 //     - CPU workers: call ZSTD_compress2() per chunk, one CCtx per thread
-//     - GPU workers: batch chunks onto CUDA streams via nvCOMP batched API
+//     - GPU workers: batch chunks onto CUDA streams through gzstd's own batched
+//       kernels (gzenc.cu encodes, gzdec.cu decodes; nvCOMP's through v0.18.73/.75)
 //     - Hybrid mode: adaptive scheduler splits work between CPU+GPU based
 //       on observed throughput (EMA-smoothed, updated every ~200ms)
 //   A writer thread reassembles compressed frames in original sequence order.
@@ -60,7 +61,7 @@ static constexpr const char * GZSTD_VERSION = "0.18.75";
 #endif
 #include <cstring>
 #include <cstdint>
-#include <climits>    // INT_MAX — used in RAM-frame caps; pulled in transitively only with nvCOMP
+#include <climits>    // INT_MAX — used in RAM-frame caps; once pulled in only by nvCOMP's headers
 #include <limits>
 #include <string>
 #include <vector>
@@ -193,38 +194,47 @@ static int gz_try_pool(std::vector<std::thread> & v, int n, F && start)
   return (int)(v.size() - before);
 }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
  #include <cuda_runtime.h>
  #include "gzenc.h"      // gzstd's own GPU zstd encoder (gzenc.cu, v0.18.74)
  #include "gzdec.h"      // gzstd's own GPU zstd decoder (gzdec.cu, v0.18.75)
 
 /*======================================================================
- THE OLDEST GPU THIS BUILD RUNS ON (v0.17.77)
+ THE OLDEST GPU THIS BUILD RUNS ON (v0.17.77; Pascal 6.1 since v0.19.0)
  -----------------------------------------------------------------------
- Two things set it, and a card must pass both:
-   * nvCOMP's own code.  libnvcomp.so.5.2.0.10 carries machine code for
-     sm_70..sm_120 and PTX for compute_70 only (cuobjdump --list-elf /
-     --list-ptx), so Volta (7.0) is its floor.  Checked for 5.2; a new
-     nvCOMP major needs this constant rechecked.
-   * gzstd's own kernels (gpuverify.cu): the oldest architecture CMake
-     compiled them for, passed in as GZSTD_CUDA_KERNEL_MIN_CC (0 when the
-     arch list is not all numeric, e.g. "native").  7.0 in the default list
-     since v0.17.77; it was 7.5, which left a V100 unable to decompress.
+ Every GPU kernel is gzstd's own since v0.19.0: the encoder (gzenc.cu),
+ the decoder (gzdec.cu) and the verify and checksum kernels (gpuverify.cu).
+ Two things set the floor, and a card must pass both:
+   * the oldest architecture CMake compiled them for, passed in as
+     GZSTD_CUDA_KERNEL_MIN_CC (0 when the arch list is not all numeric,
+     e.g. "native").  6.1 in the default list for CUDA 12 since v0.19.0
+     (7.0 from v0.17.77), 7.5 for CUDA 13, which compiles for neither;
+   * Pascal 6.1, gzstd's own floor (kGzGpuFloorCc).  Through v0.18.75 it
+     was 7.0, nvCOMP 5.2's (machine code for sm_70..sm_120, PTX for
+     compute_70 only).  The kernels carry pre-Volta paths: a ballot loop for
+     __match_any_sync, fence + atomic for device-scope acquire/release, no
+     __nanosleep.  Built as compute_61 PTX alone and JIT-run on an H100,
+     they compressed 8 GiB of text and of binaries byte-identical to the
+     sm_90 build and decoded six corpora identically, at the same speed;
+     no Pascal card had run them when 6.1 was enabled.  6.0 (the P100) is
+     left out: a 61-real cubin cannot run there and nothing has tested it.
+     Pascal also needs NVIDIA's 580 driver branch or older: later ones
+     dropped it.
  Below the floor nothing fails cleanly on its own.  MEASURED on four
- GTX 1080 Ti (6.1): compress reported "insufficient VRAM for even 1 stream"
- with 11 GiB free (nvCOMP's workspace query fails and the fit search
- read that as "does not fit"); decompress brought up every card, took a
- batch and faulted in nvCOMP (status 1000) before the CPU redid it.
- Correct bytes at exit 0, after CUDA startup, contexts and VRAM for
- nothing, and error messages blaming memory.  So a card below the floor
- is treated as absent: the -v log says which card and why.
+ GTX 1080 Ti (6.1), with nvCOMP: compress reported "insufficient VRAM for
+ even 1 stream" with 11 GiB free (the workspace query failed and the fit
+ search read that as "does not fit"); decompress brought up every card,
+ took a batch and faulted (status 1000) before the CPU redid it.  Correct
+ bytes at exit 0, after CUDA startup, contexts and VRAM for nothing, and
+ error messages blaming memory.  So a card below the floor is treated as
+ absent: the -v log says which card and why.
 ======================================================================*/
 #ifndef GZSTD_CUDA_KERNEL_MIN_CC
 #define GZSTD_CUDA_KERNEL_MIN_CC 0
 #endif
-static constexpr int kGzNvcompMinCc = 70;               // compute capability x10
+static constexpr int kGzGpuFloorCc = 61;                // compute capability x10
 static constexpr int kGzGpuMinCc =
-    GZSTD_CUDA_KERNEL_MIN_CC > kGzNvcompMinCc ? GZSTD_CUDA_KERNEL_MIN_CC : kGzNvcompMinCc;
+    GZSTD_CUDA_KERNEL_MIN_CC > kGzGpuFloorCc ? GZSTD_CUDA_KERNEL_MIN_CC : kGzGpuFloorCc;
 
 // GZSTD_DEBUG_GPU_CC: make cards REPORT another compute capability, so the
 // suite can drive the gate on cards that really pass it.  "6.1" applies to
@@ -1202,11 +1212,11 @@ private:
 // registration is the expensive part, so one handle for all devices and streams
 // is both correct and the cheap arrangement.  Only ever touched by --gds-only.
 static GdsFile g_gds_input;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 static bool gz_gds_close_bounded(GdsFile & f, int verbosity);   // with GzGpuCallWatch
 #endif
 // --gds-only -t: verify an archive with the payload never entering host memory.
-// NVMe -> VRAM (cuFileRead) -> nvCOMP decompress in VRAM -> device-side XXH64
+// NVMe -> VRAM (cuFileRead) -> GPU decode in VRAM -> device-side XXH64
 // against the frame trailer -> report.  Nothing is written, so unlike
 // --gds-only -d there is no output-side machinery here at all.
 // The READ side: input frames are file regions pulled NVMe -> VRAM by cuFileRead.
@@ -1377,7 +1387,7 @@ static bool gds_frame_extent_matches(int fd, uint64_t off, uint64_t claimed,
                                      int * read_error = nullptr);
 
 // End one decompression's staged-read transaction.  PER FILE, not per process:
-// decompress_nvcomp() runs once per input, and only the demote path used to
+// decompress_gpu() runs once per input, and only the demote path used to
 // clear any of this.  After a SUCCESSFUL staged run the flag stayed true and the
 // cuFile handle stayed open on the finished archive, so if the next input's
 // O_DIRECT/cuFile setup failed, its producer still saw read_active == true and
@@ -1458,7 +1468,7 @@ static std::atomic<uint64_t> g_dstage_cpu_frames{0};
 // page cache because a member's filesystem refused O_DIRECT at open.
 static std::atomic<uint64_t> g_dstage_tar_direct_bytes{0};
 static std::atomic<uint64_t> g_dstage_tar_buffered_bytes{0};
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // Test-only (GZSTD_DEBUG_TAR_REFUSE_ODIRECT=SUBSTRING): a member whose path
 // contains SUBSTRING has its O_DIRECT open refused with EINVAL, as a squashfs or
 // FUSE member's is, so the suite can reach both the --direct-stage fallback and
@@ -1564,7 +1574,7 @@ static bool gds_cout_write_behind_on()
 }
 // The peer-to-peer path bypasses the writer thread, which is what normally
 // advances the progress meter.  gpu_drain_batch has no Meter parameter, so the
-// one owner (compress_nvcomp) publishes it here for the duration of the run.
+// one owner (compress_gpu) publishes it here for the duration of the run.
 // Forward-declared: Meter is defined well below this block.
 struct Meter;
 static Meter *               g_gds_cout_meter = nullptr;
@@ -2440,7 +2450,7 @@ static const double ADAPT_RD_MARGIN     = 1.05; // anti-flap, as the backend pri
 
 // Backend-pair duration floor.  Below this a run is too short for the GPU to be
 // engaged at all (it mirrors GPU_INIT_GUARD_SEC, which is defined later and only
-// under HAVE_NVCOMP — this one has to exist in the CPU-only build too, because
+// under GZSTD_GPU — this one has to exist in the CPU-only build too, because
 // the profile-save path is backend-agnostic).  Keep the two in step.
 static const double ADAPT_BACKEND_MIN_SEC = 4.0;
 
@@ -2745,7 +2755,7 @@ private:
 // (--ultra auto-bumps to 128 MiB) so genuinely multi-frame chunked inputs keep
 // the parallel queue path (and the v0.13.1 multi-frame-oversize guard).
 static const size_t SINGLE_FRAME_STREAM_MIN = size_t(256) * ONE_MIB;
-// Max GPU subchunk.  Outside the HAVE_NVCOMP guard: the --verify pool sizing
+// Max GPU subchunk.  Outside the GZSTD_GPU guard: the --verify pool sizing
 // references it from CPU-visible code (dead branch when cpu_only, but it must
 // compile), and v0.14.81 broke USE_NVCOMP=OFF builds by guarding it.
 static const size_t GPU_SUBCHUNK_MAX = size_t(16) * ONE_MIB;
@@ -2757,7 +2767,7 @@ static const size_t GPU_SUBCHUNK_MAX = size_t(16) * ONE_MIB;
 // one H100 -- 1 reader 6.42-6.74 s, 2: 5.74-5.87, 4: 5.92-5.94, 8: 6.04-6.05,
 // 12: 6.07; two H100s -- 2: 5.61-5.74, 4: 5.94-5.96, 8: 6.08-6.13.
 static const int DSTAGE_PLAIN_READERS = 2;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 static const size_t DEFAULT_GPU_BATCH_CAP = 8;    // per device  smaller batches launch sooner
 static const size_t DEFAULT_GPU_DECOMP_BATCH_CAP = 16;  // sweet spot: amortizes kernel launch without starving writer
 // Upper bound on the per-stream buffer when --gpu-batch is NOT user-pinned and
@@ -2816,7 +2826,7 @@ static const size_t HARD_BATCH_CAP = 1024;        // per stream safety cap
  CLI
 ======================================================================*/
 enum class Mode { COMPRESS, DECOMPRESS, TEST };
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 enum class PinMode { AUTO, ON, OFF };
 #endif
 // zstd's CLI defaults for dictionary training (programs/zstdcli.c,
@@ -3072,7 +3082,7 @@ struct Options {
   // input and carries on; the loop itself stays fail-fast.
   int      deferred_exit = 0;
   CowList<std::string> input_outputs;   // per-input output names, when an output dir maps them
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   size_t gpu_batch_cap = DEFAULT_GPU_BATCH_CAP;
   // The batch cap as parse_args resolved it, snapshotted before --adapt seeds
   // gpu_batch_cap with the profile's settled value.  ONLY the "too small to pay
@@ -3226,7 +3236,7 @@ struct Options {
   bool tar_dest_set = false;             // -C/--directory was typed (refused without --tar)
 };
 
-// DECLARED HERE, OUTSIDE #ifdef HAVE_NVCOMP, BECAUSE ITS READERS ARE.  The two
+// DECLARED HERE, OUTSIDE #ifdef GZSTD_GPU, BECAUSE ITS READERS ARE.  The two
 // setters are GPU-only, but the rebuild driver that reports the cause is shared
 // code compiled in both configurations -- putting these beside the other GDS
 // globals broke the CPU-only build, which is the second time in one release that
@@ -3236,7 +3246,7 @@ struct Options {
 static std::mutex             g_stage_read_err_m;
 static std::string            g_stage_read_err;     // guarded by the mutex
 static std::atomic<bool>      g_stage_read_failed{false};
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 static void gz_note_stage_read_failure(const std::string & why)
 {
   std::lock_guard<std::mutex> g(g_stage_read_err_m);
@@ -3263,7 +3273,7 @@ static std::string gz_stage_read_reason()
  primary key and free VRAM only broke ties, so ANY difference in util, however
  small, outranked ANY difference in memory however large: a card at 1% busy with
  2 GiB free beat an idle one with 95 GiB.  For this workload that is the wrong
- trade — a GPU worker wants a registered input slab plus nvCOMP scratch, and
+ trade — a GPU worker wants a registered input slab plus kernel workspace, and
  losing that memory costs far more than 1% of someone else's kernel.
 
  It had not bitten yet, and the reason is worth keeping: NVML reports 0% on
@@ -3287,7 +3297,7 @@ static std::string gz_stage_read_reason()
  all-idle case still lands on the roomiest card, which is what shipped before:
  util ranks all tie at 0 there, so vram_rank alone decides the sum.
 ======================================================================*/
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 struct GzDevRank {
   unsigned           util = 0;          // 0-100, lower better
   unsigned long long free_bytes = 0;    // higher better
@@ -3324,7 +3334,7 @@ static std::vector<size_t> gz_rank_devices(const std::vector<GzDevRank> & in)
     // and the VRAM tie-break handed the job to a fully-saturated GPU.
     //
     // The asymmetry is real, not a preference.  Memory above what a worker
-    // actually needs -- a registered input slab plus nvCOMP scratch -- buys
+    // actually needs -- a registered input slab plus kernel workspace -- buys
     // nothing at all, while utilization is contention for the SMs we are about
     // to run on and costs throughput immediately.  So when the combined score
     // cannot separate two devices, the idler one is the better bet every time.
@@ -3435,7 +3445,7 @@ static inline uint32_t rd_le32(const char * p) {
 // FORMAT handling would survive a port — but "would survive" is not a claim
 // worth shipping untested, and there is no big-endian hardware here to test on:
 // no s390x, no qemu-user, no cross toolchain.  Ubuntu's portable release targets
-// Linux x86_64 and nvCOMP publishes x86_64/aarch64 only, both little-endian, so
+// Linux x86_64, and CUDA ships for little-endian hosts only (x86_64, aarch64), so
 // nothing currently reaches this line.
 //
 // To port: delete this assert, audit every read of an on-disk integer through
@@ -3823,7 +3833,7 @@ void ReaderPoolCtl::trace(const char * what, int from, int to,
 
 static std::atomic<bool> g_dying{false};
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 static void gz_cufile_log_finish();   // defined with the cuFile log setup
 #endif
 
@@ -3896,7 +3906,7 @@ static void die(const std::string & msg, int code = EXIT_ERROR)
   best_effort(cleanup_tmp_file);
   best_effort(gz_direct_stdout_flush_for_exit);   // what was written so far reaches the caller's file
   best_effort(gz_stdout_leave_at_end);    // an adopted stdout: after the partial output, not on top of it
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   best_effort(gz_cufile_log_finish);
 #endif
   std::cout.flush();
@@ -4179,13 +4189,13 @@ static void gz_stdout_will_be_written()
 // Defined with the staged producer; declared here because the device-side
 // checksum verdict (far above it in file order) needs it to tell a dishonest
 // seek table apart from corrupt data.  Guarded like its definition: without
-// nvCOMP there is no staged path to report on, and an unguarded declaration
+// the GPU backend there is no staged path to report on, and an unguarded declaration
 // warns "declared static but never defined" in the CPU-only build.
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 static bool gds_table_defect(const Options & opt, const std::string & what);
 #endif
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // A failed CUDA op while composing a --tar frame in VRAM is NOT ignorable, and
 // this is the one place in gzstd where ignoring one is actively dangerous rather
 // than merely wrong: the frame's content checksum is computed on the GPU from
@@ -4711,7 +4721,7 @@ static void print_help()
 "  --throttle-factor N slack multiplier for in-flight cap (default: 4)\n"
 "  --throttle-frames N explicit cap (-1=auto, 0=disabled)\n"
 "  --no-throttle       alias for --throttle-frames=0 (benchmarking)\n";
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   std::cout <<
 "  --gpu-batch N       GPU subchunks per stream (default: tuned per GPU\n"
 "                      from a start chosen by frame size)\n"
@@ -4752,7 +4762,7 @@ static void print_help()
 "                      (default: auto 3..12 by -T for buffered, 3 for\n"
 "                      O_DIRECT, at most 3 for a cold archive, where more\n"
 "                      only add kernel time; 1 = single; n/a for pipes)\n"
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 "  --pinned MODE       pinned host buffers: auto|on|off (default: off)\n"
 #endif
 "\n"
@@ -5815,9 +5825,10 @@ static void print_help_long()
 "     -d --tar extract or seek decodes on the GPUs (see -d --tar; until\n"
 "     v0.18.66 it decoded on the CPUs).  A card older\n"
 "     than this build supports counts as absent: the GPU code needs\n"
-"     compute capability 7.0 (Volta, e.g. V100) or newer (7.5 in a build\n"
-"     made with CUDA 13), so a GTX 10xx (Pascal) or older is never\n"
-"     started, and -v names the card.  If devices were found but the GPU\n"
+"     compute capability 6.1 (Pascal, e.g. GTX 1080 Ti; NVIDIA's 580\n"
+"     driver or older) or newer (7.5 in a build made with CUDA 13), so a\n"
+"     P100 (6.0), a GTX 9xx (Maxwell) or older is never started, and -v\n"
+"     names the card.  If devices were found but the GPU\n"
 "     path fails, a compatible regular-file job finishes or rebuilds on\n"
 "     CPU; when the input/output cannot be replayed or the selected\n"
 "     staged topology has no compatible CPU rescue, the run exits 5\n"
@@ -6087,7 +6098,7 @@ static void print_help_long()
 "  --cpu-share, --cpu-batch,\n"
 "  --hybrid-floor and --hybrid-floor-factor.\n"
 "\n"
-"  NOTE — CPU-ONLY BUILD.  A binary built without nvCOMP ACCEPTS every\n"
+"  NOTE — CPU-ONLY BUILD.  A binary built without the GPU backend ACCEPTS every\n"
 "  GPU/hybrid tuning option above and IGNORES it, so the same command line\n"
 "  works on both builds; a notice is printed only at -v.  --gpu-only is\n"
 "  the exception: it is rejected, because the request cannot be met.\n"
@@ -6319,7 +6330,7 @@ static void print_help_long()
 "     zstd's names for the same value) is zstd's job size with\n"
 "     --sliding-window and --patch-from, and warns otherwise.\n"
 "\n"
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 "============================================================\n"
 " GPU TUNING\n"
 "============================================================\n"
@@ -6753,13 +6764,14 @@ static std::string gz_version_line()
   // only `gzstd -V | awk '{print $2}'`, so it must stay ONE line); the line ENDS
   // with "[zstd V, multithreaded]" or "single-threaded]" (the release workflow
   // and build-portable.sh match it fixed-string, the suite anchors it at $);
-  // the GPU build says "nvCOMP" (gzstd-benchmark.sh, case-sensitive) and the
-  // CPU-only build says "CPU-only" (the suite tells the builds apart by it).
+  // the GPU build says "+ GPU +" (the suite, gzstd-benchmark.sh and
+  // gzstd-gds-check.sh match it; it said "nvCOMP" through v0.18.75, and the two
+  // scripts still accept that) and the CPU-only build says "CPU-only".
   // MT-CPU is gzstd's own frame-parallel pool, not the bracket's zstd workers.
   const std::string zl = std::string(" [zstd ") + ZSTD_versionString()
                        + (gz_zstd_multithreaded() ? ", multithreaded]" : ", single-threaded]");
-#ifdef HAVE_NVCOMP
-  return std::string("gzstd ") + GZSTD_VERSION + " (MT-CPU + nvCOMP + Hybrid)" + zl;
+#ifdef GZSTD_GPU
+  return std::string("gzstd ") + GZSTD_VERSION + " (MT-CPU + GPU + Hybrid)" + zl;
 #else
   return std::string("gzstd ") + GZSTD_VERSION + " (MT-CPU, CPU-only)" + zl;
 #endif
@@ -7706,7 +7718,7 @@ static const char * adapt_streams_slot_name(int slot)
       { "staged_cold", "staged_warm", "gpuonly_cold", "gpuonly_warm" };
   return slot >= 0 && slot < ADAPT_STREAMS_SLOTS ? n[slot] : "none";
 }
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 static constexpr double ADAPT_BUDGET_CACHED_MIN = 0.10;
 static constexpr double ADAPT_BUDGET_WARM_MIN = 0.95;
 static int adapt_budget_class(unsigned cpus)
@@ -8035,7 +8047,7 @@ struct GzMemHeadroom {
   std::string file;        // empty = no limit found; otherwise its file, for -v
 };
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // The --gds-only preflight's two measures (gds_register_budget).
 // This process's anonymous and shmem pages (RssAnon + RssShmem): what a
 // container charges it for, unlike the file and device mappings in VmRSS.
@@ -9341,7 +9353,7 @@ static std::vector<TunePublished> g_tune_published;
 // device count.  The rest of the run's wall clock -- cuInit, contexts,
 // startup, the writer tail -- is the per-run overhead that more devices raise;
 // the window is where more devices might help.  See gpuc_choose.
-// Reset by compress_nvcomp / decompress_nvcomp, harvested and cleared by
+// Reset by compress_gpu / decompress_gpu, harvested and cleared by
 // AdaptObs::add_meter.
 static std::atomic<uint64_t> g_gpuc_first_ns{0};
 static std::atomic<uint64_t> g_gpuc_last_ns{0};
@@ -9616,7 +9628,7 @@ struct AdaptFp {
   std::string driver;  // GPU driver version ("" without a driver); entry data, NOT key
 };
 
-#if defined(HAVE_NVCOMP) && defined(HAVE_NVML)
+#if defined(GZSTD_GPU) && defined(HAVE_NVML)
 // GPU half of the fingerprint, read straight from the driver's procfs.
 //
 // This is the FAST PATH for what NVML would otherwise tell us.  The NVIDIA
@@ -9713,7 +9725,7 @@ static AdaptFp adapt_fingerprint_probe_()
     if (uname(&u) == 0) kernel = u.release;
   }
   std::string gpus;
-#if defined(HAVE_NVCOMP) && defined(HAVE_NVML)
+#if defined(GZSTD_GPU) && defined(HAVE_NVML)
   if (!adapt_fp_gpus_procfs(gpus, fp.driver))
   if (nvmlInit_v2() == NVML_SUCCESS) {
     unsigned n = 0;
@@ -9772,7 +9784,7 @@ static std::string adapt_profile_path()
   return base + "/gzstd/profile.json";
 }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // ===========================================================================
 // cuFile's LOG FILE.  cuFileDriverOpen creates a log in the CURRENT DIRECTORY
 // unless something says otherwise, and on a healthy run it stays 0 bytes -- so
@@ -10189,7 +10201,7 @@ static void gz_cufile_log_setup(const Options & opt)
   std::memcpy(g_cufile_log_path, path.c_str(), path.size() + 1);
   std::atexit(gz_cufile_log_finish);
 }
-#endif  // HAVE_NVCOMP
+#endif  // GZSTD_GPU
 
 // Read + strictly parse the profile.  false = no usable profile (absent,
 // unreadable, oversized, or malformed — all benign; caller starts fresh).
@@ -10436,7 +10448,7 @@ struct AdaptObs {
         pool_gpu_gain = g_adapt_pool_gpu_gain.load(std::memory_order_relaxed);
       }
     }
-    {   // both directions: decompress_nvcomp arms the taps too (v0.18.43)
+    {   // both directions: decompress_gpu arms the taps too (v0.18.43)
       const int      dv = g_gpuc_devices.exchange(0, std::memory_order_relaxed);
       const uint64_t f  = g_gpuc_first_ns.exchange(0, std::memory_order_relaxed);
       const uint64_t l  = g_gpuc_last_ns.exchange(0, std::memory_order_relaxed);
@@ -11290,7 +11302,7 @@ static AdaptPriors adapt_load_priors()
     // GPU batch priors survive only with the driver that measured them.  Walk
     // uuid -> geometry -> frame class; anything that is not that shape, or not a
     // finite batch >= 1, is skipped rather than trusted.
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (P.gpu_valid)
       if (const AdaptJv * gb = dj->get("gpu_batch"); gb && gb->t == AdaptJv::OBJ)
         for (const auto & u : gb->obj) {
@@ -11450,7 +11462,7 @@ static int adapt_backend_used(const Options & opt)
 {
   // The staged path counts only when it staged: a -d whose seek table failed the
   // claim check stood down to the ordinary reader and measured something else.
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   if (opt.gpu_only)
     return (opt.direct_stage && !opt.gds_only
             && g_adapt_budget_slot.load(std::memory_order_relaxed) >= 0
@@ -12078,8 +12090,8 @@ static uint64_t known_input_size(const Options & opt, FILE * in)
 }
 
 // GPU-only: both helpers read GPU-specific Options members, which do not exist
-// in a CPU-only (USE_NVCOMP=OFF) build, and neither has any meaning there.
-#ifdef HAVE_NVCOMP
+// in a CPU-only (USE_GPU=OFF) build, and neither has any meaning there.
+#ifdef GZSTD_GPU
 // Smallest input for which bringing up the GPU can pay for itself (bytes).
 //
 // cuInit is a fixed cost charged before any work — measured 2.3 s ahead of a
@@ -12091,14 +12103,14 @@ static uint64_t known_input_size(const Options & opt, FILE * in)
 // --gpu-batch or --chunk-size change it.
 //
 // Two callers, and they must agree: apply_backend_defaults decides up front for
-// inputs whose size is known by stat(), and compress_nvcomp re-checks for --tar
+// inputs whose size is known by stat(), and compress_gpu re-checks for --tar
 // creation, whose real size is not known until the source walk has run.
 //
 // GZSTD_DEBUG_GPU_MIN_BYTES overrides the bound; 0 disables the gate entirely,
 // which is how the suite keeps exercising the GPU paths on small fixtures.  Test
 // hook only, same shape as GZSTD_DEBUG_ADAPT_SAVE_MIN_MS.
 // The frame the gate measures a batch in.  Clamp the chunk to the GPU's real
-// per-subchunk ceiling: compress_nvcomp hard-clamps chosen_mib to GPU_SUBCHUNK_MAX
+// per-subchunk ceiling: compress_gpu hard-clamps chosen_mib to GPU_SUBCHUNK_MAX
 // (a larger host chunk would overflow the device input slot), so --chunk-size=256
 // does NOT give the GPU 256 MiB frames — it still gets 16.  Sizing the gate off
 // the unclamped request made the bound 16x the geometry the run would actually
@@ -12132,10 +12144,10 @@ static uint64_t gpu_min_useful_bytes(const Options & opt)
 // the CPU path.  The same bound, asked per input, and moving only what that gate
 // moves: a DEFAULT backend (an explicit --hybrid, --cpu-share, --gpu-batch or
 // --gpu-streams stays hybrid), adaptive hybrid only (--gpu-only and --gds-only
-// keep the GPU), never --tar (compress_nvcomp gates its archive itself).
+// keep the GPU), never --tar (compress_gpu gates its archive itself).
 // `work` is in the gate's domain, uncompressed bytes, and must be KNOWN: a caller
 // that cannot size its input (a pipe) does not ask.
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 static bool gz_input_below_gpu_batch(const Options & opt, uint64_t work)
 {
   if (opt.backend_user_set || opt.cpu_only || opt.gpu_only || !opt.hybrid
@@ -12199,12 +12211,12 @@ static uint64_t adapt_decomp_uncompressed_est(int fd, uint64_t comp_size);
 // WHICH PRICE A RUN USES (v0.18.48; v0.18.57-58, ROADMAP 42a) -- STATE TABLE:
 //   --gpu-only, or --cpu-share               -> no sample, no price (they always start)
 //   a known-size hybrid COMPRESS whose key
-//     (hprice_key) --calibrate FILE priced   -> that calibrated price (compress_nvcomp)
+//     (hprice_key) --calibrate FILE priced   -> that calibrated price (compress_gpu)
 //   a known-size hybrid DECODE whose key
 //     (hprice_key_decode) --calibrate
 //     ARCHIVE priced                         -> that price, which under -t or to
 //                                               /dev/null also replaces the growth and
-//                                               bound tests (decompress_nvcomp)
+//                                               bound tests (decompress_gpu)
 //   any other known-size hybrid run, or
 //     --no-profile                           -> this legacy price
 //   an unknown-size (piped) hybrid, --adapt  -> the backlog gate, no time price
@@ -12545,7 +12557,7 @@ static bool hprice_load(std::map<std::string, HpriceRec> & out, std::string & wh
       if (h0 && h0->t == AdaptJv::OBJ && !h0->obj.empty()) { any = true; break; }
     }
   if (!any) { why = "none measured"; return false; }
-#if defined(HAVE_NVCOMP) && defined(HAVE_NVML)
+#if defined(GZSTD_GPU) && defined(HAVE_NVML)
   {
     std::string g, d;
     if (!adapt_fp_gpus_procfs(g, d)) {
@@ -12771,7 +12783,7 @@ static void gpu_sink_rates(const GpuSinkSample & a, const GpuSinkSample & b, dou
 // 7.93-7.94, the bringup alone.  The backlog there never passed 8 frames; at 4
 // CPUs it was 181 and climbing, the GPUs took 81-83% of the frames and two cards
 // cut 25.96-26.05 s to 16.95-17.18.  0 = no such test.  Compress passes it too
-// since v0.18.49, without `pushed`: the waiting test alone (see compress_nvcomp's
+// since v0.18.49, without `pushed`: the waiting test alone (see compress_gpu's
 // bringup).  Once a compress reader has finished, any queued work instead uses
 // the time test: fewer waiting frames than workers can still cost a CPU wave.
 // `pool_keeps_up`
@@ -13717,7 +13729,7 @@ static const char * gpu_decline_message(int pool_keeps_up)
        : "[GPU] CPU pool will finish before GPU init could; skipping GPU bringup\n";
 }
 
-#endif  // HAVE_NVCOMP  (GPU engagement helpers)
+#endif  // GZSTD_GPU  (GPU engagement helpers)
 // ---- Waking a periodic loop at teardown ------------------------------------
 // The progress bar, the hybrid scheduler tick and the GPU stall watchdog each run
 // a loop on a fixed period, and every run JOINS them at the end.  They used to
@@ -14810,7 +14822,7 @@ static uint64_t g_odirect_write_bytes = 0;   // protected by g_odirect_stats_m
 static std::mutex g_odirect_stats_m;
 static bool g_odirect_sparse = false;       // protected by g_odirect_stats_m
 static std::atomic<bool>     g_odirect_used{false};
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // Publish and read the pair together, including with two drain threads.  Loading
 // bytes before time with release/acquire only makes ONE snapshot conservative:
 // time ahead of bytes in the first snapshot is subtracted from the second, so
@@ -15690,7 +15702,7 @@ static bool gz_direct_for_memory(const Options & opt, uint64_t * limit, uint64_t
   return true;
 }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 /*======================================================================
  Pinned host-memory budget (--pinned auto)
  -----------------------------------------------------------------------
@@ -15709,9 +15721,9 @@ static bool gz_direct_for_memory(const Options & opt, uint64_t * limit, uint64_t
  PinMode::ON skips the budget check (user said "yes, pin everything").
  PinMode::OFF skips the entire path (no allocation attempt).
 
- The whole block is GPU-only: PinMode lives inside HAVE_NVCOMP in the
+ The whole block is GPU-only: PinMode lives inside GZSTD_GPU in the
  Options struct, and these helpers are only ever called from compress/
- decompress nvcomp paths.
+ decompress GPU paths.
 ======================================================================*/
 static std::atomic<uint64_t> g_pinned_bytes_reserved{0};
 static std::atomic<uint64_t> g_pinned_bytes_budget{0};
@@ -15751,7 +15763,7 @@ static void release_pinned(uint64_t bytes, const Options & opt)
   if (opt.pin_mode != PinMode::AUTO) return;  // ON/OFF didn't reserve
   g_pinned_bytes_reserved.fetch_sub(bytes, std::memory_order_release);
 }
-#endif // HAVE_NVCOMP
+#endif // GZSTD_GPU
 
 // Compute a throttle budget: how many frames can be buffered in ResultStore
 // before producers must block waiting for the writer.
@@ -16052,7 +16064,7 @@ static const ZSTD_cParameter g_zparam_ids[12] = {
 
 // --no-check (v0.18.8), set once in gzstd_main before any coder exists.
 // COMPRESS: frames the CPU writes carry no content checksum (the GPU's keep the
-// one gzstd stamps on nvCOMP output -- see the help).  DECOMPRESS/TEST: nothing
+// one gzstd stamps on the GPU encoder's output -- see the help).  DECOMPRESS/TEST: nothing
 // is checked -- not the frames' own checksums (libzstd's, via apply_decode_options),
 // not a seek table's (never loaded), not on a GPU (no frame is marked as having
 // one).  zstd's meaning both ways; what it buys is the hashing.
@@ -16970,7 +16982,7 @@ struct Task {
     return view_ptr ? view_len : data.size();
   }
   void release_input() {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (gds_stage >= 0)  { gz_gds_stage_release(gds_stage); gds_stage = -1; src_len = 0; }
     else
 #endif
@@ -17064,7 +17076,7 @@ static int64_t gz_busy_runq_ns(int tid, uint64_t wait_runq_ns)
  All times in nanoseconds (converted to seconds for display).
 
  USAGE: A stack-local PerfCounters is created in each top-level function
- (compress_cpu_mt, compress_nvcomp, decompress_cpu_mt, decompress_nvcomp)
+ (compress_cpu_mt, compress_gpu, decompress_cpu_mt, decompress_gpu)
  and g_perf is pointed to it.  Worker threads check `if (g_perf)` before
  recording.  After all workers join, print_summary() displays the results.
 
@@ -17094,7 +17106,7 @@ struct PerfCounters {
   std::atomic<uint64_t> h2d_count{0};
 
   // GPU compute (kernel)
-  std::atomic<uint64_t> kernel_ns{0};      // nvCOMP kernel time (from CUDA events)
+  std::atomic<uint64_t> kernel_ns{0};      // GPU kernel time (from CUDA events)
   std::atomic<uint64_t> kernel_count{0};
 
   // GPU D2H transfer
@@ -17441,7 +17453,7 @@ static int64_t g_debug_fail_gpu_after = -1;
 // CPU rescue was keyed on failures that those clean exits never incremented.
 //
 // Nothing else reaches this deterministically: the real-world trigger is a
-// corrupt archive that walks nvCOMP off the end of a buffer, which raises an
+// corrupt archive that walks a decoder off the end of a buffer, which raises an
 // illegal memory access, poisons the CUDA context, cascades to the other
 // devices, and cannot be conjured on demand.  false (unset) = disabled.
 static bool g_debug_fail_gpu_decomp_last = false;
@@ -18165,7 +18177,7 @@ static void gz_direct_read_release(int slot) {
 #endif
 }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // GPU-fault abort protocol hook: wake a reader parked in DirectReadPool::acquire()
 // so the run can tear down and reach the CPU-only rebuild.  No-op when no pooled
 // read is active (mmap/fread paths, Windows).
@@ -18834,7 +18846,7 @@ struct default_init_allocator : frame_allocator<T> {
 using FrameVec = std::vector<char, default_init_allocator<char>>;
 using FrameBuf = std::shared_ptr<FrameVec>;
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 /*---- Registered output slots for the GPU decoders (v0.18.75) ------------------
  A decoded frame's D2H into an ordinary FrameVec goes through the driver's bounce
  buffer and holds the calling thread: 23 GB/s on a PCIe Gen5 card, measured with
@@ -20258,7 +20270,7 @@ static void adapt_arm_throttle_grow(FrameThrottle & t, size_t frame_bytes,
 // so the sample reads nothing ahead): 10.73-10.90 s, 5.7-5.8 GB peak RSS and 1.43-1.49M
 // minor faults against --cpu-only's 10.42 s, 1.8 GB and 0.49M -- most of what 49(a)
 // charged to the sample's read-ahead.  So every sink starts at --cpu-only's depth
-// and takes this one when GPU decoders come online (decompress_nvcomp's bringup, and
+// and takes this one when GPU decoders come online (decompress_gpu's bringup, and
 // seek_feed_pool's GPU streams under an explicit --cpu-share); --gpu-only, whose frames
 // are all a GPU's, from the start.
 static size_t tar_sink_budget(const Options & opt, bool gpu_decoding) {
@@ -21680,7 +21692,7 @@ static size_t gz_queue_bytes_cap(size_t bytes)
   return bytes;
 }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // The host memory one GPU takes whatever it runs: its CUDA context.  MEASURED on
 // the server, a 1 MiB compress in a scope peaked at 30 MiB with one device and
 // 155 MiB with eight (~18 MiB a device after the first); rounded up.
@@ -22332,8 +22344,8 @@ static void apply_decode_options(ZSTD_DCtx * dctx, const Options & opt)
 
 // XXH64, implemented here rather than called out to libzstd.
 //
-// gzstd needs to COMPUTE content checksums for the GPU frame footer (nvCOMP
-// emits compressed bytes but not zstd's checksum) and the
+// gzstd needs to COMPUTE content checksums for the GPU frame footer (the GPU
+// encoder emits compressed bytes but not zstd's checksum) and the
 // sliding-window stream verifier.  It used `extern "C" ZSTD_XXH64`, which
 // libzstd compiles in but does not always EXPORT: Ubuntu's libzstd 1.5.5
 // exports no XXH symbols, so a dynamically linked GPU build failed at LOAD
@@ -22513,7 +22525,7 @@ static size_t decomp_frame_cap(const Options & opt)
     // never guarded anything, and for a real maximum between 1 and 4095 it
     // inflated every slot -- a 1-byte frame at batch 256 costs 1,046,528 bytes
     // of output slab against the 8 bytes the consumer actually strides, plus the
-    // same inflation carried into the compressed bound and the nvCOMP workspace.
+    // same inflation carried into the compressed bound and the GPU workspace.
     return (size_t)g_input_max_frame.load(std::memory_order_relaxed);
   }
   // NO USABLE TABLE.  Not the same as a table reporting zero, and not the same
@@ -22526,7 +22538,7 @@ static size_t decomp_frame_cap(const Options & opt)
   return std::max<size_t>(1, opt.chunk_mib) * ONE_MIB;
 }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // The remaining slab helpers are GPU-only; decomp_comp_slot also reads the
 // staged-read geometry.  Host budgets above use the common frame-size helper.
 // The compressed SLOT a staged (--gds-only / -t) read needs for a frame of
@@ -22598,7 +22610,7 @@ static inline size_t decomp_comp_slot(const Options & opt, bool staged)
   const size_t bound = ZSTD_compressBound(decomp_frame_cap(opt));
   return staged ? gds_comp_slot(bound) : bound;
 }
-#endif  // HAVE_NVCOMP
+#endif  // GZSTD_GPU
 
 static bool table_checksum_for(uint64_t uoff, uint32_t * ck)
 {
@@ -22616,7 +22628,7 @@ static void     table_checksums_clear();
 
 // Loads the map for one input and drops it again however the decompress ends,
 // exceptions included.  NOT REENTRANT, and does not need to be:
-// decompress_nvcomp() and decompress_cpu_mt() are alternatives at every call
+// decompress_gpu() and decompress_cpu_mt() are alternatives at every call
 // site, never nested.  If that ever changes, an inner scope would clear the map
 // out from under the outer one and its frames would silently go unverified --
 // so make this refcounted rather than assuming it still holds.
@@ -23268,7 +23280,7 @@ static std::atomic<bool> g_stream_rest_unparsed{false};
 static void gz_note_single_frame_stream(const Options & opt, uint64_t decomp)
 {
   char sz[32]; human_bytes(double(decomp), sz, sizeof(sz));
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   // V_DEFAULT, not V_NORMAL (always shown): it explains a routing choice, and
   // -q asks for errors only.  Since v0.17.91 it also prints for piped input,
   // which -q scripts never saw before.
@@ -23304,7 +23316,7 @@ static void gz_note_single_frame_stream(const Options & opt, uint64_t decomp)
 // path as decompress_from_buffer.  ZSTD_decompressStream also decodes the rare
 // trailing-frames-after-a-large-first-frame case correctly.  Used only for
 // seekable inputs whose first frame exceeds SINGLE_FRAME_STREAM_MIN.
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 static void gz_require_usable_gpu(const Options & opt, const char * who);
 #endif
 //
@@ -23322,7 +23334,7 @@ static void decompress_stream_from_file(FILE * in, FILE * out,
                                         bool table_scope_active = false,
                                         uint64_t out_base = 0)
 {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   // Decodes on the CPU whatever the hardware; --gpu-only still needs a GPU.
   gz_require_usable_gpu(opt, "single-frame stream decode");
 #endif
@@ -23817,9 +23829,9 @@ struct CpuAgg {
   size_t                       qbytes_floor = 0, qbytes_cap = 0;   // its floor, and its RAM cap at the ceiling
 };
 
-// What one compress pass through compress_nvcomp() did, for --stats-json.
+// What one compress pass through compress_gpu() did, for --stats-json.
 // main() writes the file once it knows which pass was final; it used to write
-// it only when that pass was CPU-only, so every run through compress_nvcomp()
+// it only when that pass was CPU-only, so every run through compress_gpu()
 // (default --tar create, --gpu-only, hybrid above the GPU size gate) exited 0
 // with no stats file at all -- from the first version of --stats-json on.
 struct GpuPassDevice {
@@ -23854,7 +23866,7 @@ static std::atomic<bool> g_dpass_pipeline{false};
 static std::mutex g_dpass_m;                               // the UUIDs
 static std::string g_dpass_uuid[GZ_DPASS_DEVICES];
 
-#ifdef HAVE_NVCOMP   // the GPU decoders' side; a CPU-only build only takes (empty) totals
+#ifdef GZSTD_GPU   // the GPU decoders' side; a CPU-only build only takes (empty) totals
 // Has `dev` no UUID yet?  (The caller asks CUDA for one only then.)
 static bool gz_dpass_wants_uuid(int dev) {
   if (dev < 0 || dev >= GZ_DPASS_DEVICES) return false;
@@ -23882,7 +23894,7 @@ static void gz_dpass_frame(int dev, uint64_t in, uint64_t out, bool new_batch) {
   s.in_bytes.fetch_add(in, std::memory_order_relaxed);
   s.out_bytes.fetch_add(out, std::memory_order_relaxed);
 }
-#endif  // HAVE_NVCOMP
+#endif  // GZSTD_GPU
 // The pass so far, for the record, and cleared for the next input.
 static CompressPassStats gz_dpass_take() {
   CompressPassStats p;
@@ -23903,7 +23915,7 @@ static CompressPassStats gz_dpass_take() {
   return p;
 }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 /*======================================================================
  Hybrid scheduler  GPU-priority semaphore model
  -----------------------------------------------------------------------
@@ -24996,13 +25008,13 @@ static void cpu_worker(
   ResultStore * results,
   const Options * opt,
   Meter * m,
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   void * sched_ptr,
 #endif
   CpuAgg * cpuagg,
   FrameThrottle * bp)
 {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   HybridSched * sched = static_cast<HybridSched*>(sched_ptr);
 #endif
   // Head-of-line overdraft predicate (v0.15.67).  True when the lowest-seq frame
@@ -25154,7 +25166,7 @@ static void cpu_worker(
     }
     Task t;
     bool got_task = false;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (sched) {
       // Hybrid mode: acquire-before-pop with release-before-sleep.
       //
@@ -25261,7 +25273,7 @@ static void cpu_worker(
     // vector for a GDS Task: reading it is undefined behaviour that only failed
     // visibly last time because ZSTD happened to notice the size mismatch.
     const char * in_ptr = t.ptr();
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     // THE DEFAULT'S STAGING SLOTS (v0.18.38, Options::stage_cpu).  A frame read into
     // the pinned HOST pool is compressed from its slot in place; release_input()
     // below returns the slot once the frame is compressed.  A VRAM pool's slot
@@ -25333,7 +25345,7 @@ static void cpu_worker(
       g_perf->cpu_compute_bytes.fetch_add(in_size);
       g_perf->sched_cpu_tasks.fetch_add(1);
     }
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 #endif
 
     if (opt->verbosity >= V_DEBUG) {
@@ -25368,7 +25380,7 @@ static void cpu_worker(
       out_frame->assign(scratch.data(), scratch.data() + csz);
     }
     results->push_to_slot(-1, t.seq, std::move(out_frame));
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (sched) { sched->add_cpu_bytes(in_size); sched->add_cpu_payload_bytes(in_size); }
 #endif
     {
@@ -25438,7 +25450,7 @@ static thread_local GzTlDCtx tl_dctx_owner;
 static constexpr size_t CPU_DECOMP_STREAM_MIN = 64 * ONE_MIB;
 
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // HYBRID DECODE ON A SMALL BUDGET TAKES ONE CPU DECODER WHILE A GPU RUNS, when
 // its archive is read through the page cache (v0.18.34, ROADMAP 32).  On 4 CPUs
 // the hybrid CPU pool is three decoders, beside three buffered readers, the GPU
@@ -25468,7 +25480,7 @@ static void cpu_decomp_worker(
   ResultStore * results,
   const Options * opt,
   Meter * m,
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   void * sched_ptr,
 #endif
   CpuAgg * cpuagg,
@@ -25482,7 +25494,7 @@ static void cpu_decomp_worker(
   // unbounded accumulation and then a hang.
   bool discard_results)
 {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   HybridSched * sched = static_cast<HybridSched*>(sched_ptr);
 #endif
   // See the identical note on the compress worker.  Decompress is MORE exposed:
@@ -25584,7 +25596,7 @@ static void cpu_decomp_worker(
   while (true) {
     Task t{};
     bool got_task = false;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (sched) {
       // Hybrid decompress: acquire-before-pop with release-before-sleep.
       // Same pattern as cpu_worker — see comments there.
@@ -25709,7 +25721,7 @@ static void cpu_decomp_worker(
       if (slow_us) std::this_thread::sleep_for(std::chrono::microseconds(slow_us));
     }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     // A staged decompress Task names a REGION OF THE ARCHIVE and carries no
     // host bytes -- the GPU worker would read it straight into VRAM.
     // Materialise it ONCE, here, so every consumer below (three separate
@@ -25718,7 +25730,7 @@ static void cpu_decomp_worker(
     //
     // This is what makes the GPU path FALLIBLE WITHOUT LYING.  Without it the
     // rescue could only refuse, and a corrupt archive -- which is exactly what
-    // makes nvCOMP fault -- came back as exit 2 "bad usage" instead of exit 4
+    // makes a GPU decoder fault -- came back as exit 2 "bad usage" instead of exit 4
     // "this archive is damaged", which is the one question -t exists to answer.
     if (t.src_off >= 0 && g_gds_verify_plain_fd >= 0) {
       // Compressed size is not bounded by decoded size: a foreign frame may
@@ -26003,7 +26015,7 @@ static void cpu_decomp_worker(
       m->cpu_pool_in_bytes.fetch_add(comp_size, std::memory_order_relaxed);
       m->cpu_pool_out_bytes.fetch_add(actual, std::memory_order_relaxed);
     }
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 #endif
 
     if (opt->verbosity >= V_DEBUG) {
@@ -26023,7 +26035,7 @@ static void cpu_decomp_worker(
     // order — counting here too double-counted CPU-decompressed frames and
     // skewed the progress bar's frame-level percentage.)
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (sched) { sched->add_cpu_bytes(comp_size); sched->add_cpu_payload_bytes(actual); }
 #endif
     {
@@ -26070,7 +26082,7 @@ static void cpu_decomp_worker(
   }
 }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 /*======================================================================
  GPU-only CPU fallback (v0.13.54)
  -----------------------------------------------------------------------
@@ -26244,11 +26256,11 @@ static void gpu_only_cpu_fallback(bool decompress, TaskQueue * queue,
                      [](const CpuThreadStats & st) { return st.tasks > 0; }))
     m->note_cpu_decode_threads((int)pool.size());
 }
-#endif // HAVE_NVCOMP
+#endif // GZSTD_GPU
 
 // Peek at the first frame's decompressed size without consuming input.  Used by
 // the parallel reader's gate AND the decompress dispatch (CPU and GPU) and
-// extract_tar, so it must live outside the HAVE_NVCOMP block.  Returns the
+// extract_tar, so it must live outside the GZSTD_GPU block.  Returns the
 // decomp size in bytes, or -1 if it can't be determined (stdin, seek failure,
 // unknown content size).  Restores the input file position on every path.
 static int64_t peek_first_frame_decomp_size(FILE * in)
@@ -26496,7 +26508,7 @@ static size_t stream_frames_to_queue_mt(
   // 57.5-66.1 after, with the huge pages below (CHANGELOG v0.17.48).
   // IT DEPENDS ON THOSE HUGE PAGES.  At 4 KiB pages the faster producer grew the
   // view pool until the readers were fault-bound, and 8-GPU decompress fell from
-  // 14.96-15.42 to 12.16-12.26 GiB/s -- see also the queue depth in decompress_nvcomp.
+  // 14.96-15.42 to 12.16-12.26 GiB/s -- see also the queue depth in decompress_gpu.
   // GZSTD_DEBUG_READER_NO_OVERLAP=1 sets OV to 0 (the A/B control).
   static const bool ov_off = [] {
     const char * e = std::getenv("GZSTD_DEBUG_READER_NO_OVERLAP"); return e && *e == '1'; }();
@@ -26542,7 +26554,7 @@ static size_t stream_frames_to_queue_mt(
   // pool AFTER that memory fit, not the count the caller asked for (Codex review);
   // the count first, so the lookup's acquire of the path sees both.  Final here: a
   // filesystem refusing O_DIRECT later keeps the key it had.
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   g_hprice_reader_n.store(n_readers, std::memory_order_relaxed);
   g_hprice_reader.store(dfd >= 0 ? "direct" : "pread", std::memory_order_release);
 #endif
@@ -27398,7 +27410,7 @@ static size_t stream_frames_to_queue_mt(
 #ifndef _WIN32
 static double residency_fraction(const void * addr, size_t len);   // defined below
 #endif
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 static int gz_precuda_gpu_count();                                 // defined below
 
 // --adapt's measured read-path verdict for decompression, published by the
@@ -27623,7 +27635,7 @@ static size_t stream_frames_to_queue(
           }
         }
       }
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       g_hprice_reader_cold.store(cold, std::memory_order_relaxed);   // before the reader's release
 #endif
       const bool cold_direct = cold == 1 && !opt.gpu_only
@@ -27651,7 +27663,7 @@ static size_t stream_frames_to_queue(
       // ~20 ms), with 1 GiB of memory to spare.  --adapt's measured verdict
       // outranks the probe.  GZSTD_DEBUG_CACHED_DIRECT_GIBS=R stands in for the
       // probe's rate, and lifts the size and memory floors, for the suite.
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       bool cached_direct = false;
       const bool small_hybrid = opt.hybrid && opt.cpu_share < 0.0 && opt.cpu_threads == 0
                              && !opt.cpu_only && !opt.gpu_only
@@ -27709,7 +27721,7 @@ static size_t stream_frames_to_queue(
         // Reopen failure is an ordinary buffered run: retain its three-reader
         // bound in the adaptive controller as well as the initial count.
         const int buffered_reader_cap = (cold == 1 || cached_direct) && dfd < 0 ? 3 : 0;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
         // The probe opened O_DIRECT moments ago, so this is a debug hook or a
         // vanished file: read the cached archive buffered, as it was, cap and all.
         if (cached_direct && dfd < 0) {
@@ -27726,7 +27738,7 @@ static size_t stream_frames_to_queue(
                + (opt.input == "-" ? " (stdin is a seekable file)" : "") + "\n");
         // A calibration child's prefix (hprice_child_size) ends the input here, after
         // every choice above was made on the whole archive, as a default run's are.
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
         const uint64_t mt_size = hprice_child_size(fsz);
 #else
         const uint64_t mt_size = fsz;
@@ -27745,7 +27757,7 @@ static size_t stream_frames_to_queue(
 
   // Only the parallel reader stops at a calibration child's prefix: this one reads to
   // the end, which would measure the whole archive as the small point.
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   if (hprice_child().limit > 0)
     die("GZSTD_CALIBRATE_HPRICE_BYTES needs the parallel reader, which this input did not take");
   g_hprice_reader_n.store(1, std::memory_order_relaxed);
@@ -28714,7 +28726,7 @@ static void decompress_cpu_mt_impl(FILE * in, FILE * out, const Options & opt, M
       // 1,000 small files, 6.8 s of user time over 8,000 (v0.18.23).
       const int started = gz_try_pool(pool, threads, [&](int i) {
         pool.emplace_back(cpu_decomp_worker, i, &queue, &results, &opt, m,
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
                           nullptr,
 #endif
                           &cpuagg, bp_ptr,
@@ -28834,7 +28846,7 @@ static void decompress_cpu_mt_impl(FILE * in, FILE * out, const Options & opt, M
     // head-of-line overdraft -- it is frame 0, the writer's next.
     if (run_inline)
       cpu_decomp_worker(0, &queue, &results, &opt, m,
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
                         nullptr,
 #endif
                         &cpuagg, bp_ptr, /*discard_results=*/false);
@@ -29326,7 +29338,7 @@ struct GzClaims {
 // What a claims file holds: its name in the claims directory, the hook that
 // turns it off, and the shape of a valid key (a prefix, and its longest length).
 struct GzClaimsKind { const char * file; const char * off_hook; const char * prefix; size_t key_max; };
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 static const GzClaimsKind GZ_CLAIMS_GPU = { "gpu-claims", "GZSTD_DEBUG_GPU_CLAIMS", "GPU-",
                                             sizeof("GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx") - 1 };
 #endif
@@ -31899,7 +31911,7 @@ static Containment fd_containment(int start_fd,
  entries for paths > 100 bytes, and base-256 numeric fields for files > 8 GiB
  or uid/gid > 2^21.
 ======================================================================*/
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // Defined with the other GPU machinery far below (global scope, internal
 // linkage); forward-declared here so tarx::PoolGpuDecoder can reuse the same
 // throw-on-error CUDA checks.
@@ -31937,7 +31949,7 @@ extern "C" void gzx_launch_xxh64(const void * base, size_t stride,
                                  unsigned int * out, cudaStream_t stream);
 // Bitmask: a device whose stuck batch was reclaimed, and whose worker was given up
 // on and left parked inside CUDA -- by GPU decompression (GzDecompInflight) or by
-// the --tar decode pool's watchdog.  Read by decompress_nvcomp (detach instead of
+// the --tar decode pool's watchdog.  Read by decompress_gpu (detach instead of
 // join), by device selection (later files and archives in the same invocation
 // must not touch it) and by main (fast exit).
 static std::atomic<uint64_t> g_decomp_abandoned{0};
@@ -32421,7 +32433,7 @@ static bool gz_gds_close_bounded(GdsFile & f, int verbosity)
 }
 #endif
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // Defined with the GPU drivers far below; the --tar decode pool ranks its devices
 // through it too, so the all-device ranking has one implementation.
 static std::vector<int> select_best_gpus(int total_devices, int want, const Options & opt);
@@ -33216,12 +33228,18 @@ static std::string gz_cc_str(int cc)
 // from NVIDIA's own driver packages, whose supported-ID lists are the only
 // authority short of starting CUDA: the 580 driver's (Maxwell to Blackwell) has
 // Pascal up to 0x1D52 and Volta at 0x1D81-0x1DF6, and the 595 driver's (Turing
-// and newer) has nothing below 0x1E02.  Above Turing the IDs are NOT in
-// capability order -- Hopper's 0x2330 sits below Ada's 0x2684 -- so no other
-// floor gets a rule, and 0 means "cannot tell from the ID".
+// and newer) has nothing below 0x1E02.  For 6.1 (v0.19.0): 595's
+// supported-gpus.json keeps the 580-branch cards, and in it every card from
+// 0x1B00 (TITAN X (Pascal), GP102) up is Pascal 6.1 or newer, everything below
+// is Maxwell (to 0x17FD, Tesla M40; the MX110/MX130 at 0x174E/0x174D are
+// GM108) or the 6.0 P100 (0x15Fx), and the older branches end at 0x12BA.
+// Above Turing the IDs are NOT in capability order -- Hopper's 0x2330 sits
+// below Ada's 0x2684 -- so no other floor gets a rule, and 0 means "cannot
+// tell from the ID".
 static unsigned gz_first_pci_id_at_floor(int floor_cc)
 {
-  return floor_cc == 70 ? 0x1D80u : floor_cc == 75 ? 0x1E00u : 0u;
+  return floor_cc == 61 ? 0x1B00u : floor_cc == 70 ? 0x1D80u
+       : floor_cc == 75 ? 0x1E00u : 0u;
 }
 
 // EVERY GPU the driver lists is older than the floor, decided from /proc and
@@ -33359,7 +33377,7 @@ static int hprice_device_bound(const Options & opt)
 // Not the driver's /proc list: that counts physical GPUs, and a mask may name more
 // logical (MIG) devices than there are cards (Codex review).  An upper bound: the
 // bringup fits the real count.  The queue's depth during the sample is NOT sized
-// by this (see decompress_nvcomp's gpu_queue_ceiling).
+// by this (see decompress_gpu's gpu_queue_ceiling).
 static int gz_provisional_gpu_count(const Options & opt)
 {
   int n = std::max(opt.gpu_devices, 8);
@@ -34766,7 +34784,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
                      const Options & opt, Meter * m,
                      FrameThrottle * abort_throttle = nullptr,
                      ResultStore * abort_results = nullptr) {
-#ifndef HAVE_NVCOMP
+#ifndef GZSTD_GPU
   (void)abort_throttle; (void)abort_results;
 #endif
   const uint64_t total = lay.total_size;
@@ -34876,7 +34894,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
     rb_cv.notify_all();
   };
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   // A staged reader can fail after GPU workers and the ordered writer start.
   // Abort the entire pass before waking them; main will discard its output and
   // rebuild from the original tar sources.  In particular, set_done() wakes
@@ -34914,7 +34932,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
     off_t       size  = 0;
     struct timespec mtime {};
     bool        id_ok = false;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     // --tar --gds-only: the member registered with cuFile, so its extents can be
     // read peer-to-peer into the staging frame.  Registration is ~14 us per file
     // measured at scale, so doing it per member-open is affordable.
@@ -34926,7 +34944,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
     bool        odirect = false;
   };
   auto finish_src = [&](SrcCache & sc) {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     sc.gds.close();          // deregister before the fd it refers to goes away
 #endif
     if (sc.fd >= 0) {
@@ -34980,11 +34998,11 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
     // remove.  Only added when staging is live, so the ordinary tar path keeps
     // its buffered reads and their alignment freedom.
     int open_flags = O_RDONLY | O_NONBLOCK;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     GdsStagePool * const open_stage = g_gds_stage_pool.load(std::memory_order_acquire);
     if (open_stage) open_flags |= O_DIRECT;
 #endif
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     // Test-only (GZSTD_DEBUG_TAR_REFUSE_ODIRECT=SUBSTRING): a member whose path
     // contains SUBSTRING has its O_DIRECT open refused with EINVAL, as a
     // squashfs or FUSE member's is, so the suite can reach the fallback below
@@ -34996,7 +35014,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
 #endif
     sc.fd = ::open(e.src.c_str(), open_flags);
     sc.odirect = (sc.fd >= 0) && (open_flags & O_DIRECT);
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     // A filesystem that does not do O_DIRECT (some FUSE and network mounts)
     // refuses it AT OPEN with EINVAL.  Portable host staging can read this
     // member buffered.  --gds-only must refuse: accepting a wholly buffered
@@ -35031,7 +35049,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
       } else {
         sc.dev = mst.st_dev; sc.ino = mst.st_ino;
         sc.size = mst.st_size; sc.mtime = mst.st_mtim; sc.id_ok = true;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
         // Register only AFTER the identity check has accepted this descriptor,
         // so a stale or wrong-inode open is never handed to cuFile.  --gds-only
         // only: the host-staged pool (--direct-stage) never loads libcufile,
@@ -35092,11 +35110,11 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
     Task t; t.seq = ci;
     char * outp = nullptr;
     bool unfilled = false;        // outp is an uninitialised block (below)
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     int    slot = staged_slot;
     GdsStagePool * stage = g_gds_stage_pool.load(std::memory_order_acquire);
 #endif
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (stage && stage->host()) {
       // --tar --direct-stage: compose in the page-locked slot with plain host
       // writes -- no CUDA call on this thread.  The worker DMAs the finished
@@ -35197,7 +35215,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
     // One frame, two possible destinations: host bytes go through here so the
     // assembly logic below stays identical in both.
     auto put_host = [&](uint64_t voff, const void * src, size_t len) {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       if (slot >= 0 && !stage->host()) {
         gds_cu_or_throw(cudaMemcpy(static_cast<char *>(stage->buf(slot)) + (voff - a),
                                  src, len, cudaMemcpyHostToDevice),
@@ -35262,7 +35280,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
               // structural blindness already documented for the mmap reader.
               const bool time_io = (g_perf != nullptr) || (m != nullptr);
               uint64_t t0 = time_io ? now_ns() : 0;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
               // GZSTD_DEBUG_GDS_FORCE_BOUNCE=1 — route every tar member extent
               // through the buffered pread + H2D copy instead of cuFileRead, so
               // the two routings can be compared on the same inode, offsets,
@@ -35556,7 +35574,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
       // that can no longer be reached.  The abort recheck preserves the
       // check-before-claim guarantee used by the pusher below.
       int staged_slot = -1;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       GdsStagePool * stage = g_gds_stage_pool.load(std::memory_order_acquire);
       if (stage) {
         // Waiting for a slot IS blocked-downstream: every slot is holding a
@@ -35577,7 +35595,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
 #endif
       size_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
       if (ci >= nchunks) {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
         if (stage) stage->release(staged_slot);
 #endif
         // Work is exhausted.  Parked readers have `next_chunk >= nchunks` in
@@ -35609,7 +35627,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
       // Woken by the abort rather than by the frontier: do not assemble a chunk
       // nobody will consume.
       if (g_gpu_aborted.load(std::memory_order_relaxed)) {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
         if (stage) stage->release(staged_slot);
 #endif
         wake_rb_abort();
@@ -35626,7 +35644,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
       rb_cv.notify_all();
     }
     };
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (abort_throttle && abort_results) {
       try { run(); }
       // A failing frame may still own its slot.  The abort closes acquisition;
@@ -35707,7 +35725,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
       for (size_t ci = 0; ci < nchunks; ++ci) {
         if (g_gpu_aborted.load(std::memory_order_relaxed)) break;
         int staged_slot = -1;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
         GdsStagePool * stage = g_gds_stage_pool.load(std::memory_order_acquire);
         if (stage) {
           staged_slot = stage->acquire();
@@ -35721,7 +35739,7 @@ static void assemble(TaskQueue & queue, const TarLayout & lay, size_t chunk_size
         queue.push(std::move(t));
       }
     };
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (abort_throttle && abort_results) {
       try { run(); }
       catch (const std::exception & e) { abort_staged_reader(e.what()); }
@@ -36150,18 +36168,18 @@ static FrameBuf decode_seek_frame(int fd,
                                   size_t k, std::vector<char> & comp,
                                   ZSTD_DCtx * dctx, Meter * m, bool count_read = true);
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // Self-contained batched GPU frame decoder for the -d --tar parallel decode
 // pool.  The pool's CPU primitive is decode_seek_frame (pread + one-frame
 // ZSTD_decompressDCtx); this is its GPU sibling: it preads a BATCH of frames'
-// compressed bytes, batched-decodes them on one CUDA stream via nvCOMP, copies
+// compressed bytes, batched-decodes them on one CUDA stream (gzdec.cu), copies
 // each result back, and hands the caller a FrameBuf per frame.  A frame that
-// nvCOMP can't decode (per-chunk status/size, or a whole-stream CUDA fault) is
+// the GPU can't decode (per-chunk status/size, or a whole-stream CUDA fault) is
 // flagged for CPU rescue — the pool's caller re-decodes it with
 // decode_seek_frame, which either succeeds (transient glitch) or dies with a
 // clean data error (genuine corruption), exactly matching the CPU path.
 //
-// Deliberately lean vs the streaming decompress_nvcomp worker: no auto-tuner,
+// Deliberately lean vs the streaming decompress_gpu worker: no auto-tuner,
 // no HybridSched, no ResultStore.  It just turns {frame indices} into
 // {FrameBufs} on a GPU-rich box whose few CPU decoders would otherwise leave the
 // streams idle.  Its checksum and its waits are the streaming worker's, though
@@ -36382,7 +36400,7 @@ struct PoolGpuDecoder {
       wait_stream("pool-gpu: sync decompress");
       bool output_queued = false;
       for (size_t i = 0; i < n; ++i) {
-        // nvCOMP can report success yet a size that disagrees with the index
+        // The decoder can report success yet a size that disagrees with the index
         // (corrupt input / transient fault); flag those for CPU rescue rather than
         // trust them, mirroring the streaming worker's guard -- and a checksum that
         // does not match.
@@ -36456,7 +36474,7 @@ struct PoolGpuDecoder {
   PoolGpuDecoder(const PoolGpuDecoder &) = delete;
   PoolGpuDecoder & operator=(const PoolGpuDecoder &) = delete;
 };
-#endif // HAVE_NVCOMP
+#endif // GZSTD_GPU
 
 // =====================================================================
 // THE INDEXED -d --tar DECODE POOL (v0.18.66, ROADMAP 45(g)).
@@ -36482,7 +36500,7 @@ struct PoolGpuDecoder {
 // LAZY is --adapt's controller bringing the GPUs in once the CPU pool cannot
 // keep up; HOOK is the GZSTD_POOL_GPU test hook's eager start.  ONLY and SHARE
 // are the explicit requests, and they ROUTE: a GPU-eligible frame (it decodes to
-// at most GPU_SUBCHUNK_MAX, nvCOMP's limit) and any other frame are told apart
+// at most GPU_SUBCHUNK_MAX, the GPU decoder's limit) and any other frame are told apart
 // as they are read, and the CPU decoders take an ineligible or reclaimed frame
 // whenever there is one, but an eligible frame only when the mode lets them:
 //   ONLY  -- once no GPU stream is left (all failed, were retired, or none could
@@ -36504,7 +36522,7 @@ static inline bool tar_gpu_routed(TarGpuMode m)
   return m == TarGpuMode::ONLY || m == TarGpuMode::SHARE;
 }
 
-// Frame k decodes on a GPU stream: nvCOMP's per-chunk ceiling, and not empty.
+// Frame k decodes on a GPU stream: the decoder's per-chunk ceiling, and not empty.
 static inline bool tar_gpu_eligible(const std::vector<uint64_t> & u_off, size_t k)
 {
   const uint64_t usz = u_off[k + 1] - u_off[k];
@@ -36515,7 +36533,7 @@ static inline bool tar_gpu_eligible(const std::vector<uint64_t> & u_off, size_t 
 // or a fixed --cpu-share under 1.  --cpu-share 1 is all CPU, and starts no GPU.
 static TarGpuMode tar_requested_gpu_mode(const Options & opt)
 {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   if (opt.cpu_only) return TarGpuMode::NONE;
   if (opt.gpu_only) return TarGpuMode::ONLY;
   if (opt.cpu_share >= 0.0 && opt.cpu_share < 1.0) return TarGpuMode::SHARE;
@@ -36524,7 +36542,7 @@ static TarGpuMode tar_requested_gpu_mode(const Options & opt)
 #endif
   return TarGpuMode::NONE;
 }
-// The request cannot be met: no frame this consumer needs fits nvCOMP.  Said at
+// The request cannot be met: no frame this consumer needs fits the GPU decoder.  Said at
 // default verbosity, as a plain decode's oversize first frame is.
 static void tar_note_no_gpu_frames(const Options & opt, TarGpuMode m)
 {
@@ -36654,7 +36672,7 @@ public:
   std::atomic<uint64_t> gpu_dec_frames{0};   // frames decoded on a GPU stream
   std::atomic<uint64_t> gpu_resc_frames{0};  // GPU-eligible frames CPU-rescued
   std::atomic<int>      gpu_dev_up{0};        // GPU decoders that initialised
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   size_t gpu_batch = 0;
   // Once only (the controller asks again and again).  Not a call_once: the
   // first caller can sit for good in a call teardown gives up on
@@ -36667,7 +36685,7 @@ public:
   // --cpu-share).  A GPU-only run's is timed (gz_gpu_watch_new).
   GzGpuCallWatchP eager_watch;
   std::shared_ptr<const Options> sopt;
-  // THE STALL GUARD (v0.18.0).  A CUDA or nvCOMP call that never returns used to
+  // THE STALL GUARD (v0.18.0).  A CUDA or decoder call that never returns used to
   // hang the whole extraction: the batch's frames never reached their consumers,
   // so every parse thread waited in take() forever, and teardown joined the
   // stuck thread.  The fix mirrors GPU decompression's (GzDecompInflight): the
@@ -36743,7 +36761,7 @@ public:
     // unique_ptrs + the vectors are controller-only, so this only avoids churn).
     readers.reserve((size_t)cfg.n_dec_max * 2);  dworkers.reserve((size_t)cfg.n_dec_max * 2);
     r_retire.reserve((size_t)cfg.n_dec_max * 2); d_retire.reserve((size_t)cfg.n_dec_max * 2);
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     sopt = std::make_shared<const Options>(dopt);
     eager_watch = cfg.gpu == TarGpuMode::ONLY ? gz_gpu_watch_new(dopt)
                                                : std::make_shared<GzGpuCallWatch>();
@@ -36816,7 +36834,7 @@ public:
     const bool eligible_left = !ddqdone || ddq.size() > ddq_cpu;
     if (!eligible_left) return;
     fallback_said = true;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     g_gpu_cpu_rescue_runs.fetch_add(1, std::memory_order_relaxed);
 #endif
     // The decoders the pool starts (the threads past its first are started
@@ -37091,7 +37109,7 @@ public:
   size_t dq_size()  { std::lock_guard<std::mutex> lk(qmx);  return dq.size(); }
   size_t ddq_size() { std::lock_guard<std::mutex> lk(ddmx); return ddq.size(); }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   // ---- the GPU streams ----
   // `sw`: the watch of the thread it runs on (the controller's, or the eager
   // start's own thread), whose driver calls teardown or the eager wait can give
@@ -37163,7 +37181,7 @@ public:
     { std::lock_guard<std::mutex> lk(ddmx); ddqdone = true; }
     ddcv.notify_all();
     for (auto & t : dworkers) if (t.joinable()) t.join();
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     // A GPU worker either finishes or is given up on by the watchdog (see
     // GpuWatch); one it gave up on may never return, so it is detached, never
     // joined.  Wait for the verdict first: deciding join-or-detach before the
@@ -37198,7 +37216,7 @@ public:
     std::string l = b;
     if (routed) l += ", " + std::to_string(cpu_dec_frames.load(std::memory_order_relaxed))
                    + " on the CPU decoders";
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (const uint64_t r = gpu_recl_frames.load(std::memory_order_relaxed))
       l += ", " + std::to_string(r) + " reclaimed from a stalled GPU";
 #endif
@@ -37206,7 +37224,7 @@ public:
   }
 };
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 void TarDecodePool::spawn_gpu(GzGpuCallWatch * sw)
 {
   if (!gpu_capable || gpu_spawn_started.exchange(true)) return;
@@ -37593,7 +37611,7 @@ void TarDecodePool::gpu_worker(int dev, std::shared_ptr<GpuWatch> w, GzGpuCallWa
   }
   ddcv.notify_all();   // a share's barrier, and this stream's own first look
   gz_dpass_up(dev, uuid);   // the extract's --stats-json record lists this device (gz_dpass_take)
-  // Per-worker CPU rescue context, used only when nvCOMP fails a frame
+  // Per-worker CPU rescue context, used only when the GPU decoder fails a frame
   // or a claimed frame is too large for the GPU (> GPU_SUBCHUNK_MAX).
   ZSTD_DCtx * rescue_dctx = nullptr;
   auto rescue_ctx = [&]() -> ZSTD_DCtx * {
@@ -37693,7 +37711,7 @@ void TarDecodePool::gpu_worker(int dev, std::shared_ptr<GpuWatch> w, GzGpuCallWa
                        !dpass_counted);
         dpass_counted = true;
       } else {
-        // Ineligible (huge) or nvCOMP-failed frame: decompress the
+        // Ineligible (huge) or GPU-failed frame: decompress the
         // ALREADY-READ buffer on CPU (authoritative -- succeeds on a
         // transient glitch, dies clean on real corruption).  No re-pread;
         // the reader already did (and counted) the I/O.
@@ -37723,7 +37741,7 @@ void TarDecodePool::gpu_worker(int dev, std::shared_ptr<GpuWatch> w, GzGpuCallWa
   gpu_gone(true, retire);
   finish();
 }
-#endif // HAVE_NVCOMP
+#endif // GZSTD_GPU
 
 
 // Conservative filesystem-object aliases used by the READ-ONLY full-extract
@@ -38480,7 +38498,7 @@ public:
     // start; else --adapt's lazy engagement (the controller below); else none.
     pcfg.gpu = !pool_on || dopt.cpu_only ? TarGpuMode::NONE
              : routed ? req_gpu
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
              : std::getenv("GZSTD_POOL_GPU") ? TarGpuMode::HOOK
              : dopt.adapt ? TarGpuMode::LAZY
 #endif
@@ -38510,7 +38528,7 @@ public:
     auto start_controller = [&](std::function<void()> body) {
       try {
         gz_extract_thread_gate();
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
         // Finished when its body returns: teardown joins it only then, or gives
         // up on it in a driver call (TarDecodePool::spawn_gpu).
         controller = std::thread([b = std::move(body), w = pool.ctl_watch] { b(); w->finish(); });
@@ -38808,7 +38826,7 @@ public:
             uint64_t done = feed_meter ? feed_meter->wrote_bytes.load(std::memory_order_relaxed) : 0;
             double p = stream_total ? (double)done / (double)stream_total : 1.0;
             double remaining_s = (p > 0.02) ? (double)(now_ns() - t0) / 1e9 * (1.0 - p) / p : 1e9;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
             if (remaining_s > 4.0 || lazy_now || lazy_ask) {
               gk_pre = rate_between(std::max(3, rb_n - 1 - GK_SPAN), rb_n - 1);
               gk = 1;
@@ -39045,7 +39063,7 @@ public:
       if (controller.joinable()) {
         { std::lock_guard<std::mutex> lk(ctl_mx); ctl_stop = true; }
         ctl_cv.notify_all();
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
         // It may sit in a call the driver never returns from, bringing the GPU
         // in (GzGpuCallWatch).  Left behind, it started no GPU worker; the CPU
         // decoders carry the extract.
@@ -42530,7 +42548,7 @@ static bool seek_feed_pool(int fd, const SeekPlan & plan, FrameSink * sink,
   if (pool.gpu_capable) {
     pool.start_gpu_eager();
     // Its GPU streams' completion waves take the sink's GPU depth (tar_sink_budget,
-    // v0.18.70), as decompress_nvcomp's do; --gpu-only's sink starts there.
+    // v0.18.70), as decompress_gpu's do; --gpu-only's sink starts there.
     if (pool.gpu_live_now() > 0 && sink->grow_to(tar_sink_budget(opt, true)))
       vlog(V_DEBUG, opt, "[SINK] GPU decoders online: the tar sink deepens to "
            + std::to_string(tar_sink_budget(opt, true) / ONE_MIB) + " MiB for their completion waves\n");
@@ -42828,7 +42846,7 @@ static void table_checksums_clear()
   g_input_max_frame.store(0, std::memory_order_relaxed);
   g_input_frames.store(0, std::memory_order_relaxed);
   g_input_geom_known.store(false, std::memory_order_relaxed);
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   g_input_ratio_class.store(-1, std::memory_order_relaxed);
 #endif
 }
@@ -42857,7 +42875,7 @@ static void table_checksums_load(FILE * in, const Options * opt)
     g_input_frames.store(st.u_off.empty() ? 0 : (uint64_t)(st.u_off.size() - 1),
                          std::memory_order_relaxed);
     g_input_geom_known.store(true, std::memory_order_relaxed);
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     const uint64_t cz = st.c_off.back() - st.c_off.front(), uz = st.u_off.back() - st.u_off.front();
     int rc = 0;
     if (cz > 0) for (uint64_t q = uz / cz; q >= 2 && rc < 62; q >>= 1) ++rc;   // floor(log2(uz / cz))
@@ -42876,7 +42894,7 @@ static void table_checksums_load(FILE * in, const Options * opt)
 #endif  // !_WIN32
 
 // `prebuilt_layout` (--tar creation only, may be null): a source walk the caller
-// has already paid for.  compress_nvcomp needs the layout BEFORE it decides
+// has already paid for.  compress_gpu needs the layout BEFORE it decides
 // whether the GPU is worth starting, and the walk is the expensive part on a
 // many-file tree — handing it over keeps a fall back to this function from
 // re-walking the whole source.
@@ -43270,7 +43288,7 @@ static void compress_cpu_mt(FILE * in, FILE * out, const Options & opt, Meter * 
   // input name (see decompress_cpu_mt, v0.18.23).  The workers are joined below.
   const int workers_started = gz_try_pool(pool, pool_n, [&](int i) {
     pool.emplace_back(cpu_worker, i, &queue, &results, &opt, m,
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       nullptr,
 #endif
       &cpuagg, &throttle);
@@ -43430,7 +43448,7 @@ static void compress_cpu_mt(FILE * in, FILE * out, const Options & opt, Meter * 
       const size_t pool_readers = (size_t)std::max(n_readers, pool_readers_hint);
       size_t pool_n = std::min<size_t>((size_t)threads + 128 + 32 * pool_readers,
                                        std::min<size_t>(file_chunks + 1, 1024));
-      // RAM cap, matching compress_nvcomp's pool.  Without it the only ceiling
+      // RAM cap, matching compress_gpu's pool.  Without it the only ceiling
       // was 1024 buffers, which at the default 16 MiB chunk is a 16 GiB pool —
       // and O_DIRECT asks for transparent huge pages, so much of it can become
       // resident.  A larger --chunk-size raises that bound proportionally.  The
@@ -43767,9 +43785,9 @@ static void compress_cpu_mt(FILE * in, FILE * out, const Options & opt, Meter * 
 }
 
 /*======================================================================
- GPU path (nvCOMP) + Hybrid
+ GPU path (gzstd's own kernels: gzenc.cu, gzdec.cu) + Hybrid
 ======================================================================*/
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // Per-device aggregate timing stats (accumulated across all streams).
 struct DevStats {
   std::mutex m;
@@ -45215,7 +45233,7 @@ static int gzstd_xxh_gpu_selftest()
     3 * (1u << 20) + 33, (4u << 20)
   };
   // GZSTD_DEBUG_XXH_SELFTEST=bench — time the kernel at production geometry.
-  // The answer drives one design choice: if the hash costs less than the nvCOMP
+  // The answer drives one design choice: if the hash costs less than the GPU
   // compress of the same batch it can share the batch's stream, and if it costs
   // more it needs its own stream plus an event so the two overlap.
   if (const char * e = ::getenv("GZSTD_DEBUG_XXH_SELFTEST"))
@@ -45345,15 +45363,15 @@ struct StreamCtx {
   // --gds-only's per-batch cuFileRead fan-out.  (--direct-stage used to run its
   // O_DIRECT preads from the same fan-out, into per-worker pinned lanes, joined
   // before each launch; since v0.17.84 its frames arrive already read, in the
-  // shared GdsStagePool -- see the region producer in compress_nvcomp.)
+  // shared GdsStagePool -- see the region producer in compress_gpu.)
   static constexpr size_t DSTAGE_MAX_READERS = 8;   // mirrors rd_threads' cap
   bool   host_pin_failed = false;    // could not pin even ONE staging slot
   // A GPU BACKEND REFUSED to size its workspace (v0.17.77).  That is not a memory
   // shortage -- the query allocates nothing -- so "insufficient VRAM" would be
   // false.  MEASURED on a GTX 1080 Ti with 11 GiB free, which nvCOMP had no code
   // for.  Since v0.18.74 the compress workspace is the encoder's (gzenc.cu), which
-  // refuses only a batch or chunk outside its limits; --verify's decompression
-  // workspace is still nvCOMP's.  Holds the refusing call's own message.
+  // refuses only a batch or chunk outside its limits, and since v0.18.75 --verify's
+  // decompression workspace is the decoder's (gzdec.cu), host arithmetic.  Holds the refusing call's own message.
   std::string backend_refused;
 
   // Host-side vectors (mirroring device arrays for readback)
@@ -45696,8 +45714,8 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
                       cudaMemcpyHostToDevice, C.stream) != cudaSuccess) return false;
   if (cudaStreamSynchronize(C.stream) != cudaSuccess) return false;
 
-  // --verify (gpu-only): decompressed-output buffer + its pointer array, nvCOMP
-  // decompress temp (sized from the max chunk via the Async API — no stream sync),
+  // --verify (gpu-only): decompressed-output buffer + its pointer array, the
+  // decoder's workspace (host arithmetic from the batch and max chunk -- no stream sync),
   // per-chunk status, actual-size array, and a 1-int mismatch flag.  Only in
   // gpu-only mode, where every frame flows through the GPU worker (hybrid/cpu-only
   // keep the CPU VerifyPool, which also covers their CPU-produced frames).
@@ -46062,7 +46080,7 @@ static void free_stream_buffers_only(StreamCtx & C, const Options & opt)
 }
 
 
-// CUDA / nvCOMP error checkers  throw on failure so gpu_worker's catch block
+// CUDA error checkers  throw on failure so gpu_worker's catch block
 // can route in-flight chunks to the rescue queue.
 static void checkCuda(cudaError_t st, const char * msg)
 {
@@ -46229,7 +46247,7 @@ static void gpu_verify_check(StreamCtx & C, const Options & opt)
 // stream / queue / throttle / NVML / kernel-Xid signal to the current directory,
 // and hard-exits — turning a frozen process into evidence.  Retained as a
 // diagnostic after the v0.14.58/60 hybrid deadlocks were fixed: it is the fastest
-// way to capture a future wedge (marginal HW, a new nvCOMP, an unfamiliar box).
+// way to capture a future wedge (marginal HW, a new driver, an unfamiliar box).
 // The two key discriminators:
 //   * per-worker HEARTBEAT sampled twice (intake and drain threads separately):
 //     is the thread SPINNING (a GPU stream that never completes) or BLOCKED in
@@ -46537,7 +46555,7 @@ static void watchdog_loop(std::atomic<bool> * done, int timeout_secs) {
 
 // THE GPU STALL GUARD (v0.17.89): on by default, unlike --watchdog.
 //
-// A CUDA or nvCOMP call that never returns cannot be recovered from: the thread
+// A CUDA or kernel call that never returns cannot be recovered from: the thread
 // is inside the driver, nothing can interrupt it, and the abort path that every
 // other GPU fault takes ends in a join on that very thread.  Until now such a
 // run simply sat there forever -- no output, no error, nothing for a batch
@@ -46625,7 +46643,7 @@ static void gpu_stall_loop(std::atomic<bool> * done, int secs)
 // statuses and compressed sizes, run the verify check, copy each frame D2H,
 // stitch on the content checksum, deliver to the ResultStore, and record all
 // perf/stats/tuner state.  The caller has already synchronized on ev_done.
-// Throws on any CUDA/nvCOMP/verify failure — the caller routes that into the
+// Throws on any CUDA/decode/verify failure — the caller routes that into the
 // GPU-abort protocol.  This replaces the async-poll and sync-drain twins of
 // the old poll-loop design (whose perf recording had to be kept in sync by
 // hand); there is exactly one completion path now.
@@ -46927,7 +46945,7 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
     devstats->total_ms += tot_ms;
     devstats->batches += 1;
   }
-  #ifdef HAVE_NVCOMP
+  #ifdef GZSTD_GPU
   if (sched) sched->add_gpu_bytes(in_sum, device_id);
   #endif
   // Accumulate into per-stream stats
@@ -47075,7 +47093,8 @@ static void gpu_worker(
       // context creation: cudaSetDevice is lazy, so cudaFree(0) is what forces
       // the context to exist.  The current device is per-THREAD state and
       // outlives the lock, so everything after this stays concurrent — holding
-      // the nvCOMP query in here too pushed the last device from 1.35 s to
+      // the (then nvCOMP) workspace query in here too pushed the last device
+      // from 1.35 s to
       // 1.68 s for no reason.
       //
       // A WATCHED CALL, THE WAIT FOR THE TURN INCLUDED (v0.18.64, GzGpuCallWatch):
@@ -47202,7 +47221,7 @@ static void gpu_worker(
     per_stream_cap = device_tune_limit_alloc(tune, per_stream_cap, opt, device_id);
     gz_gpu_watch_enter(watch.get(), "setting up its buffers and streams", "setup");
     // NO BATCH LARGER THAN THE INPUT (v0.18.8, ROADMAP 9) -- decompress's cap,
-    // mirrored.  A 600 MiB input (38 frames) sized slabs and an nvCOMP workspace
+    // mirrored.  A 600 MiB input (38 frames) sized slabs and a (then nvCOMP) workspace
     // for 256 (est. 15.9 GiB on an H100), and 8 jobs started together on one card
     // found too little left for a single stream.  A batch never holds more frames
     // than the input has; an underestimate (a --tar whose layout grows) only makes
@@ -47385,8 +47404,8 @@ static void gpu_worker(
           if (C.stream) { cudaStreamDestroy(C.stream); C.stream = nullptr; }
           break;
         }
-        // Keep halving even on a refusal: --verify's nvCOMP query may still
-        // succeed at a smaller batch.
+        // Keep halving even on a refusal: --verify's decoder workspace may still
+        // fit at a smaller batch.
         C.per_stream_batch = std::max<size_t>(1, C.per_stream_batch/2);
         {
           int min_verb = opt.gpu_batch_user_set ? V_NORMAL : V_VERBOSE;
@@ -48119,7 +48138,7 @@ static void gpu_worker(
               const Task & t = C.batch[i];
               if (t.gds_stage >= 0) continue;          // already copied above
               // --direct-stage never names a region: its producer reads every
-              // frame into the host pool before pushing it (see compress_nvcomp's
+              // frame into the host pool before pushing it (see compress_gpu's
               // region producer).  A region frame here would be read by nobody.
               if (opt.direct_stage) {
                 note_rd_error("internal error: --direct-stage frame "
@@ -48541,7 +48560,7 @@ static void gpu_worker(
     }
 
     // PURE PEER-TO-PEER OUTPUT: commit whatever this device still holds packed.
-    // Here, not in compress_nvcomp: this is the last point at which the stream
+    // Here, not in compress_gpu: this is the last point at which the stream
     // and the registered pack buffer are both still alive.  Every batch for this
     // device has drained by now.
     //
@@ -49120,7 +49139,7 @@ static std::vector<int> select_best_gpus(int total_devices, int want,
   return result;
 }
 
-// The last compress_nvcomp() pass, published at its end for main()'s
+// The last compress_gpu() pass, published at its end for main()'s
 // --stats-json.  Reset on entry, so a pass that hands its input to
 // compress_cpu_mt() (the size gate, no usable GPU) leaves `pipeline` false.
 static CompressPassStats g_compress_pass_stats;
@@ -49338,7 +49357,7 @@ static void dstage_read_plain(TaskQueue & queue, GdsStagePool & pool, int fd,
 }
 #endif
 
-static void compress_nvcomp(FILE * in, FILE * out, const Options & opt, Meter * m)
+static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
 {
   g_compress_pass_stats = CompressPassStats{};
   FrameMem::get().set_draining(false);   // until this run's last read (gz_last_read)
@@ -49517,7 +49536,7 @@ static void compress_nvcomp(FILE * in, FILE * out, const Options & opt, Meter * 
     // Provisional count, used only to SIZE the throttle and scheduler before the
     // real one is known: a mask's or --gpu-devices' bound, else the old guess of
     // eight (gz_provisional_gpu_count).  The per-device arrays are built from the
-    // real count inside the bringup below, as in decompress_nvcomp.
+    // real count inside the bringup below, as in decompress_gpu.
     device_count = gz_provisional_gpu_count(opt);
     total_hw_devices = device_count;
   }
@@ -50203,7 +50222,7 @@ gds_cout_declined:
   std::mutex bringup_mx;
   std::condition_variable bringup_cv;
   // The bringup's calls into the driver are watched on its own thread, and read a
-  // copy of the options: see decompress_nvcomp and GzGpuCallWatch.
+  // copy of the options: see decompress_gpu and GzGpuCallWatch.
   // Inline (GPU-only, the fixed share) too: a GPU-only run's are timed, and the
   // fixed share's runs on a thread of its own (below).
   const GzGpuCallWatchP bringup_watch = gz_gpu_watch_new(opt);
@@ -50442,7 +50461,7 @@ gds_cout_declined:
              + " of " + std::to_string(dc) + " GPU devices\n");
       // The CPU pool may have finished the whole input while cuInit ran.  Spawning
       // workers now creates contexts for no work and only delays exit -- the guard
-      // decompress_nvcomp has always had, which compress lacked.
+      // decompress_gpu has always had, which compress lacked.
       if (queue.drained() && queue.size() == 0) {
         vlog(V_VERBOSE, opt, "[GPU] input already compressed by the CPU pool "
                              "during init; skipping GPU\n");
@@ -50530,7 +50549,7 @@ gds_cout_declined:
     // ResultStore::slots, which the writer iterates in drain_slots_locked under
     // results.m — and since v0.15.31 this runs on the background bringup thread,
     // seconds into a run whose CPU workers are already waking the writer.  Take
-    // the lock so the resize cannot race a concurrent drain (decompress_nvcomp
+    // the lock so the resize cannot race a concurrent drain (decompress_gpu
     // has always done this; compress was left behind by the restructure).
     {
       std::lock_guard<std::mutex> lk(results.m);
@@ -50964,12 +50983,12 @@ gds_cout_declined:
     }
   }
   // --tar: parallel assembler at GPU-chunk granularity (≤16 MiB frames feed the
-  // nvCOMP batched path unchanged).  Pushes in sequence order.
+  // GPU batched path unchanged).  Pushes in sequence order.
   if (opt.tar_mode) {
     // GPU workers and the writer are already live.  Defer a setup refusal until
     // they have all joined; exit() here raced their CUDA and output teardown.
     try {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     // --tar --gds-only: registered VRAM for the assembler to compose frames in.
     // Registration is the expensive part (hundreds of ms per GiB), so the pool is
     // built once and recycled; its depth is also the producer's backpressure.
@@ -51570,7 +51589,7 @@ gds_cout_declined:
     // A failed setup has no staged work to inspect and must reach its refusal.
     if (!stage_setup_failure) dstage_debug_gate();
   }
-  // THE CPU POOL IS JOINED FIRST (v0.18.30), as decompress_nvcomp always has.
+  // THE CPU POOL IS JOINED FIRST (v0.18.30), as decompress_gpu always has.
   // Since FrameThrottle came in (v0.13.2) this called set_done() here, "safe
   // now: all workers exited" -- but only the GPU
   // workers had; the hybrid CPU pool is joined below, and a throttle that is
@@ -51729,7 +51748,7 @@ gds_cout_declined:
   }
   log_throttle_stats(throttle, opt,
                      opt.hybrid ? "compress-hybrid" :
-                     opt.gpu_only ? "compress-gpu" : "compress-nvcomp");
+                     opt.gpu_only ? "compress-gpu" : "compress-default");
 #ifndef _WIN32
   gz_log_reclaim(opt, nv_pool.handed(), nv_pool.reclaimed());
 #else
@@ -51796,7 +51815,7 @@ static size_t gds_decomp_temp_for(size_t nb, size_t max_decomp)
 // threads, so its worker can throw while the drain thread is wedged; nothing
 // equivalent exists here.
 //
-// So the reclaimer (started by decompress_nvcomp) takes the batch away from the
+// So the reclaimer (started by decompress_gpu) takes the batch away from the
 // stuck worker instead: it copies each host-backed frame, or clones a staged
 // frame's stable coordinates in the held input, re-enqueues the undelivered tail,
 // releases its throttle permits and retires the device.
@@ -51806,7 +51825,7 @@ static size_t gds_decomp_temp_for(size_t nb, size_t max_decomp)
 // context creation and the final release of a worker's buffers are watched by
 // GzGpuCallWatch instead; the setup between them is watched by neither.
 //
-// THIS REGISTRY OUTLIVES decompress_nvcomp ON PURPOSE (leaked, never destroyed).
+// THIS REGISTRY OUTLIVES decompress_gpu ON PURPOSE (leaked, never destroyed).
 // An abandoned worker may return from CUDA at any later time -- after the queue,
 // result store and throttle it was handed have been destroyed -- and the only
 // thing it may legally touch then is this object.
@@ -51837,7 +51856,7 @@ static std::atomic<uint64_t> g_decomp_demoted{0};
 // this instead of joining blindly: a wedged worker never returns, and the join
 // loop must not decide join-vs-detach before a reclaim can mark it abandoned.
 // Leaked (never destroyed) for the same reason as the registry: an abandoned
-// worker may touch it long after decompress_nvcomp's frame is gone.
+// worker may touch it long after decompress_gpu's frame is gone.
 static std::mutex              & g_decomp_exit_mx = *new std::mutex;
 static std::condition_variable & g_decomp_exit_cv = *new std::condition_variable;
 
@@ -52356,10 +52375,10 @@ static void gpu_decomp_worker(
     size_t * d_comp_sizes = nullptr;
     size_t * d_decomp_sizes = nullptr;
     size_t * d_actual_sizes = nullptr;
-    // CONTENT-CHECKSUM VERIFICATION.  nvCOMP reports a status and a produced
+    // CONTENT-CHECKSUM VERIFICATION.  The decoder reports a status and a produced
     // size, and gzstd checks both -- but neither sees WRONG BYTES OF THE RIGHT
     // LENGTH, which is exactly what a payload bit flip produces: the frame
-    // header declares the size, nvCOMP emits that many bytes, and both checks
+    // header declares the size, the decoder emits that many bytes, and both checks
     // pass.  Measured before this existed: 41 of 41 single-bit flips in a frame
     // payload decoded "successfully" on the GPU while the CPU path and stock
     // zstd both rejected them -- so `-d --gpu-only` wrote corrupt output at
@@ -52828,7 +52847,7 @@ static void gpu_decomp_worker(
     gz_gpu_watch_enter(watch.get(), "setting up its buffers and streams", "setup");
     // NO BATCH LARGER THAN THE ARCHIVE (v0.18.8, ROADMAP 9).  The tuner's 256-frame
     // headroom was allocated whatever the archive held: a 16-frame archive took
-    // slabs and an nvCOMP workspace for 256 frames on every card, and six such
+    // slabs and a decoder workspace for 256 frames on every card, and six such
     // decompressions started together on one card lost the race for that VRAM --
     // MEASURED, 1-2 of 6 jobs per round did no GPU batch at all ("lost VRAM while
     // reducing batch to 128  skipping device").  A batch can never hold more
@@ -53117,7 +53136,7 @@ static void gpu_decomp_worker(
             // THE SAME TWO EXPRESSIONS THE INITIAL PATH CORRECTED, which this
             // rebuild kept in their superseded form: a compressed slot is
             // compressBound(chunk), not chunk (a stored frame is larger than its
-            // input), and the workspace comes from nvCOMP, not `reduced * 1024`
+            // input), and the workspace comes from gz_dec_temp_bytes, not `reduced * 1024`
             // -- the guess that was measured ~50,000x low.  Rebuilding at the old
             // sizes handed the next batch an allocation 16 MiB short on the
             // compressed slab and 13.1 GB short on temp, which it then had to
@@ -53444,8 +53463,8 @@ static void gpu_decomp_worker(
         // Nothing of THIS batch has been delivered yet.  This must be reset at
         // INTAKE, not just before the decompress launch, because the catch
         // block re-enqueues only C.batch[C.delivered ..] -- and every throw in
-        // batch setup below (device alloc, the H2D copies, nvCOMP temp sizing,
-        // the re-upload after a temp grow) happens BEFORE the launch.  Left at
+        // batch setup below (device alloc, the H2D copies, the pointer
+        // uploads) happens BEFORE the launch.  Left at
         // the launch, a fault in setup erased [0, previous batch's delivered)
         // from a freshly popped batch and re-enqueued only what was left, so
         // those frames were never delivered AND never requeued -- they simply
@@ -53558,7 +53577,7 @@ static void gpu_decomp_worker(
         // roundings below ((0 + 4095) & ~4095 is still 0) and reaches
         // ensure_buffers as cudaMalloc(batch_n * 0).  Under --gds-only there is
         // no CPU fallback to recover with, so a PERFECTLY VALID ARCHIVE was
-        // rejected.  The logical sizes in h_decomp_sizes stay 0 -- nvCOMP is
+        // rejected.  The logical sizes in h_decomp_sizes stay 0 -- the decoder is
         // still asked to produce zero bytes, and the checksum kernel still hashes
         // zero bytes -- this only guarantees the slab exists.
         if (max_decomp == 0) max_decomp = 4096;
@@ -54028,7 +54047,7 @@ static void gpu_decomp_worker(
             // cuFileRead does not fail, it silently bounces through host
             // memory -- which would make this path a slower version of the
             // ordinary one while still claiming to be peer-to-peer.  So read
-            // [align_down(off), align_up(off+len)) and hand nvCOMP a pointer
+            // [align_down(off), align_up(off+len)) and hand the decoder a pointer
             // to where the frame actually begins inside that window.
             const off_t  raw = C.batch[i].src_off;
             const off_t  fo  = raw & ~(off_t)4095;         // aligned file offset
@@ -54082,7 +54101,7 @@ static void gpu_decomp_worker(
                           && ((want & 4095) == 0);
             (p2p ? g_gds_frames_p2p : g_gds_frames_fallback)
                 .fetch_add(1, std::memory_order_relaxed);
-            // nvCOMP must see the frame, not the window.
+            // The decoder must see the frame, not the window.
             C.h_comp_ptrs[i] = static_cast<char*>(C.d_comp_buf) + i * C.alloc_comp + pad;
             return;
           }
@@ -54613,7 +54632,7 @@ static void gpu_decomp_worker(
             // validation above is identical to the ordinary D2H path.
             //
             // FRAMES WITHOUT A CHECKSUM ARE NOT SILENTLY BLESSED.  They still get
-            // nvCOMP's per-chunk status and the produced-vs-declared size check,
+            // the decoder's per-chunk status and the produced-vs-declared size check,
             // which is exactly and only what the ordinary GPU path has for them:
             // the D2H verifies nothing, so skipping it loses nothing.
             // BOTH counters, matching what writer_thread retires a frame with
@@ -55052,7 +55071,7 @@ static void gpu_decomp_worker(
     // Out of the setup's watched phase first, if the throw came from inside it:
     // parks here if teardown gave up on this worker meanwhile.
     gz_gpu_watch_leave(watch.get());
-    // Decide ownership before dereferencing ANY pointer into decompress_nvcomp's
+    // Decide ownership before dereferencing ANY pointer into decompress_gpu's
     // stack.  In particular, cudaStreamSynchronize may return an error after the
     // deadline reclaimer detached this worker; checkCuda throws before the normal
     // post-sync reclaimed check can run.  If reclaim won, only the process-lifetime
@@ -55354,7 +55373,7 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
   //    0.39 s);
   //  - this loop runs while each GPU worker registers its VRAM (0.62 s), so
   //    the workers never wait for it, and on `-d` it hits the page cache
-  //    anyway: decompress_nvcomp's peer-to-peer output check has already read
+  //    anyway: decompress_gpu's peer-to-peer output check has already read
   //    every header (that pass IS serial -- see ROADMAP 35).
   // The code is on the roadmap35-device-checks branch; the old "1.23 s of a -d
   // run" note here was this loop's time, not a cost any run waited on.
@@ -55545,7 +55564,7 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
   return nframes;
 }
 
-static void decompress_nvcomp(FILE * in, FILE * out, const Options & opt, Meter * m)
+static void decompress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
 {
   g_hyb_decomp_cpu_cap.store(0, std::memory_order_relaxed);   // this input's producer decides
   g_hyb_decomp_cap_waits.store(0, std::memory_order_relaxed);
@@ -55721,7 +55740,7 @@ static void decompress_nvcomp(FILE * in, FILE * out, const Options & opt, Meter 
     vlog(V_VERBOSE, opt, os.str() + "\n");
   }
 
-  // Frame throttle: scales with pipeline parallelism (see compress_nvcomp).
+  // Frame throttle: scales with pipeline parallelism (see compress_gpu).
   // Same auto-tune-aware sizing as compress: when --gpu-batch is not pinned,
   // budget for the auto-tuner's potential growth so GPU pops don't starve
   // on permits when CPUs hold them in hybrid mode.
@@ -55733,7 +55752,7 @@ static void decompress_nvcomp(FILE * in, FILE * out, const Options & opt, Meter 
                   tune_prior_budget(decomp_frame_cap(opt),
                                     size_t(std::max(1, device_count))
                                       * std::max<size_t>(1, opt.gpu_streams), opt)});
-  // The throttle a GPU joins (v0.18.30; see compress_nvcomp): the CPU pool's
+  // The throttle a GPU joins (v0.18.30; see compress_gpu): the CPU pool's
   // RAM-capped budget until the bringup adds the real GPU batch floor.
   const bool gpu_joins_later = defer_detect && !opt.gpu_only && opt.throttle_frames < 0;
   const int decomp_cpu_threads_fit = opt.cpu_threads == 0
@@ -55767,7 +55786,7 @@ static void decompress_nvcomp(FILE * in, FILE * out, const Options & opt, Meter 
   const int queue_devices = hybrid_overlap ? std::max(opt.gpu_devices, 8) : device_count;
   const int decomp_parallelism = decomp_cpu_threads_est + queue_devices
       * (int)std::max<size_t>(1, opt.gpu_streams) * (int)decomp_per_stream_budget;
-  // The pool as the memory holds it in either case (see compress_nvcomp).
+  // The pool as the memory holds it in either case (see compress_gpu).
   bool thr_ram_bound = false;
   FrameThrottle throttle(compute_throttle_budget(
       decomp_frame,
@@ -56142,7 +56161,7 @@ gds_out_declined:
       || g_gds_verify_active.load(std::memory_order_relaxed);
   if (discard_results)
     vlog(V_VERBOSE, opt, "[GPU] -t: device verification selected; no plaintext D2H\n");
-  // A THREAD THE SYSTEM REFUSES (v0.18.62, ROADMAP 46), as in compress_nvcomp:
+  // A THREAD THE SYSTEM REFUSES (v0.18.62, ROADMAP 46), as in compress_gpu:
   // the writer essential, the tick optional, the CPU pool on what starts, a GPU
   // worker that cannot start a skipped device, a deferred bringup that cannot
   // start no GPUs.
@@ -56164,7 +56183,7 @@ gds_out_declined:
     sched = sched_ptr.get();
     sched->set_queue(&queue);
     // THE PRODUCER'S DEPTH CEILING, DECLARED — compress has done this since
-    // v0.13.66 (see the set_queue_depth_cap call in compress_nvcomp) and this
+    // v0.13.66 (see the set_queue_depth_cap call in compress_gpu) and this
     // path never did, so update_queue_floor's bounded-producer rule could not
     // fire on ANY hybrid decompress.  The floor then reserved queue depth that
     // the queue is not allowed to hold, and the AUTO factor latched exactly as
@@ -56502,7 +56521,7 @@ gds_out_declined:
   };
 
   // THIS MACHINE'S CALIBRATED DECODE PRICE (v0.18.58, ROADMAP 42a; see HPRICE_MIN_R),
-  // compress's lookup (compress_nvcomp) with decode's key and its own sinks -- STATE TABLE:
+  // compress's lookup (compress_gpu) with decode's key and its own sinks -- STATE TABLE:
   //   --no-profile, several inputs, --tar        -> legacy (no child measured them)
   //   no record for the key, another driver,
   //     an older epoch, a reader not yet settled -> legacy
@@ -56694,7 +56713,7 @@ gds_out_declined:
       }
       gpu_queue_ceiling(device_count, decomp_per_stream_budget);   // the provisional count
       // Before any CUDA call: one GPU's context and smallest batches must fit
-      // (v0.18.30; see compress_nvcomp).
+      // (v0.18.30; see compress_gpu).
       if (gpu_joins_later) {
         int one = 1;
         gz_mem_fit_gpu_batch(&one, opt.gpu_streams, decomp_per_stream_want, decomp_frame,
@@ -56820,7 +56839,7 @@ gds_out_declined:
     }
     const int gpu_count = (int)gpu_ids.size();
     gpu_spawned_total.store(gpu_count, std::memory_order_relaxed);
-    // GPU-count model: arm the taps for this operation, as compress_nvcomp does
+    // GPU-count model: arm the taps for this operation, as compress_gpu does
     // (v0.18.43).  --gpu-only only (in hybrid the CPUs carry frames, so the window
     // is not the devices' rate), and only where the default's count rule runs:
     // not --tar, and not the staged readers, whose rate is the drive's.
@@ -57179,7 +57198,7 @@ gds_out_declined:
         "continuing without stuck-GPU recovery\n", e.what());
   }
 
-  // Fixed-share decompress: same barrier as compress (see compress_nvcomp).
+  // Fixed-share decompress: same barrier as compress (see compress_gpu).
   // The inline bringup above spawned GPU workers but didn't wait for them
   // to register; without this, a small input drains to CPU before any GPU
   // registers and the explicit split is ignored.  Only applies to the
@@ -57730,7 +57749,7 @@ gds_out_declined:
 
   log_throttle_stats(throttle, opt,
                      opt.hybrid ? "decompress-hybrid" :
-                     opt.gpu_only ? "decompress-gpu" : "decompress-nvcomp");
+                     opt.gpu_only ? "decompress-gpu" : "decompress-default");
 
   if (g_perf) {
     g_perf->print_summary(opt.hybrid ? "HYBRID DECOMPRESS" :
@@ -57739,12 +57758,12 @@ gds_out_declined:
   }
 }
 
-#endif // HAVE_NVCOMP
+#endif // GZSTD_GPU
 
 /*======================================================================
  JSON writers (minimal)
 ======================================================================*/
-// `gpu`: the compress_nvcomp() pass that produced the output, or null when a
+// `gpu`: the compress_gpu() pass that produced the output, or null when a
 // CPU path did (every decompress, and any compress that ended CPU-only).  Its
 // "gpu" object lists each device's share, which is how a reader tells GPU work
 // from a silent CPU fallback: a GPU pass with no devices did none.
@@ -58270,12 +58289,12 @@ static int gz_tar_stats_verdict(const Options & opt, int rc, int err, bool moved
    1. Parse args, open input/output files
    2. Start progress bar thread (decompress/test modes)
    3. Dispatch to compression or decompression path:
-      - Compress: compress_nvcomp() [GPU+hybrid] or compress_cpu_mt() [CPU-only]
-      - Decompress: decompress_nvcomp() or decompress_cpu_mt()
+      - Compress: compress_gpu() [GPU+hybrid] or compress_cpu_mt() [CPU-only]
+      - Decompress: decompress_gpu() or decompress_cpu_mt()
    4. Join progress thread, print summary, clean up
 ======================================================================*/
 static Options parse_args(int argc, char ** argv);
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // Every GPU's UUID, from /proc — no CUDA, no NVML, no cost.
 //
 // Two uses: answering "how many GPUs does this box have" before any driver is
@@ -58408,8 +58427,9 @@ static bool place_gpu_mask_guess(const Options & opt)
 #endif
 
 static void apply_backend_defaults(Options & opt);
-// The zstd level nvCOMP's fixed-level frames compare with (ratio between -1 and
-// -3, measured); a level named above it keeps the default off the GPUs.
+// The zstd level the GPU encoder's fixed-level frames compare with (gzenc.cu:
+// within 1.6% and 0.2% of zstd -3's ratio, v0.18.74; nvCOMP's sat between -1
+// and -3); a level named above it keeps the default off the GPUs.
 static constexpr int GZ_GPU_LEVEL_EQUIV = 3;
 static std::string derive_output(const std::string & input, Mode mode);
 static void gz_make_parent_dirs(const std::string & path);   // --output-dir-mirror (v0.18.8)
@@ -58571,7 +58591,7 @@ static std::string tar_indexed_ignored_flags(const Options & opt, bool gpu_runs)
   if (opt.throttle_factor > 0)     f.push_back("--throttle-factor");
   if (opt.throttle_frames != -1)   f.push_back(opt.throttle_frames == 0 ? "--no-throttle" : "--throttle-frames");
   if (opt.mmap_user_set)           f.push_back(opt.use_mmap ? "--mmap" : "--no-mmap");
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   if (opt.watchdog)                f.push_back("--watchdog");
   if (opt.cpu_queue_min > 0)       f.push_back("--cpu-batch");
   if (opt.hybrid_floor_mode != Options::HybridFloorMode::AUTO) f.push_back("--hybrid-floor");
@@ -58816,7 +58836,7 @@ static int extract_tar(const Options & opt, Meter * m, GzStatsTarget & stats_at)
                                 tarx::par_extract_mem_fit(pst.c_off, pst.u_off)});
         if (Np >= 2) {
           warn_indexed_direct_read();   // this route really is page-cached
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
           gz_require_usable_gpu(opt, "--tar parallel extract");   // CPU route
 #endif
           tarx::Extractor ex(dest_fd, opt, /*meter=*/nullptr);
@@ -58910,7 +58930,7 @@ static int extract_tar(const Options & opt, Meter * m, GzStatsTarget & stats_at)
     // g_tar_decomp_sink is set, so the FILE* is never touched.
     if (plan.active) {
       // Selective seek path: feed the sliced tar stream straight to the sink.
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       gz_require_usable_gpu(dopt, "--tar seek extract");       // CPU route
 #endif
       tarx::seek_feed(in, plan, &sink, dopt, m);
@@ -58928,9 +58948,9 @@ static int extract_tar(const Options & opt, Meter * m, GzStatsTarget & stats_at)
         gz_note_single_frame_stream(opt, ff > 0 ? (uint64_t)ff : 0);   // why the CPU, once
         decompress_stream_from_file(in, nullptr, dopt, m);
       } else {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
         if (dopt.cpu_only) decompress_cpu_mt(in, nullptr, dopt, m);
-        else               decompress_nvcomp(in, nullptr, dopt, m);
+        else               decompress_gpu(in, nullptr, dopt, m);
 #else
         decompress_cpu_mt(in, nullptr, dopt, m);
 #endif
@@ -59194,9 +59214,9 @@ static int verify_tar(const Options & opt, Meter * m)
       gz_note_single_frame_stream(opt, ff > 0 ? (uint64_t)ff : 0);   // why the CPU, once
       decompress_stream_from_file(in, nullptr, dopt, m);
     } else {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       if (dopt.cpu_only) decompress_cpu_mt(in, nullptr, dopt, m);
-      else               decompress_nvcomp(in, nullptr, dopt, m);
+      else               decompress_gpu(in, nullptr, dopt, m);
 #else
       decompress_cpu_mt(in, nullptr, dopt, m);
 #endif
@@ -59801,9 +59821,9 @@ static int list_tar(const Options & opt, Meter * m)
         gz_note_single_frame_stream(opt, ff > 0 ? (uint64_t)ff : 0);   // why the CPU, once
         decompress_stream_from_file(in, nullptr, dopt, m);
       } else {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
         if (dopt.cpu_only) decompress_cpu_mt(in, nullptr, dopt, m);
-        else               decompress_nvcomp(in, nullptr, dopt, m);
+        else               decompress_gpu(in, nullptr, dopt, m);
 #else
         decompress_cpu_mt(in, nullptr, dopt, m);
 #endif
@@ -59882,9 +59902,9 @@ static void append_tar_index(int dfd, FILE * f, Meter & meter) {
  discarded, so neither disk feeds nor sinks the measurement:
 
    cpu compress    compress_cpu_mt          fmemopen corpus -> /dev/null
-   gpu compress    compress_nvcomp (gpu)    same corpus     -> memstream
+   gpu compress    compress_gpu (gpu)    same corpus     -> memstream
    cpu decompress  decompress_cpu_mt        compressed corpus -> /dev/null
-   gpu decompress  decompress_nvcomp (gpu)  same             -> /dev/null
+   gpu decompress  decompress_gpu (gpu)  same             -> /dev/null
 
  Optional SINK measurement only when -o TARGET is given: one cpu-only
  compress writes real bytes to TARGET (<= 2 GiB, buffered write + fsync
@@ -59943,7 +59963,7 @@ static std::string cal_size(double bytes)
   return b;
 }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // A --calibrate child (the device-count and hybrid price passes) ends with its
 // parent: killed, or terminated by a signal whose handler re-raises it, the parent
 // used to leave its active child compressing on (Codex review, v0.18.57).  Called
@@ -60570,9 +60590,9 @@ static int run_calibrate(Options opt)
       }
       ~TickerGuard() { stop(); }
     } ticker{tk, tk_mx, tk_cv, tk_done};
-#ifdef HAVE_NVCOMP
-    if (compress_dir) { if (gpu) compress_nvcomp(in, sink, po, &m); else compress_cpu_mt(in, sink, po, &m); }
-    else              { if (gpu) decompress_nvcomp(in, sink, po, &m); else decompress_cpu_mt(in, sink, po, &m); }
+#ifdef GZSTD_GPU
+    if (compress_dir) { if (gpu) compress_gpu(in, sink, po, &m); else compress_cpu_mt(in, sink, po, &m); }
+    else              { if (gpu) decompress_gpu(in, sink, po, &m); else decompress_cpu_mt(in, sink, po, &m); }
 #else
     if (gpu) {
       std::fclose(in);
@@ -60647,7 +60667,7 @@ static int run_calibrate(Options opt)
 
   std::vector<AdaptObs::GpucSample> gpuc_samples;   // recorded with cobs below
   std::vector<AdaptObs::GpucSample> dgpuc_samples;  // the decompress pass's, with dobs
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   int cal_devices = 0;                               // visible GPUs, for the summary
 #endif
   // GPU DEVICE COUNT (v0.17.73).  --gpu-only compress at every candidate count
@@ -60690,7 +60710,7 @@ static int run_calibrate(Options opt)
   // would add minutes to a suite that is testing something else.  When it is
   // asked for, the synthetic stage is 64 MiB: the cell checks the rows, not
   // the numbers.
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   const bool gpuc_test_hook = std::getenv("GZSTD_DEBUG_CALIBRATE_BYTES") != nullptr;
   const bool gpuc_test_skip = gpuc_test_hook && !std::getenv("GZSTD_DEBUG_CALIBRATE_GPUC");
   if (!std::getenv("GZSTD_CALIBRATE_GPUC_FD") && !gpuc_test_skip) {
@@ -60958,7 +60978,7 @@ static int run_calibrate(Options opt)
   // process starts CUDA.  Skipped under the suite's small-corpus hook unless asked.
   // The DECODE price (v0.18.58): ARCHIVE only, the same way.
   std::vector<std::pair<std::string, HpriceRec>> hprice_recs, dhprice_recs;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   if (!std::getenv("GZSTD_CALIBRATE_GPUC_FD") && !opt.cpu_only
       && (!cal_file.empty() || !cal_archive.empty())
       && (!gpuc_test_hook || std::getenv("GZSTD_DEBUG_CALIBRATE_HPRICE"))) {
@@ -60971,7 +60991,7 @@ static int run_calibrate(Options opt)
   }
 #endif
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   // gpu rows only when a device is actually usable.
   {
     int ndev = 0;
@@ -61199,7 +61219,7 @@ static int run_calibrate(Options opt)
     };
     auto dir_row = [&](const char * name, const Row & c, const Row & g) {
       char b[200];
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       std::snprintf(b, sizeof b, "[CALIBRATE]   %-11s cpu %s   gpu %s", name, rate(c).c_str(),
                     rate(g).c_str());
       std::string l = b;
@@ -61223,17 +61243,17 @@ static int run_calibrate(Options opt)
       scr.say(b);
     }
     if (recorded) {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       const AdaptPriors pr = adapt_load_priors();
 #endif
       scr.say("[CALIBRATE] what --adapt does with them:\n");
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       scr.say("[CALIBRATE]   engine rates: saved CPU/GPU rates, where available, seed "
               "the hybrid scheduler; live measurements then correct them\n");
 #endif
       scr.say("[CALIBRATE]   end-to-end rates: predict how long an input will take, which "
               "decides whether a run is long enough to try another read path\n");
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       // Show the saved flat pair.  The next run can instead use a residency
       // bucket, scale the CPU rate to its core budget, or re-probe a stale side.
       auto backend = [&](const AdaptPriors::Dir & d) -> std::string {
@@ -61315,7 +61335,7 @@ static int run_calibrate(Options opt)
 }
 #endif  // !_WIN32
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // Order the all-device set by the NVML ranking.  By default this only DEFERS the
 // ranking to select_best_gpus(), after CUDA is up and bringup has decided to use the
 // GPUs (see g_rank_all_after_cuda for why and what it measured).  EAGER is the old
@@ -61617,7 +61637,7 @@ static int gzstd_main(int argc, char ** argv)
 {
   setup_signal_handlers();
   gz_announce_debug_env();
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   // Before any mask of gzstd's own is placed: the hybrid price's key names the
   // device set the CALLER asked for (hprice_key).
   gz_capture_caller_cvd();
@@ -61691,7 +61711,7 @@ static int gzstd_main(int argc, char ** argv)
   mallopt(M_TRIM_THRESHOLD, 256 * 1024 * 1024);  // keep the recycled heap resident
 #endif
 
-#if defined(HAVE_NVCOMP) && !defined(_WIN32)
+#if defined(GZSTD_GPU) && !defined(_WIN32)
   // BEFORE parse_args: argument validation dlopen's libcufile itself, and
   // parsing can read --files-from/--exclude-from (including stdin).  Re-exec
   // first so those streams are read exactly once, by the child.
@@ -61869,11 +61889,11 @@ static int gzstd_main(int argc, char ** argv)
                 + "); drop --rm, or keep the " + g_dep_what + " outside the inputs");
   }
 
-#if defined(HAVE_NVCOMP) && !defined(_WIN32)
+#if defined(GZSTD_GPU) && !defined(_WIN32)
   // Before any thread: it may setenv (see gz_cufile_log_setup).
   gz_cufile_log_setup(opt);
 #endif
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   // Arm the "opening the cuFile driver ..." notice: --gds-only only, not -q, and
   // only on a terminal (through a pipe a \r-updated line is noise).
   if (opt.gds_only && opt.verbosity >= V_DEFAULT && isatty(fileno(stderr)))
@@ -61885,8 +61905,8 @@ static int gzstd_main(int argc, char ** argv)
   // No-op if the user passed an explicit --cpu-only / --gpu-only / --hybrid.
   apply_backend_defaults(opt);
 
-#ifdef HAVE_NVCOMP
-  // The seekable single-frame streaming decoder bypasses decompress_nvcomp()
+#ifdef GZSTD_GPU
+  // The seekable single-frame streaming decoder bypasses decompress_gpu()
   // entirely.  Refuse an all-old host here for --gpu-only, before that CPU
   // shortcut (and before cuFile preflight) can turn a no-device request into
   // a successful CPU run.  Calibrate and list have their own dispatch paths.
@@ -61894,7 +61914,7 @@ static int gzstd_main(int argc, char ** argv)
     gz_refuse_all_old_before_cuda(opt);
 #endif
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   order_all_gpus_before_cuda(opt);
 #endif
 
@@ -61963,7 +61983,7 @@ static int gzstd_main(int argc, char ** argv)
   // -l: list .zst frame info (plain) or archive contents (`-l --tar`).  Checked
   // before the extract/verify dispatch so it doesn't fall through to either.
   if (opt.list_mode) {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     // Listing an indexed archive decodes nothing, but --gpu-only still means a
     // usable GPU: otherwise the exit code would depend on the archive's format
     // (an unindexed one decodes, and refuses, through the GPU path).
@@ -62588,7 +62608,7 @@ static int gzstd_main(int argc, char ** argv)
       die_io("output exists (use -f to overwrite): " + opt.output);
     }
     if (replace_existing_name && opt.force) {
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       // --overwrite removes the previous output before the coder starts.
       // Refuse a no-device --gpu-only run while that output still exists;
       // cleanup of the new incomplete file cannot restore the old one.
@@ -62762,7 +62782,7 @@ static int gzstd_main(int argc, char ** argv)
           ex.fifo = S_ISFIFO(out_tst.st_mode);
         }
       }
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       // An fd link is written in place: the open truncates the caller's file, where
       // an atomic replacement would leave it whole until the end.  So a run that
       // would refuse for want of a GPU refuses before the open, not after it.
@@ -62993,7 +63013,7 @@ static int gzstd_main(int argc, char ** argv)
       // the buffered writer, which appends at the position and touches nothing
       // else.
       if ((out_base != 0 || append) && st.st_size != out_base) break;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       // This is a caller-owned file, so die() cannot restore its previous
       // contents if a later --gpu-only check finds no usable device.
       gz_require_usable_gpu(opt, "before O_DIRECT stdout truncate");
@@ -63078,7 +63098,7 @@ static int gzstd_main(int argc, char ** argv)
   }
   if (opt.verbosity >= V_DEBUG && opt.mode == Mode::COMPRESS) {
     std::ostringstream os;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (opt.cpu_only) {
       os << "compression level: " << opt.level
          << (opt.ultra && opt.level >= 20 ? " (ultra)" : "");
@@ -63144,14 +63164,14 @@ static int gzstd_main(int argc, char ** argv)
     // restart was flagged, reset the output and retry CPU-only — repeating until
     // it succeeds or (with --verify-retries) the cap is hit.  Without --verify
     // and without a GPU fault, the loop runs exactly once.
-#ifndef HAVE_NVCOMP
-    if (opt.gpu_only) die_usage("This binary was built without nvCOMP; --gpu-only cannot be satisfied");
+#ifndef GZSTD_GPU
+    if (opt.gpu_only) die_usage("This binary was built without the GPU backend; --gpu-only cannot be satisfied");
     if (opt.hybrid) vlog(V_VERBOSE, opt, "[HYBRID] not available in CPU-only build; using MT CPU\n");
 #endif
     bool stage_input_changed = false;
     auto run_one_pass = [&](const Options & po) {
       stage_input_changed = false;
-#if defined(HAVE_NVCOMP) && !defined(_WIN32)
+#if defined(GZSTD_GPU) && !defined(_WIN32)
       // Staging captures a length instead of reading to EOF.  Compare the held
       // inode across this pass, before the output can be committed or --rm run.
       const bool check_stage_input = po.direct_stage && !po.cpu_only && !po.tar_mode;
@@ -63160,18 +63180,18 @@ static int gzstd_main(int argc, char ** argv)
         die_io(gz_stage_name(po) + ": cannot stat the held input before compression");
 #endif
       const uint64_t before = meter.wrote_bytes.load(std::memory_order_relaxed);
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       if (po.cpu_only) {
         if (po.sliding_window) compress_cpu_sliding_window(in, out, po, &meter);
         else                   compress_cpu_mt(in, out, po, &meter);
       } else {
-        compress_nvcomp(in, out, po, &meter);
+        compress_gpu(in, out, po, &meter);
       }
 #else
       if (po.sliding_window) compress_cpu_sliding_window(in, out, po, &meter);
       else                   compress_cpu_mt(in, out, po, &meter);
 #endif
-#if defined(HAVE_NVCOMP) && !defined(_WIN32)
+#if defined(GZSTD_GPU) && !defined(_WIN32)
       if (check_stage_input) {
         struct stat after{};
         if (::fstat(::fileno(in), &after) != 0)
@@ -63529,7 +63549,7 @@ static int gzstd_main(int argc, char ** argv)
     }
 
     // --stats-json describes the FINAL pass: a rebuild replaced the output and
-    // reset the meter.  A compress_nvcomp() pass that ran its own pipeline
+    // reset the meter.  A compress_gpu() pass that ran its own pipeline
     // reports that pipeline's CPU pool and each GPU's share; one that handed its
     // input to compress_cpu_mt() is a CPU run like any other.  (This used to be
     // written only after a CPU-only pass, on the claim that "the nvCOMP path
@@ -63544,7 +63564,7 @@ static int gzstd_main(int argc, char ** argv)
                     ? g_cpu_pass_threads.load(std::memory_order_relaxed)
                     : resolve_cpu_threads(opt.cpu_threads);
       const CompressPassStats * gpu = nullptr;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       if (!pass_opt.cpu_only && g_compress_pass_stats.pipeline) {
         gpu = &g_compress_pass_stats;
         threads = gpu->cpu_threads;
@@ -63635,14 +63655,14 @@ static int gzstd_main(int argc, char ** argv)
       }
       decompress_stream_from_file(in, out, opt, &meter);
     } else
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (opt.cpu_only || [&] {
 #ifdef _WIN32
           return false;
 #else
           // One named input below a GPU batch of work (gz_input_below_gpu_batch),
           // sized as the startup gate sizes it: the file scaled by its first
-          // frame's ratio.  Asked here, not in decompress_nvcomp, so neither
+          // frame's ratio.  Asked here, not in decompress_gpu, so neither
           // decoder opens its seek-table scope inside the other's.
           struct stat dst{};
           if (opt.input == "-" || !in || ::fstat(::fileno(in), &dst) != 0
@@ -63668,7 +63688,7 @@ static int gzstd_main(int argc, char ** argv)
         }()) {
       decompress_cpu_mt(in, out, opt, &meter);
     } else {
-      decompress_nvcomp(in, out, opt, &meter);
+      decompress_gpu(in, out, opt, &meter);
     }
 #else
     decompress_cpu_mt(in, out, opt, &meter);
@@ -64302,7 +64322,7 @@ static int gzstd_main(int argc, char ** argv)
       // else the auto-tuner's typical settle point).  Crude — refine when
       // --adapt consumes these signals.
       double gpu_window = 0.0;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       if (!opt.cpu_only)
         gpu_window = 2.0 * double(opt.gpu_batch_user_set ? opt.gpu_batch_cap
                                                          : (size_t)128);
@@ -64503,7 +64523,7 @@ static int gzstd_main(int argc, char ** argv)
         (void)w;
       }
     }
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     // A hybrid price child (v0.18.57, calibrate_hprice): its key, the windowed R (a
     // decode's too, v0.18.58) and the time its sampler decided at, its bringup to the first
     // usable stream (-1 when it declined or no stream came up), the bytes its cards
@@ -64568,12 +64588,12 @@ int main(int argc, char ** argv)
   (void)gz_cpu_allowance();
   // Tears the cuFile driver down before exit() runs the loader's finalizers, on
   // the paths that unwind -- see GzGdsDriverGuard for the ones that do not.
-  // HAVE_NVCOMP-guarded: the whole cuFile loader lives inside that block, so an
+  // GZSTD_GPU-guarded: the whole cuFile loader lives inside that block, so an
   // unguarded declaration here does not compile in the CPU-only build.
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   GzGdsDriverGuard gds_guard;
 #endif
-#if defined(HAVE_NVCOMP) && defined(HAVE_NVML)
+#if defined(GZSTD_GPU) && defined(HAVE_NVML)
   // Automatic on purpose: a normal return/exception stops and joins the sampler
   // within its 500 ms bound.  die() is std::exit and skips automatic objects;
   // there the process-lifetime monitor above must remain valid for any ranking
@@ -64589,7 +64609,7 @@ int main(int argc, char ** argv)
 #ifndef _WIN32
     if (::getenv("GZSTD_DEBUG_GPUC_FILE_SELFTEST")) return gz_gpuc_filing_selftest();
 #endif
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     // Hidden hook: verify the --gds-only content-checksum kernel against the CPU
     // hash and exit.  Kept out of parse_args deliberately — it runs before any
     // option handling so it can be used on a binary whose parser is in doubt.
@@ -64624,7 +64644,7 @@ int main(int argc, char ** argv)
       return 0;
     }
 #endif
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     // Hidden hook (v0.18.57): the hybrid price's fit (hprice_fit) on given points,
     // R_early,saved_early,noise_early,R_late,saved_late,noise_late,bringup ->
     // "price P slope S c C: rule"
@@ -64645,7 +64665,7 @@ int main(int argc, char ** argv)
 #endif
     {
       const int rc = gzstd_main(argc, argv);
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       // A reclaimed GPU left a thread parked inside CUDA (see GzDecompInflight).
       // Output, --rm and the profile are all complete by here; an ordinary return
       // would run cuFile/CUDA teardown that the wedged call can block, so flush
@@ -64707,7 +64727,7 @@ static std::string derive_output(const std::string & input, Mode mode)
  NVML is the primary path; /sys/bus/pci/devices walk is the fallback
  when the binary was built without NVML.
 ======================================================================*/
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // One sysfs link-speed file ("32.0 GT/s PCIe") -> PCIe generation, 0 = unknown.
 static int pcie_gen_of_speed_file(const fs::path & p)
 {
@@ -64884,7 +64904,7 @@ static double adapt_path_residency(const std::string & path)
   return resid;
 }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
 // Estimated UNCOMPRESSED size of a decompress input, for the "too small to pay
 // for a GPU" gate.  That gate's bound is in uncompressed bytes (one GPU batch is
 // gpu_batch_cap frames of chunk_mib each) but stat() gives the COMPRESSED size,
@@ -65043,7 +65063,7 @@ static bool adapt_output_is_regular(const Options & opt)
 }
 #endif  // !_WIN32
 
-#if defined(HAVE_NVCOMP) && !defined(_WIN32)
+#if defined(GZSTD_GPU) && !defined(_WIN32)
 /*======================================================================
  A SMALL CPU BUDGET COMPRESSES THROUGH THE GPU BY DEFAULT (v0.18.33,
  ROADMAP 21).
@@ -65088,7 +65108,7 @@ static bool adapt_output_is_regular(const Options & opt)
  --gpu-only, -D, --long, ...), no GPU/hybrid tuning flag,
  compression of named regular files each of AUTO_STAGE_MIN_BYTES or more
  (or a --tar whose sources reach it: gz_auto_stage_tar_reaches; v0.18.34),
- the default level and none of zstd's own compressor knobs (nvCOMP
+ the default level and none of zstd's own compressor knobs (the GPU encoder
  compresses at one fixed level), no --verify/--keep-going/--no-check/
  --chunk-size/--mmap=on/--no-direct-read/--calibrate, a GPU in /proc that is
  new enough, PCIe Gen4 or newer (on a Gen3 host the staged path was measured
@@ -65552,7 +65572,7 @@ static int adapt_budget_choose(const Options & opt, unsigned cpus, bool static_s
   say("the default holds: ", stat_arm);
   return 0;
 }
-#endif  // HAVE_NVCOMP && !_WIN32
+#endif  // GZSTD_GPU && !_WIN32
 
 /*======================================================================
  Apply asymmetric-mode default backend selection.  Called after
@@ -65575,7 +65595,7 @@ static void apply_backend_defaults(Options & opt)
   // command line still records a rate, and that rate is only interpretable
   // alongside the core count that produced it.
   g_adapt_avail_cores.store(adapt_avail_cores(), std::memory_order_relaxed);
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   // --cpu-share 1 IS THE CPU ALONE (v0.18.66).  A fixed CPU share of every
   // frame started CUDA and its devices anyway, and the scheduler's 2% band let
   // the GPUs take a few frames (HybridSched), so the share was never what it
@@ -65590,8 +65610,9 @@ static void apply_backend_defaults(Options & opt)
                          "no GPU is started (as --cpu-only)\n");
   }
   // A NAMED LEVEL ABOVE THE GPUS' OWN COMPRESSES ON THE CPUS (v0.18.72, ROADMAP
-  // 50(a)).  nvCOMP compresses at one fixed level, which lands between zstd's -1
-  // and -3 in ratio, so a hybrid run gives a level above 3 neither its ratio nor
+  // 50(a)).  The GPUs compress at one fixed level, which landed between zstd's
+  // -1 and -3 in ratio with nvCOMP (near -3 with gzenc.cu since v0.18.74), so a
+  // hybrid run gives a level above 3 neither its ratio nor
   // the GPUs' speed: its GPU frames are -3's or worse, and its wall clock is the
   // CPU's own frames at the level asked for, which outlive the cards.  MEASURED,
   // -19 of an 8 GiB tar of /usr on a 128-core host with 8 H100s, arms rotated:
@@ -65619,7 +65640,7 @@ static void apply_backend_defaults(Options & opt)
          "compress it (--hybrid or --gpu-only uses the GPUs anyway)\n");
   }
 #endif
-#if defined(HAVE_NVCOMP) && !defined(_WIN32)
+#if defined(GZSTD_GPU) && !defined(_WIN32)
   // A SMALL CPU BUDGET STAGES THROUGH THE GPU (see gz_auto_stage_decline).
   // Decided HERE, before the device mask below: --direct-stage runs on one
   // device, and the mask is the last point before cuInit at which the others
@@ -65669,7 +65690,7 @@ static void apply_backend_defaults(Options & opt)
     }
   }
 #endif
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   // A proper --gpu-devices=N subset must HIDE the other devices from CUDA,
   // not just decline to use them.  An explicit full count is handled below.
   //
@@ -66246,7 +66267,7 @@ static void apply_backend_defaults(Options & opt)
 #endif
       // A --tar COMPRESS IS NOT ONE OF THEM (v0.18.51): --tar was listed for its
       // decode pool (-d/-t), which starts CUDA at once; an archive's compress
-      // reaches CUDA through compress_nvcomp's bringup like any compress
+      // reaches CUDA through compress_gpu's bringup like any compress
       // (gz_cuda_usable_count ranks there), and its assembler calls CUDA only
       // under --gds-only.  Since v0.18.51 its device rule places a mask, and
       // ranking it here cost every hybrid --tar compress ~80 ms on this thread
@@ -66421,7 +66442,7 @@ static void apply_backend_defaults(Options & opt)
   // static rules below (verify engine, GPU batch start, scheduler EMA
   // seeds, initial backend) — always under the same user-flag guards.
   //
-  // Loaded OUTSIDE HAVE_NVCOMP on purpose: most of what the profile carries
+  // Loaded OUTSIDE GZSTD_GPU on purpose: most of what the profile carries
   // (read path, writer probe, extract writer-pool size) has nothing to do with
   // whether this binary has a GPU backend.  While this sat inside the GPU
   // guard, a USE_NVCOMP=OFF build wrote a profile every run and never read one
@@ -66453,7 +66474,7 @@ static void apply_backend_defaults(Options & opt)
       priors.dir[opt.mode == Mode::COMPRESS ? 0 : 1];
 #endif
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   // Promote tuning flags to implicit --hybrid: if the user passed any
   // GPU- or hybrid-only knob (--gpu-batch, --cpu-share, --hybrid-floor, etc.)
   // but no explicit backend flag, treat it as if they had asked for --hybrid.
@@ -66612,10 +66633,10 @@ static void apply_backend_defaults(Options & opt)
     vlog(V_VERBOSE, opt, b);
   }
 #endif   // !_WIN32
-#endif   // HAVE_NVCOMP — GPU-specific priors end here
+#endif   // GZSTD_GPU — GPU-specific priors end here
 
 #ifndef _WIN32
-  // Backend-AGNOSTIC --adapt priors.  Deliberately outside HAVE_NVCOMP: the read
+  // Backend-AGNOSTIC --adapt priors.  Deliberately outside GZSTD_GPU: the read
   // path, the writer probe and the extract writer pool are the same code in a
   // CPU-only build, so gating them on the GPU backend only made them dead there.
 
@@ -66628,7 +66649,7 @@ static void apply_backend_defaults(Options & opt)
   // own paths; a non-regular input can't switch (O_DIRECT needs a seekable
   // regular file, and mmap engagement already self-guards).
   // Read-path residency, for BOTH directions.  Probed here rather than reused
-  // from the backend prior's probe: that one lives under HAVE_NVCOMP and is
+  // from the backend prior's probe: that one lives under GZSTD_GPU and is
   // decompress-only, so a CPU-only build or a compress run would never see it.
   // mincore is non-perturbing and faults nothing in, so the (adapt-only,
   // decompress-only) overlap with that probe costs a second cheap sweep.
@@ -66805,7 +66826,7 @@ static void apply_backend_defaults(Options & opt)
       struct stat pst{};
       if (::stat(opt.inputs[0].c_str(), &pst) == 0 && S_ISREG(pst.st_mode)) {
         const double pd = prior_dir.path_pread, dr = prior_dir.path_direct;
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
         if (opt.mode != Mode::COMPRESS && pd > 0 && dr > 0)   // -d and -t
           g_adapt_rd_verdict.store(dr > pd * 1.05 ? 1 : 0, std::memory_order_relaxed);
 #endif
@@ -66887,7 +66908,7 @@ static void apply_backend_defaults(Options & opt)
   }
 #endif   // !_WIN32 — backend-agnostic priors end here
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   // Probe input residency ONCE, here.  It KEYS the backend prior's rate pair,
   // and the -v default-backend line reports it.  (Through v0.17.85 a warm-input
   // cpu-only rule far below was its second consumer.)  Decompress only,
@@ -66926,7 +66947,7 @@ static void apply_backend_defaults(Options & opt)
              "consulted\n");
     return;
   }
-#if defined(HAVE_NVCOMP) && !defined(_WIN32)
+#if defined(GZSTD_GPU) && !defined(_WIN32)
   // Staged by the default for a small CPU budget, or chosen by --adapt's
   // budget-keyed prior (above): neither the hybrid default's rules nor the
   // cpu/hybrid pair below applies.  The pair's rates were measured with other
@@ -68234,7 +68255,7 @@ static Options parse_args(int argc, char ** argv)
   std::string pinned_value_tmp; // scratch buffer for --pinned VALUE parsing
   std::string gpu_order_tmp;    // scratch buffer for --gpu-order VALUE parsing
   bool thread_option_seen = false; // even a bare -T/--threads suppresses the environment default
-#ifndef HAVE_NVCOMP
+#ifndef GZSTD_GPU
   // Scratch destinations so a CPU-only build consumes GPU tuning arguments
   // exactly as the GPU build does, then discards them.
   size_t ignored_sz = 0; double ignored_d = 0.0; int ignored_i = 0;
@@ -68584,7 +68605,7 @@ static Options parse_args(int argc, char ** argv)
         die_usage("--throttle-frames must be 0 (disabled), -1 (auto), or >= 1");
     }
     else if (a == "--no-throttle") opt.throttle_frames = 0;  // alias for --throttle-frames=0
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     else if (a == "--gpu-only") { opt.gpu_only = true; opt.backend_user_set = true; }
     // --gds-only implies --gpu-only: with the data landing straight in VRAM there
     // is no host buffer for a CPU worker to read, so a CPU/GPU split is not a
@@ -68646,7 +68667,7 @@ static Options parse_args(int argc, char ** argv)
       opt.gpu_hybrid_tuning_seen = true;
     }
 #else
-    // CPU-ONLY BUILD (USE_NVCOMP=OFF).  The policy is: a DEMAND for the GPU
+    // CPU-ONLY BUILD (USE_GPU=OFF, or no CUDA toolkit).  The policy is: a DEMAND for the GPU
     // must fail loudly, a HINT about how to use one is accepted and ignored.
     // It used to be exactly backwards -- `--gpu-only` was swallowed silently,
     // so a script asking for the GPU got CPU compression and exit 0 while
@@ -68663,15 +68684,15 @@ static Options parse_args(int argc, char ** argv)
     // parse_*_arg helper the GPU build uses, so argument consumption is
     // identical by construction; only the destination is a scratch variable.
     else if (a == "--gpu-only")
-      die_usage("this binary was built without nvCOMP; --gpu-only cannot be "
-                "satisfied (rebuild with USE_NVCOMP=ON, or use --cpu-only)");
+      die_usage("this binary was built without the GPU backend; --gpu-only cannot "
+                "be satisfied (rebuild with the CUDA toolkit, or use --cpu-only)");
     else if (a == "--gds-only")
-      die_usage("this binary was built without nvCOMP; --gds-only cannot be "
-                "satisfied (rebuild with USE_NVCOMP=ON, or use --cpu-only)");
+      die_usage("this binary was built without the GPU backend; --gds-only cannot "
+                "be satisfied (rebuild with the CUDA toolkit, or use --cpu-only)");
     else if (a == "--direct-stage")
-      die_usage("this binary was built without nvCOMP; --direct-stage cannot be "
-                "satisfied (it stages into GPU memory; rebuild with "
-                "USE_NVCOMP=ON, or use --cpu-only --direct-read)");
+      die_usage("this binary was built without the GPU backend; --direct-stage "
+                "cannot be satisfied (it stages into GPU memory; rebuild with "
+                "the CUDA toolkit, or use --cpu-only --direct-read)");
     else if (parse_num_arg("gpu-batch", i, argc, argv, ignored_sz))     { cpu_build_ignored_gpu_flag = true; }
     else if (parse_double_arg("gpu-mem-frac", i, argc, argv, ignored_d)) { cpu_build_ignored_gpu_flag = true; }
     else if (parse_num_arg("gpu-streams", i, argc, argv, ignored_sz))   { cpu_build_ignored_gpu_flag = true; }
@@ -69065,7 +69086,7 @@ static Options parse_args(int argc, char ** argv)
     if (opt.tar_dest_set)
       die_usage("-C/--directory DIR applies to --tar.  (zstd's -C means --check, "
                 "which has no meaning for --train; drop the flag)");
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     // Training never enters the compressor's GPU dispatch.  Its early return
     // would otherwise accept --gpu-only at exit 0 even with no CUDA device.
     if (opt.gpu_only)
@@ -69153,7 +69174,7 @@ static Options parse_args(int argc, char ** argv)
 
   // --max (v0.18.72) is ONE zstd frame at every parameter's limit, as zstd's:
   // --sliding-window's writer, the one that takes zstd's parameters.  A GPU
-  // backend named with it is refused below, with nvCOMP's reason.
+  // backend named with it is refused below, with the GPU encoder's reason.
   if (opt.max_flag && opt.mode == Mode::COMPRESS) {
     if (opt.tar_mode)
       die_usage("--max is incompatible with --tar: --max writes one zstd frame, and a "
@@ -69225,7 +69246,7 @@ static Options parse_args(int argc, char ** argv)
     die_usage("--exclude/--exclude-from/--exclude-vcs/--numeric-owner/"
               "--one-file-system/-P require --tar");
 
-#ifndef HAVE_NVCOMP
+#ifndef GZSTD_GPU
   // The v0.15.34 hint policy was applied only to the options inside the GPU
   // #ifdef block.  These are parsed OUTSIDE it, so they were consumed, validated
   // and then ignored with no note at all: --cpu-share / --hybrid-floor /
@@ -69243,7 +69264,7 @@ static Options parse_args(int argc, char ** argv)
   // the existing "[HYBRID] not available in CPU-only build" note.
   if (cpu_build_ignored_gpu_flag)
     vlog(V_VERBOSE, opt, "note: GPU tuning flags are ignored in this CPU-only "
-                         "build (compiled without nvCOMP)\n");
+                         "build (compiled without the GPU backend)\n");
 #endif
 
   // -B# is --train's sample block (validated right after the loop) and, as in
@@ -69350,7 +69371,7 @@ static Options parse_args(int argc, char ** argv)
                   + std::to_string(PATCH_REF_MAX) + ", as in zstd)");
     }   // a missing input is reported by the input loop, as for any compression
     if (opt.gpu_only || opt.hybrid || opt.gds_only || opt.direct_stage) {
-      // Refused by the -D/--patch-from rule below, with nvCOMP's reason.
+      // Refused by the -D/--patch-from rule below, with the GPU encoder's reason.
     } else {
       opt.sliding_window = true;
     }
@@ -69369,7 +69390,7 @@ static Options parse_args(int argc, char ** argv)
     if (opt.direct_stage) die_usage(flag + " is incompatible with --direct-stage" + why);
     if (opt.gpu_only)     die_usage(flag + " is incompatible with --gpu-only" + why);
     if (opt.hybrid)       die_usage(flag + " is incompatible with --hybrid" + why);
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (!opt.cpu_only)
       vlog(V_VERBOSE, opt, "note: " + flag + " implies --cpu-only" + why + "\n");
 #endif
@@ -69390,7 +69411,7 @@ static Options parse_args(int argc, char ** argv)
     if (opt.direct_stage) die_usage(flag + " is incompatible with --direct-stage" + why);
     if (opt.gpu_only)     die_usage(flag + " is incompatible with --gpu-only" + why);
     if (opt.hybrid)       die_usage(flag + " is incompatible with --hybrid" + why);
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
     if (!opt.cpu_only)
       vlog(V_VERBOSE, opt, "note: " + flag + " implies --cpu-only" + why + "\n");
 #endif
@@ -69398,7 +69419,7 @@ static Options parse_args(int argc, char ** argv)
     opt.backend_user_set = true;
   }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   // --gpu-only COMPRESS reads through the reader pool, not the zero-copy mmap
   // reader (v0.17.73).  A pageable H2D copy that takes the page faults itself
   // runs at ~40% of its speed: measured, one stream, 16 MiB copies, 9.2 GiB/s
@@ -69430,7 +69451,7 @@ static Options parse_args(int argc, char ** argv)
       // Only a build that HAS a GPU path has anything to say here, and -q asks
       // for errors only (v0.17.91: it printed from the CPU-only build too, and
       // under -q, on every run).
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
       vlog(V_DEFAULT, opt, "warning: --sliding-window implies --cpu-only (GPU cannot use sliding window context)\n");
 #endif
       opt.cpu_only = true;
@@ -69495,7 +69516,7 @@ static Options parse_args(int argc, char ** argv)
       if (!opt.cpu_only && !opt.gds_only && !opt.direct_stage) {
         // The CPU decoder is the authoritative checksum validator and the recovery
         // path lives there; recovery is rare and not perf-critical, so route the
-        // whole run through it rather than also threading it through nvCOMP.
+        // whole run through it rather than also threading it through the GPU path.
         vlog(V_VERBOSE, opt, "note: --keep-going implies --cpu-only (the authoritative checksum validator)\n");
         opt.cpu_only = true;
         opt.backend_user_set = true;
@@ -69507,7 +69528,7 @@ static Options parse_args(int argc, char ** argv)
     }
   }
 
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   if (opt.gpu_batch_cap == 0) opt.gpu_batch_cap = DEFAULT_GPU_BATCH_CAP;
   // --gds-only compress starts at the batch its slab is already sized for.
   // Capping per_stream_cap at 64 sized the SLAB but left the tuner starting at
@@ -69529,9 +69550,8 @@ static Options parse_args(int argc, char ** argv)
   if (opt.gds_only && opt.mode == Mode::COMPRESS && !opt.gpu_batch_user_set
       && opt.gpu_batch_cap < 64)
     opt.gpu_batch_cap = 64;
-  // Decompress benefits massively from large batches  nvCOMP kernel launch
-  // has significant per-launch overhead (Huffman table setup,
-  // scratch allocation).  But very large batches delay the writer since it
+  // Decompress benefits from large batches (nvCOMP's kernel was flat from 64
+  // to 256 frames; gzdec.cu's rate still rises from 32 to 128).  But very large batches delay the writer since it
   // can't start until the batch finishes.  Auto-tune for ~4 batches total
   // to balance kernel efficiency with GPU-writer overlap.
   // Decompress batch: start based on file size, auto-tuner refines from there.
@@ -69723,7 +69743,7 @@ static Options parse_args(int argc, char ** argv)
     die_usage("--gds-only cannot be combined with --tar extraction: extraction "
               "writes a tree of files, while GPUDirect Storage writes by offset "
               "into a single registered file handle");
-#ifdef HAVE_NVCOMP
+#ifdef GZSTD_GPU
   if (opt.gds_only) {
     const std::string why = gz_gds_lib_reason();
     if (!why.empty())
@@ -69812,7 +69832,7 @@ static Options parse_args(int argc, char ** argv)
   // indefinitely; the same command on the GPU build completes, because there the
   // guard below resets the knob.  Hence: in a CPU-only build, every run is
   // effectively --cpu-only, so the guard applies unconditionally.
-#ifndef HAVE_NVCOMP
+#ifndef GZSTD_GPU
   if (opt.cpu_queue_min > 0) {
 #else
   if (opt.cpu_only && opt.cpu_queue_min > 0) {

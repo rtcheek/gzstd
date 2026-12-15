@@ -591,10 +591,11 @@ has_gpu() {
   return $?
 }
 
-# Build-time capability, not runtime: a USE_NVCOMP=OFF binary compiles out
+# Build-time capability, not runtime: a USE_GPU=OFF binary compiles out
 # apply_backend_defaults entirely, so [ADAPT] fingerprint/prior lines never
-# print there even though the profile writer itself works.
-has_nvcomp() { "$GZSTD" -V 2>&1 | grepq -i nvcomp; }
+# print there even though the profile writer itself works.  The GPU build's -V
+# says "(MT-CPU + GPU + Hybrid)" since v0.19.0, "+ nvCOMP +" before it.
+has_gpu_build() { "$GZSTD" -V 2>&1 | grepq -E '\+ (GPU|nvCOMP) \+'; }
 
 # --gds-only host capability, probed ONCE and cached.
 #
@@ -613,14 +614,14 @@ has_nvcomp() { "$GZSTD" -V 2>&1 | grepq -i nvcomp; }
 #   engaged - peer-to-peer really runs; every --gds-only cell is meaningful
 #   demoted - falls back to the ordinary reader, still exit 0 (pre-v0.17.29)
 #   refused - exit 2 with the compat-mode refusal (v0.17.30+)
-#   nogds   - the binary has no --gds-only at all (USE_NVCOMP=OFF)
+#   nogds   - the binary has no --gds-only at all (USE_GPU=OFF)
 GDS_HOST_STATUS=""
 gds_host_status() {
   if [[ -n "$GDS_HOST_STATUS" ]]; then printf '%s' "$GDS_HOST_STATUS"; return; fi
-  # BUILD capability first, via -V: a USE_NVCOMP=OFF binary still DOCUMENTS
+  # BUILD capability first, via -V: a USE_GPU=OFF binary still DOCUMENTS
   # --gds-only in --help (and rejects it at runtime), so grepping the help text
   # classifies a CPU-only build as a GDS host that merely refuses.
-  if ! has_nvcomp; then
+  if ! has_gpu_build; then
     GDS_HOST_STATUS=nogds
   elif ! "$GZSTD" --help 2>&1 | grepq -- '--gds-only'; then
     GDS_HOST_STATUS=nogds
@@ -1029,7 +1030,7 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # carried as 118 + 5 (the default delta plus the new cells), on the unexamined
 # assumption that the two modes gate the same GPU cells.  They do not: --extensive
 # turns on GPU cells the default run never reaches, so every one of those skips
-# too.  MEASURED 2026-09-21, --extensive against the USE_NVCOMP=OFF binary on this
+# too.  MEASURED 2026-09-21, --extensive against the USE_GPU=OFF binary on this
 # same host: 463 ran, 0 failed, 115 skipped in 2m15s, so the delta is 607 - 463 =
 # 144.  That combination -- "--extensive on a GPU-less configuration" -- had never
 # been run before; the file said as much a few lines up and predicted the -96 of
@@ -1046,7 +1047,7 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # v0.17.70 -D decode: ten always-run cells in "Dictionary decode (-D)" and
 # eleven more in the -e zstd-compat section (479 -> 489, 615 -> 636).  Every one
 # runs on both builds -- the backend-refusal cell uses --hybrid, which a
-# USE_NVCOMP=OFF binary parses too -- so neither host delta changes; a host
+# USE_GPU=OFF binary parses too -- so neither host delta changes; a host
 # without the zstd CLI or python3 skips all twenty-one.  v0.17.70 also adds one
 # always-run liveness cell, the --adapt -d --tar exit hang (489 -> 490,
 # 636 -> 637); it runs on both builds, so again no host delta changes.
@@ -1063,10 +1064,10 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # build, no GPU needed: a debug hook exits before cuInit), two always-run GPU cells
 # (--gpu-only compress uses the reader pool; a multi-file run does not train) and
 # two -e GPU cells (--calibrate's device-count pass, on two cards).  508 -> 519,
-# 664 -> 677.  The USE_NVCOMP=OFF binary skips all thirteen, so the no-GPU deltas
+# 664 -> 677.  The USE_GPU=OFF binary skips all thirteen, so the no-GPU deltas
 # grow 118 -> 129 and 144 -> 157.
 # (A GPU-LESS host running the nvCOMP build still runs the nine state-table
-# cells; like every other has_nvcomp cell, that host is not what this delta
+# cells; like every other has_gpu_build cell, that host is not what this delta
 # measures.)  DERIVED until the next suite pair confirms it.
 # v0.17.74 --gpu-order: one always-run parse cell (both builds, --cpu-only) and
 # one GPU cell (the unmasked set keeps CUDA's order by default).  519 -> 521,
@@ -2836,7 +2837,7 @@ fi
 # tools take those routes, and the scan's mutant exits 0 with correct bytes by
 # falling back to the serial walk -- only the -v route assertion catches it.
 # Every cell here runs on every build (the
-# refusal cell uses --hybrid, which a USE_NVCOMP=OFF binary also parses), so no
+# refusal cell uses --hybrid, which a USE_GPU=OFF binary also parses), so no
 # host delta changes; only a host without zstd skips them.  The fixtures in
 # $TMPDIR/dict are reused by the -e cells in the zstd-compat section.
 section "Dictionaries (-D, --patch-from)"
@@ -2962,7 +2963,7 @@ PYEOF
     fail "-d with the wrong -D: exit 4 names both IDs" "rc=$rc: $(head -c 200 "$DICTD/err" | tr '\n' ' ')"
   fi
 
-  # nvCOMP has no dictionary input: a named GPU backend is refused, not
+  # The GPUs take no dictionary: a named GPU backend is refused, not
   # silently replaced.
   t0=$(now_ms); rc=0
   "$GZSTD" -d -c -D "$DICTD/a.dict" --hybrid "$DICTD/multi.zst" >/dev/null 2>"$DICTD/err" || rc=$?
@@ -4136,7 +4137,7 @@ GTIDLE
   fi
 
   # --gds-only -t (v0.17.16): frame extents from the seek table, cuFileRead into
-  # VRAM, nvCOMP decompress in VRAM, device-side XXH64 against the frame trailer.
+  # VRAM, GPU decode in VRAM, device-side XXH64 against the frame trailer.
   # Nothing is written and the payload never reaches host memory.
   #
   # THREE OUTCOMES, KEPT DISTINCT ON PURPOSE.  GDS needs four platform gates
@@ -4345,7 +4346,7 @@ GVPY
   rm -f "$ro_src" "$ro_z" "$ro_out" "$ro_e"
 
   # v0.18.8 (ROADMAP 9): NO GPU BATCH LARGER THAN THE INPUT.  Both paths sized their
-  # device slabs and nvCOMP workspace for the tuner's 256-frame headroom whatever
+  # device slabs and (then nvCOMP) workspace for the tuner's 256-frame headroom whatever
   # the input held: one 16-frame decompress peaked at 25.4 GiB of an H100 and one
   # 16-frame compress at 36.5 GiB, so simultaneous jobs on one card lost the GPU
   # (MEASURED: 15 of 40 compress jobs in rounds of 8, 3 of 60 decompress jobs in
@@ -7850,7 +7851,7 @@ if has_gpu; then
   # directions on the same fixture (guard 60 s => skip, guard 0 => engage).
   #
   # --hybrid is required, not incidental: this input is small AND warm, so the
-  # residency rule already defaults it to cpu-only, decompress_nvcomp is never
+  # residency rule already defaults it to cpu-only, decompress_gpu is never
   # entered, and the sample under test never runs at all.
   sg_log6=$(GZSTD_DEBUG_GPU_GUARD_SEC=60 "$GZSTD" -d --hybrid -vv -k -f "$sg_zst" \
               -o "$TMPDIR/smallgate.out" 2>&1)
@@ -9184,7 +9185,7 @@ for e in j['entries'].values():
 json.dump(j, open(path, 'w'))
 PYEOF_GM_MASK
     env XDG_CACHE_HOME="$gm_x" CUDA_VISIBLE_DEVICES="${mg_cards[0]},${mg_cards[1]}" \
-      GZSTD_DEBUG_GPU_CC="6.1@${mg_cards[0]}" timeout --foreground -k 10 120 "$GZSTD" \
+      GZSTD_DEBUG_GPU_CC="5.2@${mg_cards[0]}" timeout --foreground -k 10 120 "$GZSTD" \
       --adapt --gpu-only -v -d -c "$TMPDIR/gm.zst" > "$TMPDIR/gm.out" 2>"$TMPDIR/gm.err" \
       || gm_why+=" mixed-mask:rc=$?"
     cmp -s "$TMPDIR/gm.out" "$TMPDIR/large.bin" || gm_why+=" mixed-mask:bytes"
@@ -10024,7 +10025,7 @@ PYEOF_GM_MASK
         if [[ "${gpu_listed[$cc_i]}" == "${dr_cards[0]}" || "${gpu_listed[$cc_i]}" == "${dr_cards[1]}" ]]; then
           cc_cc+="${cc_cc:+,}99.0@${gpu_listed[$cc_i]}"
         else
-          cc_x=${cc_x:-$cc_i}; cc_cc+="${cc_cc:+,}6.1@${gpu_listed[$cc_i]}"
+          cc_x=${cc_x:-$cc_i}; cc_cc+="${cc_cc:+,}5.2@${gpu_listed[$cc_i]}"
         fi
       done
       cc_measured=" "
@@ -10091,7 +10092,7 @@ PYEOF_GM_MASK
        && command -v python3 >/dev/null 2>&1; then
       au_why=""; au_x="$TMPDIR/au-xdg"; au_n=${#gpu_listed[@]}; au_cc="99.0@${dr_cards[0]}"
       for pa_u in "${gpu_listed[@]}"; do
-        [[ "$pa_u" == "${dr_cards[0]}" ]] || au_cc+=",6.1@$pa_u"
+        [[ "$pa_u" == "${dr_cards[0]}" ]] || au_cc+=",5.2@$pa_u"
       done
       au_plant() {   # au_plant WIN: a fresh profile whose model asks for WIN cards
         rm -rf "$au_x"
@@ -10197,13 +10198,14 @@ PYEOF_AU
   fi
 
   # THE COMPUTE-CAPABILITY FLOOR (v0.17.77).  gzstd's GPU code runs on compute
-  # capability 7.0 and newer (nvCOMP 5.2's own code, and gpuverify.cu's kernels,
-  # which were built for 7.5+ until this version).  Below it, v0.17.76 brought
-  # every card up and failed on each -- MEASURED on four GTX 1080 Ti: a false
-  # "insufficient VRAM" per card on compress, an nvCOMP fault per card on
+  # capability 6.1 and newer since v0.19.0 (its own kernels; 7.5 in a CUDA 13
+  # build); through v0.18.75 7.0, nvCOMP 5.2's.  Below the floor, v0.17.76 brought
+  # every card up and failed on each -- MEASURED on four GTX 1080 Ti with nvCOMP: a
+  # false "insufficient VRAM" per card on compress, an nvCOMP fault per card on
   # decompress -- before redoing the work on the CPU at exit 0.  Now a card below
   # the floor is absent.  GZSTD_DEBUG_GPU_CC makes these real cards REPORT an old
-  # capability; the checks read it exactly where they read the real one.
+  # capability (5.2, Maxwell, below every build's floor; it was 6.1 until the floor
+  # reached it); the checks read it exactly where they read the real one.
   #
   # "CUDA never started" is the dynamic loader's own trace, not gzstd's log: the
   # loader calls libcuda's initialiser exactly when CUDA comes up.  The control
@@ -10222,7 +10224,7 @@ PYEOF_AU
   fl_run "$TMPDIR/fl-ld" -- --gpu-only -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl0.zst"
   fl_n=$(fl_cuda_inits "$TMPDIR/fl-ld")
   (( fl_rc == 0 && fl_n >= 1 )) || fl_why+=" [control: rc=$fl_rc, CUDA inits seen=$fl_n]"
-  fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC=6.1 -- --gpu-only -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl1.zst"
+  fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC=5.2 -- --gpu-only -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl1.zst"
   fl_n=$(fl_cuda_inits "$TMPDIR/fl-ld")
   [[ $fl_rc -eq 2 ]] || fl_why+=" [--gpu-only rc=$fl_rc, want 2]"
   printf '%s' "$fl_log" | grepq 'but every GPU here (.*) is older than this build supports' \
@@ -10231,7 +10233,7 @@ PYEOF_AU
   (( fl_n == 0 )) || fl_why+=" [--gpu-only started CUDA]"
   for fl_arm in "-d --gpu-only -k -f $TMPDIR/fl.zst -o $TMPDIR/fl1.dec" "-t --gpu-only $TMPDIR/fl.zst"; do
     # shellcheck disable=SC2086
-    fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC=6.1 -- $fl_arm
+    fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC=5.2 -- $fl_arm
     fl_n=$(fl_cuda_inits "$TMPDIR/fl-ld")
     [[ $fl_rc -eq 2 ]] || fl_why+=" [${fl_arm%% *} --gpu-only rc=$fl_rc, want 2]"
     (( fl_n == 0 )) || fl_why+=" [${fl_arm%% *} --gpu-only started CUDA]"
@@ -10239,7 +10241,7 @@ PYEOF_AU
   [[ -e "$TMPDIR/fl1.dec" ]] && fl_why+=" [the refused decompress left an output]"
   # --gds-only opens cuFile, which starts CUDA itself, in its preflight: the
   # refusal must come first, and name the flag the user gave.
-  fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC=6.1 -- --gds-only -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl1g.zst"
+  fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC=5.2 -- --gds-only -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl1g.zst"
   fl_n=$(fl_cuda_inits "$TMPDIR/fl-ld")
   [[ $fl_rc -eq 2 ]] || fl_why+=" [--gds-only rc=$fl_rc, want 2]"
   printf '%s' "$fl_log" | grepq 'GPU requested (--gds-only) but every GPU here' \
@@ -10251,13 +10253,13 @@ PYEOF_AU
   # must come before that shortcut too.
   if command -v zstd >/dev/null 2>&1; then
     zstd -q -c < "$TMPDIR/large.bin" > "$TMPDIR/fl-sl.zst" 2>/dev/null
-    fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC=6.1 -- -d --gpu-only -k -f "$TMPDIR/fl-sl.zst" -o "$TMPDIR/fl-sl.dec"
+    fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC=5.2 -- -d --gpu-only -k -f "$TMPDIR/fl-sl.zst" -o "$TMPDIR/fl-sl.dec"
     rm -f "$TMPDIR/fl-ld".*
     [[ $fl_rc -eq 2 ]] || fl_why+=" [-d --gpu-only on a sizeless file rc=$fl_rc, want 2]"
     [[ -e "$TMPDIR/fl-sl.dec" ]] && fl_why+=" [the refused sizeless decompress left an output]"
     rm -f "$TMPDIR/fl-sl.zst" "$TMPDIR/fl-sl.dec"
   fi
-  fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC=6.1 -- -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl2.zst"
+  fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC=5.2 -- -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl2.zst"
   fl_n=$(fl_cuda_inits "$TMPDIR/fl-ld")
   [[ $fl_rc -eq 0 ]] || fl_why+=" [hybrid rc=$fl_rc]"
   printf '%s' "$fl_log" | grepq 'older than this build supports .*; not starting CUDA' \
@@ -10279,18 +10281,18 @@ PYEOF_AU
   if [[ "${CUDA_VISIBLE_DEVICES:-}" =~ ^GPU-[0-9a-f-]+$ ]] && (( fl_proc_n >= 2 )); then
     fl_why=""
     fl_vis=$CUDA_VISIBLE_DEVICES
-    fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC="6.1@$fl_vis" -- --gpu-only -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl3.zst"
+    fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC="5.2@$fl_vis" -- --gpu-only -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl3.zst"
     fl_n=$(fl_cuda_inits "$TMPDIR/fl-ld")
     [[ $fl_rc -eq 2 ]] || fl_why+=" [--gpu-only rc=$fl_rc, want 2]"
     (( fl_n >= 1 )) || fl_why+=" [CUDA did not start, so the post-CUDA check was not reached]"
-    printf '%s' "$fl_log" | grepq 'skipping CUDA GPU0 (.*compute capability 6\.1)' \
+    printf '%s' "$fl_log" | grepq 'skipping CUDA GPU0 (.*compute capability 5\.2)' \
       || fl_why+=" [no skip line for the visible card]"
     printf '%s' "$fl_log" | grepq 'but every visible GPU (.*) is older than this build supports' \
       || fl_why+=" [the refusal does not give the floor as the reason]"
-    fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC="6.1@$fl_vis" -- -d --gpu-only -k -f "$TMPDIR/fl.zst" -o "$TMPDIR/fl3.dec"
+    fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC="5.2@$fl_vis" -- -d --gpu-only -k -f "$TMPDIR/fl.zst" -o "$TMPDIR/fl3.dec"
     rm -f "$TMPDIR/fl-ld".*
     [[ $fl_rc -eq 2 ]] || fl_why+=" [-d --gpu-only rc=$fl_rc, want 2]"
-    fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC="6.1@$fl_vis" -- -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl4.zst"
+    fl_run "$TMPDIR/fl-ld" GZSTD_DEBUG_GPU_CC="5.2@$fl_vis" -- -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/fl4.zst"
     rm -f "$TMPDIR/fl-ld".*
     [[ $fl_rc -eq 0 ]] || fl_why+=" [hybrid rc=$fl_rc]"
     printf '%s' "$fl_log" | grepq 'no devices found; hybrid running CPU-only' \
@@ -10461,18 +10463,18 @@ PYEOF_AU
     for fl_arm in c d; do
       fl_rc=0
       if [[ $fl_arm == c ]]; then
-        fl_log=$(CUDA_VISIBLE_DEVICES="$fl_old,$fl_new" GZSTD_DEBUG_GPU_CC="6.1@$fl_old" \
+        fl_log=$(CUDA_VISIBLE_DEVICES="$fl_old,$fl_new" GZSTD_DEBUG_GPU_CC="5.2@$fl_old" \
                    timeout --foreground -k 10 120 "$GZSTD" --gpu-only -vv -k -f \
                    "$TMPDIR/fl-mixed.bin" -o "$TMPDIR/fl-mixed.zst" 2>&1) || fl_rc=$?
       else
-        fl_log=$(CUDA_VISIBLE_DEVICES="$fl_old,$fl_new" GZSTD_DEBUG_GPU_CC="6.1@$fl_old" \
+        fl_log=$(CUDA_VISIBLE_DEVICES="$fl_old,$fl_new" GZSTD_DEBUG_GPU_CC="5.2@$fl_old" \
                    timeout --foreground -k 10 120 "$GZSTD" -d --gpu-only -vv -k -f \
                    "$TMPDIR/fl-mixed.zst" -o "$TMPDIR/fl-mixed.dec" 2>&1) || fl_rc=$?
       fi
       fl_done=$(printf '%s' "$fl_log" | command tr '\r' '\n' | grep -o '\[GPU[0-9]*[]/][^ ]* done batch' \
                   | grep -o 'GPU[0-9]*' | sort | uniq -c | tr -s ' ' | tr '\n' ' ')
       [[ $fl_rc -eq 0 ]] || fl_why+=" [$fl_arm rc=$fl_rc]"
-      printf '%s' "$fl_log" | grepq 'skipping CUDA GPU0 (.*compute capability 6\.1)' \
+      printf '%s' "$fl_log" | grepq 'skipping CUDA GPU0 (.*compute capability 5\.2)' \
         || fl_why+=" [$fl_arm: no skip line for the old card]"
       [[ "$fl_done" == *GPU1* ]] || fl_why+=" [$fl_arm: the new card did no batch ($fl_done)]"
       [[ "$fl_done" == *GPU0* ]] && fl_why+=" [$fl_arm: the old card did work ($fl_done)]"
@@ -10488,7 +10490,7 @@ PYEOF_AU
     # its own favourite both times, so at least one run must then miss.
     fl_why=""; fl_unexercised=""
     for fl_keep in "${fl_cards[0]}" "${fl_cards[1]}"; do
-      fl_hook=$(printf '%s\n' "$fl_proc" | grep -v "^$fl_keep\$" | sed 's/^/6.1@/' | paste -sd, -)
+      fl_hook=$(printf '%s\n' "$fl_proc" | grep -v "^$fl_keep\$" | sed 's/^/5.2@/' | paste -sd, -)
       fl_guess=$(printf '%s\n' "$fl_proc" | grep -n -v "^$fl_keep\$" | head -1 | cut -d: -f1)
       # THE RANKING NEEDS A LOAD SAMPLE.  On a loaded box the driver probe and NVML can
       # both miss their shared 500 ms budget (seen 2026-10-21, three cards at 100% for
@@ -11617,8 +11619,8 @@ section "--adapt GPU device count (--gpu-only compress)"
 # cells drive).  GZSTD_DEBUG_GPUC_CHOICE_EXIT=N supplies N synthetic physical
 # GPUs and reports the applied choice before cuInit; CUDA_VISIBLE_DEVICES is
 # validated against that inventory.  Sparse files set the input size, and the
-# profile is written directly -- so the table runs on any nvCOMP build.
-if has_nvcomp && command -v python3 >/dev/null 2>&1; then
+# profile is written directly -- so the table runs on any GPU build.
+if has_gpu_build && command -v python3 >/dev/null 2>&1; then
   GC="$TMPDIR/gpuc"; mkdir -p "$GC"
   echo hello > "$GC/small.txt"
   env XDG_CACHE_HOME="$GC/xdg" $AQ "$GZSTD" --adapt --cpu-only -q -k -f "$GC/small.txt" -o /dev/null 2>/dev/null
@@ -11958,7 +11960,7 @@ else
            "device count: stdin rate near-tie uses fewer devices" \
            "device count: a GPU driver change clears the model" \
            "device count: -d and -t choose from their own model; what --adapt cannot settle takes the rule"; do
-    skip "$c" "needs an nvCOMP build and python3"
+    skip "$c" "needs a GPU build and python3"
   done
 fi
 
@@ -12272,11 +12274,11 @@ fi
 
 # 3. -vv --adapt prints the fingerprint (hash + driver) — harvest it for the
 # crafted-profile tests below.  The [ADAPT] lines live in
-# apply_backend_defaults, which a non-nvCOMP build compiles out.
+# apply_backend_defaults, which a CPU-only build compiles out.
 rm -rf "$APRI_XDG"
 FP_HASH=""
 FP_DRV=""
-if has_nvcomp; then
+if has_gpu_build; then
   env XDG_CACHE_HOME="$APRI_XDG" "$GZSTD" --adapt -vv --cpu-only -k -f \
     "$TMPDIR/medium.txt" -o "$TMPDIR/apri-fp.zst" 2>"$TMPDIR/apri-fp.err"
   FP_LINE=$(grep -o '\[ADAPT\] fingerprint [0-9a-f]* driver [^ ]*' "$TMPDIR/apri-fp.err" | head -1)
@@ -12288,7 +12290,7 @@ if has_nvcomp; then
     fail "--adapt -vv prints the profile fingerprint"
   fi
 else
-  skip "--adapt -vv prints the profile fingerprint" "no nvCOMP build"
+  skip "--adapt -vv prints the profile fingerprint" "no GPU build"
 fi
 # THE FINGERPRINT NAMES THE LOADED DRIVER (v0.18.14).  NVIDIA's open kernel module
 # reports "...Open Kernel Module for x86_64  595.91.07" in /proc, and the parser
@@ -12296,13 +12298,13 @@ fi
 # driver upgrade never cleared the GPU-derived priors.
 # /sys/module/nvidia/version is the oracle on purpose: it is a source the parser
 # does not read, so a misreading of the procfs line cannot pass by matching itself.
-if has_nvcomp && [[ -r /sys/module/nvidia/version && ${#FP_HASH} -eq 16 ]]; then
+if has_gpu_build && [[ -r /sys/module/nvidia/version && ${#FP_HASH} -eq 16 ]]; then
   fp_mod=$(< /sys/module/nvidia/version)
   [[ "$FP_DRV" == "$fp_mod" ]] && pass "the --adapt fingerprint names the loaded driver's version" \
     || fail "the --adapt fingerprint names the loaded driver's version" \
             "fingerprint says '$FP_DRV', the module '$fp_mod'"
 else
-  skip "the --adapt fingerprint names the loaded driver's version" "no nvCOMP build or no NVIDIA module"
+  skip "the --adapt fingerprint names the loaded driver's version" "no GPU build or no NVIDIA module"
 fi
 
 # Craft a cpu-dominant profile for this machine's fingerprint.
@@ -12392,7 +12394,7 @@ else
 fi
 
 # 6. A driver mismatch invalidates the GPU priors (and says so at -v).
-if has_nvcomp; then
+if has_gpu_build; then
   sed -i "s/\"driver\": \"$FP_DRV\"/\"driver\": \"mismatched-0.0\"/" "$APRI"
   env XDG_CACHE_HOME="$APRI_XDG" "$GZSTD" --adapt -v --cpu-only -k -f \
     "$TMPDIR/medium.txt" -o "$TMPDIR/apri-fp.zst" 2>"$TMPDIR/apri-drv.err"
@@ -12402,7 +12404,7 @@ if has_nvcomp; then
     fail "driver mismatch invalidates GPU priors"
   fi
 else
-  skip "driver mismatch invalidates GPU priors" "no nvCOMP build"
+  skip "driver mismatch invalidates GPU priors" "no GPU build"
 fi
 
 # 7. --tar test/decompress probes the ARCHIVE's residency, not stdin
@@ -13831,7 +13833,7 @@ section "--adapt read-path priors (next-run probe)"
 ARP_XDG="$TMPDIR/xdg-rpath"
 ARP="$ARP_XDG/gzstd/profile.json"
 
-if has_nvcomp; then
+if has_gpu_build; then
   # Harvest this box's fingerprint for profile crafting.
   rm -rf "$ARP_XDG"
   env XDG_CACHE_HOME="$ARP_XDG" "$GZSTD" --adapt -vv --cpu-only -k -f \
@@ -13887,9 +13889,9 @@ ARP_EOF
     fail "explicit --mmap pin beats the read-path prior"
   fi
 else
-  skip "source-bound prior probes the alternative read path" "no nvCOMP build"
-  skip "worse-measured alternative never flips" "no nvCOMP build"
-  skip "explicit --mmap pin beats the read-path prior" "no nvCOMP build"
+  skip "source-bound prior probes the alternative read path" "no GPU build"
+  skip "worse-measured alternative never flips" "no GPU build"
+  skip "explicit --mmap pin beats the read-path prior" "no GPU build"
 fi
 rm -rf "$ARP_XDG" "$TMPDIR/arp.zst" "$TMPDIR/arp.out" "$TMPDIR/arp-fp.err" \
        "$TMPDIR/arp1.err" "$TMPDIR/arp2.err" "$TMPDIR/arp3.err"
@@ -13914,7 +13916,7 @@ else
 fi
 
 # 2. A recorded negative verdict blocks the probe entirely.
-if has_nvcomp; then
+if has_gpu_build; then
   AWP_XDG="$TMPDIR/xdg-wprobe"
   rm -rf "$AWP_XDG"
   env XDG_CACHE_HOME="$AWP_XDG" "$GZSTD" --adapt -vv --cpu-only -k -f \
@@ -13939,7 +13941,7 @@ AWP_EOF
   fi
   rm -rf "$AWP_XDG"
 else
-  skip "negative writer_par verdict blocks the probe" "no nvCOMP build"
+  skip "negative writer_par verdict blocks the probe" "no GPU build"
 fi
 
 # 3. Without --adapt the second drain never exists.
@@ -15686,7 +15688,7 @@ rm -rf "$tk/o"; mkdir -p "$tk/o"
 # The GZSTD_POOL_GPU hook starts the pool's GPU streams, which honour --gpu-batch as
 # --adapt's do: it was named as having no effect while it moved the pool's budget
 # (v0.18.69).  Force the pool so the hook actually reaches it; no card need start.
-if has_nvcomp; then
+if has_gpu_build; then
   rm -rf "$tk/o"; mkdir -p "$tk/o"
   env GZSTD_FORCE_POOL=1 GZSTD_POOL_GPU=1 CUDA_VISIBLE_DEVICES= "$GZSTD" -d --tar --gpu-batch=8 "$tk/a.tzst" -C "$tk/o" \
     2>"$tk/err" || tk_why+=" [hook rc=$?]"
@@ -17600,11 +17602,11 @@ fi  # $EXTENSIVE (decompress tail-aware GPU intake + --direct-stage decompress, 
 
 section "Sliding-window compression"
 
-# A LEVEL ABOVE 3 KEEPS THE DEFAULT OFF THE GPUS (v0.18.72, ROADMAP 50(a)): nvCOMP
-# compresses at one fixed level, about -3, so hybrid gave -19 neither its ratio nor
+# A LEVEL ABOVE 3 KEEPS THE DEFAULT OFF THE GPUS (v0.18.72, ROADMAP 50(a)): the GPUs
+# compress at one fixed level, about -3, so hybrid gave -19 neither its ratio nor
 # GPU speed.  The decision is made before any device is asked about, so a GPU build
-# shows it with or without cards; a build without nvCOMP has nothing to decide.
-if has_nvcomp; then
+# shows it with or without cards; a CPU-only build has nothing to decide.
+if has_gpu_build; then
   la_why=""
   la_run() {   # la_run WANT-LINE(yes|no) LABEL ARGS...
     local want=$1 label=$2 rc=0; shift 2
@@ -17655,7 +17657,7 @@ if has_nvcomp; then
   [[ -z "$la_why" ]] && pass "a compression level named above 3 keeps the default off the GPUs" \
     || fail "a compression level named above 3 keeps the default off the GPUs" "$la_why"
 else
-  skip "a compression level named above 3 keeps the default off the GPUs" "no nvCOMP build"
+  skip "a compression level named above 3 keeps the default off the GPUs" "no GPU build"
 fi
 
 # THE ONE-FRAME POOL TAKES THE WORKERS THE MEMORY HOLDS (v0.18.72): sized from the
@@ -20762,7 +20764,7 @@ rc=0; "$GZSTD" --gpu-only --zstd=strat=4 -f "$TMPDIR/zp.txt" -o /dev/null >/dev/
 # The message is this refusal's only on a GPU build: a CPU-only one refuses
 # --gpu-only itself, first.
 zp_msg=1
-if "$GZSTD" -V 2>&1 | grepq -i nvcomp; then
+if has_gpu_build; then
   grep -q "zstd= is incompatible with --gpu-only" "$TMPDIR/zp.err" || zp_msg=0
 fi
 [[ $rc -eq 2 && $zp_msg -eq 1 ]] \
@@ -20955,7 +20957,7 @@ rm -f "$TMPDIR/bf.bin" "$TMPDIR/bf.zst" "$TMPDIR/bf" "$TMPDIR/bf.out"
 t0=$(now_ms); mx_why=""
 "$GZSTD" -q -f --max --tar -o "$TMPDIR/mx.tzst" "$TMPDIR/small.txt" 2> "$TMPDIR/mx.err"; rc=$?
 [[ $rc -eq 2 ]] && grep -q -- '--max is incompatible with --tar' "$TMPDIR/mx.err" || mx_why+=" [--tar: exit $rc]"
-if has_nvcomp; then
+if has_gpu_build; then
   "$GZSTD" -q -f --max --gpu-only -o "$TMPDIR/mx.zst" "$TMPDIR/small.txt" 2> "$TMPDIR/mx.err"; rc=$?
   [[ $rc -eq 2 ]] && grep -q -- '--max is incompatible with --gpu-only' "$TMPDIR/mx.err" || mx_why+=" [--gpu-only: exit $rc]"
 fi

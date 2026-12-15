@@ -10,7 +10,7 @@ decided and measured**, which is what reviewers get wrong.
 ## The project in one paragraph
 
 `gzstd` is a hybrid CPU+GPU zstd compressor: ~23k lines in a single `gzstd.cpp`. It
-compresses and decompresses with a CPU worker pool, an optional nvCOMP GPU backend, or
+compresses and decompresses with a CPU worker pool, an optional GPU backend (its own CUDA kernels), or
 both at once under an adaptive scheduler. It also implements `--tar` (archive creation
 and parallel extraction) and an opt-in `--adapt` mode that measures the machine and
 persists per-machine verdicts to `${XDG_CACHE_HOME:-~/.cache}/gzstd/profile.json`.
@@ -18,8 +18,8 @@ persists per-machine verdicts to `${XDG_CACHE_HOME:-~/.cache}/gzstd/profile.json
 ## Build and test
 
 ```bash
-cmake -B build && cmake --build build -j$(nproc)     # GPU build (USE_NVCOMP=ON)
-cmake -B build-cpu -DUSE_NVCOMP=OFF && cmake --build build-cpu -j$(nproc)
+cmake -B build && cmake --build build -j$(nproc)     # GPU build (USE_GPU=ON)
+cmake -B build-cpu -DUSE_GPU=OFF && cmake --build build-cpu -j$(nproc)
 ./gzstd-test.sh ./build/gzstd      # THE NORMAL RUN  (expect 478/0/1 of 479 on the 8-GPU GDS host)
 ./gzstd-test.sh ./build-cpu/gzstd  # CPU-only        (expect 353/0; a different BINARY, not a subset)
 ./gzstd-test.sh -e ./build-cpu/gzstd                # 471/0/115 MEASURED at v0.17.69 final, 2m03s
@@ -33,7 +33,7 @@ default**: it is a strict subset (every extensive gate is `if $EXTENSIVE; then â
 exclude). The CPU-only run is a subset of neither â€” it is a different binary, so `-e` cannot
 substitute for it.
 
-**Build BOTH configurations before claiming anything.** `USE_NVCOMP=OFF` is the config
+**Build BOTH configurations before claiming anything.** `USE_GPU=OFF` is the config
 nobody compiles and it has hidden six defects in the last week, including one where it
 did not compile at all for four versions, and one where every `--adapt` prior was
 silently compiled out.

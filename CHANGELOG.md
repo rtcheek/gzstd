@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.18.75  
+**Covers:** v0.9.50 → v0.19.0  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,91 @@
 
 ---
 
+
+## v0.19.0 — gzstd no longer uses nvCOMP: the GPU backend is gzstd's own kernels, built from the CUDA toolkit alone; Pascal GPUs (compute capability 6.1, GTX 10xx) are supported; USE_GPU replaces USE_NVCOMP, and a static GPU build is 13 MB, not 60-80
+
+Since v0.18.74 the GPUs compress with gzenc.cu and since v0.18.75 decode with gzdec.cu.  Nothing in
+gzstd called nvCOMP after that, but the build still searched for it, linked it, and in the release
+linked its 57 MB static archive in.  Now it is gone from the build:
+
+- **The GPU backend needs the CUDA toolkit and nvcc, nothing else.**  The option is USE_GPU (default ON).
+  USE_NVCOMP still works: given on the command line, or cached in an old build directory, it is taken
+  once as USE_GPU with a deprecation warning and dropped from the cache, along with the nvCOMP paths.
+  Both of this host's build directories migrated (ON to ON, OFF to OFF), and the next configure was
+  silent.  The gate also checks for a CUDA compiler (check_language).  Without nvCOMP as a second
+  condition, a toolkit found without nvcc (a runtime-only install) would have enabled the backend and
+  then failed at enable_language.  It builds CPU-only now, as one without nvCOMP did: checked with the
+  system toolkit found and no nvcc on PATH.
+- **The names follow:** the macro HAVE_NVCOMP is GZSTD_GPU, compress_nvcomp and decompress_nvcomp are
+  compress_gpu and decompress_gpu, and the -v throttle labels compress-nvcomp and decompress-nvcomp are
+  compress-default and decompress-default.  Comments that described the current code as nvCOMP's now
+  describe the kernels.  History and measurements keep the name.
+- **-V says (MT-CPU + GPU + Hybrid)**, not + nvCOMP +.  The suite, gzstd-benchmark.sh and
+  gzstd-gds-check.sh detect a GPU build by that string; the two scripts also accept the old one.  The
+  suite's has_nvcomp is has_gpu_build: left matching nvcomp, it would have skipped every GPU-only cell
+  against the new -V.  A CPU-only build refuses --gpu-only, --gds-only and --direct-stage as built
+  without the GPU backend, and says to rebuild with the CUDA toolkit.
+- **The oldest GPU is now Pascal, compute capability 6.1** (GTX 10xx, TITAN X/Xp, Quadro P; 7.0 through
+  v0.18.75).  The 7.0 floor was nvCOMP 5.2's, which carried no Pascal code; on four GTX 1080 Ti it failed
+  every card.  gzstd's own kernels were written with pre-Volta paths: a ballot loop in place of
+  __match_any_sync, fence and atomics in place of device-scope acquire/release, and no __nanosleep.
+  - Build: the CUDA 12 architecture list gains 61-real (CUDA 13 compiles for neither Pascal nor Volta,
+    so a CUDA 13 build keeps 7.5).  The floor is kGzGpuFloorCc = 61.  The pre-CUDA PCI-ID rule gets a
+    6.1 boundary, 0x1B00, so a box of older cards still never starts CUDA.  The boundary comes from
+    the driver's own supported-gpus.json, whose 580-branch entries survive in 595's: from 0x1B00
+    (TITAN X (Pascal)) up, every card is Pascal 6.1 or newer.  Below it are Maxwell (to 0x17FD; the
+    MX110/MX130 are GM108) and the 6.0 P100, and the older branches end at 0x12BA.  The 6.0 P100 is
+    left out: an sm_61 cubin cannot run on it, and nothing has tested it.
+  - Kernel resources on sm_61: at most 83 registers (k_drain, 512 threads; the limit there is 128)
+    and at most 32,784 bytes of static shared memory (48 KB is the limit).  The sm_61 code adds 0.5 MB.
+  - Without a Pascal card, the kernels were built as compute_61 PTX only and the driver JIT-compiled
+    them for one H100.  That runs every pre-Volta path.  On that card, all of these passed:
+    - --gpu-only compress of 8 GiB of text and of binaries: byte-identical to the sm_90 build
+      (3,190,983,465 and 2,644,685,713 bytes), so the ballot loop finds the same matches;
+    - GPU decode of six corpora (gzstd's encoder, zstd -3, zstd -19): byte-identical, none rescued;
+    - --verify-engine=gpu, the --tar GPU pool, empty frames, and a byte flip (exit 4);
+    - speed: 60 GiB decoded in 5.66-5.71 s against 5.63-5.88 s.
+    None of this tests Pascal's own scheduler, memory or PCIe Gen3, or its speed.  No Pascal card has
+    run this build yet.
+  - Checked on the H100 with GZSTD_DEBUG_GPU_CC: a card reporting 6.1 is used, and compresses and
+    decodes byte-identically.  6.0 and 5.2 refuse --gpu-only at exit 2 without starting CUDA, naming
+    the 6.1 floor.  The suite's floor cells reported an old card as 6.1; they now say 5.2 (Maxwell),
+    below every build's floor.
+  - Release: scripts/build-portable.sh fails unless the configure reports 6.1 as the oldest
+    architecture and cuobjdump finds sm_61 code in the binary.  Otherwise a base image moved to
+    CUDA 13 would ship a release that the fleet's Pascal cards silently stop using.
+  - Drivers: Pascal needs NVIDIA's 580 branch or older, the last to support it.  Like every card, it
+    also needs 525 or newer for the release's CUDA 12 runtime.  The help, BUILD.md and GDS.md say 6.1.
+- **The portable build fetches no nvCOMP.**  scripts/build-portable.sh drops the download, the mount,
+  --nvcomp-version and --cuda-major, and the workflow drops its cache.  A local BUILD_STATIC build is
+  12.3 MB and needs only libc and libm.  It compresses on one card, verifying in VRAM, to an archive
+  byte-identical to v0.18.75's, and decodes it on the card with nothing rescued.  Nothing asserted
+  that the release HAS the GPU backend; the runners have no GPU, so every smoke test passes on a
+  CPU-only binary.  The script now fails unless CMake enabled the backend and -V says so, and the
+  workflow checks -V again.  The release container (nvcc 12.6, gcc 9) has not yet compiled
+  gzenc.cu or gzdec.cu, since neither v0.18.74 nor v0.18.75 was tagged.  RELEASING 4b now asks for a
+  manual workflow run before the tag, with the artifact tried on a GPU host.
+- cmake --install installs the binary alone; the rules that bundled a shared-only libnvcomp.so are gone.
+  BUILD.md, CLAUDE.md, AGENTS.md, RELEASING.md and GDS.md say USE_GPU and describe the build without
+  nvCOMP.
+
+Checked by hand: both builds compile; the GPU build links no libnvcomp; -V and --help on both (the
+help's widest line stays 79 columns); the three CPU-only refusals and the -v note; one card: GPU compress with
+--verify-engine=gpu (385 frames, archive byte-identical to v0.18.75's), -d --gpu-only of archives
+from gzstd's encoder and zstd -19 (byte-identical, none rescued), an archive with empty frames, the
+--tar GPU pool (31 frames, the tree identical), a byte flip (exit 4); fresh configures by default,
+with -DCMAKE_CUDA_ARCHITECTURES=90 (honoured: oldest 90), -DUSE_GPU=OFF and -DUSE_NVCOMP=OFF
+(warned, CPU-only); the install target; and the suite, gds-check and benchmark detection against
+both binaries.
+
+Suites: the CPU-only build under -e passed 705 of 950 (the rest skipped as needing a GPU, as
+expected).  The GPU default run failed 2 of 637, the two floor cells that look for the post-CUDA
+skip line.  The cause was this change's own edit of the suite: moving the old-card hook from 6.1
+to 5.2 rewrote the pattern 6\.1 as 5\\.2, which grep reads as a literal backslash, so it could
+never match.  Both cells' other checks passed in that run: the refusal at exit 2, CUDA started, and
+with two cards only the new one doing batches.  After the fix, their exact commands, rerun on two
+cards, match the skip line (the old pattern does not), and the mixed-card round trip is
+byte-identical.  634 others passed, and one cell skipped as this host cannot exercise it.
 
 ## v0.18.75 — the GPUs decode with gzstd's own zstd decoder, not nvCOMP's: 1.8-2.6 times as fast on one card at 28-48% less host CPU, and the decoded frames land in registered host buffers the writer takes as they are
 

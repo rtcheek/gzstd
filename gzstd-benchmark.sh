@@ -230,12 +230,13 @@ fi
 # Detect hardware
 NCPU=$(nproc 2>/dev/null || echo 4)
 HAS_GPU_BUILD=false
-if "$GZSTD" --version 2>&1 | grep -q "nvCOMP"; then
+# "(MT-CPU + GPU + Hybrid)" since v0.19.0; "+ nvCOMP +" before it.
+if "$GZSTD" --version 2>&1 | grep -qE '\+ (GPU|nvCOMP) \+'; then
   HAS_GPU_BUILD=true
 fi
 
 if $GPU_ONLY && ! $HAS_GPU_BUILD; then
-  echo "ERROR: --gpu-only requested but gzstd built without nvCOMP"
+  echo "ERROR: --gpu-only requested but gzstd was built without the GPU backend"
   exit 1
 fi
 

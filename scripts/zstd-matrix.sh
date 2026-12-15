@@ -15,7 +15,7 @@
 # For each version it builds, from the pinned, checksummed release tarball, the
 # shared library and that release's own zstd CLI (so the suite's byte-identity
 # cells compare against the same release), then a CPU-only gzstd against the
-# library with CMake (USE_NVCOMP=OFF, GZSTD_ZSTD_EXPLICIT), checks that --version
+# library with CMake (USE_GPU=OFF, GZSTD_ZSTD_EXPLICIT), checks that --version
 # reports that library, and runs gzstd-test.sh with that zstd first on PATH.
 # Everything runs from a snapshot of the tracked files taken at the start, so the
 # repo can be edited while it runs (bash reads a running gzstd-test.sh as it goes).
@@ -152,7 +152,7 @@ build_cli() {   # build_cli VERSION -> $DIR/zstd/cli-VERSION/bin/zstd
 # gzstd, CPU-only, against that library: the CMake path BUILD.md gives.
 build_gzstd() {   # build_gzstd TAG -> $DIR/build/TAG/gzstd
   local t=$1 z="$DIR/zstd/$1" b="$DIR/build/$1"
-  clean_env cmake -S "$TREE" -B "$b" -DUSE_NVCOMP=OFF -DGZSTD_ZSTD_EXPLICIT=ON \
+  clean_env cmake -S "$TREE" -B "$b" -DUSE_GPU=OFF -DGZSTD_ZSTD_EXPLICIT=ON \
       -DZSTD_INCLUDE_DIR="$z/include" -DZSTD_LIBRARY="$z/src/lib/libzstd.so" > "$b.configure.log" 2>&1 \
     && clean_env cmake --build "$b" -j"$NPROC" > "$b.build.log" 2>&1 \
     || { echo "gzstd against zstd $t failed to build (see $b.configure.log, $b.build.log)"; return 1; }

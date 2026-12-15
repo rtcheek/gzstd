@@ -40,15 +40,6 @@ jobs:
       - name: Check for host-order on-disk reads
         run: ./scripts/check-endian-reads.sh
 
-      # Cache the nvCOMP tarball (~45 MB) across runs so we don't re-download
-      # from NVIDIA's CDN every time.  Key includes the version so a bump
-      # invalidates the cache automatically.
-      - name: Cache nvCOMP tarball
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/gzstd-build
-          key: nvcomp-5.2.0.10-cuda12-${{ runner.os }}
-
       # The zstd release the binary is built against is pinned in the build
       # script (ZSTD_VERSION, with its ZSTD_SHA256); read it from there so the
       # cache key and the smoke test cannot drift from it.
@@ -61,9 +52,9 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "sha=$s" >> "$GITHUB_OUTPUT"
 
-      # Cache the zstd source tarball like nvCOMP.  Its own directory and key,
-      # so a zstd bump never invalidates the nvCOMP cache or the other way round.
-      # The build script verifies the checksum whether or not this hits.
+      # Cache the zstd source tarball across runs (nvCOMP's was cached beside it
+      # until v0.19.0, when gzstd stopped using nvCOMP).  The build script
+      # verifies the checksum whether or not this hits.
       - name: Cache zstd source
         uses: actions/cache@v6
         with:
@@ -98,6 +89,12 @@ jobs:
           # Runs directly, no LD_LIBRARY_PATH tricks: this is the real
           # driver-less user experience.
           ./build-portable/gzstd --version
+
+          # The GPU backend must be compiled in.  This runner has no GPU, so every
+          # test below would pass on a CPU-only binary; the build script asserts it
+          # too, from the configure log.
+          ./build-portable/gzstd --version | grep -F "(MT-CPU + GPU + Hybrid)" \
+            || { echo "ERROR: the portable binary was built without the GPU backend"; exit 1; }
 
           # The zstd inside must be the pinned release WITH its worker threads.
           # Every release before v0.17.93 linked Ubuntu 20.04's libzstd.a (zstd

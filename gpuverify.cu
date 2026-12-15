@@ -1,10 +1,10 @@
 // gpuverify.cu — GPU-side raw byte compare for `--verify --gpu-only`.
 //
-// gzstd.cpp is g++-compiled (CUDA runtime API + nvCOMP library only, no custom
-// kernels), which keeps the main translation unit `LANGUAGES CXX`.  The one thing
-// nvCOMP can't do for us is compare the just-decompressed output against the
-// original input in VRAM, so that single kernel lives here and is compiled by
-// nvcc (only when HAVE_NVCOMP).  gzstd.cpp calls the extern "C" launcher.
+// gzstd.cpp is g++-compiled (CUDA runtime API only, no kernels of its own); every
+// kernel lives in a .cu file compiled by nvcc (only when GZSTD_GPU): the encoder
+// (gzenc.cu), the decoder (gzdec.cu), and here the compare of just-decompressed
+// output against the original input in VRAM, plus the checksum and extent
+// kernels.  gzstd.cpp calls the extern "C" launchers.
 //
 // The check is a raw byte compare, not a checksum: it is absolute (no XXH64
 // collision window).  A faulting GPU's compressed bytes will almost never
@@ -436,7 +436,7 @@ __global__ void gzx_extent_kernel(const unsigned char * const * __restrict__ ptr
 }
 
 // Launch on `stream`, after the reads that filled the frames and the upload of
-// their device pointers and claimed sizes (the same arrays nvCOMP is given).
+// their device pointers and claimed sizes (the same arrays the decoder is given).
 extern "C" void gzx_launch_extent(const void * d_ptrs, const size_t * d_sizes,
                                   int n, unsigned long long * d_out, void * stream)
 {

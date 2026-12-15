@@ -4,7 +4,21 @@ cmake_minimum_required(VERSION 3.18)
 project(gzstd LANGUAGES CXX)
 
 # ---------------- Options ----------------
-option(USE_NVCOMP "Enable nvCOMP (CUDA) GPU backend if found" ON)
+# USE_GPU: the CUDA GPU backend -- gzstd's own kernels (gzenc.cu, gzdec.cu,
+# gpuverify.cu) on the CUDA runtime -- built when the CUDA toolkit and nvcc are
+# found.  It was USE_NVCOMP through v0.18.75, when the backend also needed
+# nvCOMP.  A -DUSE_NVCOMP=..., or an old build tree's cached value, is still
+# taken once as USE_GPU and dropped from the cache, as are the nvCOMP paths.
+if(DEFINED USE_NVCOMP)
+  message(DEPRECATION "USE_NVCOMP is USE_GPU since v0.19.0 (gzstd no longer uses "
+                      "nvCOMP); taking it as USE_GPU=${USE_NVCOMP}")
+  set(USE_GPU ${USE_NVCOMP} CACHE BOOL
+      "Enable the CUDA GPU backend if the CUDA toolkit and nvcc are found" FORCE)
+  unset(USE_NVCOMP CACHE)
+endif()
+unset(NVCOMP_INCLUDE_DIR CACHE)
+unset(NVCOMP_LIBRARY CACHE)
+option(USE_GPU "Enable the CUDA GPU backend if the CUDA toolkit and nvcc are found" ON)
 option(BUILD_STATIC "Link libraries statically for portable binaries" OFF)
 
 # ---------------- Language / warnings ----------------
@@ -161,53 +175,25 @@ if(NOT TARGET ZSTD::ZSTD)
 endif()
 
 # =====================================================
-#                nvCOMP + CUDA (optional)
-# When BUILD_STATIC is ON, prefer static nvCOMP and
-# static CUDA runtime (cudart_static).
+#                CUDA (optional)
+# The GPU backend is gzstd's own kernels, compiled by
+# nvcc, on the CUDA runtime: static (cudart_static) when
+# BUILD_STATIC is ON.  Through v0.18.75 it also needed
+# nvCOMP; since v0.19.0 the toolkit and nvcc are enough.
+# check_language: a toolkit found without nvcc (a
+# runtime-only install) builds CPU-only, as one without
+# nvCOMP used to, instead of failing at enable_language.
 # =====================================================
-set(HAVE_NVCOMP FALSE)
-if(USE_NVCOMP)
-  # CUDA runtime
+set(GZSTD_GPU FALSE)
+if(USE_GPU)
   find_package(CUDAToolkit QUIET)
   if(CUDAToolkit_FOUND)
-    # Hints: NVCOMP_ROOT or CONDA_PREFIX
-    # NVCOMP_ROOT can be passed as either a CMake cache variable
-    # (-DNVCOMP_ROOT=/path) or an environment variable.  CONDA_PREFIX is
-    # checked from the environment as a fallback for conda-installed nvCOMP.
-    find_path(NVCOMP_INCLUDE_DIR
-      NAMES nvcomp/zstd.h
-      HINTS ${NVCOMP_ROOT} $ENV{NVCOMP_ROOT} $ENV{CONDA_PREFIX}
-      PATH_SUFFIXES include)
-
-    if(BUILD_STATIC)
-      # Prefer libnvcomp_static.a; fall back to shared if user only has
-      # conda-forge's package (which is shared-only).  NVIDIA's official
-      # tarball at https://developer.download.nvidia.com/compute/nvcomp/redist/
-      # ships libnvcomp_static.a.  See BUILD.md for the recipe.
-      find_library(NVCOMP_LIBRARY
-        NAMES nvcomp_static nvcomp
-        HINTS ${NVCOMP_ROOT} $ENV{NVCOMP_ROOT} $ENV{CONDA_PREFIX}
-        PATH_SUFFIXES lib lib64)
+    include(CheckLanguage)
+    check_language(CUDA)
+    if(CMAKE_CUDA_COMPILER)
+      set(GZSTD_GPU TRUE)
     else()
-      find_library(NVCOMP_LIBRARY
-        NAMES nvcomp
-        HINTS ${NVCOMP_ROOT} $ENV{NVCOMP_ROOT} $ENV{CONDA_PREFIX}
-        PATH_SUFFIXES lib lib64)
-    endif()
-
-    if(NVCOMP_INCLUDE_DIR AND NVCOMP_LIBRARY)
-      set(HAVE_NVCOMP TRUE)
-      message(STATUS "nvCOMP found: ${NVCOMP_LIBRARY}")
-      # Warn when BUILD_STATIC requested but only shared nvCOMP was found
-      if(BUILD_STATIC AND NVCOMP_LIBRARY MATCHES "\\.(so|dylib)")
-        set(NVCOMP_IS_SHARED TRUE)
-        message(WARNING
-          "BUILD_STATIC is ON but only shared nvCOMP was found (${NVCOMP_LIBRARY}). "
-          "The binary will still depend on libnvcomp.so at runtime. "
-          "Run 'make install' or 'cmake --install' to bundle the .so next to the binary.")
-      endif()
-    else()
-      message(STATUS "nvCOMP not found; building CPU-only (set NVCOMP_ROOT or CONDA_PREFIX if available)")
+      message(STATUS "CUDA toolkit found but no CUDA compiler (nvcc); building CPU-only")
     endif()
   else()
     message(STATUS "CUDAToolkit not found; building CPU-only")
@@ -215,9 +201,10 @@ if(USE_NVCOMP)
 endif()
 
 # Enable the CUDA compiler only for the GPU build — its own kernels (gpuverify.cu,
-# the --verify byte compare and checksums; gzenc.cu, the GPU zstd encoder) are
-# compiled by nvcc.  The CPU-only build stays LANGUAGES CXX (no nvcc required).
-if(HAVE_NVCOMP)
+# the --verify byte compare and checksums; gzenc.cu, the GPU zstd encoder;
+# gzdec.cu, the decoder) are compiled by nvcc.  The CPU-only build stays
+# LANGUAGES CXX (no nvcc required).
+if(GZSTD_GPU)
   # Record whether the user pinned architectures explicitly
   # (-DCMAKE_CUDA_ARCHITECTURES=...).  This MUST be checked BEFORE
   # enable_language(CUDA): that call seeds a cached compiler default, after which
@@ -277,7 +264,7 @@ endif()
 # needs at build time is <dlfcn.h>.
 # =====================================================
 set(HAVE_NVML FALSE)
-if(HAVE_NVCOMP AND CUDAToolkit_FOUND AND UNIX)
+if(GZSTD_GPU AND UNIX)
   set(HAVE_NVML TRUE)
   message(STATUS "NVML: runtime dlopen loader enabled (no link-time dependency)")
 endif()
@@ -321,9 +308,8 @@ if(CMAKE_LINKER AND IS_ABSOLUTE "${CMAKE_LINKER}" AND EXISTS "${CMAKE_LINKER}"
 endif()
 
 # Include/defines
-if(HAVE_NVCOMP)
-  target_compile_definitions(gzstd PRIVATE HAVE_NVCOMP)
-  target_include_directories(gzstd PRIVATE ${NVCOMP_INCLUDE_DIR})
+if(GZSTD_GPU)
+  target_compile_definitions(gzstd PRIVATE GZSTD_GPU)
   # The GPU-verify byte-compare kernel and gzstd's own GPU zstd encoder (gzenc.cu,
   # v0.18.74) and decoder (gzdec.cu, v0.18.75), which replaced nvCOMP's batched
   # compressor and decompressor; all nvcc-compiled.
@@ -345,8 +331,8 @@ if(HAVE_NVCOMP)
   set_property(TARGET gzstd PROPERTY CUDA_COMPILER_LAUNCHER
                "${CMAKE_COMMAND}" -E env "${_gz_nvcc_env}" ${CMAKE_CUDA_COMPILER_LAUNCHER})
 
-  # Goal: the GPU-verify kernel must run on every GPU nvCOMP itself supports,
-  # not just the boxes we test on.  Embed native SASS (-real) for the cards
+  # Goal: gzstd's kernels must run on every GPU from Pascal (6.1, the floor in
+  # gzstd.cpp) on, not just the boxes we test on.  Embed native SASS (-real) for the cards
   # people actually run (Turing through Blackwell) AND a low virtual-arch PTX
   # (75-virtual).  PTX is forward-compatible: a compute_75 image JITs onto ANY
   # device with capability >= 7.5 — the in-between parts we don't list
@@ -357,15 +343,21 @@ if(HAVE_NVCOMP)
   # seeds at enable_language regardless.  Skipped when the user pinned arches.
   #
   # VOLTA (sm_70) since v0.17.77.  The list started at Turing, below the goal
-  # stated above: nvCOMP 5.2 carries code for sm_70, so a V100 could compress on
+  # stated above: nvCOMP 5.2 carried code for sm_70, so a V100 could compress on
   # the GPU but every GPU decompress would fail its checksum kernel launch.  A
   # 70-real cubin also runs on later 7.x parts, and the compute_75 PTX still
   # serves everything newer than the cubins.  CUDA 13 dropped sm_70, so it is
   # added only for older toolkits.
+  #
+  # PASCAL (sm_61) since v0.19.0.  nvCOMP had no Pascal code; gzstd's own
+  # kernels carry pre-Volta paths (a ballot loop for __match_any_sync, fence +
+  # atomic for acquire/release, no __nanosleep).  A 61-real cubin runs on every
+  # 6.x part from 6.1 (GTX 10xx, TITAN X/Xp, Quadro/Tesla P except the 6.0
+  # P100), and CUDA 13 cannot emit it either, so it too is CUDA-12-only.
   if(NOT GZSTD_CUDA_ARCH_USER_SET)
     set(_gz_arches 75-real 80-real 86-real 89-real 90-real)
     if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
-      list(PREPEND _gz_arches 70-real)
+      list(PREPEND _gz_arches 61-real 70-real)
     endif()
     # sm_100 (Blackwell datacenter) and sm_120 (Blackwell consumer) can only be
     # emitted as native cubins by nvcc >= 12.8.  On older toolkits we skip them
@@ -376,16 +368,16 @@ if(HAVE_NVCOMP)
     endif()
     list(APPEND _gz_arches 75-virtual)
     set_target_properties(gzstd PROPERTIES CUDA_ARCHITECTURES "${_gz_arches}")
-    message(STATUS "gzstd verify-kernel CUDA architectures: ${_gz_arches}")
+    message(STATUS "gzstd GPU kernel CUDA architectures: ${_gz_arches}")
   endif()
 
   # The OLDEST architecture the kernels were compiled for, as a compute
-  # capability x10 (70 = 7.0).  gzstd refuses to bring up a GPU older than this
-  # or nvCOMP's own floor, whichever is newer; below it every launch fails.
+  # capability x10 (61 = 6.1).  gzstd refuses to bring up a GPU older than this
+  # or its own floor (6.1), whichever is newer; below it every launch fails.
   # The symbolic forms are resolved through the lists CMake itself computed:
   # "native" left this 0 = unknown, so a build for the H100 it was made on
   # passed a V100 whose kernels it did not carry.  Anything still not numeric
-  # leaves it 0, and only nvCOMP's floor applies.  The floor is a LOWER bound
+  # leaves it 0, and only gzstd's own floor applies.  The floor is a LOWER bound
   # only: a list of -real entries alone runs on no later major architecture.
   get_target_property(_gz_arch_list gzstd CUDA_ARCHITECTURES)
   set(_gz_arch_resolved "")
@@ -455,7 +447,7 @@ endif()
 # =====================================================
 #                     Linkage
 # =====================================================
-if(HAVE_NVCOMP)
+if(GZSTD_GPU)
   # CUDA runtime: static when BUILD_STATIC, shared otherwise
   if(BUILD_STATIC)
     set(_CUDA_RT CUDA::cudart_static)
@@ -467,8 +459,7 @@ if(HAVE_NVCOMP)
   target_link_libraries(gzstd PRIVATE
     ZSTD::ZSTD
     Threads::Threads
-    ${_CUDA_RT}
-    ${NVCOMP_LIBRARY})
+    ${_CUDA_RT})
 
   # dl: the NVML runtime loader (dlopen) and static cudart both need it
   if(UNIX)
@@ -517,21 +508,21 @@ if(UNIX AND NOT APPLE)
     list(APPEND _RPATH_BASE "$ENV{CONDA_PREFIX}/lib" "$ENV{CONDA_PREFIX}/lib64")
   endif()
 
-  # The directories of the shared libraries linked here, so a zstd, nvCOMP or
-  # CUDA runtime in an unlisted prefix still runs.  BUILD_WITH_INSTALL_RPATH
+  # The directories of the shared libraries linked here, so a zstd or CUDA
+  # runtime in an unlisted prefix still runs.  BUILD_WITH_INSTALL_RPATH
   # (below) drops the link directories CMake used to add to the build-tree
   # RPATH by itself, and the installed binary never had them.  Not
   # INSTALL_RPATH_USE_LINK_PATH: that runs CMake's conflict check over every
   # library and warns when a conda prefix holds a second libcudart.  The
   # loader's own implicit directories are left to it.
-  set(_gz_rt_libs ${NVCOMP_LIBRARY})
+  set(_gz_rt_libs "")
   if(TARGET ZSTD::ZSTD)
     get_target_property(_gz_zl ZSTD::ZSTD INTERFACE_LINK_LIBRARIES)
     if(_gz_zl)
       list(APPEND _gz_rt_libs ${_gz_zl})
     endif()
   endif()
-  if(HAVE_NVCOMP AND NOT BUILD_STATIC AND TARGET CUDA::cudart)
+  if(GZSTD_GPU AND NOT BUILD_STATIC AND TARGET CUDA::cudart)
     get_target_property(_gz_cl CUDA::cudart IMPORTED_LOCATION)
     if(_gz_cl)
       list(APPEND _gz_rt_libs ${_gz_cl})
@@ -574,10 +565,8 @@ endif()
 message(STATUS "\n==== gzstd configure summary ====")
 message(STATUS " CMAKE_BUILD_TYPE : ${CMAKE_BUILD_TYPE}")
 message(STATUS " BUILD_STATIC     : ${BUILD_STATIC}")
-if(HAVE_NVCOMP)
-  message(STATUS " GPU backend     : ENABLED (CUDA ${CUDAToolkit_VERSION})")
-  message(STATUS " nvCOMP include  : ${NVCOMP_INCLUDE_DIR}")
-  message(STATUS " nvCOMP library  : ${NVCOMP_LIBRARY}")
+if(GZSTD_GPU)
+  message(STATUS " GPU backend     : ENABLED (CUDA ${CUDAToolkit_VERSION}, gzstd's own kernels)")
   if(BUILD_STATIC)
     message(STATUS " CUDA runtime    : static (cudart_static)")
   else()
@@ -595,52 +584,18 @@ message(STATUS " Zstd            : target ZSTD::ZSTD")
 message(STATUS " C++ Standard    : ${CMAKE_CXX_STANDARD}")
 if(BUILD_STATIC)
   message(STATUS " Linking         : static (portable binary)")
-  if(NVCOMP_IS_SHARED)
-    message(STATUS " Runtime deps    : glibc, libnvcomp.so (NVIDIA driver optional)")
-  else()
-    message(STATUS " Runtime deps    : glibc only (NVIDIA driver optional)")
-  endif()
+  message(STATUS " Runtime deps    : glibc only (NVIDIA driver optional)")
 else()
   message(STATUS " Linking         : shared (default)")
-endif()
-if(BUILD_STATIC AND NVCOMP_IS_SHARED)
-  message(STATUS " NOTE: nvCOMP is shared; use 'make install' to bundle .so with binary")
 endif()
 message(STATUS "================================\n")
 
 # =====================================================
 #                    Install
-# Installs the gzstd binary and bundles any shared libs
-# that couldn't be linked statically (nvCOMP).  NVML is
-# dlopen'd from the driver at runtime — never bundled.
+# Installs the gzstd binary.  It needs no shared library
+# bundled beside it (until v0.18.75 a shared-only nvCOMP
+# was copied in here).  NVML is dlopen'd from the driver
+# at runtime -- never bundled.
 # Usage: cmake --install build --prefix ./dist
 # =====================================================
 install(TARGETS gzstd RUNTIME DESTINATION bin)
-
-# Bundle shared libraries that the binary needs at runtime
-if(HAVE_NVCOMP AND BUILD_STATIC AND NVCOMP_IS_SHARED)
-  # Resolve symlinks to find the real .so file, then install
-  # both the real file and the soname symlink
-  get_filename_component(_NVCOMP_REAL "${NVCOMP_LIBRARY}" REALPATH)
-  get_filename_component(_NVCOMP_DIR  "${NVCOMP_LIBRARY}" DIRECTORY)
-  get_filename_component(_NVCOMP_NAME "${NVCOMP_LIBRARY}" NAME)
-  install(FILES "${_NVCOMP_REAL}" DESTINATION bin)
-  # Create the soname symlink (e.g., libnvcomp.so.5 -> libnvcomp.so.5.0.1)
-  get_filename_component(_NVCOMP_REAL_NAME "${_NVCOMP_REAL}" NAME)
-  if(NOT _NVCOMP_NAME STREQUAL _NVCOMP_REAL_NAME)
-    install(CODE "
-      execute_process(COMMAND \${CMAKE_COMMAND} -E create_symlink
-        \"${_NVCOMP_REAL_NAME}\"
-        \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/${_NVCOMP_NAME}\")
-      message(STATUS \"Symlink: ${_NVCOMP_NAME} -> ${_NVCOMP_REAL_NAME}\")
-    ")
-  endif()
-  # Also grab the unversioned .so symlink if it exists
-  if(EXISTS "${_NVCOMP_DIR}/libnvcomp.so" AND NOT _NVCOMP_NAME STREQUAL "libnvcomp.so")
-    install(CODE "
-      execute_process(COMMAND \${CMAKE_COMMAND} -E create_symlink
-        \"${_NVCOMP_REAL_NAME}\"
-        \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/libnvcomp.so\")
-    ")
-  endif()
-endif()

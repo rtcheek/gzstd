@@ -3,9 +3,10 @@
 #
 # Combines:
 #   * Build inside an old-glibc container (Ubuntu 20.04 → glibc 2.31)
-#   * Static-link libnvcomp / libcudart_static / libstdc++ / libgcc / libzstd
-#   * NVIDIA's official nvCOMP tarball (which ships libnvcomp_static.a;
-#     conda-forge does not)
+#   * Static-link libcudart_static / libstdc++ / libgcc / libzstd.  The GPU
+#     backend is gzstd's own kernels, compiled by the container's nvcc; no
+#     nvCOMP since v0.19.0 (this script fetched NVIDIA's nvCOMP tarball for
+#     its libnvcomp_static.a until then)
 #   * zstd built from a pinned, checksummed release tarball, static AND
 #     multithreaded (v0.17.93).  This used to link Ubuntu 20.04's libzstd.a --
 #     zstd 1.4.4, built single-threaded, as zstd's own Makefile builds every
@@ -13,30 +14,27 @@
 #     release ("ZSTD_CCtx_setParameter(nbWorkers): Unsupported parameter"), and
 #     the shipped encoder was older than the one every test used.
 #
-# Result: build-portable/gzstd, ~60–80 MB, runs on any Linux x86_64 with
+# Result: build-portable/gzstd, ~12-15 MB (60-80 with nvCOMP), runs on any Linux x86_64 with
 # glibc ≥ 2.28 (the symbol-version check below enforces this target).  The NVIDIA
 # driver is optional; GPU paths engage when it is available.
 #
-# Usage:   scripts/build-portable.sh [--nvcomp-version X.Y.Z.W]
+# Usage:   scripts/build-portable.sh [options]
 #          scripts/build-portable.sh --help
 #
 # Requirements on the build host:
 #   * docker (with --gpus support not required for the build itself)
 #   * curl, sha256sum
-#   * ~150 MB free disk for the nvCOMP and zstd tarballs + build artifacts
+#   * ~100 MB free disk for the zstd tarball + build artifacts
 
 set -euo pipefail
 
 # -------- defaults --------
-NVCOMP_VERSION="${NVCOMP_VERSION:-5.2.0.10}"
-CUDA_MAJOR="${CUDA_MAJOR:-12}"           # cuda12 or cuda13 variant of nvcomp
 BASE_IMAGE="${BASE_IMAGE:-nvidia/cuda:12.6.0-devel-ubuntu20.04}"
 BUILD_DIR="${BUILD_DIR:-build-portable}"
-NVCOMP_CACHE="${NVCOMP_CACHE:-$HOME/.cache/gzstd-build/nvcomp}"
 # zstd: the version every test runs against (conda-forge zstd in the dev setup).
 # Changing ZSTD_VERSION requires the matching ZSTD_SHA256 from the zstd release
-# page (zstd-X.Y.Z.tar.gz.sha256).  Its own cache directory, so the release
-# workflow can cache it apart from nvCOMP.
+# page (zstd-X.Y.Z.tar.gz.sha256).  Its own cache directory, which the release
+# workflow caches.
 ZSTD_VERSION="${ZSTD_VERSION:-1.6.0}"
 ZSTD_SHA256="${ZSTD_SHA256:-2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8}"
 ZSTD_CACHE="${ZSTD_CACHE:-$HOME/.cache/gzstd-zstd}"
@@ -45,17 +43,15 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
-  --nvcomp-version VER   nvCOMP version to download (default: $NVCOMP_VERSION)
-  --cuda-major N         CUDA major version variant (default: $CUDA_MAJOR; choose 12 or 13)
   --base-image IMAGE     Docker image for the build host (default: $BASE_IMAGE)
   --build-dir DIR        Output build directory (default: $BUILD_DIR)
   --zstd-version VER     zstd release to build (default: $ZSTD_VERSION; needs ZSTD_SHA256)
   --clean                Wipe build directory before building
-  --no-cache             Re-download nvCOMP and zstd even if cached
+  --no-cache             Re-download zstd even if cached
   --help                 Show this message
 
-Environment variables override defaults (NVCOMP_VERSION, CUDA_MAJOR, BASE_IMAGE,
-BUILD_DIR, NVCOMP_CACHE, ZSTD_VERSION, ZSTD_SHA256, ZSTD_CACHE).
+Environment variables override defaults (BASE_IMAGE, BUILD_DIR, ZSTD_VERSION,
+ZSTD_SHA256, ZSTD_CACHE).  The CUDA toolkit is the base image's.
 EOF
 }
 
@@ -63,8 +59,6 @@ CLEAN=false
 NO_CACHE=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --nvcomp-version) NVCOMP_VERSION="$2"; shift 2 ;;
-    --cuda-major)     CUDA_MAJOR="$2"; shift 2 ;;
     --zstd-version)   ZSTD_VERSION="$2"; shift 2 ;;
     --base-image)     BASE_IMAGE="$2"; shift 2 ;;
     --build-dir)      BUILD_DIR="$2"; shift 2 ;;
@@ -87,32 +81,6 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 [[ -f "$REPO_ROOT/CMakeLists.txt" ]] || {
   echo "ERROR: $REPO_ROOT does not look like the gzstd repo (no CMakeLists.txt)"; exit 1;
 }
-
-# -------- fetch nvCOMP --------
-NVCOMP_BASENAME="nvcomp-linux-x86_64-${NVCOMP_VERSION}_cuda${CUDA_MAJOR}-archive"
-NVCOMP_TARBALL="${NVCOMP_BASENAME}.tar.xz"
-NVCOMP_URL="https://developer.download.nvidia.com/compute/nvcomp/redist/nvcomp/linux-x86_64/${NVCOMP_TARBALL}"
-NVCOMP_DIR="$NVCOMP_CACHE/$NVCOMP_BASENAME"
-
-mkdir -p "$NVCOMP_CACHE"
-if $NO_CACHE; then
-  rm -rf "$NVCOMP_DIR" "$NVCOMP_CACHE/$NVCOMP_TARBALL"
-fi
-
-if [[ ! -f "$NVCOMP_DIR/lib/libnvcomp_static.a" ]]; then
-  echo "Fetching nvCOMP $NVCOMP_VERSION (cuda$CUDA_MAJOR) ..."
-  if [[ ! -f "$NVCOMP_CACHE/$NVCOMP_TARBALL" ]]; then
-    curl -L --fail -o "$NVCOMP_CACHE/$NVCOMP_TARBALL" "$NVCOMP_URL"
-  fi
-  echo "Extracting ..."
-  tar -xJf "$NVCOMP_CACHE/$NVCOMP_TARBALL" -C "$NVCOMP_CACHE"
-  [[ -f "$NVCOMP_DIR/lib/libnvcomp_static.a" ]] || {
-    echo "ERROR: libnvcomp_static.a not found after extraction; tarball layout changed?"
-    exit 1
-  }
-else
-  echo "Using cached nvCOMP at $NVCOMP_DIR"
-fi
 
 # -------- fetch zstd --------
 ZSTD_TARBALL="zstd-${ZSTD_VERSION}.tar.gz"
@@ -152,7 +120,6 @@ echo "Building inside $BASE_IMAGE ..."
 docker run --rm \
   --entrypoint bash \
   -v "$REPO_ROOT":/src \
-  -v "$NVCOMP_DIR":/nvcomp:ro \
   -v "$ZSTD_SRC":/zstd-src:ro \
   -w /src \
   -e BUILD_DIR="$BUILD_DIR" \
@@ -197,7 +164,6 @@ docker run --rm \
     cmake --version
     cmake -B "$BUILD_DIR" \
       -DBUILD_STATIC=ON \
-      -DNVCOMP_ROOT=/nvcomp \
       -DGZSTD_ZSTD_EXPLICIT=ON \
       -DZSTD_INCLUDE_DIR=/tmp/zstd/lib \
       -DZSTD_LIBRARY=/tmp/zstd/lib/libzstd.a \
@@ -211,11 +177,33 @@ docker run --rm \
       echo "ERROR: ACL/xattr support was NOT enabled (libacl1-dev missing in build container)"
       exit 1
     }
+    # And with the GPU backend.  It is optional in CMake too (no CUDA toolkit or
+    # no nvcc -> CPU-only), and nothing else here would notice its absence: the
+    # release runners have no GPU, so every smoke test passes on a CPU-only binary.
+    grep -q "GPU backend     : ENABLED" /tmp/gzstd-cfg.log || {
+      echo "ERROR: the GPU backend was NOT enabled (no CUDA toolkit or nvcc in the build container)"
+      exit 1
+    }
+    # And for Pascal (6.1, GTX 10xx) as the oldest GPU (v0.19.0).  CMake adds
+    # sm_61 only for CUDA 12; a base image moved to CUDA 13 would build a release
+    # that every Pascal (and Volta) card in the fleet silently stops using.
+    grep -q "gzstd GPU kernels: oldest compute capability 61 " /tmp/gzstd-cfg.log || {
+      echo "ERROR: the GPU kernels are not built for compute capability 6.1 (Pascal):"
+      grep "oldest compute capability" /tmp/gzstd-cfg.log || true
+      exit 1
+    }
     cmake --build "$BUILD_DIR" -j"$(nproc)"
     # The binary must report the zstd built here, with its worker threads.
     "$BUILD_DIR/gzstd" --version | tee /tmp/gzstd-ver.txt
     grep -qF "[zstd ${ZSTD_VERSION}, multithreaded]" /tmp/gzstd-ver.txt || {
       echo "ERROR: the binary does not report zstd ${ZSTD_VERSION}, multithreaded"; exit 1; }
+    grep -qF "(MT-CPU + GPU + Hybrid)" /tmp/gzstd-ver.txt || {
+      echo "ERROR: the binary does not report the GPU backend"; exit 1; }
+    # The binary itself must carry sm_61 machine code, not just the configure log.
+    CUOBJDUMP=$(command -v cuobjdump || echo /usr/local/cuda/bin/cuobjdump)
+    "$CUOBJDUMP" --list-elf "$BUILD_DIR/gzstd" | tee /tmp/gzstd-elf.txt | grep -q "sm_61" || {
+      echo "ERROR: the binary carries no sm_61 (Pascal) code:"; cat /tmp/gzstd-elf.txt; exit 1; }
+    echo "GPU code: $(grep -o "sm_[0-9]*" /tmp/gzstd-elf.txt | sort -uV | tr "\n" " ")"
   '
 
 # -------- verify --------
@@ -266,11 +254,11 @@ echo
 echo "=== Result ==="
 ls -lh "$BIN"
 echo
-echo "=== Runtime dependencies (should not include libnvcomp/libstdc++/libzstd/libnvidia-ml) ==="
+echo "=== Runtime dependencies (should not include libcudart/libstdc++/libzstd/libnvidia-ml) ==="
 ldd "$BIN" || true
 echo
 echo "=== Static linkage (each should read 'static' — none should be a dynamic dep) ==="
-for lib in libzstd libnvcomp libstdc++ libacl libattr libnvidia-ml; do
+for lib in libzstd libcudart libstdc++ libacl libattr libnvidia-ml; do
   if ldd "$BIN" 2>/dev/null | grep "$lib" >/dev/null; then
     printf "  %-14s DYNAMIC  <-- not statically linked!\n" "$lib:"
   else

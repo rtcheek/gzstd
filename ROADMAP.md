@@ -816,7 +816,7 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
       host, and the unchosen path would go untested.  Where it ever matters, keeping several header
       reads in flight is the smaller change.
     - **-d --gds-only reads every frame header twice, and the first pass is serial.**  The check that
-      arms peer-to-peer output (decompress_nvcomp: 4 KiB alignment, magic, declared size against the
+      arms peer-to-peer output (decompress_gpu: 4 KiB alignment, magic, declared size against the
       table) preads each header on the main thread after the cuFile driver opens (~1.6 s) and before
       any worker starts (placed there by strace timestamps): 0.34-0.39 s cold on 4,150 frames,
       replayed without strace.  The producer's second pass then hits the page cache, 0.01 s.  The device cannot take it: it must decide
@@ -1849,7 +1849,7 @@ modelled by `st_dev` only.
 **DONE v0.17.79: `--stats-json` on a GPU compress.** It was never written on the nvCOMP compress path
 (exit 0, no file) from v0.9.21 on. It is now written on every route, with a `gpu.devices` list (ordinal,
 UUID, batches, frames, bytes) whenever the nvCOMP pipeline ran. Not covered: decompress still reports no
-per-device split (`decompress_nvcomp` has no sink); add one if the question comes up.
+per-device split (`decompress_gpu` has no sink); add one if the question comes up.
 
 **OPEN, >=1.0 territory: `gzstd-turbo-daemon` (name chosen by rtcheek, 2026-09-25).** An opt-in resident
 service that keeps every GPU registered with `nvidia-uvm`, so no gzstd run (or other CUDA program) pays the
@@ -2057,7 +2057,7 @@ the exit on a generated 1 GiB fixture and was mutation-tested both ways.
 On a cold 261 GiB archive the default backend lost to `--cpu-only` and held ten times the memory (written to a
 real file: 120.78–135.93 s at 202.9–203.6 GiB peak RSS against 100.01–100.61 s at 20.5–20.8; v0.17.50 lands
 at 106.03–109.45 s and 78.4–81.7 GiB). The cause was not GPU
-throughput: `decompress_nvcomp` never told `HybridSched` its producer's depth ceiling, so the bounded-producer
+throughput: `decompress_gpu` never told `HybridSched` its producer's depth ceiling, so the bounded-producer
 rule that releases the queue floor — added in v0.13.66, for this exact latch — could not fire on any hybrid
 decompress, and the AUTO factor drove the floor to 16,226 frames against a queue ceiling of 4,192. The 96-thread
 CPU pool took nothing for ~14 s of a 40 s run. v0.17.50 declares the ceiling and, second, sizes the in-flight
@@ -2484,7 +2484,7 @@ Prevents workers from producing data faster than the NVMe can write. Evolved thr
 > which mechanism enforces it.**
 
 - Decompress (v0.11.24): sys time 19m → 6m, throughput +56% on 432 GiB hybrid
-- Compress (v0.11.29): wired for `compress_cpu_mt`, `compress_nvcomp`, and rescue workers
+- Compress (v0.11.29): wired for `compress_cpu_mt`, `compress_gpu`, and rescue workers
 - GPU throttle (v0.11.31): GPUs now wait before `pop_batch_greedy`  fixed 28% write drain issue where 8 H100s overwhelmed the NVMe
 - `--cpu-batch` now ignored in `--cpu-only` mode (caused 10m26s sys time stop-and-go)
 
@@ -2732,7 +2732,7 @@ documented deferral during M4):
   won only for the base pool, letting the probe override the pin).
   Follow-up: positive-perf validation on the Gen<4 workstation; the 3-bucket
   shape split (64 KiB / 4 MiB) is measured only at its extremes.
-- **DONE v0.15.31 — the lazy-engagement guard on COMPRESS.** `compress_nvcomp`
+- **DONE v0.15.31 — the lazy-engagement guard on COMPRESS.** `compress_gpu`
   called `cudaGetDeviceCount` first thing, charging ~5.4 s of cuInit before any
   work: 512 MB compress took 5.51 s against 0.26 s cpu-only. Detection now runs on
   a background bringup thread that owns detect + select + per-device sizing +
@@ -3021,7 +3021,7 @@ hot-path change).
 The CPU workers recycle a bounded `FrameBuf` pool (the v0.13.7/v0.13.8 fix for
 the per-iteration alloc + page-fault storm). The GPU completion paths do not —
 each finished frame does a fresh `make_shared<std::vector<char>>(size)`
-(`compress_nvcomp` async-poll + sync-drain paths; `decompress_nvcomp` D2H push).
+(`compress_gpu` async-poll + sync-drain paths; `decompress_gpu` D2H push).
 On the **Gen4 hybrid-decompress path** `size` is the full decompressed frame
 (~16 MiB), so every frame is a fresh ~16 MiB allocation + fault — the same storm
 the CPU pools were built to eliminate, never ported to the GPU side. This is the
@@ -3426,10 +3426,11 @@ verbatim) without breaking existing gzstd scripts using `--format=gnu`.
   single-member files degrades to streaming (same fallback discipline as
   today's unknown-content-size zstd path).
 - GPU: nvCOMP ships batched Deflate and LZ4 codecs, so gzip and lz4 could
-  keep GPU acceleration on our own frame-parallel output; xz/lzma are
-  CPU-only.
+  keep GPU acceleration on our own frame-parallel output -- but that brings
+  back the nvCOMP dependency v0.19.0 dropped (gzstd's zstd kernels are its
+  own); xz/lzma are CPU-only.
 - Deps: zlib, liblzma, liblz4 (all optional at build time, feature-gated
-  like nvCOMP; static-link implications for BUILD_STATIC).
+  like the GPU backend; static-link implications for BUILD_STATIC).
 - Suite: each codec needs round-trip + foreign-file interop sections
   (compress with gzstd, decompress with the reference tool, and vice
   versa), added to the extensive `-e` compat runs.
@@ -3592,7 +3593,7 @@ one GPU dereference a pointer into a bridged peer's memory at bridge speed, but 
 not a fast pool.
 
 **And gzstd does not need one.** The GPU work is embarrassingly parallel across frames: each
-device does H2D batch -> nvCOMP -> D2H independently and **GPUs never exchange data**. Nothing
+device does H2D batch -> GPU kernel -> D2H independently and **GPUs never exchange data**. Nothing
 approaches 95 GiB — at the default 16 MiB chunk, ONE H100 already holds ~5,900 frames. VRAM
 pressure exists only in batch sizing, which the auto-tuner already clamps.
 

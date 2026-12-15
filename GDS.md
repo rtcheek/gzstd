@@ -15,7 +15,7 @@ Decomposed on one host, cold, of 3.73 host CPU-seconds saved against the ordinar
 
 `--direct-stage` is that 95%. It needs **none** of the four requirements below — no cuFile, no
 `nvidia-fs`, no resizable BAR, no particular filesystem — and it runs on any host with a GPU this
-build supports (NVIDIA, CUDA and nvCOMP, compute capability 7.0 or newer) and an input on a
+build supports (NVIDIA and CUDA, compute capability 6.1 or newer) and an input on a
 filesystem that accepts O_DIRECT:
 
 ```bash

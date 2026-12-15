@@ -15,8 +15,9 @@
   - a libzstd built without its worker threads (RHEL 8's) runs `--sliding-window` on one thread, with a warning.
 
 **For GPU support (optional):**
-- CUDA Toolkit 11+
-- nvCOMP: `conda install -c conda-forge nvcomp`
+- CUDA Toolkit 12+ with `nvcc` (the tests build with 12.8, the release with 12.6).  That is all:
+  the GPU encoder and decoder are gzstd's own kernels (`gzenc.cu`, `gzdec.cu`), and nvCOMP is not
+  used since v0.19.0
 - NVIDIA driver (optional at runtime — NVML is dlopen'd; without a driver gzstd runs CPU-only)
 
 ## RHEL / Rocky / Alma 8
@@ -65,7 +66,7 @@ cmake --build build -j$(nproc)
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `USE_NVCOMP` | ON | Enable GPU backend (auto-disables if CUDA/nvCOMP not found) |
+| `USE_GPU` | ON | Enable the GPU backend (auto-disables if the CUDA toolkit or `nvcc` is not found). It was `USE_NVCOMP` through v0.18.75; that name still works, with a deprecation warning, and an old build directory's cached value is carried over once |
 | `BUILD_STATIC` | OFF | Link statically for portable binaries |
 
 ### Shared Build (default)
@@ -75,13 +76,13 @@ cmake -B build
 cmake --build build -j$(nproc)
 ```
 
-Requires all shared libraries (zstd, nvcomp, cudart) to be on `LD_LIBRARY_PATH` or in the RPATH at runtime. The RPATH is automatically configured for `$ORIGIN`, conda prefixes, and common system paths.
+Requires all shared libraries (zstd, cudart) to be on `LD_LIBRARY_PATH` or in the RPATH at runtime. The RPATH is automatically configured for `$ORIGIN`, conda prefixes, and common system paths.
 
 ### The library search path never includes the current directory (since v0.18.3)
 
 The binary is built with its install RPATH (`BUILD_WITH_INSTALL_RPATH`), so `./build/gzstd`, the
 installed binary and the release artifact all carry the same RUNPATH: `$ORIGIN` and its
-neighbours, the conda prefix when one is active, and the directory of any shared zstd, nvCOMP or
+neighbours, the conda prefix when one is active, and the directory of any shared zstd or
 CUDA runtime the build linked from outside the system's own library directories.
 
 Through v0.18.2 CMake's build-tree RPATH ended in an **empty element**, which the dynamic loader reads
@@ -119,53 +120,45 @@ e.g. `[zstd 1.6.0, multithreaded]`. Likewise `--acls`
 needs `libacl.a`/`libattr.a` (`apt install libacl1-dev libattr1-dev`); without
 them the binary builds but `--acls`/`--xattrs` are unavailable.
 
-**Note:** the conda-forge `libnvcomp` package ships shared libraries only — no `libnvcomp_static.a`. With BUILD_STATIC=ON against a conda env, CMake will fall back to `libnvcomp.so.5` and the binary will still depend on it at runtime. To get a fully self-contained binary, fetch NVIDIA's official tarball (next section) which includes `libnvcomp_static.a`.
+A GPU build made this way is about 13 MB and needs nothing but glibc: with no nvCOMP to link
+(v0.19.0), the CUDA runtime is the only GPU library in it, and it is static.
 
 ### Maximally Portable Build (single self-contained binary)
 
-For distribution, you want one binary that runs on essentially any Linux x86_64 machine from 2020+, with or without an NVIDIA driver — no nvCOMP install, no CUDA toolkit, no libstdc++ ABI mismatch. The wrapper script `scripts/build-portable.sh` does this in one command:
+For distribution, you want one binary that runs on essentially any Linux x86_64 machine from 2020+, with or without an NVIDIA driver — no CUDA toolkit, no libstdc++ ABI mismatch. The wrapper script `scripts/build-portable.sh` does this in one command:
 
 ```bash
 scripts/build-portable.sh
 ```
 
 What it does:
-1. Downloads NVIDIA's official `nvcomp-linux-x86_64-5.2.0.10_cuda12-archive.tar.xz` from `developer.download.nvidia.com` (cached at `~/.cache/gzstd-build/nvcomp/` for re-runs), and the pinned zstd release tarball (`ZSTD_VERSION`, checked against `ZSTD_SHA256` on every run; cached at `~/.cache/gzstd-zstd/`).
+1. Downloads the pinned zstd release tarball (`ZSTD_VERSION`, checked against `ZSTD_SHA256` on every run; cached at `~/.cache/gzstd-zstd/`).  Through v0.18.75 it also fetched NVIDIA's nvCOMP tarball for its static library.
 2. Spins up a Docker container running `nvidia/cuda:12.6.0-devel-ubuntu20.04`. Its glibc is 2.31, but a binary needs only the symbol versions it binds, and the script refuses a binary that needs any newer than 2.28 (RHEL/Rocky 8). Until v0.18.10 one function bound `log2@GLIBC_2.29`, so no release started on RHEL 8.
-3. Builds zstd inside the container as a static, multithreaded library (`make libzstd.a-mt`), then gzstd with `BUILD_STATIC=ON`, pointing CMake at that zstd and at the official nvCOMP tarball's `lib/libnvcomp_static.a`. The build fails unless the binary reports `[zstd <ZSTD_VERSION>, multithreaded]`. (Until v0.17.93 it linked Ubuntu 20.04's `libzstd.a` — zstd 1.4.4, single-threaded — and `--sliding-window` failed in every release.)
-4. Statically links nvCOMP, the CUDA runtime, libstdc++, libgcc, and libzstd into a single executable.
+3. Builds zstd inside the container as a static, multithreaded library (`make libzstd.a-mt`), then gzstd with `BUILD_STATIC=ON`, pointing CMake at that zstd; the GPU kernels are compiled by the container's nvcc. The build fails unless CMake enabled the GPU backend with 6.1 (Pascal) as the oldest architecture, the binary carries `sm_61` code, and it reports `(MT-CPU + GPU + Hybrid)` and `[zstd <ZSTD_VERSION>, multithreaded]`. (Until v0.17.93 it linked Ubuntu 20.04's `libzstd.a` — zstd 1.4.4, single-threaded — and `--sliding-window` failed in every release.)
+4. Statically links the CUDA runtime, libstdc++, libgcc, and libzstd into a single executable.
 
-Output: `build-portable/gzstd`, ~60–80 MB.
+Output: `build-portable/gzstd`, ~12-15 MB (60-80 MB through v0.18.75, with nvCOMP in it).
 
 **Runtime requirements on target:**
 - glibc ≥ 2.28 from v0.18.10 (RHEL/Rocky/Alma 8+, Debian 10+, Ubuntu 18.10+, Fedora 29+). v0.18.9 and earlier need 2.29 and stop with "version `GLIBC_2.29' not found" on RHEL 8.
 - NVIDIA driver — optional. Since v0.13.55 NVML is loaded via dlopen at runtime, so the binary starts (and runs CPU-only) on machines without any NVIDIA driver. With a driver present, GPU paths work as usual.
-- For the GPU paths, a GPU of compute capability 7.0 or newer: Volta (V100) and later. nvCOMP 5.2 carries no code for anything older, and gzstd's own kernels are built for the same range. Older cards, such as Pascal (GTX 10xx, P100), are treated as absent: gzstd runs on the CPU without starting CUDA, and `--gpu-only` refuses with exit 2 and names the card (v0.17.77). A build made with CUDA 13 raises the floor to 7.5 (Turing), because CUDA 13 cannot compile for Volta.
-- That's it. No CUDA, no nvCOMP, no Python, no nothing.
+- For the GPU paths, a GPU of compute capability 6.1 or newer: Pascal (GTX 10xx, TITAN X/Xp, Quadro P) and later, since v0.19.0 (7.0, Volta, through v0.18.75, where nvCOMP 5.2 set the floor). A Pascal card needs NVIDIA's 580 driver branch or older, the last to support it (and, like every card, 525 or newer, the minimum for the release's CUDA 12 runtime). Older cards, such as Maxwell (GTX 9xx) and the 6.0 P100, are treated as absent: gzstd runs on the CPU without starting CUDA, and `--gpu-only` refuses with exit 2 and names the card (v0.17.77). A build made with CUDA 13 raises the floor to 7.5 (Turing), because CUDA 13 compiles for neither Pascal nor Volta.
+- That's it. No CUDA toolkit, no Python, no nothing.
 
 **Customizing:**
 
 ```bash
-# pin a specific nvCOMP version
-scripts/build-portable.sh --nvcomp-version 5.1.0.6
-
-# target CUDA 13 instead of 12
-scripts/build-portable.sh --cuda-major 13
-
-# use a different base image (e.g., target older glibc)
+# use a different base image (another CUDA, or an older glibc)
 scripts/build-portable.sh --base-image nvidia/cuda:12.6.0-devel-ubuntu18.04
 
 # rebuild from scratch
 scripts/build-portable.sh --clean
 
-# re-download nvCOMP (don't use cache)
+# re-download zstd (don't use cache)
 scripts/build-portable.sh --no-cache
 
 scripts/build-portable.sh --help
 ```
-
-**Why nvCOMP from NVIDIA's CDN, not conda-forge:**
-conda-forge's `libnvcomp` package omits the static archive. NVIDIA's official redistributable tarball at https://developer.download.nvidia.com/compute/nvcomp/redist/ includes both the `.so` and `libnvcomp_static.a` (~57 MB containing CUDA kernel code).
 
 ### Automated release builds (GitHub Actions)
 
@@ -179,9 +172,9 @@ git push origin v0.13.2
 
 The workflow:
 1. Checks out the repo on `ubuntu-22.04`
-2. Restores the cached nvCOMP tarball (key includes the version, so a bump invalidates automatically)
+2. Restores the cached zstd source tarball (key includes the version and checksum)
 3. Runs `scripts/build-portable.sh`
-4. Smoke-tests the binary (CPU round-trip — GitHub-hosted runners don't have GPUs)
+4. Smoke-tests the binary: it must report the GPU backend, then CPU round trips (GitHub-hosted runners don't have GPUs)
 5. Packages `gzstd-<version>-linux-x86_64.tar.gz` with the binary + LICENSE + CHANGELOG.md
 6. Generates a SHA-256 checksum file
 7. On tag push: attaches both files to the GitHub release (creates the release if needed, with auto-generated release notes)
@@ -189,47 +182,36 @@ The workflow:
 
 Required repo settings: under Settings → Actions → General → Workflow permissions, "Read and write permissions" must be enabled (so the workflow can publish releases).
 
-### Installing (bundling shared libs)
-
-When `BUILD_STATIC` is ON and nvCOMP is shared, use the install target to bundle `libnvcomp.so` alongside the binary:
+### Installing
 
 ```bash
-cmake --install build --prefix ./dist
+cmake --install build --prefix ./dist        # dist/bin/gzstd
 ```
 
-This produces:
-
-```
-dist/
-  bin/
-    gzstd              # the binary
-    libnvcomp.so.5     # symlink -> libnvcomp.so.5.x.x
-    libnvcomp.so.5.x.x # real shared library
-```
-
-Copy the entire `dist/bin/` directory to the target machine. The `$ORIGIN` RPATH ensures the binary finds `libnvcomp.so.5` next to itself.
+Only the binary is installed.  Through v0.18.75 a static build against a shared-only nvCOMP
+copied `libnvcomp.so` beside it here; nothing needs bundling now.
 
 ### CPU-Only Build
 
 ```bash
-cmake -B build-cpu -DUSE_NVCOMP=OFF
+cmake -B build-cpu -DUSE_GPU=OFF
 cmake --build build-cpu -j$(nproc)
 ```
 
 No CUDA or GPU dependencies required.  Build it in its own directory, `build-cpu`, next to the GPU
-build in `build`: reconfiguring `build` with `-DUSE_NVCOMP=OFF` turns the GPU build into a CPU-only
-one.  Run its tests with `./gzstd-test.sh ./build-cpu/gzstd`.  `USE_NVCOMP=OFF` compiles a few dozen
+build in `build`: reconfiguring `build` with `-DUSE_GPU=OFF` turns the GPU build into a CPU-only
+one.  Run its tests with `./gzstd-test.sh ./build-cpu/gzstd`.  `USE_GPU=OFF` compiles a few dozen
 conditional regions the other way, so `RELEASING.md` requires BOTH builds before a tag.
 
 ### Choosing the zstd and libacl a build uses
 
 A build compiles against whichever zstd and libacl CMake finds first, and that may not be the
 pair you meant -- an older system zstd, or one from a different conda env.  Configure from the
-same environment for every build directory (with conda: activate the env that holds zstd and
-nvCOMP, or set `CONDA_PREFIX` to it on the command line), and check what was picked up:
+same environment for every build directory (with conda: activate the env that holds zstd, or
+set `CONDA_PREFIX` to it on the command line), and check what was picked up:
 
 ```bash
-cmake -B build-cpu -DUSE_NVCOMP=OFF 2>&1 | grep -E 'Zstd|ACL'
+cmake -B build-cpu -DUSE_GPU=OFF 2>&1 | grep -E 'Zstd|ACL'
 #   -- Zstd found (manual): /path/to/env/lib/libzstd.so
 #   -- ACL/xattr support: enabled (/usr/lib/x86_64-linux-gnu/libacl.so)
 grep -E '^(ZSTD|ACL)_(LIBRARY|INCLUDE_DIR)' build-cpu/CMakeCache.txt
@@ -248,7 +230,7 @@ fails at run time (`apt install libacl1-dev` or `dnf install libacl-devel`).
   `$CONDA_PREFIX`, `$ZSTD_ROOT` and `$ZSTD_PREFIX`, then `libzstd.pc`.  To name one exactly and
   skip all of that:
   ```bash
-  cmake -B build-cpu -DUSE_NVCOMP=OFF -DGZSTD_ZSTD_EXPLICIT=ON \
+  cmake -B build-cpu -DUSE_GPU=OFF -DGZSTD_ZSTD_EXPLICIT=ON \
         -DZSTD_INCLUDE_DIR=/path/to/zstd/include -DZSTD_LIBRARY=/path/to/zstd/lib/libzstd.so
   ```
   (Give both; for a source tree, `zstd-1.6.0/lib` and `zstd-1.6.0/lib/libzstd.a` -- see the
@@ -283,8 +265,8 @@ the same from any shell.
 ## Conda Environment Example
 
 ```bash
-conda create -n gzstd -c conda-forge zstd nvcomp cudatoolkit
-conda activate gzstd
+conda create -n gzstd -c conda-forge zstd cuda-nvcc cuda-cudart-dev
+conda activate gzstd                 # or use a system CUDA toolkit: CMake finds nvcc on PATH
 cmake -B build
 cmake --build build -j$(nproc)
 ```
@@ -300,10 +282,11 @@ scp -r dist/bin/ user@target:~/gzstd/
 **Option 2: Manual copy**
 ```bash
 scp build/gzstd user@target:~/gzstd/
-scp $CONDA_PREFIX/lib/libnvcomp.so.5 user@target:~/gzstd/
 ```
 
-Both options work because the binary's RPATH includes `$ORIGIN`.
+A shared build still needs the target to have the zstd and CUDA runtime it linked (`ldd
+build/gzstd`); a library copied next to the binary is found, because its RPATH includes `$ORIGIN`.
+The static build (above) needs neither.
 
 ## Verifying the Build
 

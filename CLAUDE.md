@@ -11,10 +11,10 @@ cmake --build build -j$(nproc)
 ```
 
 Key CMake options:
-- `USE_NVCOMP` (default: ON) — GPU backend via NVCOMP/CUDA; auto-disables if unavailable
+- `USE_GPU` (default: ON) — GPU backend: gzstd's own CUDA kernels (`gzenc.cu`, `gzdec.cu`, `gpuverify.cu`); auto-disables without the CUDA toolkit and nvcc. No nvCOMP since v0.19.0; the old name `USE_NVCOMP` still works, with a deprecation warning
 - `BUILD_STATIC` (default: OFF) — static linking for portable binaries
 
-For deployment with bundled nvCOMP:
+To install the binary (nothing needs bundling beside it):
 ```bash
 cmake --install build --prefix ./dist
 ```
@@ -25,7 +25,7 @@ See `BUILD.md` for conda setup and static linking details.
 
 `RELEASING.md` is the pre-tag checklist. Tagging *is* deployment (a `v*` tag triggers the
 Actions portable build and hosts auto-install), so there is no staging step. Most
-importantly: **build BOTH configurations** — `USE_NVCOMP=ON` and `USE_NVCOMP=OFF` — before
+importantly: **build BOTH configurations** — `USE_GPU=ON` and `USE_GPU=OFF` — before
 tagging. The CPU-only build is the one nobody compiles and it has hidden two separate
 defects, including four versions where it did not compile at all.
 
@@ -33,7 +33,7 @@ defects, including four versions where it did not compile at all.
 
 ```bash
 ./gzstd-test.sh ./build/gzstd         # the default run
-./gzstd-test.sh ./build-cpu/gzstd     # CPU-only build (USE_NVCOMP=OFF) — cheap, ~2-3 min
+./gzstd-test.sh ./build-cpu/gzstd     # CPU-only build (USE_GPU=OFF) — cheap, ~2-3 min
 ./gzstd-test.sh -e ./build/gzstd      # OPT-IN, see below
 scripts/zstd-matrix.sh                # older zstd releases, 1.4.4-1.5.7 (RELEASING 4c)
 ```
@@ -63,7 +63,7 @@ extensive gate is `if $EXTENSIVE; then … fi` and none exclude, so running both
 default's tests for another 10-20 min of nothing.
 
 **The CPU-only run is orthogonal to both** — a different *binary*, not a smaller test
-selection. `USE_NVCOMP=OFF` compiles ~50 conditional regions the other way, which no number
+selection. `USE_GPU=OFF` compiles ~50 conditional regions the other way, which no number
 of tests against the GPU build can reach. It is also the cheapest of the three, and the
 configuration where defects hide.
 
@@ -109,7 +109,7 @@ INPUT → [Reader] → [TaskQueue] → [CPU workers / GPU workers] → [ResultSt
 | Mode | Entry point | Workers |
 |------|-------------|---------|
 | CPU-only | `compress_cpu_mt` | N CPU threads, `ZSTD_compress2` per frame |
-| GPU | `compress_nvcomp` | batched nvCOMP + optional CPU hybrid |
+| GPU | `compress_gpu` | batched GPU encoder (gzenc.cu) + optional CPU hybrid |
 | Hybrid | same, `HybridSched` decides | adaptive CPU/GPU split per frame |
 
 ### Decompression paths
@@ -117,7 +117,7 @@ INPUT → [Reader] → [TaskQueue] → [CPU workers / GPU workers] → [ResultSt
 | Mode | Entry point | Workers |
 |------|-------------|---------|
 | CPU-only | `decompress_cpu_mt` | N CPU threads, `ZSTD_decompress` per frame |
-| GPU | `decompress_nvcomp` | batched nvCOMP + CPU rescue for failed frames |
+| GPU | `decompress_gpu` | batched GPU decoder (gzdec.cu) + CPU rescue for failed frames |
 | Seek-extract | `tarx::build_seek_plan` + `seek_feed` | `-d --tar ARCHIVE MEMBER...` on an indexed archive: preads + decompresses only the frames the selection touches |
 
 Frames with compression ratio < 2% (trivially compressed) are always routed to CPU to avoid PCIe D2H cost.
