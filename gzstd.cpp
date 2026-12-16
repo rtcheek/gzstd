@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.0";
+static constexpr const char * GZSTD_VERSION = "0.19.1";
 //
 // Architecture overview:
 //
@@ -1193,6 +1193,9 @@ public:
     if (fh_) { gz_gds_api().HandleDeregister(fh_); fh_ = nullptr; }
   }
   bool valid() const { return fh_ != nullptr; }
+  GzCUfileHandle_t handle() const { return fh_; }
+  // A detached caller can still enter cuFile with this handle.
+  void abandon() { fh_ = nullptr; }
 
   // Both return the byte count, or -1.  `dev_off` is a byte offset INTO the
   // registered device buffer, which is why the base pointer must be the one
@@ -1213,7 +1216,7 @@ private:
 // is both correct and the cheap arrangement.  Only ever touched by --gds-only.
 static GdsFile g_gds_input;
 #ifdef GZSTD_GPU
-static bool gz_gds_close_bounded(GdsFile & f, int verbosity);   // with GzGpuCallWatch
+static bool gz_gds_close_bounded(GdsFile & f, int verbosity, bool reclaimed = false);
 #endif
 // --gds-only -t: verify an archive with the payload never entering host memory.
 // NVMe -> VRAM (cuFileRead) -> GPU decode in VRAM -> device-side XXH64
@@ -1395,7 +1398,7 @@ static bool gds_frame_extent_matches(int fd, uint64_t off, uint64_t claimed,
 // offsets, wrong file, no error.  The two descriptors also leaked per input.
 //
 // Deregister before closing: the cuFile handle refers to the descriptor.
-static void gds_decomp_read_close(int verbosity)
+static void gds_decomp_read_close(int verbosity, bool reclaimed = false)
 {
   // PER-INPUT DIAGNOSTICS, reset with the transaction they describe.  These were
   // process-lifetime counters, so `-vv -t --gds-only A.zst B.zst` printed B's
@@ -1416,9 +1419,12 @@ static void gds_decomp_read_close(int verbosity)
   g_gds_read_active.store(false, std::memory_order_release);
   g_gds_verify_active.store(false, std::memory_order_release);
   // Bounded (gz_gds_close_bounded): given up on, its descriptor stays open.
-  if (!gz_gds_close_bounded(g_gds_input, verbosity)) g_gds_verify_fd = -1;
+  if (!gz_gds_close_bounded(g_gds_input, verbosity, reclaimed)) g_gds_verify_fd = -1;
   if (g_gds_verify_fd >= 0)       { ::close(g_gds_verify_fd);       g_gds_verify_fd = -1; }
-  if (g_gds_verify_plain_fd >= 0) { ::close(g_gds_verify_plain_fd); g_gds_verify_plain_fd = -1; }
+  if (g_gds_verify_plain_fd >= 0) {
+    if (!reclaimed) ::close(g_gds_verify_plain_fd);
+    g_gds_verify_plain_fd = -1;
+  }
 }
 static std::atomic<uint64_t> g_gds_verify_frames{0};
 static std::atomic<uint64_t> g_gds_verify_bytes{0};
@@ -2795,7 +2801,27 @@ static const size_t DEFAULT_GPU_STREAMS = 2;
 // Its frames are whole decompressed chunks delivered one at a time so the writer
 // can drain frame N while N+1 transfers; extra streams add contention and
 // out-of-order delivery against that, with no phase left to overlap.
-static const size_t DEFAULT_GPU_DECOMP_STREAMS = 1;
+// TWO SINCE v0.19.1, ON ONE OR TWO CARDS: THE STREAMS NOW PIPELINE.  Those
+// figures are streams taking turns on one worker, each batch completed before
+// the next was taken.  The decoder now leaves a batch launched and completes it
+// after the next one is uploaded and launched (gpu_decomp_worker, THE PIPELINE),
+// so a card copies one batch back while it decodes the next.  MEASURED, 8-H100
+// server, a cached 24 GiB archive (64 GiB out) to /dev/null, --gpu-only:
+//   cards     1            2            3            4
+//   s1    5.65-5.77    4.08-4.26    3.64-4.09    4.50-4.94
+//   s2    3.65-3.67    3.21-3.38    3.78-4.43    4.58-5.17
+// and the default hybrid on one card: 4 CPUs 5.58-5.75 -> 4.27-4.30, 8 CPUs
+// 3.97 -> 3.84-3.86.  FROM THREE CARDS UP, ONE STREAM STILL (apply_backend_defaults,
+// GZ_DEC_PIPELINE_MAX_CARDS).  Each card's copy-back then overlaps the others',
+// so frames wait for the writer's order in registered output slots: ~190-250
+// slots against ~30 at one stream, each paid to register (~8 ms with cards
+// registering at once) and again at exit (200 slots: 0.85 s from exit_group to
+// reaped against 0.35 s for the contexts alone).  Huge-page frame memory would
+// cut both (three cards at s2 3.20-3.23 s), but FrameMem's plain-page default
+// stands -- see its note.  -t keeps no output and pipelines at any count
+// (DEFAULT_GPU_STREAMS): one card 4.54-4.76 -> 3.59, three 3.14-3.20 -> 2.79-2.82.
+static const size_t DEFAULT_GPU_DECOMP_STREAMS = 2;
+static const int    GZ_DEC_PIPELINE_MAX_CARDS  = 2;
 // ONE GPU'S COMPRESS TAKES UP TO SIX STREAMS (v0.18.36): staged, and --gpu-only
 // on one device.  A staged batch is read,
 // launched and drained on its own stream, and at two streams the GPU idles in
@@ -4726,7 +4752,8 @@ static void print_help()
 "  --gpu-batch N       GPU subchunks per stream (default: tuned per GPU\n"
 "                      from a start chosen by frame size)\n"
 "  --gpu-streams N     CUDA streams per device (default: 2 to compress,\n"
-"                      up to 6 on one GPU from 4 GiB; 1 to decompress)\n"
+"                      up to 6 on one GPU from 4 GiB; 2 to decompress\n"
+"                      on one or two GPUs, 1 on more)\n"
 "  --gpu-devices N     number of GPUs (0 = auto)\n"
 "  --gpu-order O       cuda (default) | ranked: rank all GPUs by load first\n"
 "  --gpu-mem-frac X    fraction of free VRAM per device (default: 0.60)\n";
@@ -6349,12 +6376,16 @@ static void print_help_long()
 "     batch=X (requested N, ...)`).\n"
 "\n"
 "  --gpu-streams N\n"
-"     CUDA streams per device.  Default: 2 to compress and 1 to\n"
-"     decompress; a compress on ONE GPU of 4 GiB or more (staged, or\n"
-"     --gpu-only) takes up to 6, each stream past the second only\n"
-"     while it still fits a batch of 8 frames in VRAM.  More streams\n"
-"     = more overlap of reads, kernels and copies, at the cost of\n"
-"     linearly more VRAM.  A given N is used as given.\n"
+"     CUDA streams per device.  Default: 2 to compress and to test;\n"
+"     a compress on ONE GPU of 4 GiB or more (staged, or --gpu-only)\n"
+"     takes up to 6, each stream past the second only while it still\n"
+"     fits a batch of 8 frames in VRAM.  A decompress takes 2 on one\n"
+"     or two GPUs -- a card copies one batch back while it decodes the\n"
+"     next -- and 1 on three or more, where the cards' copies overlap\n"
+"     each other and frames wait longer for their turn in the output\n"
+"     (one stream also for --gds-only and --direct-stage).  More\n"
+"     streams = more overlap of reads, kernels and copies, at the cost\n"
+"     of linearly more VRAM.  A given N is used as given.\n"
 "\n"
 "  --gpu-devices N\n"
 "     Number of GPUs to use.  0 = auto: all available GPUs, except that\n"
@@ -18456,13 +18487,23 @@ public:
   bool wait_for_batch_or_cap(size_t target)
   {
     std::unique_lock<std::mutex> lk(m_);
-    cv_.wait(lk, [&] {
-      return done_
-          || q_.size() >= target
-          || (max_depth_ > 0 && q_.size() >= max_depth_)
-          || (max_bytes_ > 0 && !q_.empty() && queued_bytes_ >= max_bytes_);
-    });
+    cv_.wait(lk, [&] { return done_ || q_.size() >= target || at_capacity_locked(); });
     return !(q_.empty() && done_);
+  }
+  // Would wait_for_batch_or_cap(target) return at once, and with work?  For a GPU
+  // decode worker that holds a launched batch (v0.19.1), which may not wait: the
+  // frames that would fill the queue can be waiting on the reader's memory, which
+  // that batch holds until it is delivered.  A snapshot: `ready` permits only a
+  // non-blocking pop, since another worker can take the frames first -- a
+  // blocking wait after it could then wait on this worker's own batch (Codex
+  // review).
+  enum class BatchReadiness { would_wait, ready, drained };
+  BatchReadiness batch_or_cap_ready(size_t target)
+  {
+    std::lock_guard<std::mutex> lk(m_);
+    if (done_ && q_.empty()) return BatchReadiness::drained;
+    return done_ || q_.size() >= target || at_capacity_locked()
+         ? BatchReadiness::ready : BatchReadiness::would_wait;
   }
 
   // Non-blocking batch pop that ALSO wakes a producer blocked on a bounded queue
@@ -18880,6 +18921,7 @@ struct GzPinnedSlots {
   size_t   slots = 0;        // slots registered, ever
   bool     refused = false;  // a registration failed, or a slot moved: stop
   const char * why = nullptr; // why refused, for -vv (a static string)
+  std::atomic<uint64_t> reg_ns{0};   // summed time in the allocation and cudaHostRegister, for -vv
 };
 static GzPinnedSlots & g_pinned_slots = *new GzPinnedSlots;   // leaked: see above
 
@@ -18936,15 +18978,27 @@ static FrameBuf gz_pinned_out_slot() {
     GzPinnedSlot * ns = nullptr;
     bool ok = false;
     const char * why = "out of host memory";
+    const uint64_t reg_t0 = now_ns();
     try {
       ns = new GzPinnedSlot;
       ns->v.reserve(GZ_PINNED_SLOT_BYTES);
       ns->base = ns->v.data();
       ns->bytes = ns->v.capacity();
+      // FAULT THE PAGES IN FIRST, with ordinary writes (v0.19.1).  FrameMem hands
+      // out a fresh mapping, and cudaHostRegister faulting 4096 pages itself is
+      // serialised across the process: MEASURED, 16 MiB slots registered by four
+      // threads at once (one per card, the way the decoders do) cost 50-60 ms a
+      // slot, against 15 ms with this loop first.  MADV_POPULATE_WRITE takes the
+      // driver's slow path too (43-47 ms).  Four cards' pipelined decoders spent
+      // 6.4 s of thread time here on a 64 GiB run; one card, which registers two
+      // or four slots, pays ~3 ms more a slot and does not notice.
+      for (size_t o = 0; o < ns->bytes; o += 4096)
+        static_cast<volatile char *>(ns->base)[o] = 0;
       const cudaError_t st = cudaHostRegister(ns->base, ns->bytes, cudaHostRegisterPortable);
       ok = st == cudaSuccess;
       if (!ok) { why = cudaGetErrorString(st); (void)cudaGetLastError(); }
     } catch (...) {}
+    P.reg_ns.fetch_add(now_ns() - reg_t0, std::memory_order_relaxed);
     if (!ok) {
       delete ns;                              // never registered: FrameMem may have it
       std::lock_guard<std::mutex> lk(P.m);
@@ -18965,6 +19019,10 @@ static FrameBuf gz_pinned_out_slot() {
 static std::string gz_pinned_slot_summary() {
   std::lock_guard<std::mutex> lk(g_pinned_slots.m);
   std::string s = std::to_string(g_pinned_slots.slots) + " in the process";
+  char ms[48];
+  std::snprintf(ms, sizeof ms, ", %.0f ms registering",
+                double(g_pinned_slots.reg_ns.load(std::memory_order_relaxed)) / 1e6);
+  s += ms;
   if (g_pinned_slots.refused)
     s += std::string(" (registration stopped: ")
          + (g_pinned_slots.why ? g_pinned_slots.why : "unknown") + ")";
@@ -19756,6 +19814,24 @@ public:
   // clamped to the budget, so a batch larger than the whole throttle still runs.
   //
   // Lock order as acquire_or_overdraft: m_ -> queue lock, inside `urgent`.
+  // acquire_batch_or_head's no-wait half (v0.19.1): the whole batch's permits if
+  // they are free now, else none (0).  For a GPU decode worker holding a launched
+  // batch, which must not wait for permits that batch's own delivery would free.
+  int try_acquire_batch(int n) {
+    if (n <= 0 || disabled_) return n;
+    std::lock_guard<std::mutex> lk(m_);
+    if (done_) return n;                   // as acquire_batch_or_head: shutdown takes nothing
+    const int full = std::min(n, max_);
+    if (permits_ < full) return 0;
+    permits_ -= full;
+    const int observed = max_ - permits_;
+    int prev = peak_in_flight_.load(std::memory_order_relaxed);
+    while (observed > prev &&
+           !peak_in_flight_.compare_exchange_weak(prev, observed,
+                                                  std::memory_order_relaxed)) {}
+    return full;
+  }
+
   template <class Pred>
   int acquire_batch_or_head(int n, Pred urgent) {
     if (n <= 0 || disabled_) return n;
@@ -31942,6 +32018,16 @@ static inline cudaError_t gz_dec_async(const void * const * d_in, const size_t *
   }
   return cudaSuccess;
 }
+// GZSTD_DEBUG_DEC_PIPELINE=0: finish every GPU decode batch before taking the
+// next (the serial path before v0.19.1) -- the A/B in one binary.
+static bool gz_dec_pipeline_on()
+{
+  static const bool v = [] {
+    const char * e = std::getenv("GZSTD_DEBUG_DEC_PIPELINE");
+    return !(e && e[0] == '0');
+  }();
+  return v;
+}
 // The device content-checksum kernel (gpuverify.cu), which the pool decoder
 // shares with the streaming decompressor (v0.18.69).
 extern "C" void gzx_launch_xxh64(const void * base, size_t stride,
@@ -32409,11 +32495,18 @@ struct GzGpuOnlyInitScope {
 // Given up on, the helper is left behind -- it owns the handle, moved out of f
 // before it starts -- and false comes back: the caller then KEEPS the descriptor open
 // (forgets it), so a deregistration that returns late can never reach a reused
-// descriptor number.  A handle never registered: true, at once.  No thread for
-// the helper: here, untimed.
-static bool gz_gds_close_bounded(GdsFile & f, int verbosity)
+// descriptor number. A reclaimed decode can still have an outstanding call or
+// issue one against its saved handle, so keep both the registration and the fd.
+// A handle never registered returns true immediately.
+static bool gz_gds_close_bounded(GdsFile & f, int verbosity, bool reclaimed)
 {
   if (!f.valid()) return true;
+  if (reclaimed) {
+    // The worker has a snapshot of the handle and can still issue I/O against
+    // it. Leave the registration live and tell the caller to retain its fd.
+    f.abandon();
+    return false;
+  }
   const GzGpuCallWatchP w = std::make_shared<GzGpuCallWatch>();
   // A later input can close/reuse f while this helper is still in the driver.
   // Keep the pending handle private: neither a second deregistration nor a
@@ -51829,22 +51922,46 @@ static size_t gds_decomp_temp_for(size_t nb, size_t max_decomp)
 // An abandoned worker may return from CUDA at any later time -- after the queue,
 // result store and throttle it was handed have been destroyed -- and the only
 // thing it may legally touch then is this object.
+// TWO BATCHES A DEVICE (v0.19.1).  The worker takes and launches its next batch
+// while the one before it is still decoding or downloading (gpu_decomp_worker's
+// pipeline), so a device can hold two batches at once.  A reclaim takes BOTH --
+// the device is retired either way -- and the deadline is the earlier of theirs.
+static constexpr int GZ_DECOMP_INFLIGHT = 2;
 struct GzDecompInflight {
   std::mutex            m;
-  std::vector<Task> *   batch     = nullptr;   // the worker's live batch, null when idle
-  size_t *              delivered = nullptr;   // frames of it already pushed
+  struct Batch {
+    std::vector<Task> * batch     = nullptr;   // the worker's live batch, null when idle
+    size_t *            delivered = nullptr;   // frames of it already pushed
+    uint64_t            submit_ns = 0;         // when this batch went to the device
+    // THE BATCH BEFORE ITS LAUNCH (v0.18.64): published from the moment it is
+    // taken, not from the kernel launch, so its buffers, pinned memory and upload
+    // -- calls a driver that stops answering never returns from -- are reclaimable
+    // too.  While `prep`, the deadline is gz_gpu_prep_limit_secs() from `prep_ns`;
+    // at the launch it becomes the batch deadline from submit_ns, as before.
+    bool                prep      = false;
+    uint64_t            prep_ns   = 0;
+    bool                active    = false;
+    bool                demoted   = false;     // past its no-intake deadline (v0.19.1)
+    void clear() { *this = Batch{}; }
+  };
+  Batch                 b[GZ_DECOMP_INFLIGHT];
   size_t                registered_streams = 0; // streams this worker actually registered
-  uint64_t              submit_ns = 0;         // when this batch went to the device
   uint64_t              ema_ns    = 0;         // EMA of completed batch durations
-  // THE BATCH BEFORE ITS LAUNCH (v0.18.64): published from the moment it is
-  // taken, not from the kernel launch, so its buffers, pinned memory and upload
-  // -- calls a driver that stops answering never returns from -- are reclaimable
-  // too.  While `prep`, the deadline is gz_gpu_prep_limit_secs() from `prep_ns`;
-  // at the launch it becomes the batch deadline from submit_ns, as before.
-  bool                  prep      = false;
-  uint64_t              prep_ns   = 0;
-  bool                  active    = false;
+  // THE WORKER HOLDS FRAMES OR PERMITS THE REGISTRY DOES NOT (v0.19.1; Codex
+  // review).  With a batch pending, the worker reserves permits and pops its next
+  // batch before publishing it, and hands a batch back to the queue after
+  // unpublishing it.  A reclaim then would retire the device with those frames
+  // in the worker's hands: it parks at its next check holding them, and the
+  // writer waits forever.  So the reclaimer may demote but not take while this is
+  // set.  The window makes no CUDA call, so a wedged card cannot hold it open.
+  bool                  host_holds = false;
+  // A late block-rounded write could extend a successfully truncated file.
+  bool                  writing_padded_tail = false;
   bool                  reclaimed = false;     // set by the reclaimer; one-way
+  bool any_active() const {
+    for (const Batch & x : b) if (x.active) return true;
+    return false;
+  }
 };
 static GzDecompInflight * const g_decomp_inflight = new GzDecompInflight[ADAPT_DL_MAX];
 // Bitmask: no new intake (deadline passed, batch still in flight).
@@ -51879,13 +51996,49 @@ static bool gz_decomp_unpublish(int device_id)
   GzDecompInflight & R = g_decomp_inflight[device_id];
   std::lock_guard<std::mutex> lk(R.m);
   if (R.reclaimed) return false;   // the reclaimer owns this batch now
-  R.active    = false;
-  R.batch     = nullptr;
-  R.delivered = nullptr;
+  for (auto & x : R.b) x.clear();
   R.registered_streams = 0;
-  R.submit_ns = 0;
-  R.prep      = false;
-  R.prep_ns   = 0;
+  R.host_holds = false;
+  R.writing_padded_tail = false;
+  // Nothing is in flight now, so nothing brakes the intake.  A worker that left
+  // while demoted used to keep the bit, and the device then took no work for the
+  // rest of the invocation, later inputs included (Codex review).
+  g_decomp_demoted.fetch_and(~(1ull << device_id), std::memory_order_relaxed);
+  return true;
+}
+// Retire one entry, under R.m, the device still the worker's: release the intake
+// brake unless the other entry crossed its deadline too (v0.19.1; Codex review).
+static void gz_decomp_retire_entry_locked(GzDecompInflight & R, int device_id, int entry)
+{
+  R.b[entry].clear();
+  if (!R.any_active()) R.registered_streams = 0;
+  for (const auto & x : R.b) if (x.demoted) return;
+  g_decomp_demoted.fetch_and(~(1ull << device_id), std::memory_order_relaxed);
+}
+// One batch handed back while the device may hold another (v0.19.1): only its
+// entry is cleared, and the worker now holds that batch's frames outside the
+// registry (host_holds) until it calls gz_decomp_host_holds(false).  The same
+// contract: false when the reclaimer took the device.
+static bool gz_decomp_unpublish_batch(int device_id, int entry)
+{
+  if (device_id < 0 || device_id >= ADAPT_DL_MAX || entry < 0) return true;
+  GzDecompInflight & R = g_decomp_inflight[device_id];
+  std::lock_guard<std::mutex> lk(R.m);
+  if (R.reclaimed) return false;
+  gz_decomp_retire_entry_locked(R, device_id, entry);
+  R.host_holds = true;
+  return true;
+}
+// Mark the start or end of a window in which the worker holds frames or permits
+// outside the registry (GzDecompInflight::host_holds).  False when the reclaimer
+// took the device first, and the caller then parks without touching the run.
+static bool gz_decomp_host_holds(int device_id, bool holds)
+{
+  if (device_id < 0 || device_id >= ADAPT_DL_MAX) return true;
+  GzDecompInflight & R = g_decomp_inflight[device_id];
+  std::lock_guard<std::mutex> lk(R.m);
+  if (R.reclaimed) return false;
+  R.host_holds = holds;
   return true;
 }
 
@@ -52319,17 +52472,33 @@ static void gpu_decomp_worker(
     }
     gz_decomp_park_forever();
   };
-  // Linearise run accesses and a frame's delivery with reclaim.  The old code pushed the result
-  // and released its zero-copy input before taking R.m to advance `delivered`.
-  // A deadline scan in that gap copied the same frame from a released block and
-  // re-enqueued it, racing a use-after-free and a duplicate sequence number.
-  auto rc_commit_delivery = [rc_slot](auto && commit) {
-    if (!rc_slot) { commit(); return; }
-    {
-      std::unique_lock<std::mutex> lk(rc_slot->m);
-      if (!rc_slot->reclaimed) { commit(); return; }
-    }
+  // Serialise access to the run with reclaim whenever a batch can still be
+  // taken. Release the lock before CUDA calls and before any intake wait.
+  auto rc_lock_run = [rc_slot](bool batch_can_be_reclaimed) -> std::unique_lock<std::mutex> {
+    if (!rc_slot || !batch_can_be_reclaimed) return {};
+    std::unique_lock<std::mutex> lk(rc_slot->m);
+    if (!rc_slot->reclaimed) return lk;
+    lk.unlock();
     gz_decomp_park_forever();
+  };
+  // Publishing the result, releasing its input and advancing the watermark
+  // must be one transaction with the reclaimer's copy of the undelivered tail.
+  auto rc_commit_delivery = [&](auto && commit) {
+    auto lk = rc_lock_run(true);
+    commit();
+  };
+  auto rc_claim_fatal = [&] {
+    if (!gz_decomp_unpublish(device_id)) gz_decomp_park_forever();
+  };
+  auto requeue_undelivered = [&](std::vector<Task> & batch) {
+    try {
+      queue->re_enqueue(batch);
+    } catch (...) {
+      // Deque insertion can fail after moving part of the batch. The outer
+      // rescue cannot retry those moved-from Tasks.
+      die("out of memory handing a failed GPU batch back to the CPU; "
+          "the output is incomplete");
+    }
   };
   const size_t stream_count = std::max<size_t>(1, (size_t)opt.gpu_streams);
   bool device_check_reported = false;
@@ -52364,6 +52533,9 @@ static void gpu_decomp_worker(
     bool   gds_only = false;
     bool   gds_read = false;      // staged read side: --gds-only (cuFile) or --direct-stage
     bool   dstage = false;        // --direct-stage: O_DIRECT pread -> pinned lane -> H2D, NO cuFile
+    GzCUfileHandle_t gds_input_handle = nullptr;
+    GzCUfileHandle_t gds_output_handle = nullptr;
+    int gds_plain_fd = -1;
     std::vector<void *> h_dstage; // pinned host lanes, one per staged-read thread (lazily sized)
     size_t h_dstage_n = 0;        // lanes actually pinned
     size_t h_dstage_slot_bytes = 0;
@@ -52403,6 +52575,52 @@ static void gpu_decomp_worker(
     // batches.  Allocated through the global pinned-RAM budget (--pinned).
     void * h_decomp_pinned = nullptr;
     size_t h_decomp_pinned_bytes = 0;
+
+    // ---- A BATCH LAUNCHED AND NOT YET COMPLETED (v0.19.1) ----
+    // The worker launches this context's batch, then finishes the OTHER
+    // context's (download and deliver) while this one decodes, and finishes this
+    // one after launching the next.  What the launch leaves for the completion
+    // lives here, since the two no longer run back to back (complete_batch).
+    int    rc_i    = -1;                 // its GzDecompInflight entry, -1 when none
+    bool   pending = false;              // launched; complete_batch() still owed
+    std::vector<size_t> pb_comp_sizes, pb_seqs;
+    uint64_t pb_t0 = 0, pb_kern_t0 = 0;
+    double pb_h2d_ms = 0;
+    bool   pb_staged = false;
+    // The statuses, sizes and checksums are queued straight behind the decode
+    // into these PINNED arrays: a copy into pageable memory holds the thread
+    // until the decode is done, which would end the overlap before it began.
+    // 16 bytes a frame, outside the --pinned budget (the path needs them, as
+    // --direct-stage needs its lanes).  A refusal leaves this context serial.
+    bool   pb_meta_queued = false;
+    int *          p_statuses = nullptr;
+    size_t *       p_actual   = nullptr;
+    unsigned int * p_ck       = nullptr;
+    size_t         p_cap      = 0;
+    bool           p_refused  = false;
+    bool ensure_meta_pinned(size_t frames) {
+      if (frames <= p_cap) return true;
+      if (p_refused) return false;
+      free_meta_pinned();
+      const size_t n = std::max(frames, GZ_DEC_MAX_BATCH);
+      if (cudaHostAlloc((void **)&p_statuses, n * sizeof(int), cudaHostAllocDefault) != cudaSuccess
+          || cudaHostAlloc((void **)&p_actual, n * sizeof(size_t), cudaHostAllocDefault) != cudaSuccess
+          || cudaHostAlloc((void **)&p_ck, n * sizeof(unsigned int), cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();               // handled: this context stays serial
+        free_meta_pinned();
+        p_refused = true;
+        return false;
+      }
+      p_cap = n;
+      return true;
+    }
+    // Only where nothing of this context is in flight: a batch's copies land here.
+    void free_meta_pinned() {
+      if (p_statuses) { cudaFreeHost(p_statuses); p_statuses = nullptr; }
+      if (p_actual)   { cudaFreeHost(p_actual);   p_actual = nullptr; }
+      if (p_ck)       { cudaFreeHost(p_ck);       p_ck = nullptr; }
+      p_cap = 0;
+    }
 
     // Recycled host output buffers for D2H readback.  Avoids a fresh
     // make_shared (+ a full-frame minor-fault storm) per frame on every batch
@@ -53258,17 +53476,812 @@ static void gpu_decomp_worker(
     device_tune_set_streams(tune, ctxs.size());
     if (sched && tune) sched->set_gpu_batch_size(tune->batch_size.load(), device_id);
 
+    int stall_launches = 0;   // this device's launches, for GZSTD_DEBUG_DECOMP_STALL's Nth
+    int stall_intakes  = 0;   // and its intakes with a batch pending (:intake)
     while (true) {
       bool submitted_any = false;
+      // ---- THE SECOND HALF OF A BATCH (v0.19.1) ----
+      // Wait for its decode, read its statuses, download and deliver its frames,
+      // retire it.  This ran straight after the launch, in the batch body below;
+      // it is a callable now because the pipeline runs it for the PREVIOUS batch
+      // after launching the next one, so the download of one overlaps the decode
+      // of the other (see DecompStreamCtx::pending).  What the launch computed
+      // for it comes from the context.
+      auto complete_batch = [&](DecompStreamCtx & C) {
+        C.pending = false;
+        std::vector<size_t> & batch_comp_sizes = C.pb_comp_sizes;
+        std::vector<size_t> & batch_seqs       = C.pb_seqs;
+        const uint64_t batch_t0     = C.pb_t0;
+        const uint64_t kern_t0      = C.pb_kern_t0;
+        double         h2d_ms_v     = C.pb_h2d_ms;
+        const bool     staged_batch = C.pb_staged;
+        // Synchronize and read back results
+        checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(decomp)");
+        rc_bail_if_reclaimed();
+        uint64_t kern_elapsed_ns = (kern_t0 > 0) ? now_ns() - kern_t0 : 0;
+        double comp_ms_v = double(kern_elapsed_ns) / 1e6;
+        if (g_perf) {
+          g_perf->kernel_ns.fetch_add(kern_elapsed_ns);
+          g_perf->kernel_count.fetch_add(1);
+        }
 
-      // Quiet point: nothing of this device is in flight here (batches complete
-      // inline), so a cudaMalloc that serialises against the device costs the
-      // pipeline nothing.  Both of these are no-ops unless a dip actually took
+        // Read back statuses and actual sizes in bulk
+        uint64_t d2h_t0 = (g_perf || opt.verbosity >= V_DEBUG
+                           || C.gds_read || C.gds_only) ? now_ns() : 0;
+        uint64_t d2h_bytes_batch = 0;
+        // On C.stream, never the null stream.  Streams here are created with
+        // cudaStreamCreate (blocking), so a null-stream copy is an implicit
+        // device-wide barrier that stalls every other stream on the device —
+        // the same defect the compress drain had, and the reason extra
+        // --gpu-streams bought nothing there.
+        if (!C.pb_meta_queued) {   // else queued behind the decode, at the launch
+          checkCuda(cudaMemcpyAsync(C.h_statuses.data(), C.d_statuses,
+                                    C.filled * sizeof(int),
+                                    cudaMemcpyDeviceToHost, C.stream), "D2H statuses");
+          checkCuda(cudaMemcpyAsync(C.h_actual.data(), C.d_actual_sizes,
+                                    C.filled * sizeof(size_t),
+                                    cudaMemcpyDeviceToHost, C.stream), "D2H actual sizes");
+        }
+        // Recompute each frame's content checksum ON THE DEVICE, over the bytes
+        // the GPU decoder just produced.  Output frames sit at a uniform stride, so this
+        // is one launch per batch and no extra host traffic.  Ordered on
+        // C.stream after the decompress, and read back with the other metadata.
+        //
+        // HASH THE DECLARED SIZES, NOT d_actual_sizes.  This launch is queued
+        // BEFORE the stream synchronise below, so no status has been inspected
+        // yet -- and for a chunk the decoder failed on, its produced-size slot holds
+        // nothing we are entitled to trust.  A large or unspecified value there
+        // makes the kernel read past d_decomp_buf and raise an illegal memory
+        // access, which poisons the CUDA context before the ordinary per-chunk
+        // failure handling downstream ever runs.  h_decomp_sizes came from the
+        // frame headers on the host and is bounded by alloc_decomp by
+        // construction.  Nothing is lost: the checksum result is only ever
+        // consumed for a chunk whose status is success AND whose actual size
+        // equals its declared size, so on that path these are the same bytes.
+        bool any_content_ck = false;
+        for (size_t i = 0; i < C.filled; ++i)
+          if (C.h_has_ck[i]) { any_content_ck = true; break; }
+        // A checksumless zstd batch has nothing for this pass to validate.
+        // decoder status and produced-size checks still run below; hashing every
+        // decoded byte and copying back results that no branch can consume was
+        // pure work on foreign/stock archives built with checksums disabled.
+        const uint64_t ck_t0 = (any_content_ck && (C.gds_read || C.gds_only))
+                             ? now_ns() : 0;
+        if (any_content_ck && !C.pb_meta_queued) {
+          gzx_launch_xxh64(C.d_decomp_buf, C.alloc_decomp, C.d_decomp_sizes,
+                           C.filled, C.d_verify_ck, C.stream);
+          checkCuda(cudaGetLastError(), "gzx_xxh64 launch (decompress verify)");
+          checkCuda(cudaMemcpyAsync(C.h_verify_ck.data(), C.d_verify_ck,
+                                    C.filled * sizeof(unsigned int),
+                                    cudaMemcpyDeviceToHost, C.stream), "D2H verify checksums");
+        }
+        // EVERY --gds-only EXTENT IS PROVEN ONE WHOLE FRAME, IN VRAM (v0.18.34,
+        // ROADMAP 31).  The producer walks only checksumless frames and trusts a
+        // checksummed frame's trailer, and an entry that swallows an IDENTICAL
+        // next frame reads a trailer that matches (see dstage_one_frame, which
+        // closed this for --direct-stage on its host copy).  --gds-only has no
+        // host copy, but the frame is already in VRAM: walk its block headers
+        // there (gzx_launch_extent), on the pointers and claimed sizes the decoder was
+        // given, and read the result back with the other metadata.  The claim is
+        // never read past, so a lying size cannot send the walk out of the slot.
+        const bool walk_extents = staged_batch && !C.dstage;
+        if (walk_extents) {
+          gzx_launch_extent(C.d_comp_ptrs, C.d_comp_sizes, (int)C.filled,
+                            C.d_extent, C.stream);
+          checkCuda(cudaGetLastError(), "gzx_extent launch");
+          checkCuda(cudaMemcpyAsync(C.h_extent.data(), C.d_extent,
+                                    C.filled * sizeof(unsigned long long),
+                                    cudaMemcpyDeviceToHost, C.stream), "D2H frame extents");
+        }
+        // Pipelined, they were queued behind the decode and landed with the sync
+        // at the top, and nothing has been queued since unless the extents were
+        // (a staged batch, which does not pipeline) -- the sync is then a no-op
+        // the batch need not pay (Codex review).
+        if (!C.pb_meta_queued || walk_extents) {
+          checkCuda(cudaStreamSynchronize(C.stream), "D2H meta sync");
+          rc_bail_if_reclaimed();
+        }
+        if (C.pb_meta_queued) {
+          std::copy(C.p_statuses, C.p_statuses + C.filled, C.h_statuses.begin());
+          std::copy(C.p_actual, C.p_actual + C.filled, C.h_actual.begin());
+          if (any_content_ck)
+            std::copy(C.p_ck, C.p_ck + C.filled, C.h_verify_ck.begin());
+        }
+        // Before ANY frame of this batch is delivered or written: a dishonest
+        // table is the archive's defect -- exit 4, as the producer's walk, the
+        // trailer check and --direct-stage's host walk do.
+        if (walk_extents) {
+          for (size_t i = 0; i < C.filled; ++i) {
+            if (C.batch[i].src_off < 0) continue;
+            const unsigned long long fc = C.h_extent[i];
+            if (fc == (unsigned long long)C.h_comp_sizes[i]) continue;
+            const std::string why =
+                "this archive's seek table gives frame " + std::to_string(C.batch[i].seq)
+              + " a compressed extent of " + std::to_string(C.h_comp_sizes[i])
+              + " bytes, but " + (fc == ~0ULL ? std::string("no single frame fits it")
+                                  : "the frame there ends after " + std::to_string(fc))
+              + ", so the table does not account for every frame in the file";
+            rc_claim_fatal();
+            gds_table_defect(opt, why);       // exits unless --keep-going
+            die(why, EXIT_DATA);
+          }
+          for (size_t i = 0; i < C.filled; ++i)
+            if (C.batch[i].src_off >= 0)
+              g_gds_extent_frames.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (ck_t0)
+          g_gdsv_kernel_ns.fetch_add(now_ns() - ck_t0, std::memory_order_relaxed);
+        if (C.gds_read || C.gds_only)
+          g_gdsd_post_ns.fetch_add(now_ns() - d2h_t0, std::memory_order_relaxed);
+
+        float batch_ms = 0;
+        cudaEventElapsedTime(&batch_ms, C.ev_begin, C.ev_end);
+        uint64_t out_sum = 0;
+
+        // Keep validation in one place: the coalesced-write experiment validates
+        // the whole batch before issuing a large write, while the ordinary path
+        // validates immediately before each per-frame write/delivery.
+        auto checked_actual = [&](size_t i) -> size_t {
+          if (C.h_statuses[i] != GZDEC_OK)
+            throw std::runtime_error("GPU decompress: frame " + std::to_string(batch_seqs[i])
+                                     + " status " + std::to_string(C.h_statuses[i])
+                                     + " (1 corrupt, 2 larger than declared, 3 unsupported)");
+          const size_t actual = C.h_actual[i];
+          if (actual != C.batch[i].decomp_size)
+            throw std::runtime_error(
+                "GPU decompress size mismatch at frame "
+                + std::to_string(batch_seqs[i]) + ": header declared "
+                + std::to_string(C.batch[i].decomp_size)
+                + " bytes, the GPU decoder produced " + std::to_string(actual)
+                + " (corrupt input?)");
+          // THREE CHECKS, TWO RESPONSES.  The decoder can report success yet produce
+          // a size that disagrees with the header's declared content size (corrupt
+          // input, or a transient device fault).  The CPU path gets that check for
+          // free -- ZSTD_decompressDCtx rejects such a frame -- and without it the
+          // GPU path wrote a short or wrong frame at exit 0.  Status and size
+          // THROW: the undelivered tail is re-enqueued for another GPU or a CPU
+          // worker.  CPU rescue either succeeds (a transient glitch) or fails
+          // with zstd's data error, as CPU-only and stock zstd do.
+          // Only the content hash sees the BYTES: wrong-but-right-length output
+          // passed both checks above, so a corrupt archive decoded to garbage at
+          // exit 0.  A hash mismatch is DETERMINISTIC (the same bytes hash the same
+          // on every device), so it DIES with EXIT_DATA rather than throwing.
+          // Throwing was unsafe as well as pointless: it re-enqueued the frame for
+          // "another GPU", and the CPU fallback ran only once every GPU worker had
+          // failed -- with several devices the others exited cleanly and the frame
+          // had no consumer.  Measured: --gpu-only on 8 devices ended "internal
+          // error: writer stuck", exit 1, where one device or --hybrid reported the
+          // data error.  Exit 4 matches the CPU path, stock zstd and the exit table.
+          if (C.h_has_ck[i] && C.h_verify_ck[i] != C.h_expect_ck[i]) {
+            // WHICH OF THE TWO IS IT?  A staged frame's expected hash was read
+            // from the END OF THE EXTENT THE SEEK TABLE CLAIMED, so an entry that
+            // swallows the next frame lands this read on the WRONG frame's
+            // trailer and mismatches although both frames decoded perfectly.
+            // That is a defect in the table, not in the data or the GPU, and
+            // saying "the archive is corrupt" about it sent the reader looking
+            // in the wrong place -- the exact misattribution the v0.17.30 notes
+            // record ("blames the GPU for a frame that decoded perfectly").
+            //
+            // The producer skips the boundary walk for a self-checked frame
+            // because THIS check is its proof; so pay for the walk here, once,
+            // for the single frame that just failed, and say which it was.
+            bool bad_extent = false;
+            if (C.batch[i].src_off >= 0 && C.gds_plain_fd >= 0) {
+              unsigned char fh[18];
+              size_t want = sizeof fh;
+              const uint64_t csz = (uint64_t)C.batch[i].len();
+              if (csz < (uint64_t)want) want = (size_t)csz;
+              const ssize_t got = ::pread(C.gds_plain_fd, fh, want, (off_t)C.batch[i].src_off);
+              bad_extent = got >= 9 && !gds_frame_extent_matches(
+                  C.gds_plain_fd, (uint64_t)C.batch[i].src_off, csz, fh, (size_t)got);
+            }
+            // A reclaim since the last check owns this batch: the CPU decodes it
+            // and judges it, so this worker parks instead (Codex review).
+            rc_claim_fatal();
+            if (bad_extent)
+              gds_table_defect(opt,
+                  "this archive's seek table gives frame "
+                + std::to_string(batch_seqs[i]) + " a compressed extent that "
+                  "does not end at that frame's real boundary, so the frame's "
+                  "own checksum was read from the wrong place");
+            die("content-checksum mismatch at frame "
+                + std::to_string(batch_seqs[i]) + ": the frame declares "
+                + std::to_string(C.h_expect_ck[i]) + " but the decoded bytes hash to "
+                + std::to_string(C.h_verify_ck[i])
+                + " -- the archive is corrupt, or this GPU decoded it incorrectly."
+                + "  Re-run with --cpu-only to tell the two apart.", EXIT_DATA);
+          }
+          return actual;
+        };
+
+        // COALESCED BY DEFAULT.  Adjacent frames occupy adjacent VRAM slots AND
+        // adjacent file intervals, so a batch's writes are one contiguous
+        // transfer -- issuing them per frame was 8343 synchronous cuFileWrites on
+        // a 65 GiB archive where 33 would do.
+        //
+        // MEASURED, -d on that archive, cold, byte-verified by md5:
+        //   per frame   8343 calls   43.90 s   2.85 GiB/s   wall 68.78 s
+        //   coalesced     33 calls   35.63 s   3.48 GiB/s   wall 60.77 s
+        // 3.48 GiB/s is ~3.74 GB/s against dd's 3.7 GB/s write-alone ceiling, so
+        // this takes the write phase from 77% of what the device can do to all of
+        // it.  System CPU falls 36.66 -> 24.39 s with the syscall count.
+        //
+        // NOT the write fan-out that was rejected earlier: this issues FEWER and
+        // LARGER requests, where that issued more concurrent ones and lost to
+        // read/write contention.  Combining it with write-behind was also tried
+        // and adds nothing (60.69 s vs 60.77 s); write-behind itself is gone
+        // (v0.18.64, see the per-frame write below).
+        //
+        // GZSTD_DEBUG_GDS_NO_COALESCE_WRITES=1 restores the per-frame path.
+        static const bool coalesce_writes =
+            ::getenv("GZSTD_DEBUG_GDS_NO_COALESCE_WRITES") == nullptr;
+        auto write_span = [&](uint64_t dev_off, uint64_t file_off, uint64_t len, bool pads_tail) {
+          if (!len) return;
+          // Checked before the write as well as after (Codex review, round 4): a
+          // worker reclaimed while it was on its way here parks instead of writing
+          // through its retained handle into a file the retry has finished.  The
+          // call cannot be cancelled once entered, so this narrows the window to
+          // the call's entry; the padded-tail flag covers the write already in it.
+          rc_commit_delivery([&] { if (pads_tail && rc_slot) rc_slot->writing_padded_tail = true; });
+          const uint64_t wt0 = now_ns();
+          const ssize_t w = gz_gds_api().Write(
+              C.gds_output_handle, C.d_decomp_buf, (size_t)len, (off_t)file_off, (off_t)dev_off);
+          if (w != (ssize_t)len) {
+            // DIE AS AN I/O ERROR, do not throw.  A throw here lands in the GPU
+            // recovery path, and GDS output has no CPU sink -- so
+            // gpu_only_cpu_fallback refuses with "re-run without --gds-only",
+            // which is a GPU-path failure and says nothing about the write that
+            // actually failed.  The compress side has always used die(EXIT_IO)
+            // for the same condition; this matches it.  Nothing is recoverable
+            // here and the partial output is not committed.
+            rc_claim_fatal();
+            die("--gds-only: cuFileWrite returned " + std::to_string((long long)w)
+                + " for " + std::to_string(len) + " bytes at offset "
+                + std::to_string(file_off), EXIT_IO);
+          }
+          // cuFileWrite is a blocking call inside the published interval.  If
+          // reclaim took this batch while the call was in flight, the retry now
+          // owns all logical delivery/accounting.  The positional write may be
+          // repeated, but it writes the same decoded bytes to the same extent;
+          // do not also release permits or advance this worker's watermark.
+          rc_commit_delivery([&] {
+            if (pads_tail && rc_slot) rc_slot->writing_padded_tail = false;
+            g_gdsd_write_ns.fetch_add(now_ns() - wt0, std::memory_order_relaxed);
+            g_gdsd_writes.fetch_add(1, std::memory_order_relaxed);
+          });
+        };
+
+        // gzstd's normal fixed-size frames form long runs that are contiguous in
+        // BOTH address spaces: slot i+1 immediately follows slot i in VRAM and
+        // its absolute output offset immediately follows the preceding frame.
+        // STALE UNTIL NOW: this said "the default path still submits one 16 MiB
+        // request per frame" and called the coalescing an experimental hook.
+        // v0.17.27 made coalescing the DEFAULT -- see "COALESCED BY DEFAULT"
+        // above -- so on a 65 GiB archive the default submits 33 writes, not
+        // 8343, and the two comments contradicted each other 55 lines apart.
+        // It adds no concurrency and is therefore not the already-rejected write
+        // fan-out experiment; GZSTD_DEBUG_GDS_NO_COALESCE_WRITES restores the
+        // per-frame path.
+        bool batch_coalesced = false;
+        if (coalesce_writes && C.gds_only) {
+          std::vector<std::array<uint64_t,3>> runs; // {dev_off, file_off, len}
+          runs.reserve(C.filled);
+          bool all_file_offsets_aligned = true;
+          bool pads_tail = false;
+          for (size_t i = 0; i < C.filled; ++i) {
+            const size_t actual = checked_actual(i);
+            const uint64_t dev = (uint64_t)i * C.alloc_decomp;
+            const uint64_t file = C.batch[i].out_off;
+            // Preserve the established path's gate: the experiment must never
+            // issue a broad write before the per-frame arm can reject an
+            // unaligned output interval.
+            if ((file & 4095u) != 0) all_file_offsets_aligned = false;
+            uint64_t len = (actual + 4095) & ~uint64_t(4095);
+            if (len > C.alloc_decomp) len = C.alloc_decomp;
+            if (!len) continue;
+            pads_tail |= len > actual;
+            if (!runs.empty() && runs.back()[0] + runs.back()[2] == dev
+                              && runs.back()[1] + runs.back()[2] == file)
+              runs.back()[2] += len;
+            else
+              runs.push_back({dev, file, len});
+          }
+          // Only exercise the interesting shape: one physical run for the whole
+          // batch.  Foreign variable-size frames may form several runs; leave
+          // those on the established per-frame path instead of partially writing
+          // a batch before a later large request can fail.
+          if (all_file_offsets_aligned && runs.size() == 1) {
+            write_span(runs[0][0], runs[0][1], runs[0][2], pads_tail);
+            batch_coalesced = true;
+          } else if (all_file_offsets_aligned && runs.empty()) {
+            batch_coalesced = true;       // all-empty batch: nothing to write
+          }
+        }
+
+        // Download decompressed frames one at a time and deliver to writer
+        // immediately.  Per-frame D2H has slightly more DMA overhead than a
+        // single batch transfer, but it keeps the writer busy in parallel 
+        // the writer can write frame 0 to disk while frame 1 is transferring.
+        // A single batch D2H would stall the writer for the entire transfer.
+        //
+        // A FRAME'S INPUT IS COUNTED WHEN IT IS DELIVERED, inside the same commit
+        // that advances C.delivered (v0.18.28).  It was credited once, after the
+        // loop, for the whole batch -- so a batch that faulted or was reclaimed
+        // part way never counted the frames it HAD delivered: the fault path
+        // re-enqueues only the undelivered tail, whose rescuer counts that tail.
+        // --stats-json reported a 203 MB archive 12.6 MB short with
+        // GZSTD_DEBUG_FAIL_GPU_DECOMP_LAST.  Every commit below credits its frame.
+        // And the record's per-device totals: the frame, its bytes, and the batch
+        // once (gz_dpass_frame).  `decoded` is 0 only for the test hook's dropped frame.
+        bool dpass_counted = false;
+        auto credit_input = [&](size_t i, size_t decoded) {
+          if (m) m->read_bytes.fetch_add(batch_comp_sizes[i], std::memory_order_relaxed);
+          gz_dpass_frame(device_id, batch_comp_sizes[i], decoded, !dpass_counted);
+          dpass_counted = true;
+        };
+        for (size_t i = 0; i < C.filled; ++i) {
+          if (discard_results && gz_debug_drop_test_frame(batch_seqs[i])) {
+            bool dropped = false;
+            // Even the fault hook must respect reclaim ownership: the old
+            // worker cannot touch ResultStore after the driver has moved on.
+            rc_commit_delivery([&] {
+              if (results->drop_discard_frame_for_test(batch_seqs[i], opt)) {
+                if (bp) bp->release(1);
+                credit_input(i, 0);
+                C.batch[i].release_input();
+                C.delivered = i + 1;
+                dropped = true;
+              }
+            });
+            if (dropped) continue;
+          }
+          size_t actual = checked_actual(i);
+          out_sum += actual;
+
+          if (discard_results) {
+            // ---- verified in VRAM, no host output is needed ----
+            //
+            // The comparison above IS the verification, using the device's hash
+            // against the frame trailer or the seek table.  Copying plaintext
+            // D2H would only hand it to a writer that discards it in TEST mode.
+            // Status, size, frame/seek-table checksum
+            // validation above is identical to the ordinary D2H path.
+            //
+            // FRAMES WITHOUT A CHECKSUM ARE NOT SILENTLY BLESSED.  They still get
+            // the decoder's per-chunk status and the produced-vs-declared size check,
+            // which is exactly and only what the ordinary GPU path has for them:
+            // the D2H verifies nothing, so skipping it loses nothing.
+            // BOTH counters, matching what writer_thread retires a frame with
+            // in TEST mode.  v0.17.24 added wrote_bytes to the CPU discard path
+            // and to here, but tasks_done only to the CPU side -- so every frame
+            // verified ON THE DEVICE was missing from the progress meter's frame
+            // count.  The two paths must credit identically or the totals depend
+            // on where the work happened to run.
+            rc_commit_delivery([&] {
+              results->discard_verified_frames.fetch_add(1, std::memory_order_relaxed);
+              if (m) {
+                m->wrote_bytes.fetch_add(actual, std::memory_order_relaxed);
+                m->tasks_done.fetch_add(1, std::memory_order_relaxed);
+              }
+              if (opt.gds_only && opt.mode == Mode::TEST) {
+                g_gds_verify_frames.fetch_add(1, std::memory_order_relaxed);
+                g_gds_verify_bytes.fetch_add(actual, std::memory_order_relaxed);
+              }
+              // Retire any permit where the ordinary writer would (TEST
+              // currently supplies no throttle).
+              if (bp) bp->release(1);
+              if (!opt.gds_only)
+                g_adapt_gpu_engaged.store(true, std::memory_order_relaxed);
+              // Mirrors the loop tail below, which this branch skips.
+              credit_input(i, actual);
+              C.batch[i].release_input();
+              C.delivered = i + 1;
+            });
+            if (!device_check_reported) {
+              device_check_reported = true;
+              vlog(V_VERBOSE, opt, "[GPU" + std::to_string(device_id)
+                   + "] -t: status, size"
+                   + (C.h_has_ck[i] ? " and content checks" : " checks (no content checksum)")
+                   + " stay on device; no plaintext D2H\n");
+            }
+            // ...INCLUDING THE FAULT HOOK.  This branch `continue`s past the tail
+            // where GZSTD_DEBUG_FAIL_GPU_DECOMP_LAST lives, so for --gds-only -t
+            // that hook could never fire and every "GPU fault -> CPU rescue" test
+            // of the verify path was silently testing nothing.
+            if (g_debug_fail_gpu_decomp_last && i + 1 < C.filled) {
+              rc_commit_delivery([&] {
+                static std::atomic<bool> dbg_v_fired{false};
+                if (queue->drained() && !dbg_v_fired.exchange(true))
+                  throw std::runtime_error(
+                      "simulated GPU decompress fault (GZSTD_DEBUG_FAIL_GPU_DECOMP_LAST)");
+              });
+            }
+            continue;
+          }
+          d2h_bytes_batch += actual;
+
+          // Recycle a host buffer from this stream's pool rather than a fresh
+          // per-frame allocation (ROADMAP 7.2).  Cap at two batches' worth so
+          // the batch now completing and the previous one still draining at the
+          // writer both fit without stalling.
+          bool delivery_committed = false;
+          if (C.gds_only) {
+            // ---- --gds-only: VRAM -> NVMe, no host buffer, no ordered writer ----
+            //
+            // Writing at an ABSOLUTE offset means frames need no ordering at all,
+            // so the ResultStore and the writer thread are bypassed on this path
+            // rather than fed empty frames.  That is deliberate and not a
+            // shortcut: the writer ftruncates the output to what IT wrote when it
+            // closes, so handing it nothing would truncate away every byte GDS
+            // had already written.  See where writer_thr is spawned.
+            const uint64_t ooff = C.batch[i].out_off;
+            // Unreachable for the shapes the preflight admits, and it must stay a
+            // die() rather than a throw: a throw here is caught by the GPU-abort
+            // path, which rebuilds the whole output on CPU and then loses it to
+            // the finalising truncate.  Exiting removes the partial output and
+            // reports the reason instead of silently returning a short file.
+            if ((ooff & 4095u) != 0) {
+              rc_claim_fatal();
+              die_data("--gds-only decompress needs 4 KiB-aligned frame boundaries, "
+                       "but frame " + std::to_string(batch_seqs[i])
+                       + " starts at offset " + std::to_string(ooff)
+                       + ".  This archive's frames are not a whole number of 4 KiB "
+                       "blocks; decompress it without --gds-only.");
+            }
+            // Round up to the O_DIRECT block.  The slot is allocated to
+            // alloc_decomp, so reading the pad is safe memory, and the ftruncate
+            // after the workers join trims it.  Only the archive's LAST frame is
+            // ever short — an earlier short frame would misalign the next frame's
+            // offset and be caught by the check above.
+            // alloc_decomp is 4 KiB-aligned on this path (see max_decomp above),
+            // so the rounded length always fits the slot and the clamp is a
+            // belt-and-braces bound rather than something that can unalign it.
+            size_t wlen = (actual + 4095) & ~size_t(4095);
+            if (wlen > C.alloc_decomp) wlen = C.alloc_decomp;
+            // An empty frame contributes no bytes and needs no write; asking
+            // cuFile for a zero-length transfer is pointless at best.  The
+            // high-water mark below is still updated, so the output file is
+            // still sized correctly past this frame.
+            if (wlen == 0) { /* nothing to write */ } else
+            // WRITTEN INLINE, AND BOTH ALTERNATIVES WERE BUILT AND MEASURED.
+            //
+            // WIDER: 16-way fan-out of a batch's writes bought nothing --
+            // 0.454 s / 2.20 GiB/s against 0.429 s / 2.33 GiB/s inline -- because
+            // the drive is the limit.  dd on this filesystem: an O_DIRECT write
+            // alone runs 3.7 GB/s, but concurrent with a read it falls to 2.7
+            // GB/s.  That concurrent ceiling explains the write-BEHIND result
+            // below; it does not explain the default inline path, whose read
+            // fan-out has joined before the kernel and therefore before writes.
+            //
+            // OVERLAPPED: a write-behind thread per stream context worked exactly
+            // as designed -- the batch loop fell 1.110 s -> 0.773 s and writes left
+            // the critical path (0.454 s -> 0.057 s, just queueing).  It still lost,
+            // because the reads it then contended with collapsed 3.58 -> 1.96 GiB/s.
+            // A/B on one binary: 1 GiB 3.90-4.00 s overlapped vs 4.06-4.25 s inline
+            // (a small win), 4 GiB 6.29-6.61 s vs 6.11 s inline (a loss) -- and the
+            // larger size is the representative one.  Same reversal, same cause, as
+            // the compress path's ping-pong attempt.
+            //
+            // One drive cannot read and write concurrently at full speed, so there
+            // is nothing here to overlap INTO.  Leave it inline.
+            //
+            // AND IT IS THE DRIVE, NOT cuFILE.  The obvious suspicion -- that
+            // libcufile was serialising our threads through its own pool
+            // (execution.max_io_threads defaults to 4) -- was tested by pointing
+            // CUFILE_ENV_PATH_JSON at a config with max_io_threads=32.  No change:
+            // 4.19-4.41 s against 4.14-4.21 s stock, with reads still 3.89 GiB/s
+            // and writes still 2.50 GiB/s.  The setting therefore does not help;
+            // that figure's proximity to the concurrent ceiling is relevant only
+            // to the write-behind topology, not proof that inline writes overlap.
+            // WRITTEN INLINE.  Fanning these out was tried twice, and the second
+            // time at real scale with writes at 71% of the batch loop -- the one
+            // condition under which the first test could have been wrong.  It is
+            // WORSE, not neutral: -d on 130 GiB, 1 thread 69.31 s / sys 36.75,
+            // 4 threads 71.15 / 37.94, 8 threads 76.54 / 46.85 (md5-identical
+            // throughout).  Reads and writes share one drive -- dd measures
+            // 3.7 GB/s write-alone but 2.7 GB/s concurrent with a read -- so extra
+            // write concurrency takes bandwidth from the reads already in flight.
+            //
+            // THE READ SIDE IS THE OPPOSITE and the asymmetry is the point: a
+            // single thread could not saturate reads (3.97 vs 4.9 GiB/s) so
+            // fanning THOSE out is the default now, and it took them to 4.93 GiB/s
+            // -- the device ceiling.  Writes were already there.
+            // SYNCHRONOUS BY DEFAULT.  Two alternatives exist and both are
+            // measured; one is reverted, the other is kept behind a switch.
+            //
+            // WIDER (several writes at once): REVERTED, worse at scale rather than
+            // neutral -- -d on 130 GiB, 1 thread 69.31 s / sys 36.75, 4 threads
+            // 71.15 / 37.94, 8 threads 76.54 / 46.85.  One drive: dd gives
+            // 3.7 GB/s write-alone but 2.7 GB/s concurrent with a read.  Fan-out
+            // still loses decisively; the coalescing experiment above asks a
+            // different question by REDUCING requests without adding overlap.
+            //
+            // OVERLAPPED (this batch's writes against the NEXT batch's reads, on a
+            // thread per stream): REMOVED in v0.18.64, after it sat off by default
+            // behind a debug switch.  No result on this hardware -- off
+            // 67.90-69.05 s, on 67.65-68.42 s, overlapping ranges -- and 3.5%
+            // slower back at 4 GiB.  Hiding the 13.25 s read phase inside the
+            // 45.62 s write phase should have been worth ~19%; it was not, because
+            // the two contend on one drive and the writes slow by about what the
+            // overlap saves.  It was correct (byte-identical at 130 GiB), and a
+            // host with separate read and write devices might see the ~19%; it went
+            // because its join, before the next batch's kernel, was a call into
+            // the driver that nothing could give up on (GzGpuCallWatch), and
+            // covering that cost more than an experiment that never paid.  What to
+            // watch if it is ever rebuilt: the -vvv "D2H transfers" rate -- if it
+            // drops from 2.86 GiB/s, the drive is the limit and the overlap is a
+            // wash.
+            //
+            // THE READ SIDE IS THE ASYMMETRY: a single thread could NOT saturate
+            // reads (3.97 vs 4.9 GiB/s), so fanning those out IS the default and
+            // took them to 4.93 GiB/s, the device ceiling.  Inline writes reach
+            // 2.86 GiB/s (about 3.07 GB/s), below the 3.7 GB/s write-alone ceiling;
+            // the call-count experiment above isolates whether submission shape
+            // accounts for any of that remaining gap.
+            if (batch_coalesced) {
+              // The pre-pass above already wrote this frame as part of a
+              // validated contiguous run.
+            } else {
+              write_span((uint64_t)i * C.alloc_decomp, ooff, wlen, wlen > actual);
+            }
+            // Commit EVERY logical side effect with the registry watermark.
+            // Reclaim used to be able to win after the positional write but
+            // before C.delivered advanced: it re-enqueued the frame while this
+            // worker also credited it and released its permit, so the retry
+            // delivered/accounted the same sequence twice.  The physical write
+            // stays outside the mutex because cuFileWrite can block; positional
+            // retries are idempotent.  Ownership, counters, input release and
+            // throttle release are one short transaction here.
+            rc_commit_delivery([&] {
+              // High-water mark of LOGICAL bytes — the ftruncate target.  Frames
+              // land out of order, so this is a max, not a sum.
+              uint64_t want = ooff + (uint64_t)actual;
+              uint64_t cur  = g_gds_out_total.load(std::memory_order_relaxed);
+              while (want > cur &&
+                     !g_gds_out_total.compare_exchange_weak(
+                         cur, want, std::memory_order_relaxed)) {}
+              if (m) {
+                m->wrote_bytes.fetch_add(actual, std::memory_order_relaxed);
+                m->tasks_done.fetch_add(1, std::memory_order_relaxed);
+              }
+              // The ordinary writer releases one permit after a frame is
+              // physically written; the GDS write has reached that point.
+              if (bp) bp->release(1);
+              g_adapt_gpu_engaged.store(true, std::memory_order_relaxed);
+              credit_input(i, actual);
+              C.batch[i].release_input();
+              C.delivered = i + 1;
+            });
+            delivery_committed = true;
+          } else {
+            size_t out_pool_cap = std::max<size_t>(2, C.alloc_batch) * 2;
+            // All output vectors can hold a GPU frame without growing a
+            // registered slot, including when a staging slab is in use.
+            if (actual > GZ_PINNED_SLOT_BYTES)
+              throw std::runtime_error("GPU decompress: frame of " + std::to_string(actual)
+                                       + " bytes exceeds the GPU decoder's 16 MiB");
+            auto h_out = C.acquire_out_buf(out_pool_cap, actual);
+            const void * d_src = static_cast<char*>(C.d_decomp_buf) + i * C.alloc_decomp;
+            if (actual == 0) {
+              // Publish the sequence without transferring any bytes.
+            } else if (C.h_decomp_pinned) {
+              // Device -> pinned host slot, then copy pinned -> output vector.
+              // Pinned cudaMemcpy uses a faster DMA path than pageable.
+              void * pin_slot = static_cast<char*>(C.h_decomp_pinned)
+                                + i * C.alloc_decomp;
+              // Async on C.stream + an immediate sync: identical host-side
+              // behaviour to the blocking copy this replaces (the frame must land
+              // before the copy below, and the slot is reused next iteration),
+              // but it no longer barriers the whole device.  The per-frame
+              // delivery documented above is deliberate and is preserved.
+              checkCuda(cudaMemcpyAsync(pin_slot, d_src, actual,
+                                        cudaMemcpyDeviceToHost, C.stream), "D2H decomp pinned");
+              checkCuda(cudaStreamSynchronize(C.stream), "D2H decomp pinned sync");
+              rc_bail_if_reclaimed();
+              h_out->resize(actual);   // FrameVec does not zero-fill
+              std::memcpy(h_out->data(), pin_slot, actual);
+            } else {
+              h_out->resize(actual);  // direct D2H needs the dst pre-sized
+              // Async on C.stream + immediate sync — see the pinned branch above.
+              // The frame must have landed before push_to_slot hands it to the
+              // writer, so the sync stays inside the loop.
+              auto check_output = [&](cudaError_t status, const char * what) {
+                if (status != cudaSuccess) gz_retire_pinned_slot(h_out);
+                checkCuda(status, what);
+              };
+              check_output(cudaMemcpyAsync(h_out->data(), d_src, actual,
+                                           cudaMemcpyDeviceToHost, C.stream), "D2H decomp data");
+              check_output(cudaStreamSynchronize(C.stream), "D2H decomp data sync");
+              rc_bail_if_reclaimed();
+            }
+
+            // Hash at the host hand-off, but publish the digest only with the
+            // delivery transaction below.  A reclaimed batch can be rescued
+            // on the CPU; its abandoned GPU must not overwrite that rescue's
+            // digest after the new worker has finished.
+            bool late_hash_ready = false;
+            uint32_t late_hash = 0;
+            if (g_late_armed.load(std::memory_order_relaxed)) {
+              const unsigned char * fp = (const unsigned char *)C.batch[i].ptr();
+              if (fp && C.batch[i].len() >= 5 && !(fp[4] & 0x04)) {
+                late_hash = gz_content_ck32(h_out->data(), actual);
+                late_hash_ready = true;
+              }
+            }
+            uint64_t rl_t0 = g_perf ? now_ns() : 0;
+            rc_commit_delivery([&] {
+              if (late_hash_ready)
+                gz_late_record(C.batch[i].out_off, actual, late_hash);
+              results->push_to_slot(slot_index, batch_seqs[i], std::move(h_out));
+              // See the compress site: engagement means a DELIVERED frame.
+              g_adapt_gpu_engaged.store(true, std::memory_order_relaxed);
+              credit_input(i, actual);
+              C.batch[i].release_input();
+              C.delivered = i + 1;
+            });
+            delivery_committed = true;
+            if (g_perf) g_perf->result_lock_ns.fetch_add(now_ns() - rl_t0);
+          }
+          // Delivered: safe to free this frame's compressed input now.  A
+          // mid-loop throw (bad status / failed D2H) re-enqueues only the
+          // undelivered tail, whose inputs are still intact.
+          if (!delivery_committed)
+            rc_commit_delivery([&] {
+              credit_input(i, actual);
+              C.batch[i].release_input();
+              C.delivered = i + 1;
+            });
+          // Test hook: see g_debug_fail_gpu_decomp_last.  Fires ONCE, while
+          // holding the FINAL batch (queue drained behind it) with frames still
+          // undelivered, so the throw strands a real tail.
+          //
+          // BOTH conditions are load-bearing, and so is this LOCATION.  The
+          // other workers exit as soon as the queue drains; what gives them
+          // time to actually be gone is the H2D + kernel + D2H that has already
+          // happened by the time we are delivering.  A throw at batch intake is
+          // too early -- measured on both binaries at 1, 2, 3 and 15 frames:
+          // exit 0, bytes correct, because a still-live GPU picks the frames
+          // back up.  That is the designed rescue, not the bug.
+          if (g_debug_fail_gpu_decomp_last && i + 1 < C.filled) {
+            rc_commit_delivery([&] {
+              static std::atomic<bool> dbg_dec_fired{false};
+              if (queue->drained() && !dbg_dec_fired.exchange(true))
+                throw std::runtime_error(
+                    "simulated GPU decompress fault (GZSTD_DEBUG_FAIL_GPU_DECOMP_LAST)");
+            });
+          }
+        }
+        // Batch complete: retire the in-flight record and fold its duration into
+        // the EMA the reclaim deadline scales from (same 1/4 weight as compress).
+        // (A pipelined batch's duration runs from its launch, so it includes the
+        // completion of the batch before it: the deadline scales with what a
+        // batch takes here, which is what it guards.)
+        // Through rc_commit_delivery: the reclaimer can take the device for the
+        // OTHER batch after this one's last frame (the pipeline), and the worker
+        // must then stop here, not go on through the run (Codex review).
+        // The intake brake is released when the batch lands, unless the other
+        // batch crossed its deadline too (gz_decomp_retire_entry_locked).  ONLY THE
+        // RECLAIM IS ONE-WAY: a sticky demote would retire a contended-but-healthy
+        // device for the rest of the invocation (later files included), and the
+        // longest healthy batch measured here was 1.03 s against a 2 s floor -- a
+        // shared card can cross that honestly.
+        uint64_t d2h_elapsed_ns = 0;
+        auto finish_batch_in_run = [&] {
+          if (d2h_t0 > 0) d2h_elapsed_ns = now_ns() - d2h_t0;
+          uint64_t in_sum = 0;
+          for (size_t i = 0; i < C.filled; ++i)
+            in_sum += batch_comp_sizes[i];
+          if (g_gpuc_devices.load(std::memory_order_relaxed) > 0) gpuc_mark_done(now_ns(), in_sum);
+          if (g_hprice_counting)
+            g_hprice_gpu_bytes.fetch_add(in_sum, std::memory_order_relaxed);
+          if (!C.throttle_limited)
+            device_tune_record(tune, C.stream_index, C.pop_req, C.filled,
+                               in_sum, batch_t0, now_ns(), C.pop_tune_epoch);
+          if (sched) sched->add_gpu_bytes(out_sum, device_id);
+          if (!discard_results) results->notify_slot_batch();
+        };
+        if (rc_slot && C.rc_i >= 0) {
+          rc_commit_delivery([&] {
+            const auto & x = rc_slot->b[C.rc_i];
+            if (x.active && x.submit_ns) {
+              const uint64_t took = now_ns() - x.submit_ns;
+              rc_slot->ema_ns = rc_slot->ema_ns
+                              ? rc_slot->ema_ns - rc_slot->ema_ns / 4 + took / 4 : took;
+            }
+            gz_decomp_retire_entry_locked(*rc_slot, device_id, C.rc_i);
+            C.rc_i = -1;
+            // The other entry can still be reclaimed as soon as we unlock.
+            // Finish touching the tuner, scheduler and writer under this lock.
+            finish_batch_in_run();
+          });
+        } else {
+          finish_batch_in_run();
+        }
+        double d2h_ms_v = double(d2h_elapsed_ns) / 1e6;
+        if (g_perf) {
+          g_perf->d2h_ns.fetch_add(d2h_elapsed_ns);
+          g_perf->d2h_bytes.fetch_add(d2h_bytes_batch);
+          g_perf->d2h_count.fetch_add(1);
+          g_perf->gpu_batch_ns.fetch_add(now_ns() - batch_t0);
+          g_perf->gpu_batch_count.fetch_add(1);
+        }
+
+        if (opt.verbosity >= V_DEBUG) {
+          uint64_t in_sum_v = 0;
+          for (size_t i = 0; i < C.filled; ++i) in_sum_v += batch_comp_sizes[i];
+          char in_s[32], out_s[32];
+          human_bytes(double(in_sum_v), in_s, sizeof(in_s));
+          human_bytes(double(out_sum), out_s, sizeof(out_s));
+          double tot_ms_v = double(now_ns() - batch_t0) / 1e6;
+          double thr_gib = (tot_ms_v > 0.0)
+                           ? double(out_sum) / (tot_ms_v / 1000.0) / 1e9 : 0.0;
+          std::ostringstream os;
+          os << "[GPU" << device_id << "/S" << C.stream_index
+             << "] done batch=" << C.filled
+             << " in=" << in_s << " out=" << out_s
+             << " h2d=" << std::fixed << std::setprecision(2) << h2d_ms_v
+             << "ms comp=" << comp_ms_v
+             << "ms d2h=" << d2h_ms_v
+             << "ms tot=" << tot_ms_v
+             << "ms thr=" << thr_gib << " GiB/s";
+          vlog(V_DEBUG, opt, os.str() + "\n");
+        }
+
+        // Per-chunk trace at -vvv.  v0.12.32 grew batches up to 256, so
+        // the per-batch `[GPU/S] done batch=N` lines fire ~30x less often
+        // than before.  Emit a per-chunk line at V_TRACE so the volume of
+        // -vvv output actually matches the "trace" name.
+        if (opt.verbosity >= V_TRACE) {
+          for (size_t i = 0; i < C.filled; ++i) {
+            char cs[32], ds[32];
+            human_bytes(double(batch_comp_sizes[i]), cs, sizeof(cs));
+            human_bytes(double(C.batch[i].decomp_size), ds, sizeof(ds));
+            std::ostringstream os;
+            os << "[GPU" << device_id << "/S" << C.stream_index
+               << "] chunk seq=" << C.batch[i].seq
+               << " comp=" << cs << " decomp=" << ds;
+            vlog(V_TRACE, opt, os.str() + "\n");
+          }
+        }
+
+        // Buffers are reused  no per-batch free needed
+        C.filled = 0;
+        C.batch.clear();
+        submitted_any = true;
+        // A batch that ran start to finish without losing a VRAM race is the
+        // evidence both recoveries wait for.  Counted here, where the batch is
+        // known to have landed — not at the top of the loop, which a yield or a
+        // re-pop also reaches.
+        ++reserve_ok_streak;
+        ++batch_regrow_streak;
+      };
+      // Finish every launched batch: before anything that can wait (the queue, the
+      // throttle, a yield), since what it waits for can be held by those batches
+      // -- the reader's memory, the writer's next frame -- and at the loop's end.
+      auto drain_pending = [&]() {
+        for (auto & P : ctxs)
+          if (P.pending) complete_batch(P);
+      };
+      auto any_pending = [&]() {
+        for (const auto & P : ctxs)
+          if (P.pending) return true;
+        return false;
+      };
+
+
+      // Between batches: both of these are no-ops unless a dip actually took
       // something, and both recover from a dip that has since passed — see
-      // gz_retake_vram_reserve() and the batch-cap regrow below it.
+      // gz_retake_vram_reserve() and the batch-cap regrow below it.  Since v0.19.1
+      // a launched batch can still be decoding here (the pipeline), and the
+      // cudaMalloc that retakes the reserve can serialise against the device; the
+      // batch is landed first, so its frames do not wait on an allocation (Codex
+      // review).  Only when it would allocate: that is once per dip.
+      if (!vram_reserve && reserve_per_frame > 0 && reserve_ok_streak >= reserve_retry_at)
+        drain_pending();
       gz_retake_vram_reserve(&vram_reserve, &vram_reserve_bytes,
                              std::max<size_t>(1, per_stream_cap / 2) * reserve_per_frame,
                              &reserve_ok_streak, &reserve_retry_at, device_id, opt);
+      auto tune_lock = rc_lock_run(any_pending());
       // THE SHRINK USED TO BE A ONE-WAY DOOR.  per_stream_cap halves whenever a
       // buffer or temp growth loses a VRAM race, and nothing ever raised it
       // again — pop_n is min(tuner, per_stream_cap), so the tuner could not
@@ -53318,29 +54331,38 @@ static void gpu_decomp_worker(
         if (sched) sched->set_gpu_batch_size(tune->batch_size.load(std::memory_order_relaxed),
                                              device_id);
       }
+      if (tune_lock.owns_lock()) tune_lock.unlock();
 
-      // Submit batches.  Each batch is processed to completion inline (H2D →
-      // kernel → sync → D2H → deliver), so no stream is ever left in flight
-      // between iterations — waits below can always block safely.  (The old
-      // `busy` bookkeeping copied from compress was write-only-false here and
-      // guarded states that cannot occur; removed v0.14.71.)
+      // The pipeline can carry one launched batch across intake iterations.
       for (auto & C : ctxs) {
+        // A context takes a batch only once its last one is completed.  The
+        // pipeline leaves a batch pending until the next one is launched; an
+        // intake that ends without a launch can come back round to it here.
+        if (C.pending) complete_batch(C);
         // Deadline demote: this device has a batch overdue past its intake
-        // deadline, so it takes no new work.  A GUARD, NOT A LIVE PATH TODAY:
-        // there is one worker per device and batches complete inline, so this
-        // thread is itself inside the overdue batch and the bit is released when
-        // that batch lands -- it can only be seen here if that ever stops holding.
-        // The device holds nothing at this point, so the ordinary drained-exit
-        // path is the right way out.
+        // deadline, so it takes no new work.  LIVE SINCE v0.19.1: the overdue
+        // batch can be one this worker launched and has not yet completed (the
+        // pipeline), and then it is landed here -- which releases the bit, or
+        // parks this worker if the reclaimer takes the device meanwhile -- and the
+        // intake looks again.  Holding nothing, the device takes the ordinary
+        // drained exit, as before.
         if (rc_tracked
             && (g_decomp_demoted.load(std::memory_order_relaxed) & (1ull << device_id))) {
+          if (any_pending()) { drain_pending(); continue; }
           producer_done_seen = true;
           continue;
         }
         // Fixed-share mode: GPU yields when CPU is below its target share.
         // If the queue is already drained, propagate that so the worker can
         // exit instead of spinning forever on the share check.
+        const bool pending = any_pending();
+        auto intake_lock = rc_lock_run(pending);
         if (sched && !sched->should_gpu_take(device_id)) {
+          // Declining: finish what is launched first.  Both waits below can block,
+          // and fixed mode's spin must not hold a batch the CPUs' frames queue
+          // behind at the writer.
+          if (intake_lock.owns_lock()) intake_lock.unlock();
+          drain_pending();
           // GZSTD_DEBUG_TAIL_PARK_DELAY_MS=N: hold this worker N ms between its
           // unlocked decline and its park.  The decline is logged ("tail check
           // decided ... -> decline") by the unlocked call above; the "tail yield"
@@ -53415,16 +54437,33 @@ static void gpu_decomp_worker(
         // never touches the throttle, so a permit-free waiter is always fed; the
         // user's --gpu-batch is the pop size when the queue can supply it, capped
         // when it can't — so the old gpu-only soft-min special case is gone.
-        // Blocking is safe: batches complete inline, so nothing of ours is
-        // ever in flight when we reach intake.
-        if (!queue->wait_for_batch_or_cap(pop_n)) {
+        // BLOCKING IS SAFE ONLY WITH NOTHING LAUNCHED (v0.19.1).  A launched,
+        // undelivered batch holds the reader's memory and the writer's next
+        // frames, so the frames this wait wants may never come while it is held.
+        // With one pending, the intake takes a batch only if it is there now (and
+        // then only by the non-blocking pop below: the frames can be gone by then),
+        // and otherwise lands what it holds before it waits.
+        using BatchReadiness = TaskQueue::BatchReadiness;
+        const BatchReadiness readiness = pending ? queue->batch_or_cap_ready(pop_n)
+                                                 : BatchReadiness::would_wait;
+        if (intake_lock.owns_lock()) intake_lock.unlock();
+        const bool pending_intake = readiness == BatchReadiness::ready;
+        if (!pending_intake) drain_pending();
+        if (readiness == BatchReadiness::drained
+            || (readiness == BatchReadiness::would_wait && !queue->wait_for_batch_or_cap(pop_n))) {
           if (g_perf) { g_perf->queue_wait_ns.fetch_add(now_ns() - qw_t0); g_perf->queue_wait_count.fetch_add(1); }
           producer_done_seen = true;
           continue;
         }
         // The wait can outlast the answer (--adapt; see the compress intake, and
         // why it parks under the size this intake published).
-        if (opt.adapt && sched && !sched->should_gpu_take(device_id)) {
+        bool declined = false;
+        if (opt.adapt && sched) {
+          auto lk = rc_lock_run(pending_intake);
+          declined = !sched->should_gpu_take(device_id);
+        }
+        if (declined) {
+          drain_pending();   // as at the first decline: the waits below can block
           if (queue->drained()) { producer_done_seen = true; continue; }
           if (!sched->is_fixed_mode()) {
             if (!queue->wait_for_gpu_yield(
@@ -53441,7 +54480,27 @@ static void gpu_decomp_worker(
         // This producer pushes in order, so the cycle that one closes is not
         // reachable here; it is the same call so the two intakes cannot drift,
         // and so this one also stops sleeping on a partial batch of permits.
-        const int reserved = bp
+        // With a batch pending, only permits free now: that batch's delivery is
+        // what frees the rest, so waiting for them would wait on ourselves.
+        // FROM HERE TO THE PUBLISH, with a batch pending, this worker holds permits
+        // and then frames the registry does not see: the reclaimer may not take
+        // the device meanwhile (GzDecompInflight::host_holds).  Every way out of
+        // the window clears it; the publish does, under the same lock.
+        bool holding = false;
+        auto set_holding = [&](bool on) {
+          if (holding == on) return;
+          if (!gz_decomp_host_holds(device_id, on)) gz_decomp_park_forever();
+          holding = on;
+        };
+        if (pending_intake) set_holding(true);
+        int reserved = -1;
+        if (bp && pending_intake) {
+          const int r = bp->try_acquire_batch((int)pop_n);
+          if (r > 0) reserved = r;
+          else { set_holding(false); drain_pending(); }
+        }
+        if (reserved < 0)
+          reserved = bp
             ? bp->acquire_batch_or_head((int)pop_n, [&] {
                 return queue->front_seq_at_most(
                     results->next_pub.load(std::memory_order_relaxed));
@@ -53451,15 +54510,6 @@ static void gpu_decomp_worker(
         if (DStageAhead * ah = g_dstage_ahead.load(std::memory_order_acquire))
           ah->want_frames(pop_n * (size_t)std::max(1, gpu_worker_count));
         if (sched) sched->gpu_wants_data();
-        size_t got = queue->try_pop_batch_signal((size_t)reserved, C.batch);
-        if (sched) sched->gpu_got_data();
-        if (got == 0) {   // raced: another stream drained the queue — retry
-          if (bp) bp->release(reserved);
-          if (g_perf) { g_perf->queue_wait_ns.fetch_add(now_ns() - qw_t0); g_perf->queue_wait_count.fetch_add(1); }
-          continue;
-        }
-        if (bp && got < (size_t)reserved) bp->release(reserved - (int)got);
-
         // Nothing of THIS batch has been delivered yet.  This must be reset at
         // INTAKE, not just before the decompress launch, because the catch
         // block re-enqueues only C.batch[C.delivered ..] -- and every throw in
@@ -53469,8 +54519,43 @@ static void gpu_decomp_worker(
         // from a freshly popped batch and re-enqueued only what was left, so
         // those frames were never delivered AND never requeued -- they simply
         // vanished, and the writer waited forever for sequence numbers that
-        // were not coming.  v0.17.15.
+        // were not coming.  v0.17.15.  Before the pop since v0.19.1, which can
+        // throw part-way too (Codex review); its unused permits go back there.
         C.delivered = 0;
+        size_t got = 0;
+        try {
+          got = queue->try_pop_batch_signal((size_t)reserved, C.batch);
+        } catch (...) {
+          if (sched) sched->gpu_got_data();
+          if (bp && reserved > (int)C.batch.size()) bp->release(reserved - (int)C.batch.size());
+          throw;
+        }
+        if (sched) sched->gpu_got_data();
+        // Test hook (GZSTD_DEBUG_DECOMP_STALL=DEV:SECS:intake[:N], v0.19.1): stall
+        // the device's Nth intake that has a batch pending, between its pop and
+        // its publish -- the window host_holds guards -- for longer than the
+        // pending batch's reclaim deadline.  A reclaimer that took the device here
+        // would leave the popped frames with a worker that then parks.
+        if (holding && got > 0) {
+          static const char * const e = std::getenv("GZSTD_DEBUG_DECOMP_STALL");
+          static std::atomic<bool> stalled_intake{false};
+          int sd = -1, ss = 0, nth = 1;
+          char ph[16] = "";
+          if (e && std::sscanf(e, "%d:%d:%15[a-z]:%d", &sd, &ss, ph, &nth) >= 3
+              && std::strcmp(ph, "intake") == 0 && (sd == device_id || sd == -1)
+              && ++stall_intakes == std::max(1, nth) && !stalled_intake.exchange(true)) {
+            vlog(V_VERBOSE, opt, "[STALL] decompress GPU" + std::to_string(device_id)
+                 + " sleeping " + std::to_string(ss) + " s in its intake, a batch pending\n");
+            std::this_thread::sleep_for(std::chrono::seconds(ss));
+          }
+        }
+        if (got == 0) {   // raced: another stream drained the queue — retry
+          if (bp) bp->release(reserved);
+          if (g_perf) { g_perf->queue_wait_ns.fetch_add(now_ns() - qw_t0); g_perf->queue_wait_count.fetch_add(1); }
+          set_holding(false);
+          continue;
+        }
+        if (bp && got < (size_t)reserved) bp->release(reserved - (int)got);
 
         // In hybrid mode, skip batches where every frame is trivially
         // compressed (ratio < 2%).  CPU decompresses these faster than GPU
@@ -53515,16 +54600,20 @@ static void gpu_decomp_worker(
             if (ratio >= 0.02) { all_trivial = false; break; }
           }
           if (all_trivial) {
+            const size_t first = C.batch.front().seq;
+            const size_t last = C.batch.back().seq;
+            const int held = (int)C.batch.size();
+            requeue_undelivered(C.batch);
+            if (bp) bp->release(held);
+            set_holding(false);
             if (opt.verbosity >= V_DEBUG)
               vlog(V_DEBUG, opt, "[GPU" + std::to_string(device_id)
                    + "/S" + std::to_string(C.stream_index)
-                   + "] skipping trivial batch (" + std::to_string(C.batch.size())
-                   + " frames, ratio<2%) seq=[" + std::to_string(C.batch.front().seq)
-                   + ".." + std::to_string(C.batch.back().seq)
+                   + "] skipping trivial batch (" + std::to_string(held)
+                   + " frames, ratio<2%) seq=[" + std::to_string(first)
+                   + ".." + std::to_string(last)
                    + "] -> re-enqueue for CPU\n");
-            int held = (int)C.batch.size();
-            queue->re_enqueue(C.batch);
-            if (bp) bp->release(held);
+            drain_pending();   // the park below can block
             const uint64_t park_t0 = (opt.verbosity >= V_DEBUG) ? now_ns() : 0;
             if (!queue->wait_for_gpu_yield([](const TaskQueue::QueueState & qs) {
                   return !(qs.front_ratio >= 0.0 && qs.front_ratio < 0.02);
@@ -53545,6 +54634,8 @@ static void gpu_decomp_worker(
         }
         if (sched) sched->mark_gpu_take(C.batch.size());
         C.filled = C.batch.size();
+        const uint64_t batch_t0 = now_ns();  // also the auto-tuner's start time
+        if (g_gpuc_devices.load(std::memory_order_relaxed) > 0) gpuc_mark_start(batch_t0);
         // PUBLISHED FROM HERE (v0.18.64), in its PREP phase (GzDecompInflight):
         // the buffers, pinned memory and upload below are calls a driver that
         // stops answering never returns from, and this batch's frames have no other
@@ -53553,16 +54644,25 @@ static void gpu_decomp_worker(
         // ordinary in-flight batch.
         if (rc_slot) {
           std::lock_guard<std::mutex> lk(rc_slot->m);
-          rc_slot->batch     = &C.batch;
-          rc_slot->delivered = &C.delivered;
+          // A free entry: the device holds at most this batch and the one
+          // launched before it (the pipeline), and every other was retired.
+          C.rc_i = -1;
+          for (int e = 0; e < GZ_DECOMP_INFLIGHT && C.rc_i < 0; ++e)
+            if (!rc_slot->b[e].active) C.rc_i = e;
+          if (C.rc_i < 0)   // the catch hands the batch to the CPU
+            throw std::logic_error("GPU decompress: more batches in flight than the "
+                                   "reclaim registry holds");
+          auto & x = rc_slot->b[C.rc_i];
+          x.batch     = &C.batch;
+          x.delivered = &C.delivered;
+          x.prep      = true;
+          x.prep_ns   = now_ns();
+          x.submit_ns = 0;
+          x.active    = true;
           rc_slot->registered_streams = ctxs.size();
-          rc_slot->prep      = true;
-          rc_slot->prep_ns   = now_ns();
-          rc_slot->submit_ns = 0;
-          rc_slot->active    = true;
+          rc_slot->host_holds = false;   // the window above ends here: all of it is published
         }
-        uint64_t batch_t0 = now_ns();  // always record for auto-tuner (not just -vvv)
-        if (g_gpuc_devices.load(std::memory_order_relaxed) > 0) gpuc_mark_start(batch_t0);
+        holding = false;
 
         // Determine max sizes for this batch
         size_t max_comp = 0, max_decomp = 0;
@@ -53667,7 +54767,11 @@ static void gpu_decomp_worker(
             // free after unpublishing could wedge while still holding its frames.
             C.free_device();
             // Handing the batch back: unpublish first, or park if it was taken.
-            if (!gz_decomp_unpublish(device_id)) gz_decomp_park_forever();
+            // Its entry only: the batch launched before it is still in flight,
+            // and the reclaimer may not take that one while this batch's frames
+            // are in our hands (host_holds, until they are back on the queue).
+            if (!gz_decomp_unpublish_batch(device_id, C.rc_i)) gz_decomp_park_forever();
+            C.rc_i = -1;
             per_stream_cap = std::max<size_t>(1, per_stream_cap / 2);
             // Tell the tuner; if this ends an exploration, stop the regrow from
             // climbing back into the size that just failed.
@@ -53692,13 +54796,14 @@ static void gpu_decomp_worker(
                 && batch_regrow_at <= GZ_BATCH_REGROW_MAX / 2)
               batch_regrow_at *= 2;
             batch_regrew_since_pressure = false;
+            const int held = (int)C.batch.size();
+            requeue_undelivered(C.batch);
+            if (bp) bp->release(held);
+            if (!gz_decomp_host_holds(device_id, false)) gz_decomp_park_forever();
             vlog(V_VERBOSE, opt, "[GPU" + std::to_string(device_id)
                  + "] VRAM shrank under us; batch -> " + std::to_string(per_stream_cap)
-                 + ", returning " + std::to_string(C.batch.size())
+                 + ", returning " + std::to_string(held)
                  + " frames to the queue\n");
-            int held = (int)C.batch.size();
-            queue->re_enqueue(C.batch);
-            if (bp) bp->release(held);
             continue;
           }
         }
@@ -53774,6 +54879,7 @@ static void gpu_decomp_worker(
               const std::string why = gz_stage_name(opt)
                   + ": one compressed frame exceeds the host memory share per "
                     "device/stream; use fewer devices/streams or more memory";
+              rc_claim_fatal();
               die_io(why);
             }
             lanes = (size_t)std::min<uint64_t>(lanes, share / slot);
@@ -53843,6 +54949,13 @@ static void gpu_decomp_worker(
           batch_ahead = g_dstage_ahead.load(std::memory_order_acquire);
           bool batch_staged = false;
           for (size_t i = 0; i < C.filled && !batch_staged; ++i) batch_staged = C.batch[i].src_off >= 0;
+          // A reclaimed worker can resume just before a cuFile call. Capture
+          // this input's handles while ownership still pins the transaction.
+          if (C.gds_only) C.gds_output_handle = g_gds_output.handle();
+          if (batch_staged) {
+            C.gds_plain_fd = g_gds_verify_plain_fd;
+            if (!C.dstage) C.gds_input_handle = g_gds_input.handle();
+          }
           // Only a batch that HOLDS staged frames: a --direct-stage that stood
           // down to the ordinary reader (no usable seek table) has closed the
           // descriptor, and its host-backed batches must not trip over that.
@@ -53930,7 +55043,7 @@ static void gpu_decomp_worker(
         };
         auto check_table_extent = [&] {
           if (tab_err.empty()) return;
-          rc_bail_if_reclaimed();   // a taken batch is the CPU's now: no die() from here
+          rc_claim_fatal();         // a taken batch is the CPU's now
           gds_table_defect(opt, tab_err);
           die(tab_err, EXIT_DATA);
         };
@@ -54078,17 +55191,22 @@ static void gpu_decomp_worker(
             // becoming one on slower storage.
             const uint64_t rd_t0 = now_ns();
             upload_stall("a cuFile read");
-            const ssize_t got = g_gds_input.read_dev(C.d_comp_buf, want, fo, dv);
-            // The read can block for good; taken meanwhile, this thread parks
-            // here -- before its next frame's read through the global handle,
-            // which a later input may be reopening.
-            rc_bail_if_reclaimed();
-            g_gdsv_read_ns.fetch_add(now_ns() - rd_t0, std::memory_order_relaxed);
-            g_gdsv_read_bytes.fetch_add(want, std::memory_order_relaxed);
-            g_gdsv_reads.fetch_add(1, std::memory_order_relaxed);
+            const ssize_t got = gz_gds_api().Read(C.gds_input_handle, C.d_comp_buf, want, fo, dv);
             const size_t usable = (got > 0) ? std::min((size_t)got - std::min((size_t)got, pad),
                                                        C.batch[i].len()) : 0;
-            if (usable != C.batch[i].len()) {
+            const bool complete = usable == C.batch[i].len();
+            const bool p2p = ((fo & 4095) == 0) && ((dv & 4095) == 0)
+                          && ((want & 4095) == 0);
+            // A late read must park before crediting this input's counters.
+            rc_commit_delivery([&] {
+              g_gdsv_read_ns.fetch_add(now_ns() - rd_t0, std::memory_order_relaxed);
+              g_gdsv_read_bytes.fetch_add(want, std::memory_order_relaxed);
+              g_gdsv_reads.fetch_add(1, std::memory_order_relaxed);
+              if (complete)
+                (p2p ? g_gds_frames_p2p : g_gds_frames_fallback)
+                    .fetch_add(1, std::memory_order_relaxed);
+            });
+            if (!complete) {
               std::lock_guard<std::mutex> lk(rd_err_m);
               if (rd_err.empty())
                 rd_err = "--gds-only: cuFileRead returned "
@@ -54097,10 +55215,6 @@ static void gpu_decomp_worker(
                        + std::to_string((long long)raw);
               return;
             }
-            const bool p2p = ((fo & 4095) == 0) && ((dv & 4095) == 0)
-                          && ((want & 4095) == 0);
-            (p2p ? g_gds_frames_p2p : g_gds_frames_fallback)
-                .fetch_add(1, std::memory_order_relaxed);
             // The decoder must see the frame, not the window.
             C.h_comp_ptrs[i] = static_cast<char*>(C.d_comp_buf) + i * C.alloc_comp + pad;
             return;
@@ -54257,8 +55371,11 @@ static void gpu_decomp_worker(
         // arrival.  Inputs are released per-frame after successful delivery
         // below (compressed frames are small, so holding them for the
         // kernel's duration costs little RAM).  v0.13.54.
-        std::vector<size_t> batch_comp_sizes(C.filled);
-        std::vector<size_t> batch_seqs(C.filled);
+        // (In the context: the completion may run after the next batch's launch.)
+        std::vector<size_t> & batch_comp_sizes = C.pb_comp_sizes;
+        std::vector<size_t> & batch_seqs = C.pb_seqs;
+        batch_comp_sizes.assign(C.filled, 0);
+        batch_seqs.assign(C.filled, 0);
         for (size_t i = 0; i < C.filled; ++i) {
           batch_comp_sizes[i] = C.batch[i].len();
           batch_seqs[i] = C.batch[i].seq;
@@ -54279,28 +55396,58 @@ static void gpu_decomp_worker(
 
         cudaEventRecord(C.ev_end, C.stream);
 
+        // THE STATUSES QUEUED BEHIND THE DECODE (v0.19.1; DecompStreamCtx::pending).
+        // The checksum pass and the copies of the statuses, sizes and checksums go
+        // on the stream now, into pinned arrays, so the batch finishes on the
+        // device with nothing from the host -- and its checksum kernel is not
+        // queued behind the NEXT batch's decode, which is launched before this
+        // batch is completed.  The same pass, on the same declared sizes, as the
+        // completion runs for a batch that is not pipelined.
+        C.pb_meta_queued = false;
+        if (ctxs.size() >= 2 && gz_dec_pipeline_on() && !C.gds_only && !C.gds_read
+            && !C.dstage && !staged_batch && C.ensure_meta_pinned(C.filled)) {
+          bool any_ck = false;
+          for (size_t i = 0; i < C.filled && !any_ck; ++i) any_ck = C.h_has_ck[i] != 0;
+          if (any_ck) {
+            gzx_launch_xxh64(C.d_decomp_buf, C.alloc_decomp, C.d_decomp_sizes,
+                             C.filled, C.d_verify_ck, C.stream);
+            checkCuda(cudaGetLastError(), "gzx_xxh64 launch (decompress verify)");
+            checkCuda(cudaMemcpyAsync(C.p_ck, C.d_verify_ck, C.filled * sizeof(unsigned int),
+                                      cudaMemcpyDeviceToHost, C.stream), "D2H verify checksums");
+          }
+          checkCuda(cudaMemcpyAsync(C.p_statuses, C.d_statuses, C.filled * sizeof(int),
+                                    cudaMemcpyDeviceToHost, C.stream), "D2H statuses");
+          checkCuda(cudaMemcpyAsync(C.p_actual, C.d_actual_sizes, C.filled * sizeof(size_t),
+                                    cudaMemcpyDeviceToHost, C.stream), "D2H actual sizes");
+          C.pb_meta_queued = true;
+        }
+
         // Launched: the batch, published since it was taken (PREP), is now the
         // in-flight batch the reclaimer times from here (v0.18.64; until then it
         // was published only here).  Taken during PREP, this worker parks instead.
         // Cleared at batch completion, which also feeds the EMA the deadline is
         // scaled from.
-        if (rc_slot) {
+        if (rc_slot && C.rc_i >= 0) {
           std::unique_lock<std::mutex> lk(rc_slot->m);
           if (rc_slot->reclaimed) { lk.unlock(); gz_decomp_park_forever(); }
-          rc_slot->prep      = false;
-          rc_slot->submit_ns = now_ns();
+          rc_slot->b[C.rc_i].prep      = false;
+          rc_slot->b[C.rc_i].submit_ns = now_ns();
         }
         // Fault-injection test hook: stall this device's batch before its sync,
         // simulating a wedged CUDA call, so the suite can watch the reclaim.
         // Same shape as the compress side's GZSTD_DEBUG_ADAPT_STALL.
         // DEV:SECS, or DEV:SECS:sync; DEV:SECS:upload is the PREP stall's (above).
+        // DEV:SECS:sync:N (v0.19.1) stalls the device's Nth launch instead of its
+        // first: at 2 the pipeline holds the first batch launched and undelivered
+        // behind the stalled one, so a reclaim must take both, in order.
         if (const char * e = std::getenv("GZSTD_DEBUG_DECOMP_STALL")) {
           static std::atomic<bool> stalled_once{false};
-          int sd = -1, ss = 0;
+          int sd = -1, ss = 0, nth = 1;
           char ph[16] = "";
-          const int nf = std::sscanf(e, "%d:%d:%15s", &sd, &ss, ph);
-          if ((nf == 2 || (nf == 3 && std::strcmp(ph, "sync") == 0))
+          const int nf = std::sscanf(e, "%d:%d:%15[a-z]:%d", &sd, &ss, ph, &nth);
+          if ((nf == 2 || ((nf == 3 || nf == 4) && std::strcmp(ph, "sync") == 0))
               && (sd == device_id || sd == -1)
+              && ++stall_launches == std::max(1, nth)
               && !stalled_once.exchange(true)) {
             vlog(V_VERBOSE, opt, "[STALL] decompress GPU" + std::to_string(device_id)
                  + " sleeping " + std::to_string(ss) + " s before its batch sync\n");
@@ -54308,732 +55455,24 @@ static void gpu_decomp_worker(
           }
         }
 
-        // Synchronize and read back results
-        checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(decomp)");
-        rc_bail_if_reclaimed();
-        uint64_t kern_elapsed_ns = (kern_t0 > 0) ? now_ns() - kern_t0 : 0;
-        double comp_ms_v = double(kern_elapsed_ns) / 1e6;
-        if (g_perf) {
-          g_perf->kernel_ns.fetch_add(kern_elapsed_ns);
-          g_perf->kernel_count.fetch_add(1);
-        }
-
-        // Read back statuses and actual sizes in bulk
-        uint64_t d2h_t0 = (g_perf || opt.verbosity >= V_DEBUG
-                           || C.gds_read || C.gds_only) ? now_ns() : 0;
-        uint64_t d2h_bytes_batch = 0;
-        // On C.stream, never the null stream.  Streams here are created with
-        // cudaStreamCreate (blocking), so a null-stream copy is an implicit
-        // device-wide barrier that stalls every other stream on the device —
-        // the same defect the compress drain had, and the reason extra
-        // --gpu-streams bought nothing there.
-        checkCuda(cudaMemcpyAsync(C.h_statuses.data(), C.d_statuses,
-                                  C.filled * sizeof(int),
-                                  cudaMemcpyDeviceToHost, C.stream), "D2H statuses");
-        checkCuda(cudaMemcpyAsync(C.h_actual.data(), C.d_actual_sizes,
-                                  C.filled * sizeof(size_t),
-                                  cudaMemcpyDeviceToHost, C.stream), "D2H actual sizes");
-        // Recompute each frame's content checksum ON THE DEVICE, over the bytes
-        // the GPU decoder just produced.  Output frames sit at a uniform stride, so this
-        // is one launch per batch and no extra host traffic.  Ordered on
-        // C.stream after the decompress, and read back with the other metadata.
-        //
-        // HASH THE DECLARED SIZES, NOT d_actual_sizes.  This launch is queued
-        // BEFORE the stream synchronise below, so no status has been inspected
-        // yet -- and for a chunk the decoder failed on, its produced-size slot holds
-        // nothing we are entitled to trust.  A large or unspecified value there
-        // makes the kernel read past d_decomp_buf and raise an illegal memory
-        // access, which poisons the CUDA context before the ordinary per-chunk
-        // failure handling downstream ever runs.  h_decomp_sizes came from the
-        // frame headers on the host and is bounded by alloc_decomp by
-        // construction.  Nothing is lost: the checksum result is only ever
-        // consumed for a chunk whose status is success AND whose actual size
-        // equals its declared size, so on that path these are the same bytes.
-        bool any_content_ck = false;
-        for (size_t i = 0; i < C.filled; ++i)
-          if (C.h_has_ck[i]) { any_content_ck = true; break; }
-        // A checksumless zstd batch has nothing for this pass to validate.
-        // decoder status and produced-size checks still run below; hashing every
-        // decoded byte and copying back results that no branch can consume was
-        // pure work on foreign/stock archives built with checksums disabled.
-        const uint64_t ck_t0 = (any_content_ck && (C.gds_read || C.gds_only))
-                             ? now_ns() : 0;
-        if (any_content_ck) {
-          gzx_launch_xxh64(C.d_decomp_buf, C.alloc_decomp, C.d_decomp_sizes,
-                           C.filled, C.d_verify_ck, C.stream);
-          checkCuda(cudaGetLastError(), "gzx_xxh64 launch (decompress verify)");
-          checkCuda(cudaMemcpyAsync(C.h_verify_ck.data(), C.d_verify_ck,
-                                    C.filled * sizeof(unsigned int),
-                                    cudaMemcpyDeviceToHost, C.stream), "D2H verify checksums");
-        }
-        // EVERY --gds-only EXTENT IS PROVEN ONE WHOLE FRAME, IN VRAM (v0.18.34,
-        // ROADMAP 31).  The producer walks only checksumless frames and trusts a
-        // checksummed frame's trailer, and an entry that swallows an IDENTICAL
-        // next frame reads a trailer that matches (see dstage_one_frame, which
-        // closed this for --direct-stage on its host copy).  --gds-only has no
-        // host copy, but the frame is already in VRAM: walk its block headers
-        // there (gzx_launch_extent), on the pointers and claimed sizes the decoder was
-        // given, and read the result back with the other metadata.  The claim is
-        // never read past, so a lying size cannot send the walk out of the slot.
-        const bool walk_extents = staged_batch && !C.dstage;
-        if (walk_extents) {
-          gzx_launch_extent(C.d_comp_ptrs, C.d_comp_sizes, (int)C.filled,
-                            C.d_extent, C.stream);
-          checkCuda(cudaGetLastError(), "gzx_extent launch");
-          checkCuda(cudaMemcpyAsync(C.h_extent.data(), C.d_extent,
-                                    C.filled * sizeof(unsigned long long),
-                                    cudaMemcpyDeviceToHost, C.stream), "D2H frame extents");
-        }
-        checkCuda(cudaStreamSynchronize(C.stream), "D2H meta sync");
-        rc_bail_if_reclaimed();
-        // Before ANY frame of this batch is delivered or written: a dishonest
-        // table is the archive's defect -- exit 4, as the producer's walk, the
-        // trailer check and --direct-stage's host walk do.
-        if (walk_extents) {
-          for (size_t i = 0; i < C.filled; ++i) {
-            if (C.batch[i].src_off < 0) continue;
-            const unsigned long long fc = C.h_extent[i];
-            if (fc == (unsigned long long)C.h_comp_sizes[i]) continue;
-            const std::string why =
-                "this archive's seek table gives frame " + std::to_string(C.batch[i].seq)
-              + " a compressed extent of " + std::to_string(C.h_comp_sizes[i])
-              + " bytes, but " + (fc == ~0ULL ? std::string("no single frame fits it")
-                                  : "the frame there ends after " + std::to_string(fc))
-              + ", so the table does not account for every frame in the file";
-            gds_table_defect(opt, why);       // exits unless --keep-going
-            die(why, EXIT_DATA);
-          }
-          for (size_t i = 0; i < C.filled; ++i)
-            if (C.batch[i].src_off >= 0)
-              g_gds_extent_frames.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (ck_t0)
-          g_gdsv_kernel_ns.fetch_add(now_ns() - ck_t0, std::memory_order_relaxed);
-        if (C.gds_read || C.gds_only)
-          g_gdsd_post_ns.fetch_add(now_ns() - d2h_t0, std::memory_order_relaxed);
-
-        float batch_ms = 0;
-        cudaEventElapsedTime(&batch_ms, C.ev_begin, C.ev_end);
-        uint64_t out_sum = 0;
-
-        // Keep validation in one place: the coalesced-write experiment validates
-        // the whole batch before issuing a large write, while the ordinary path
-        // validates immediately before each per-frame write/delivery.
-        auto checked_actual = [&](size_t i) -> size_t {
-          if (C.h_statuses[i] != GZDEC_OK)
-            throw std::runtime_error("GPU decompress: frame " + std::to_string(batch_seqs[i])
-                                     + " status " + std::to_string(C.h_statuses[i])
-                                     + " (1 corrupt, 2 larger than declared, 3 unsupported)");
-          const size_t actual = C.h_actual[i];
-          if (actual != C.batch[i].decomp_size)
-            throw std::runtime_error(
-                "GPU decompress size mismatch at frame "
-                + std::to_string(batch_seqs[i]) + ": header declared "
-                + std::to_string(C.batch[i].decomp_size)
-                + " bytes, the GPU decoder produced " + std::to_string(actual)
-                + " (corrupt input?)");
-          // THREE CHECKS, TWO RESPONSES.  The decoder can report success yet produce
-          // a size that disagrees with the header's declared content size (corrupt
-          // input, or a transient device fault).  The CPU path gets that check for
-          // free -- ZSTD_decompressDCtx rejects such a frame -- and without it the
-          // GPU path wrote a short or wrong frame at exit 0.  Status and size
-          // THROW: the undelivered tail is re-enqueued for another GPU or a CPU
-          // worker.  CPU rescue either succeeds (a transient glitch) or fails
-          // with zstd's data error, as CPU-only and stock zstd do.
-          // Only the content hash sees the BYTES: wrong-but-right-length output
-          // passed both checks above, so a corrupt archive decoded to garbage at
-          // exit 0.  A hash mismatch is DETERMINISTIC (the same bytes hash the same
-          // on every device), so it DIES with EXIT_DATA rather than throwing.
-          // Throwing was unsafe as well as pointless: it re-enqueued the frame for
-          // "another GPU", and the CPU fallback ran only once every GPU worker had
-          // failed -- with several devices the others exited cleanly and the frame
-          // had no consumer.  Measured: --gpu-only on 8 devices ended "internal
-          // error: writer stuck", exit 1, where one device or --hybrid reported the
-          // data error.  Exit 4 matches the CPU path, stock zstd and the exit table.
-          if (C.h_has_ck[i] && C.h_verify_ck[i] != C.h_expect_ck[i]) {
-            // WHICH OF THE TWO IS IT?  A staged frame's expected hash was read
-            // from the END OF THE EXTENT THE SEEK TABLE CLAIMED, so an entry that
-            // swallows the next frame lands this read on the WRONG frame's
-            // trailer and mismatches although both frames decoded perfectly.
-            // That is a defect in the table, not in the data or the GPU, and
-            // saying "the archive is corrupt" about it sent the reader looking
-            // in the wrong place -- the exact misattribution the v0.17.30 notes
-            // record ("blames the GPU for a frame that decoded perfectly").
-            //
-            // The producer skips the boundary walk for a self-checked frame
-            // because THIS check is its proof; so pay for the walk here, once,
-            // for the single frame that just failed, and say which it was.
-            if (C.batch[i].src_off >= 0 && g_gds_verify_plain_fd >= 0) {
-              unsigned char fh[18];
-              size_t want = sizeof fh;
-              const uint64_t csz = (uint64_t)C.batch[i].len();
-              if (csz < (uint64_t)want) want = (size_t)csz;
-              const ssize_t got = ::pread(g_gds_verify_plain_fd, fh, want,
-                                          (off_t)C.batch[i].src_off);
-              if (got >= 9 && !gds_frame_extent_matches(
-                                  g_gds_verify_plain_fd,
-                                  (uint64_t)C.batch[i].src_off, csz,
-                                  fh, (size_t)got))
-                gds_table_defect(opt,
-                    "this archive's seek table gives frame "
-                  + std::to_string(batch_seqs[i]) + " a compressed extent that "
-                    "does not end at that frame's real boundary, so the frame's "
-                    "own checksum was read from the wrong place");
-            }
-            die("content-checksum mismatch at frame "
-                + std::to_string(batch_seqs[i]) + ": the frame declares "
-                + std::to_string(C.h_expect_ck[i]) + " but the decoded bytes hash to "
-                + std::to_string(C.h_verify_ck[i])
-                + " -- the archive is corrupt, or this GPU decoded it incorrectly."
-                + "  Re-run with --cpu-only to tell the two apart.", EXIT_DATA);
-          }
-          return actual;
-        };
-
-        // COALESCED BY DEFAULT.  Adjacent frames occupy adjacent VRAM slots AND
-        // adjacent file intervals, so a batch's writes are one contiguous
-        // transfer -- issuing them per frame was 8343 synchronous cuFileWrites on
-        // a 65 GiB archive where 33 would do.
-        //
-        // MEASURED, -d on that archive, cold, byte-verified by md5:
-        //   per frame   8343 calls   43.90 s   2.85 GiB/s   wall 68.78 s
-        //   coalesced     33 calls   35.63 s   3.48 GiB/s   wall 60.77 s
-        // 3.48 GiB/s is ~3.74 GB/s against dd's 3.7 GB/s write-alone ceiling, so
-        // this takes the write phase from 77% of what the device can do to all of
-        // it.  System CPU falls 36.66 -> 24.39 s with the syscall count.
-        //
-        // NOT the write fan-out that was rejected earlier: this issues FEWER and
-        // LARGER requests, where that issued more concurrent ones and lost to
-        // read/write contention.  Combining it with write-behind was also tried
-        // and adds nothing (60.69 s vs 60.77 s); write-behind itself is gone
-        // (v0.18.64, see the per-frame write below).
-        //
-        // GZSTD_DEBUG_GDS_NO_COALESCE_WRITES=1 restores the per-frame path.
-        static const bool coalesce_writes =
-            ::getenv("GZSTD_DEBUG_GDS_NO_COALESCE_WRITES") == nullptr;
-        auto write_span = [&](uint64_t dev_off, uint64_t file_off, uint64_t len) {
-          if (!len) return;
-          const uint64_t wt0 = now_ns();
-          const ssize_t w = g_gds_output.write_dev(
-              C.d_decomp_buf, (size_t)len, (off_t)file_off, (off_t)dev_off);
-          g_gdsd_write_ns.fetch_add(now_ns() - wt0, std::memory_order_relaxed);
-          g_gdsd_writes.fetch_add(1, std::memory_order_relaxed);
-          if (w != (ssize_t)len)
-            // DIE AS AN I/O ERROR, do not throw.  A throw here lands in the GPU
-            // recovery path, and GDS output has no CPU sink -- so
-            // gpu_only_cpu_fallback refuses with "re-run without --gds-only",
-            // which is a GPU-path failure and says nothing about the write that
-            // actually failed.  The compress side has always used die(EXIT_IO)
-            // for the same condition; this matches it.  Nothing is recoverable
-            // here and the partial output is not committed.
-            die("--gds-only: cuFileWrite returned " + std::to_string((long long)w)
-                + " for " + std::to_string(len) + " bytes at offset "
-                + std::to_string(file_off), EXIT_IO);
-          // cuFileWrite is a blocking call inside the published interval.  If
-          // reclaim took this batch while the call was in flight, the retry now
-          // owns all logical delivery/accounting.  The positional write may be
-          // repeated, but it writes the same decoded bytes to the same extent;
-          // do not also release permits or advance this worker's watermark.
-          rc_bail_if_reclaimed();
-        };
-
-        // gzstd's normal fixed-size frames form long runs that are contiguous in
-        // BOTH address spaces: slot i+1 immediately follows slot i in VRAM and
-        // its absolute output offset immediately follows the preceding frame.
-        // STALE UNTIL NOW: this said "the default path still submits one 16 MiB
-        // request per frame" and called the coalescing an experimental hook.
-        // v0.17.27 made coalescing the DEFAULT -- see "COALESCED BY DEFAULT"
-        // above -- so on a 65 GiB archive the default submits 33 writes, not
-        // 8343, and the two comments contradicted each other 55 lines apart.
-        // It adds no concurrency and is therefore not the already-rejected write
-        // fan-out experiment; GZSTD_DEBUG_GDS_NO_COALESCE_WRITES restores the
-        // per-frame path.
-        bool batch_coalesced = false;
-        if (coalesce_writes && C.gds_only) {
-          std::vector<std::array<uint64_t,3>> runs; // {dev_off, file_off, len}
-          runs.reserve(C.filled);
-          bool all_file_offsets_aligned = true;
-          for (size_t i = 0; i < C.filled; ++i) {
-            const size_t actual = checked_actual(i);
-            const uint64_t dev = (uint64_t)i * C.alloc_decomp;
-            const uint64_t file = C.batch[i].out_off;
-            // Preserve the established path's gate: the experiment must never
-            // issue a broad write before the per-frame arm can reject an
-            // unaligned output interval.
-            if ((file & 4095u) != 0) all_file_offsets_aligned = false;
-            uint64_t len = (actual + 4095) & ~uint64_t(4095);
-            if (len > C.alloc_decomp) len = C.alloc_decomp;
-            if (!len) continue;
-            if (!runs.empty() && runs.back()[0] + runs.back()[2] == dev
-                              && runs.back()[1] + runs.back()[2] == file)
-              runs.back()[2] += len;
-            else
-              runs.push_back({dev, file, len});
-          }
-          // Only exercise the interesting shape: one physical run for the whole
-          // batch.  Foreign variable-size frames may form several runs; leave
-          // those on the established per-frame path instead of partially writing
-          // a batch before a later large request can fail.
-          if (all_file_offsets_aligned && runs.size() == 1) {
-            write_span(runs[0][0], runs[0][1], runs[0][2]);
-            batch_coalesced = true;
-          } else if (all_file_offsets_aligned && runs.empty()) {
-            batch_coalesced = true;       // all-empty batch: nothing to write
-          }
-        }
-
-        // Download decompressed frames one at a time and deliver to writer
-        // immediately.  Per-frame D2H has slightly more DMA overhead than a
-        // single batch transfer, but it keeps the writer busy in parallel 
-        // the writer can write frame 0 to disk while frame 1 is transferring.
-        // A single batch D2H would stall the writer for the entire transfer.
-        //
-        // A FRAME'S INPUT IS COUNTED WHEN IT IS DELIVERED, inside the same commit
-        // that advances C.delivered (v0.18.28).  It was credited once, after the
-        // loop, for the whole batch -- so a batch that faulted or was reclaimed
-        // part way never counted the frames it HAD delivered: the fault path
-        // re-enqueues only the undelivered tail, whose rescuer counts that tail.
-        // --stats-json reported a 203 MB archive 12.6 MB short with
-        // GZSTD_DEBUG_FAIL_GPU_DECOMP_LAST.  Every commit below credits its frame.
-        // And the record's per-device totals: the frame, its bytes, and the batch
-        // once (gz_dpass_frame).  `decoded` is 0 only for the test hook's dropped frame.
-        bool dpass_counted = false;
-        auto credit_input = [&](size_t i, size_t decoded) {
-          if (m) m->read_bytes.fetch_add(batch_comp_sizes[i], std::memory_order_relaxed);
-          gz_dpass_frame(device_id, batch_comp_sizes[i], decoded, !dpass_counted);
-          dpass_counted = true;
-        };
-        for (size_t i = 0; i < C.filled; ++i) {
-          if (discard_results && gz_debug_drop_test_frame(batch_seqs[i])) {
-            bool dropped = false;
-            // Even the fault hook must respect reclaim ownership: the old
-            // worker cannot touch ResultStore after the driver has moved on.
-            rc_commit_delivery([&] {
-              if (results->drop_discard_frame_for_test(batch_seqs[i], opt)) {
-                if (bp) bp->release(1);
-                credit_input(i, 0);
-                C.batch[i].release_input();
-                C.delivered = i + 1;
-                dropped = true;
-              }
-            });
-            if (dropped) continue;
-          }
-          size_t actual = checked_actual(i);
-          out_sum += actual;
-
-          if (discard_results) {
-            // ---- verified in VRAM, no host output is needed ----
-            //
-            // The comparison above IS the verification, using the device's hash
-            // against the frame trailer or the seek table.  Copying plaintext
-            // D2H would only hand it to a writer that discards it in TEST mode.
-            // Status, size, frame/seek-table checksum
-            // validation above is identical to the ordinary D2H path.
-            //
-            // FRAMES WITHOUT A CHECKSUM ARE NOT SILENTLY BLESSED.  They still get
-            // the decoder's per-chunk status and the produced-vs-declared size check,
-            // which is exactly and only what the ordinary GPU path has for them:
-            // the D2H verifies nothing, so skipping it loses nothing.
-            // BOTH counters, matching what writer_thread retires a frame with
-            // in TEST mode.  v0.17.24 added wrote_bytes to the CPU discard path
-            // and to here, but tasks_done only to the CPU side -- so every frame
-            // verified ON THE DEVICE was missing from the progress meter's frame
-            // count.  The two paths must credit identically or the totals depend
-            // on where the work happened to run.
-            rc_commit_delivery([&] {
-              results->discard_verified_frames.fetch_add(1, std::memory_order_relaxed);
-              if (m) {
-                m->wrote_bytes.fetch_add(actual, std::memory_order_relaxed);
-                m->tasks_done.fetch_add(1, std::memory_order_relaxed);
-              }
-              if (opt.gds_only && opt.mode == Mode::TEST) {
-                g_gds_verify_frames.fetch_add(1, std::memory_order_relaxed);
-                g_gds_verify_bytes.fetch_add(actual, std::memory_order_relaxed);
-              }
-              // Retire any permit where the ordinary writer would (TEST
-              // currently supplies no throttle).
-              if (bp) bp->release(1);
-              if (!opt.gds_only)
-                g_adapt_gpu_engaged.store(true, std::memory_order_relaxed);
-              // Mirrors the loop tail below, which this branch skips.
-              credit_input(i, actual);
-              C.batch[i].release_input();
-              C.delivered = i + 1;
-            });
-            if (!device_check_reported) {
-              device_check_reported = true;
-              vlog(V_VERBOSE, opt, "[GPU" + std::to_string(device_id)
-                   + "] -t: status, size"
-                   + (C.h_has_ck[i] ? " and content checks" : " checks (no content checksum)")
-                   + " stay on device; no plaintext D2H\n");
-            }
-            // ...INCLUDING THE FAULT HOOK.  This branch `continue`s past the tail
-            // where GZSTD_DEBUG_FAIL_GPU_DECOMP_LAST lives, so for --gds-only -t
-            // that hook could never fire and every "GPU fault -> CPU rescue" test
-            // of the verify path was silently testing nothing.
-            if (g_debug_fail_gpu_decomp_last && i + 1 < C.filled && queue->drained()) {
-              static std::atomic<bool> dbg_v_fired{false};
-              if (!dbg_v_fired.exchange(true))
-                throw std::runtime_error(
-                    "simulated GPU decompress fault (GZSTD_DEBUG_FAIL_GPU_DECOMP_LAST)");
-            }
-            continue;
-          }
-          d2h_bytes_batch += actual;
-
-          // Recycle a host buffer from this stream's pool rather than a fresh
-          // per-frame allocation (ROADMAP 7.2).  Cap at two batches' worth so
-          // the batch now completing and the previous one still draining at the
-          // writer both fit without stalling.
-          bool delivery_committed = false;
-          if (C.gds_only) {
-            // ---- --gds-only: VRAM -> NVMe, no host buffer, no ordered writer ----
-            //
-            // Writing at an ABSOLUTE offset means frames need no ordering at all,
-            // so the ResultStore and the writer thread are bypassed on this path
-            // rather than fed empty frames.  That is deliberate and not a
-            // shortcut: the writer ftruncates the output to what IT wrote when it
-            // closes, so handing it nothing would truncate away every byte GDS
-            // had already written.  See where writer_thr is spawned.
-            const uint64_t ooff = C.batch[i].out_off;
-            // Unreachable for the shapes the preflight admits, and it must stay a
-            // die() rather than a throw: a throw here is caught by the GPU-abort
-            // path, which rebuilds the whole output on CPU and then loses it to
-            // the finalising truncate.  Exiting removes the partial output and
-            // reports the reason instead of silently returning a short file.
-            if ((ooff & 4095u) != 0)
-              die_data("--gds-only decompress needs 4 KiB-aligned frame boundaries, "
-                       "but frame " + std::to_string(batch_seqs[i])
-                       + " starts at offset " + std::to_string(ooff)
-                       + ".  This archive's frames are not a whole number of 4 KiB "
-                       "blocks; decompress it without --gds-only.");
-            // Round up to the O_DIRECT block.  The slot is allocated to
-            // alloc_decomp, so reading the pad is safe memory, and the ftruncate
-            // after the workers join trims it.  Only the archive's LAST frame is
-            // ever short — an earlier short frame would misalign the next frame's
-            // offset and be caught by the check above.
-            // alloc_decomp is 4 KiB-aligned on this path (see max_decomp above),
-            // so the rounded length always fits the slot and the clamp is a
-            // belt-and-braces bound rather than something that can unalign it.
-            size_t wlen = (actual + 4095) & ~size_t(4095);
-            if (wlen > C.alloc_decomp) wlen = C.alloc_decomp;
-            // An empty frame contributes no bytes and needs no write; asking
-            // cuFile for a zero-length transfer is pointless at best.  The
-            // high-water mark below is still updated, so the output file is
-            // still sized correctly past this frame.
-            if (wlen == 0) { /* nothing to write */ } else
-            // WRITTEN INLINE, AND BOTH ALTERNATIVES WERE BUILT AND MEASURED.
-            //
-            // WIDER: 16-way fan-out of a batch's writes bought nothing --
-            // 0.454 s / 2.20 GiB/s against 0.429 s / 2.33 GiB/s inline -- because
-            // the drive is the limit.  dd on this filesystem: an O_DIRECT write
-            // alone runs 3.7 GB/s, but concurrent with a read it falls to 2.7
-            // GB/s.  That concurrent ceiling explains the write-BEHIND result
-            // below; it does not explain the default inline path, whose read
-            // fan-out has joined before the kernel and therefore before writes.
-            //
-            // OVERLAPPED: a write-behind thread per stream context worked exactly
-            // as designed -- the batch loop fell 1.110 s -> 0.773 s and writes left
-            // the critical path (0.454 s -> 0.057 s, just queueing).  It still lost,
-            // because the reads it then contended with collapsed 3.58 -> 1.96 GiB/s.
-            // A/B on one binary: 1 GiB 3.90-4.00 s overlapped vs 4.06-4.25 s inline
-            // (a small win), 4 GiB 6.29-6.61 s vs 6.11 s inline (a loss) -- and the
-            // larger size is the representative one.  Same reversal, same cause, as
-            // the compress path's ping-pong attempt.
-            //
-            // One drive cannot read and write concurrently at full speed, so there
-            // is nothing here to overlap INTO.  Leave it inline.
-            //
-            // AND IT IS THE DRIVE, NOT cuFILE.  The obvious suspicion -- that
-            // libcufile was serialising our threads through its own pool
-            // (execution.max_io_threads defaults to 4) -- was tested by pointing
-            // CUFILE_ENV_PATH_JSON at a config with max_io_threads=32.  No change:
-            // 4.19-4.41 s against 4.14-4.21 s stock, with reads still 3.89 GiB/s
-            // and writes still 2.50 GiB/s.  The setting therefore does not help;
-            // that figure's proximity to the concurrent ceiling is relevant only
-            // to the write-behind topology, not proof that inline writes overlap.
-            // WRITTEN INLINE.  Fanning these out was tried twice, and the second
-            // time at real scale with writes at 71% of the batch loop -- the one
-            // condition under which the first test could have been wrong.  It is
-            // WORSE, not neutral: -d on 130 GiB, 1 thread 69.31 s / sys 36.75,
-            // 4 threads 71.15 / 37.94, 8 threads 76.54 / 46.85 (md5-identical
-            // throughout).  Reads and writes share one drive -- dd measures
-            // 3.7 GB/s write-alone but 2.7 GB/s concurrent with a read -- so extra
-            // write concurrency takes bandwidth from the reads already in flight.
-            //
-            // THE READ SIDE IS THE OPPOSITE and the asymmetry is the point: a
-            // single thread could not saturate reads (3.97 vs 4.9 GiB/s) so
-            // fanning THOSE out is the default now, and it took them to 4.93 GiB/s
-            // -- the device ceiling.  Writes were already there.
-            // SYNCHRONOUS BY DEFAULT.  Two alternatives exist and both are
-            // measured; one is reverted, the other is kept behind a switch.
-            //
-            // WIDER (several writes at once): REVERTED, worse at scale rather than
-            // neutral -- -d on 130 GiB, 1 thread 69.31 s / sys 36.75, 4 threads
-            // 71.15 / 37.94, 8 threads 76.54 / 46.85.  One drive: dd gives
-            // 3.7 GB/s write-alone but 2.7 GB/s concurrent with a read.  Fan-out
-            // still loses decisively; the coalescing experiment above asks a
-            // different question by REDUCING requests without adding overlap.
-            //
-            // OVERLAPPED (this batch's writes against the NEXT batch's reads, on a
-            // thread per stream): REMOVED in v0.18.64, after it sat off by default
-            // behind a debug switch.  No result on this hardware -- off
-            // 67.90-69.05 s, on 67.65-68.42 s, overlapping ranges -- and 3.5%
-            // slower back at 4 GiB.  Hiding the 13.25 s read phase inside the
-            // 45.62 s write phase should have been worth ~19%; it was not, because
-            // the two contend on one drive and the writes slow by about what the
-            // overlap saves.  It was correct (byte-identical at 130 GiB), and a
-            // host with separate read and write devices might see the ~19%; it went
-            // because its join, before the next batch's kernel, was a call into
-            // the driver that nothing could give up on (GzGpuCallWatch), and
-            // covering that cost more than an experiment that never paid.  What to
-            // watch if it is ever rebuilt: the -vvv "D2H transfers" rate -- if it
-            // drops from 2.86 GiB/s, the drive is the limit and the overlap is a
-            // wash.
-            //
-            // THE READ SIDE IS THE ASYMMETRY: a single thread could NOT saturate
-            // reads (3.97 vs 4.9 GiB/s), so fanning those out IS the default and
-            // took them to 4.93 GiB/s, the device ceiling.  Inline writes reach
-            // 2.86 GiB/s (about 3.07 GB/s), below the 3.7 GB/s write-alone ceiling;
-            // the call-count experiment above isolates whether submission shape
-            // accounts for any of that remaining gap.
-            if (batch_coalesced) {
-              // The pre-pass above already wrote this frame as part of a
-              // validated contiguous run.
-            } else {
-              write_span((uint64_t)i * C.alloc_decomp, ooff, wlen);
-            }
-            // Commit EVERY logical side effect with the registry watermark.
-            // Reclaim used to be able to win after the positional write but
-            // before C.delivered advanced: it re-enqueued the frame while this
-            // worker also credited it and released its permit, so the retry
-            // delivered/accounted the same sequence twice.  The physical write
-            // stays outside the mutex because cuFileWrite can block; positional
-            // retries are idempotent.  Ownership, counters, input release and
-            // throttle release are one short transaction here.
-            rc_commit_delivery([&] {
-              // High-water mark of LOGICAL bytes — the ftruncate target.  Frames
-              // land out of order, so this is a max, not a sum.
-              uint64_t want = ooff + (uint64_t)actual;
-              uint64_t cur  = g_gds_out_total.load(std::memory_order_relaxed);
-              while (want > cur &&
-                     !g_gds_out_total.compare_exchange_weak(
-                         cur, want, std::memory_order_relaxed)) {}
-              if (m) {
-                m->wrote_bytes.fetch_add(actual, std::memory_order_relaxed);
-                m->tasks_done.fetch_add(1, std::memory_order_relaxed);
-              }
-              // The ordinary writer releases one permit after a frame is
-              // physically written; the GDS write has reached that point.
-              if (bp) bp->release(1);
-              g_adapt_gpu_engaged.store(true, std::memory_order_relaxed);
-              credit_input(i, actual);
-              C.batch[i].release_input();
-              C.delivered = i + 1;
-            });
-            delivery_committed = true;
-          } else {
-            size_t out_pool_cap = std::max<size_t>(2, C.alloc_batch) * 2;
-            // All output vectors can hold a GPU frame without growing a
-            // registered slot, including when a staging slab is in use.
-            if (actual > GZ_PINNED_SLOT_BYTES)
-              throw std::runtime_error("GPU decompress: frame of " + std::to_string(actual)
-                                       + " bytes exceeds the GPU decoder's 16 MiB");
-            auto h_out = C.acquire_out_buf(out_pool_cap, actual);
-            const void * d_src = static_cast<char*>(C.d_decomp_buf) + i * C.alloc_decomp;
-            if (actual == 0) {
-              // Publish the sequence without transferring any bytes.
-            } else if (C.h_decomp_pinned) {
-              // Device -> pinned host slot, then copy pinned -> output vector.
-              // Pinned cudaMemcpy uses a faster DMA path than pageable.
-              void * pin_slot = static_cast<char*>(C.h_decomp_pinned)
-                                + i * C.alloc_decomp;
-              // Async on C.stream + an immediate sync: identical host-side
-              // behaviour to the blocking copy this replaces (the frame must land
-              // before the copy below, and the slot is reused next iteration),
-              // but it no longer barriers the whole device.  The per-frame
-              // delivery documented above is deliberate and is preserved.
-              checkCuda(cudaMemcpyAsync(pin_slot, d_src, actual,
-                                        cudaMemcpyDeviceToHost, C.stream), "D2H decomp pinned");
-              checkCuda(cudaStreamSynchronize(C.stream), "D2H decomp pinned sync");
-              rc_bail_if_reclaimed();
-              h_out->resize(actual);   // FrameVec does not zero-fill
-              std::memcpy(h_out->data(), pin_slot, actual);
-            } else {
-              h_out->resize(actual);  // direct D2H needs the dst pre-sized
-              // Async on C.stream + immediate sync — see the pinned branch above.
-              // The frame must have landed before push_to_slot hands it to the
-              // writer, so the sync stays inside the loop.
-              auto check_output = [&](cudaError_t status, const char * what) {
-                if (status != cudaSuccess) gz_retire_pinned_slot(h_out);
-                checkCuda(status, what);
-              };
-              check_output(cudaMemcpyAsync(h_out->data(), d_src, actual,
-                                           cudaMemcpyDeviceToHost, C.stream), "D2H decomp data");
-              check_output(cudaStreamSynchronize(C.stream), "D2H decomp data sync");
-              rc_bail_if_reclaimed();
-            }
-
-            // Hash at the host hand-off, but publish the digest only with the
-            // delivery transaction below.  A reclaimed batch can be rescued
-            // on the CPU; its abandoned GPU must not overwrite that rescue's
-            // digest after the new worker has finished.
-            bool late_hash_ready = false;
-            uint32_t late_hash = 0;
-            if (g_late_armed.load(std::memory_order_relaxed)) {
-              const unsigned char * fp = (const unsigned char *)C.batch[i].ptr();
-              if (fp && C.batch[i].len() >= 5 && !(fp[4] & 0x04)) {
-                late_hash = gz_content_ck32(h_out->data(), actual);
-                late_hash_ready = true;
-              }
-            }
-            uint64_t rl_t0 = g_perf ? now_ns() : 0;
-            rc_commit_delivery([&] {
-              if (late_hash_ready)
-                gz_late_record(C.batch[i].out_off, actual, late_hash);
-              results->push_to_slot(slot_index, batch_seqs[i], std::move(h_out));
-              // See the compress site: engagement means a DELIVERED frame.
-              g_adapt_gpu_engaged.store(true, std::memory_order_relaxed);
-              credit_input(i, actual);
-              C.batch[i].release_input();
-              C.delivered = i + 1;
-            });
-            delivery_committed = true;
-            if (g_perf) g_perf->result_lock_ns.fetch_add(now_ns() - rl_t0);
-          }
-          // Delivered: safe to free this frame's compressed input now.  A
-          // mid-loop throw (bad status / failed D2H) re-enqueues only the
-          // undelivered tail, whose inputs are still intact.
-          if (!delivery_committed)
-            rc_commit_delivery([&] {
-              credit_input(i, actual);
-              C.batch[i].release_input();
-              C.delivered = i + 1;
-            });
-          // Test hook: see g_debug_fail_gpu_decomp_last.  Fires ONCE, while
-          // holding the FINAL batch (queue drained behind it) with frames still
-          // undelivered, so the throw strands a real tail.
-          //
-          // BOTH conditions are load-bearing, and so is this LOCATION.  The
-          // other workers exit as soon as the queue drains; what gives them
-          // time to actually be gone is the H2D + kernel + D2H that has already
-          // happened by the time we are delivering.  A throw at batch intake is
-          // too early -- measured on both binaries at 1, 2, 3 and 15 frames:
-          // exit 0, bytes correct, because a still-live GPU picks the frames
-          // back up.  That is the designed rescue, not the bug.
-          if (g_debug_fail_gpu_decomp_last && i + 1 < C.filled && queue->drained()) {
-            static std::atomic<bool> dbg_dec_fired{false};
-            if (!dbg_dec_fired.exchange(true))
-              throw std::runtime_error(
-                  "simulated GPU decompress fault (GZSTD_DEBUG_FAIL_GPU_DECOMP_LAST)");
-          }
-        }
-        // Batch complete: retire the in-flight record and fold its duration into
-        // the EMA the reclaim deadline scales from (same 1/4 weight as compress).
-        if (rc_slot) {
-          std::lock_guard<std::mutex> lk(rc_slot->m);
-          if (rc_slot->active && rc_slot->submit_ns) {
-            const uint64_t took = now_ns() - rc_slot->submit_ns;
-            rc_slot->ema_ns = rc_slot->ema_ns
-                            ? rc_slot->ema_ns - rc_slot->ema_ns / 4 + took / 4 : took;
-          }
-          rc_slot->active    = false;
-          rc_slot->batch     = nullptr;
-          rc_slot->delivered = nullptr;
-          rc_slot->registered_streams = 0;
-          rc_slot->submit_ns = 0;
-        }
-        // The intake brake is released when the batch lands.  ONLY THE RECLAIM IS
-        // ONE-WAY: a sticky demote would retire a contended-but-healthy device for
-        // the rest of the invocation (later files included), and the longest
-        // healthy batch measured here was 1.03 s against a 2 s floor -- a shared
-        // card can cross that honestly.
-        if (rc_tracked)
-          g_decomp_demoted.fetch_and(~(1ull << device_id), std::memory_order_relaxed);
-        uint64_t d2h_elapsed_ns = (d2h_t0 > 0) ? now_ns() - d2h_t0 : 0;
-        double d2h_ms_v = double(d2h_elapsed_ns) / 1e6;
-        if (g_perf) {
-          g_perf->d2h_ns.fetch_add(d2h_elapsed_ns);
-          g_perf->d2h_bytes.fetch_add(d2h_bytes_batch);
-          g_perf->d2h_count.fetch_add(1);
-          g_perf->gpu_batch_ns.fetch_add(now_ns() - batch_t0);
-          g_perf->gpu_batch_count.fetch_add(1);
-        }
-
-        // The batch's compressed bytes (each frame's reached read_bytes as it
-        // was delivered, above).
-        {
-          uint64_t in_sum = 0;
-          for (size_t i = 0; i < C.filled; ++i)
-            in_sum += batch_comp_sizes[i];
-          if (g_gpuc_devices.load(std::memory_order_relaxed) > 0) gpuc_mark_done(now_ns(), in_sum);
-          if (g_hprice_counting)   // a calibration child's check only (v0.18.58)
-            g_hprice_gpu_bytes.fetch_add(in_sum, std::memory_order_relaxed);
-          // This device's tuner: what ran, at the size intake asked for.
-          if (!C.throttle_limited)
-            device_tune_record(tune, C.stream_index, C.pop_req, C.filled,
-                               in_sum, batch_t0, now_ns(),
-                               C.pop_tune_epoch);
-        }
-
-        if (sched) sched->add_gpu_bytes(out_sum, device_id);
-
-        if (opt.verbosity >= V_DEBUG) {
-          uint64_t in_sum_v = 0;
-          for (size_t i = 0; i < C.filled; ++i) in_sum_v += batch_comp_sizes[i];
-          char in_s[32], out_s[32];
-          human_bytes(double(in_sum_v), in_s, sizeof(in_s));
-          human_bytes(double(out_sum), out_s, sizeof(out_s));
-          double tot_ms_v = double(now_ns() - batch_t0) / 1e6;
-          double thr_gib = (tot_ms_v > 0.0)
-                           ? double(out_sum) / (tot_ms_v / 1000.0) / 1e9 : 0.0;
-          std::ostringstream os;
-          os << "[GPU" << device_id << "/S" << C.stream_index
-             << "] done batch=" << C.filled
-             << " in=" << in_s << " out=" << out_s
-             << " h2d=" << std::fixed << std::setprecision(2) << h2d_ms_v
-             << "ms comp=" << comp_ms_v
-             << "ms d2h=" << d2h_ms_v
-             << "ms tot=" << tot_ms_v
-             << "ms thr=" << thr_gib << " GiB/s";
-          vlog(V_DEBUG, opt, os.str() + "\n");
-        }
-
-        // Per-chunk trace at -vvv.  v0.12.32 grew batches up to 256, so
-        // the per-batch `[GPU/S] done batch=N` lines fire ~30x less often
-        // than before.  Emit a per-chunk line at V_TRACE so the volume of
-        // -vvv output actually matches the "trace" name.
-        if (opt.verbosity >= V_TRACE) {
-          for (size_t i = 0; i < C.filled; ++i) {
-            char cs[32], ds[32];
-            human_bytes(double(batch_comp_sizes[i]), cs, sizeof(cs));
-            human_bytes(double(C.batch[i].decomp_size), ds, sizeof(ds));
-            std::ostringstream os;
-            os << "[GPU" << device_id << "/S" << C.stream_index
-               << "] chunk seq=" << C.batch[i].seq
-               << " comp=" << cs << " decomp=" << ds;
-            vlog(V_TRACE, opt, os.str() + "\n");
-          }
-        }
-
-        // Buffers are reused  no per-batch free needed
-        C.filled = 0;
-        C.batch.clear();
-        submitted_any = true;
-        // A batch that ran start to finish without losing a VRAM race is the
-        // evidence both recoveries wait for.  Counted here, where the batch is
-        // known to have landed — not at the top of the loop, which a yield or a
-        // re-pop also reaches.
-        ++reserve_ok_streak;
-        ++batch_regrow_streak;
-
-        // Notify writer that a full batch of frames is now available
-        if (!discard_results) results->notify_slot_batch();
+        // ---- THE PIPELINE (v0.19.1) ----
+        // This batch is launched.  Finish the one launched before it, whose
+        // download now overlaps this decode, and leave this one for the next
+        // batch's turn -- unless its statuses were not queued behind its decode
+        // (a staged path, one stream, a refused pin), and then finish it now,
+        // exactly as before.
+        C.pb_t0 = batch_t0;
+        C.pb_kern_t0 = kern_t0;
+        C.pb_h2d_ms = h2d_ms_v;
+        C.pb_staged = staged_batch;
+        C.pending = true;
+        for (auto & P : ctxs)
+          if (&P != &C && P.pending) complete_batch(P);
+        if (!C.pb_meta_queued) complete_batch(C);
       }
 
-      // Check termination (no in-flight check needed: batches complete inline)
-      if (producer_done_seen) break;
+      // Check termination; a launched batch is landed before the loop is left.
+      if (producer_done_seen) { drain_pending(); break; }
       if (!submitted_any) std::this_thread::yield();
     }
     // A clean exit with no GPU frame delivered anywhere in the run: filed as a
@@ -55104,18 +55543,7 @@ static void gpu_decomp_worker(
           // VRAM-retry path, which already releases).  The writer releases the
           // delivered frames' permits as it writes them.
           const int held = (int)C.batch.size();
-          // re_enqueue inserts into a deque and can throw (bad_alloc) part-way.
-          // This block runs under a blanket catch, which would swallow that and
-          // leave the un-inserted frames owned by nobody: the writer then waits
-          // for sequence numbers that never come ("writer stuck", exit 1, after
-          // a long wait).  Out of memory here is fatal; say so (review, v0.17.87).
-          try {
-            queue->re_enqueue(C.batch);
-          }
-          catch (...) {
-            die("out of memory handing a failed GPU batch back to the CPU; "
-                "the output is incomplete");
-          }
+          requeue_undelivered(C.batch);
           if (bp) bp->release(held);
         }
       }
@@ -55157,6 +55585,9 @@ static void gpu_decomp_worker(
         C.free_device();
         size_t freed = C.free_host_pinned();
         if (freed) release_pinned(freed, opt);
+        // A faulted batch's status copies may still be queued into these.
+        if (C.stream) { cudaStreamSynchronize(C.stream); cudaGetLastError(); }
+        C.free_meta_pinned();
         if (C.ev_begin) { cudaEventDestroy(C.ev_begin); C.ev_begin = nullptr; }
         if (C.ev_end)   { cudaEventDestroy(C.ev_end);   C.ev_end = nullptr; }
         if (C.stream)   { cudaStreamDestroy(C.stream);   C.stream = nullptr; }
@@ -55583,6 +56014,9 @@ static void decompress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m
   // input was running, not every device retired earlier in the invocation.
   const uint64_t abandoned_at_start =
       g_decomp_abandoned.load(std::memory_order_relaxed);
+  auto reclaimed_this_input = [abandoned_at_start] {
+    return (g_decomp_abandoned.load(std::memory_order_relaxed) & ~abandoned_at_start) != 0;
+  };
   TableCkScope tck_scope(in, &opt);   // seek-table checksums for THIS input
   // A pipe's table comes last: hash what it alone can verify under -t and
   // -d --verify, else warn at the end (GzLateCk).
@@ -57027,6 +57461,7 @@ gds_out_declined:
   // thread and reading it here would be a data race.
   try {
     reclaim_thr = std::thread([&]() {
+      uint64_t deferred_reported = 0;
       for (;;) {
       {
         std::unique_lock<std::mutex> lk(reclaim_mx);
@@ -57045,79 +57480,102 @@ gds_out_declined:
         bool uncopyable_stage = false;
         bool rescue_alloc_failed = false;
         {
-          std::lock_guard<std::mutex> lk(R.m);
-          if (!R.active || R.reclaimed || !R.batch || !R.delivered) continue;
-          // All frames have crossed the delivery/reclaim ownership boundary.
-          // Batch-completion bookkeeping may not have cleared the record yet,
-          // but there is nothing to rescue and this worker must not be retired.
-          if (*R.delivered >= R.batch->size()) continue;
-          // Before its launch (PREP, v0.18.64): one limit, and no demotion -- a
-          // batch stuck in its own buffers or upload takes no more intake anyway.
-          in_prep = R.prep;
-          if (in_prep) {
-            age = now_ns() - R.prep_ns;
-            d1 = d2 = uint64_t(gz_gpu_prep_limit_secs()) * 1000000000ull;
-          } else {
-            age = now_ns() - R.submit_ns;
-            d1  = std::max<uint64_t>(4 * R.ema_ns, 2000000000ull);
-            d2  = std::max<uint64_t>(2 * d1,       6000000000ull);
+          std::unique_lock<std::mutex> lk(R.m);
+          if (R.reclaimed) continue;
+          // Each batch the device holds has its own deadline (v0.19.1: up to two,
+          // see GzDecompInflight).  Any launched batch past its first one stops
+          // new intake; any batch past its second takes the device, with both.
+          const uint64_t now = now_ns();
+          bool held = false, take = false, slow = false;
+          uint64_t slow_age = 0, slow_d1 = 0;
+          for (auto & x : R.b) {
+            if (!x.active || !x.batch || !x.delivered) continue;
+            if (*x.delivered >= x.batch->size()) continue;
+            held = true;
+            uint64_t a, e1, e2;
+            if (x.prep) {
+              a  = now - x.prep_ns;
+              e1 = e2 = uint64_t(gz_gpu_prep_limit_secs()) * 1000000000ull;
+            } else {
+              a  = now - x.submit_ns;
+              e1 = std::max<uint64_t>(4 * R.ema_ns, 2000000000ull);
+              e2 = std::max<uint64_t>(2 * e1,       6000000000ull);
+              if (a > e1) {
+                x.demoted = true;   // the brake holds until THIS batch lands
+                if (!slow) { slow = true; slow_age = a; slow_d1 = e1; }
+              }
+            }
+            if (a > e2 && !take) { take = true; age = a; d2 = e2; in_prep = x.prep; }
           }
-          if (age <= d1) continue;
-          if (!in_prep && !(g_decomp_demoted.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+          if (!held) continue;
+          if (slow && !(g_decomp_demoted.fetch_or(bit, std::memory_order_relaxed) & bit)) {
             char l[176];
             std::snprintf(l, sizeof(l),
               "[GPU%d] batch in flight %.1f s (limit %.1f s) - no new intake\n",
-              dev, age / 1e9, d1 / 1e9);
-            // This watchdog is also the low-memory recovery path.  Do not build a
-            // std::string in its thread: an allocation exception escaping a
-            // std::thread entry calls terminate.  The fixed buffer already carries
-            // the complete diagnostic.
+              dev, slow_age / 1e9, slow_d1 / 1e9);
             if (opt.verbosity >= V_VERBOSE) {
               if (g_progress_active.load(std::memory_order_relaxed))
                 std::fputs("\r\033[K", stderr);   // off the progress line, as vlog does
               std::fputs(l, stderr);
             }
           }
-          if (age <= d2) continue;
-          // Take the undelivered tail.  COPY host bytes: the wedged call may
-          // still be reading a zero-copy view, so transferring that view to a
-          // retry worker would let it free storage the abandoned worker still
-          // references.  A src_off Task owns no bytes: clone its stable file
-          // coordinates and checksum metadata instead.  cpu_decomp_worker can
-          // materialise it through g_gds_verify_plain_fd, and another GPU can
-          // stage the same held-file region again.  This became possible in
-          // v0.17.56; treating every staged Task as unrescuable here made the
-          // later direct-stage feature defeat v0.17.53's reclaim.
-          try {
-            rescued.reserve(R.batch->size() - *R.delivered);
-            for (size_t i = *R.delivered; i < R.batch->size(); ++i) {
-              Task & src = (*R.batch)[i];
-              // A GdsStagePool slot is process-local mutable storage, not a
-              // stable file region.  Decompress does not currently produce this
-              // shape; keep it an explicit refusal rather than duplicating slot
-              // ownership and releasing it twice.
-              if (src.gds_stage >= 0) { uncopyable_stage = true; break; }
-              Task t;
-              t.seq         = src.seq;
-              t.decomp_size = src.decomp_size;
-              t.out_off     = src.out_off;
-              if (src.src_off >= 0) {
-                t.src_off       = src.src_off;
-                t.src_len       = src.src_len;
-                t.stg_has_ck    = src.stg_has_ck;
-                t.stg_expect_ck = src.stg_expect_ck;
-              } else {
-                t.data.assign(src.ptr(), src.ptr() + src.len());
-              }
-              rescued.push_back(std::move(t));
+          (void)d1;
+          // Not while the worker holds frames the registry does not see: it is
+          // between a pop and its publish, or handing a batch back, and makes no
+          // CUDA call there, so a later tick takes the device (host_holds).
+          if (!take) continue;
+          if (R.host_holds) {
+            lk.unlock();
+            // Once per device: the -e cell for this window requires the line, as
+            // proof the deadline was crossed while the window was open.
+            if (opt.verbosity >= V_DEBUG && !(deferred_reported & bit)) {
+              deferred_reported |= bit;
+              if (g_progress_active.load(std::memory_order_relaxed))
+                std::fputs("\r\033[K", stderr);   // off the progress line, as vlog does
+              std::fprintf(stderr, "[GPU%d] reclaim deferred while worker holds unpublished frames or permits\n", dev);
             }
+            continue;
+          }
+          if (R.writing_padded_tail) {
+            // Retrying the batch cannot cancel the old positional write. If it
+            // lands after final truncation, it would append the padding again.
+            lk.unlock();
+            die("a GPU decompress batch wedged while writing the padded end of "
+                "the output file", EXIT_GPU_FAIL);
+          }
+          try {
+            for (const auto & x : R.b) {
+              if (!x.active || !x.batch || !x.delivered) continue;
+              for (size_t i = *x.delivered; i < x.batch->size() && !uncopyable_stage; ++i) {
+                Task & src = (*x.batch)[i];
+                if (src.gds_stage >= 0) { uncopyable_stage = true; break; }
+                Task t;
+                t.seq         = src.seq;
+                t.decomp_size = src.decomp_size;
+                t.out_off     = src.out_off;
+                if (src.src_off >= 0) {
+                  t.src_off       = src.src_off;
+                  t.src_len       = src.src_len;
+                  t.stg_has_ck    = src.stg_has_ck;
+                  t.stg_expect_ck = src.stg_expect_ck;
+                } else {
+                  t.data.assign(src.ptr(), src.ptr() + src.len());
+                }
+                rescued.push_back(std::move(t));
+              }
+            }
+            // Back in sequence order: re_enqueue puts them at the front, and the
+            // writer waits for the lowest first.  The batches were taken in order,
+            // so this only matters if the entries are not.
+            std::sort(rescued.begin(), rescued.end(),
+                      [](const Task & x, const Task & y) { return x.seq < y.seq; });
           } catch (const std::bad_alloc &) {
             rescue_alloc_failed = true;
           }
           if (!uncopyable_stage && !rescue_alloc_failed) {
             registered_streams = R.registered_streams;
             R.reclaimed = true;
-            R.active = false;
+            for (auto & x : R.b) x.active = false;
           }
         }
         if (rescue_alloc_failed)
@@ -57250,7 +57708,7 @@ gds_out_declined:
     // keep the buffers AND the cache object then -- stopped, so a late claim
     // finds nothing and a late release does nothing.
     if (!dstage_ahead) return;
-    const bool reclaimed = (g_decomp_abandoned.load(std::memory_order_relaxed) & ~abandoned_at_start) != 0;
+    const bool reclaimed = reclaimed_this_input();
     dstage_ahead->stop(!reclaimed);
     if (reclaimed) (void)dstage_ahead.release();
   };
@@ -57411,7 +57869,8 @@ gds_out_declined:
     // teardown below, leaking both the cuFile handle and its descriptor (and
     // leaving active=true for the next input in a multi-file process).
     if (g_gds_out_active.load(std::memory_order_relaxed)) {
-      if (!gz_gds_close_bounded(g_gds_output, opt.verbosity)) g_gds_output_fd = -1;   // kept open
+      if (!gz_gds_close_bounded(g_gds_output, opt.verbosity, reclaimed_this_input()))
+        g_gds_output_fd = -1;   // kept open
       if (g_gds_output_fd >= 0) {
         ::close(g_gds_output_fd);
         g_gds_output_fd = -1;
@@ -57489,6 +57948,7 @@ gds_out_declined:
   gz_wait_for_worker_exits();
   gz_join_or_detach_workers();
   gz_stop_reclaimer();
+  const bool reclaimed = reclaimed_this_input();
   stop_dstage_ahead();
   // THE DISCRIMINATOR.  Output bytes cannot show whether this path ran: a
   // missing seek table stands it down to the ordinary reader at exit 0.
@@ -57686,7 +58146,7 @@ gds_out_declined:
     const unsigned long long b1 = gz_nvfs_bar1_ok();
     // Deregister before the fd goes -- bounded (gz_gds_close_bounded): given up
     // on, the descriptor still sets the length, then stays open.
-    const bool dereg_done = gz_gds_close_bounded(g_gds_output, opt.verbosity);
+    const bool dereg_done = gz_gds_close_bounded(g_gds_output, opt.verbosity, reclaimed);
     if (::ftruncate(g_gds_output_fd, (off_t)total) != 0) {
       const int e = errno;
       if (dereg_done) ::close(g_gds_output_fd);
@@ -57735,17 +58195,10 @@ gds_out_declined:
   }
   gz_late_finish(opt);   // a pipe's trailing seek table (GzLateCk), now that all is written
 
-  // CLEAR ON THE WAY OUT TOO, not only on the way in.  Every non-abandoned GPU
-  // worker and any CPU rescue have joined by here.  A reclaimed worker is detached,
-  // but reclaim is published only after its staged input reads and H2D complete;
-  // it is now either inside a later device/output call or permanently parked, so
-  // it cannot read either descriptor.  The entry call alone is not enough:
-  // cpu_decomp_worker
-  // consults g_gds_verify_active to decide whether to DISCARD its output, and a
-  // later input routed to decompress_cpu_mt (which never calls the entry
-  // teardown) would otherwise inherit a stale true and silently produce an empty
-  // file.
-  gds_decomp_read_close(opt.verbosity);
+  // Clear the staging globals before the next input, including one routed
+  // straight to decompress_cpu_mt. A worker reclaimed during setup, upload or
+  // completion can still use the descriptors it captured for this input.
+  gds_decomp_read_close(opt.verbosity, reclaimed);
 
   log_throttle_stats(throttle, opt,
                      opt.hybrid ? "decompress-hybrid" :
@@ -66164,8 +66617,10 @@ static void apply_backend_defaults(Options & opt)
   // The extra streams cost ~80 ms to set up: MEASURED, 1 GiB staged 0.74 s
   // against 0.66 at two; 4 GiB staged 1.22-1.30 against 1.30-1.31 and
   // --gpu-only 1.32-1.33 against 1.45.
-  if (opt.mode == Mode::COMPRESS && opt.gpu_only && !opt.gds_only && !opt.tar_mode
-      && !opt.gpu_streams_user_set && !opt.gpu_streams_wide) {
+  // The run's device count, once final: the user's --gpu-devices, --adapt's choice
+  // above or staging's one, else the cards the driver lists (a caller's mask can
+  // only make it fewer, so it errs high).
+  auto final_device_count = [&opt]() {
     int ndev = opt.gpu_devices > 0 ? opt.gpu_devices
              : opt.direct_stage ? 1 : gz_precuda_gpu_count();
     // A caller's CUDA_VISIBLE_DEVICES names at most as many devices as it has
@@ -66181,6 +66636,19 @@ static void apply_backend_defaults(Options & opt)
       }
       ndev = ndev > 0 ? std::min(ndev, masked) : masked;
     }
+    return ndev;
+  };
+  // A DECOMPRESS ON THREE CARDS OR MORE TAKES ONE STREAM (v0.19.1): the pipeline
+  // pays on one or two and costs from three -- see DEFAULT_GPU_DECOMP_STREAMS.
+  // Only the default's two: a staged or GDS decode already took one (parse_args),
+  // and -t keeps two at any count.
+  if (opt.mode == Mode::DECOMPRESS && !opt.cpu_only && !opt.gpu_streams_user_set
+      && opt.gpu_streams == DEFAULT_GPU_DECOMP_STREAMS
+      && final_device_count() > GZ_DEC_PIPELINE_MAX_CARDS)
+    opt.gpu_streams = 1;
+  if (opt.mode == Mode::COMPRESS && opt.gpu_only && !opt.gds_only && !opt.tar_mode
+      && !opt.gpu_streams_user_set && !opt.gpu_streams_wide) {
+    int ndev = final_device_count();
     uint64_t total = 0;
     bool known = !opt.inputs.empty();
     for (const auto & in : opt.inputs) {
@@ -69575,9 +70043,9 @@ static Options parse_args(int argc, char ** argv)
     }
   }
   if (opt.gpu_streams == 0) {
-    // Auto, by direction: decompress delivers whole frames one at a time to keep
-    // the writer fed and gets slower with every extra stream, while compress and
-    // verify (-t) overlap their stages and want more than one.  See the two
+    // Auto, by direction: compress and verify (-t) overlap their stages and want
+    // more than one; decompress pipelines two batches since v0.19.1, on one or two
+    // cards (apply_backend_defaults takes it to one from three).  See the two
     // DEFAULT_GPU_*STREAMS constants for the measurements.
     // --gds-only COMPRESS TAKES TWO STREAMS SINCE v0.18.34 (ROADMAP 31); it took
     // one regardless of direction, for two reasons that no longer hold: every

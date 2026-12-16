@@ -682,7 +682,10 @@ human_size() {
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
 EXPECTED_TESTS=637
-$EXTENSIVE && EXPECTED_TESTS=999
+$EXTENSIVE && EXPECTED_TESTS=1001
+# v0.19.1 (the GPU decode pipeline): +2 -e GPU cells in the stuck-batch reclaim section
+# (a wedged card holding two batches hands back both; no reclaim while the worker holds
+# frames it has popped but not yet published): -e 999 -> 1001; -e no-GPU delta +2.
 # v0.18.74 (the GPUs compress with gzstd's own encoder): +3 default GPU cells (a tuner
 # window spans a whole stream cycle, rated between completions; a compress walk too
 # short to repay a halving keeps its start; a GPU whose bring-up failed has no share
@@ -1162,7 +1165,7 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
 EXPECTED_NOGPU_DELTA=208   # + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=294   # + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=296   # + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -9320,7 +9323,11 @@ PYEOF_GM_MASK
     # yet), and on a host where the default is not hybrid there are no workers to count.
     hf_run implicit "$TMPDIR/hf.out" -d; hf_decided implicit
     cmp -s "$TMPDIR/hf.out" "$TMPDIR/large.bin" || hf_why+=" implicit:bytes"
-    hf_run explicit "$TMPDIR/hf.out" -d --hybrid --gpu-devices 3
+    # --gpu-streams 2: from v0.19.1 a decode on one or two cards runs two streams
+    # each and from three one, and the ceiling queues a batch for every stream, so
+    # the default three (3 x 1) queue less than the default two (2 x 2).  Naming two
+    # streams compares like with like.
+    hf_run explicit "$TMPDIR/hf.out" -d --hybrid --gpu-devices 3 --gpu-streams 2
     if ! hf_ram_reduced; then
       grep -qa '\[GPU\] 3 device(s) online' "$TMPDIR/hf.err" || hf_why+=" explicit:online:[$(hf_err)]"
     fi
@@ -14143,6 +14150,70 @@ if has_gpu 2>/dev/null; then
     fail "decompress reclaim stays quiet on a healthy run" "exit $rc"
   fi
 
+  # 3b. TWO BATCHES IN FLIGHT ARE HANDED BACK TOGETHER (v0.19.1).  A decode now
+  # leaves each batch launched and completes it after the next one is launched
+  # (the pipeline), so a card that wedges can hold two undelivered batches: the
+  # one it stalled in and the one pending behind it.  GZSTD_DEBUG_DECOMP_STALL's
+  # fourth field stalls the device's second launch, with the first still pending;
+  # the reclaim must take both, in sequence order, or the writer waits forever on
+  # the frames left with the stalled worker.  Cell 1 wedges the first launch and
+  # cannot see this: a reclaimer that handed back only one batch passes it (and
+  # fails here, exit 1, "reclaiming 16" of 32).  One card, two streams, the
+  # pipeline named, and batches of at most 16 frames: more than 16 back is the
+  # evidence it held two, whatever size either batch was (Codex review: a short
+  # first batch and a longer second one passed the first version of this check
+  # with one batch in flight).  A build that does not pipeline reports NOT TESTED.
+  dr_cap=16
+  rc=0
+  timeout --foreground -k 10 45 env GZSTD_DEBUG_DEC_PIPELINE=1 GZSTD_DEBUG_DECOMP_STALL=-1:60:sync:2 \
+    "$GZSTD" -d --gpu-only --gpu-devices=1 --gpu-streams=2 --gpu-batch="$dr_cap" -vv \
+    -f "$dr_zst" -o "$dr_out" >"$dr_log" 2>&1 || rc=$?
+  dr_back=$(tr '\r' '\n' < "$dr_log" | grep -aoE 'reclaiming [0-9]+ frame' | grep -oE '[0-9]+' | head -1)
+  if [[ $rc -eq 124 || $rc -eq 137 ]]; then
+    fail "a wedged pipelined decode hands back both batches it holds" "TIMED OUT"
+  elif ! grep -aFq 'sleeping 60 s before its batch sync' "$dr_log"; then
+    fail "a wedged pipelined decode hands back both batches it holds" "no stall at the second launch (exit $rc)"
+  elif [[ -z "$dr_back" ]]; then
+    fail "a wedged pipelined decode hands back both batches it holds" "no reclaim announced (exit $rc)"
+  elif [[ $rc -ne 0 ]]; then
+    fail "a wedged pipelined decode hands back both batches it holds" "exit $rc, ${dr_back} frames back"
+  elif (( dr_back <= dr_cap )); then
+    fail "a wedged pipelined decode hands back both batches it holds" \
+         "NOT TESTED: ${dr_back} frames back, within one batch's ${dr_cap} (one batch in flight)"
+  elif files_match "$dr_src" "$dr_out"; then
+    pass "a wedged pipelined decode hands back both batches it holds"
+  else
+    fail "a wedged pipelined decode hands back both batches it holds" "output differs"
+  fi
+
+  # 3c. NO RECLAIM WHILE THE WORKER HOLDS FRAMES THE REGISTRY DOES NOT SEE
+  # (v0.19.1; Codex review).  With a batch pending, the intake pops its next batch
+  # before publishing it.  A reclaim in between retired the device for the pending
+  # batch alone: the worker then parked holding the batch it had just popped, and
+  # those frames were never decoded (exit 1, output short).  The hook stalls the
+  # first such intake between its pop and its publish, past the pending batch's
+  # reclaim deadline. Require the watchdog to observe the protected window at
+  # that deadline, then verify every output byte.
+  rc=0
+  timeout --foreground -k 10 45 env GZSTD_DEBUG_DEC_PIPELINE=1 GZSTD_DEBUG_DECOMP_STALL=-1:9:intake:1 \
+    "$GZSTD" -d --gpu-only --gpu-devices=1 --gpu-streams=2 --gpu-batch=16 -vv \
+    -f "$dr_zst" -o "$dr_out" >"$dr_log" 2>&1 || rc=$?
+  if [[ $rc -eq 124 || $rc -eq 137 ]]; then
+    fail "no reclaim takes a device while its worker holds unpublished frames" "TIMED OUT"
+  elif ! grep -aFq 'in its intake, a batch pending' "$dr_log"; then
+    fail "no reclaim takes a device while its worker holds unpublished frames" \
+         "NOT TESTED: no intake with a batch pending (exit $rc)"
+  elif [[ $rc -ne 0 ]]; then
+    fail "no reclaim takes a device while its worker holds unpublished frames" "exit $rc"
+  elif ! grep -aFq 'reclaim deferred while worker holds unpublished frames or permits' "$dr_log"; then
+    fail "no reclaim takes a device while its worker holds unpublished frames" \
+         "NOT TESTED: watchdog did not observe the protected intake past its reclaim deadline"
+  elif files_match "$dr_src" "$dr_out"; then
+    pass "no reclaim takes a device while its worker holds unpublished frames"
+  else
+    fail "no reclaim takes a device while its worker holds unpublished frames" "output differs"
+  fi
+
   # 4. HYBRID: THE CPU POOL WAITS FOR FRAMES A GPU HANDS BACK (v0.18.13).  A hybrid
   # CPU worker used to leave as soon as the queue was empty and the producer done,
   # though a GPU stream still held frames.  The reclaimer then requeued the wedged
@@ -14185,6 +14256,8 @@ else
   skip "wedged GPU decompress batch is reclaimed for the CPU" "no GPU"
   skip "a slow GPU decompress batch is demoted, not reclaimed" "no GPU"
   skip "decompress reclaim stays quiet on a healthy run" "no GPU"
+  skip "a wedged pipelined decode hands back both batches it holds" "no GPU"
+  skip "no reclaim takes a device while its worker holds unpublished frames" "no GPU"
   skip "hybrid: a reclaimed GPU batch is decoded after the CPU pool drained" "no GPU"
 fi
 
@@ -14333,11 +14406,15 @@ if has_gpu 2>/dev/null; then
   # there), and a worker's setup between its context and its first batch.  The
   # error must name the TIMER's limit.  3 s where the stall is the first GPU call;
   # 10 s where a real cuInit comes first, which took over 3 s on the 8-GPU host --
-  # a short limit gives up on a healthy start.
+  # a short limit gives up on a healthy start.  The -d cells pin --gpu-batch 64:
+  # a --gpu-only queue holds a full batch for every stream, and from v0.19.1 one
+  # card decodes on two, 2 x 256 = 512 frames, which holds all 320 -- the reader
+  # finished, teardown gave up on the setup at 6 s, and the 10 s timer was never
+  # reached.  At 64 the queue is under 320 frames at up to five streams.
   dh_fails "-d --gpu-only fails when the GPU bringup never returns" "$dh_out" \
     'no answer from the GPU driver for 3 s while starting CUDA' -- \
     GZSTD_DEBUG_GPU_INIT_SEC=3 GZSTD_DEBUG_GPU_HANG=bringup \
-    "$GZSTD" -d --gpu-only -v -f "$dh_bigz" -o "$dh_out"
+    "$GZSTD" -d --gpu-only --gpu-batch 64 -v -f "$dh_bigz" -o "$dh_out"
   dh_fails "compress --gpu-only fails when CUDA never starts" "$dh_c" \
     'no answer from the GPU driver for 3 s while starting CUDA' -- \
     GZSTD_DEBUG_GPU_INIT_SEC=3 GZSTD_DEBUG_GPU_HANG=bringup \
@@ -14345,7 +14422,7 @@ if has_gpu 2>/dev/null; then
   dh_fails "-d --gpu-only fails when a GPU's setup never returns" "$dh_out" \
     'no answer from the GPU driver for 10 s while setting up its buffers' -- \
     GZSTD_DEBUG_GPU_INIT_SEC=10 GZSTD_DEBUG_GPU_HANG=setup \
-    "$GZSTD" -d --gpu-only -v -f "$dh_bigz" -o "$dh_out"
+    "$GZSTD" -d --gpu-only --gpu-batch 64 -v -f "$dh_bigz" -o "$dh_out"
   # 8b. Compress's setup, which teardown gives up on: its queue holds 320 MiB
   # whole on a big host, so this run reaches teardown before the 60 s timer.
   dh_fails "compress --gpu-only fails when a GPU's setup never returns" "$dh_c" \

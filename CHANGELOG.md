@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.0  
+**Covers:** v0.9.50 → v0.19.1  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,178 @@
 
 ---
 
+
+## v0.19.1 — a GPU decode on one or two cards copies one batch back while it decodes the next: one card 1.55 times as fast, two 1.27, and -t on any count; and registering an output slot no longer stalls every card at once
+
+Through v0.19.0 a card's decode ran its stages in series, each batch completed before the next was
+taken.  On one H100, a 2 GiB batch of 128 frames took H2D 36 ms + decode 59 + D2H 52 = 148 ms.
+`--gpu-streams 2` changed nothing, because one thread per card ran each stream's batch to the end
+in turn (ROADMAP 1.11).
+
+- **The pipeline.**  The worker launches a batch and leaves it.  The batch's statuses, produced sizes
+  and content checksums are queued behind its decode, into pinned memory per stream.  The xxh64
+  kernel has to sit in the stream before the next batch's decode, and a pageable copy would hold the
+  thread until the decode ended.  The batch is completed (synced, copied back, delivered) only after
+  the next batch is uploaded and launched, so batch n copies back while n+1 decodes.  A staged or GDS
+  batch, one stream, or a refused pin still completes inline as before.  GZSTD_DEBUG_DEC_PIPELINE=0
+  turns the pipeline off, for an A/B in one binary.
+  - **Two batches per card in the reclaim registry** (GzDecompInflight, one before).  Each has its own
+    deadlines.  Any launched batch past its first deadline stops intake.  Any past its second takes
+    the device with every batch it holds, the undelivered frames handed back in sequence order.
+  - **No intake waits on a batch it holds.**  A launched, undelivered batch holds the reader's memory
+    and the writer's next frames, so a wait for more could wait on itself.  With one pending, the
+    intake takes a batch only if one is there now (TaskQueue::batch_or_cap_ready,
+    FrameThrottle::try_acquire_batch), and otherwise lands what it holds before it waits.  The same
+    applies before the scheduler's yields, the trivial-batch park and the loop's exit, and no stream
+    takes a batch while its own last one is pending.  The demote check at intake is now live: an
+    overdue batch can be this worker's own pending one, and it is landed there.
+- **MEASURED**, 8-H100 server, a cached 24 GiB archive (64 GiB out) to /dev/null, --gpu-only, wall s:
+
+  | cards | one stream | two, pipelined |
+  |---|---|---|
+  | 1 | 5.65-5.77 | 3.65-3.67 |
+  | 2 | 4.08-4.26 | 3.21-3.38 |
+  | 3 | 3.64-4.09 | 3.78-4.43 |
+  | 4 | 4.50-4.94 | 4.58-5.17 |
+
+  One card's batch went from 148 to ~73 ms.  The default hybrid on one card: at 4 CPUs 5.58-5.75 s
+  became 4.27-4.30 (the card took 3,247-3,286 of 3,842 frames, against 2,409-2,990), and at 8 CPUs
+  3.97 became 3.84-3.86.  -t keeps no output and gains at every count.  On one card it went from
+  4.54-4.76 s (its two streams taking turns) to 3.59, and on three from 3.14-3.20 to 2.79-2.82.  A
+  smaller card splits its VRAM between the streams, so each batch is half the size: at equal VRAM
+  (one card), 64 frames at one stream took 6.10-6.26 s against 32 at two 4.37-4.38, and 32 at one
+  7.45-7.48 against 16 at two 5.81.
+- **Decompress defaults to two streams on one or two cards, and one from three**
+  (DEFAULT_GPU_DECOMP_STREAMS, GZ_DEC_PIPELINE_MAX_CARDS, decided in apply_backend_defaults where
+  the count is final).  From three cards the copy-backs overlap one another, so more frames wait for
+  the writer's order, each in a registered output slot.  The runs above registered ~190-250 slots
+  against ~30 at one stream.  Each slot is paid for twice: once to register, and again at exit.
+  - Measured with three contexts: 0.35 s from exit_group to reaped, 0.85 s with 200 registered slots.
+  - Huge-page frame memory cuts both costs (GZSTD_DEBUG_FRAMEMEM_THP=1: three cards pipelined
+    3.20-3.23 s, against 3.64-4.02 at one stream).  But FrameMem's plain-page default stands: on this
+    server huge pages have stalled for seconds in compaction when memory is mostly page cache.
+  - The default hybrid decode starts two cards at most, and -t keeps two streams at any count.
+    --gpu-streams sets the count as given.
+- **Registering an output slot faults its pages in first**, one write per 4 KiB page.
+  cudaHostRegister faulting a fresh 16 MiB mapping itself is serialised across the process.
+  MEASURED: four threads registering at once paid 50-60 ms a slot, against 15 ms with the pages
+  faulted first.  MADV_POPULATE_WRITE took the same slow path (43-47 ms).  This helps every
+  multi-card decode, serial too:
+  - four cards at one stream, 1.9 s of thread time registering became 1.1 s;
+  - four at two streams, 6.4 s became 2.5.
+  The -vv line `registered output slots:` now gives the time spent registering.  Two things were
+  ruled out:
+  - the IOMMU (translated, DMA-FQ): D2H into registered 4 KiB pages ran as fast as into 2 MiB ones,
+    54 GB/s on one card and 137-150 GB/s summed over three or four;
+  - one process-wide slot pool in place of each stream's: worse, 110-954 slots, as more frames waited
+    on the writer (head-of-line 3% to 20% on two cards).
+- **Codex review, round 1** (gpt-6.2-sol), before any of this shipped:
+  - **A reclaim could take a device while its worker held frames the registry did not show.** With a
+    batch pending, the intake reserves permits and pops its next batch before publishing it.  A
+    reclaim in that gap retired the device for the pending batch alone.  The worker then parked at
+    its next check holding the batch it had just popped, so those frames were never decoded (exit 1,
+    the output short).  The same gap opened when a batch was handed back after a VRAM shortfall.  The
+    reclaimer now demotes but does not take while the worker holds frames outside the registry
+    (GzDecompInflight::host_holds).  The window makes no CUDA call, so a wedged card cannot hold it
+    open.
+  - **A stale probe.**  "A batch is ready" was a snapshot, and the blocking wait after it could
+    still wait on the worker's own pending batch if another stream took the frames between.
+    TaskQueue::batch_or_cap_ready now answers would-wait, ready or drained, and ready permits only
+    the non-blocking pop.
+  - **Each batch carries its own demotion.**  The intake brake came off when either batch landed,
+    though the other was overdue too.  And a worker that exited demoted (a GPU fault) left its
+    device demoted for the rest of the invocation, later inputs included; the exit now releases it.
+  - Retiring a landed batch goes through the commit lock: the reclaimer can take the device for the
+    other batch after this one's last frame, and the worker must stop there.
+  - A content-checksum mismatch found after a reclaim took the device parks the worker: the CPU
+    decodes those frames and judges them.
+  - A pipelined batch skips the metadata sync, since its statuses landed with the first one.
+  - Retaking the VRAM reserve after a dip lands the pending batch first.
+  - The batch's delivered count is reset before the pop, which can throw part-way; the pop's unused
+    permits go back there.
+  - Declined: moving the -vvv perf counters under the commit lock.  The window is microseconds,
+    -vvv only, and the same pattern recurs at every counter in the worker.
+- **Codex review, round 2:**
+  - **A reclaim could leave a running worker inside a finished run.**  Once one batch is retired,
+    the device's other batch can be reclaimed at any moment.  The worker went on to credit the
+    tuner, the scheduler and the writer, and to read the queue and the scheduler at its next
+    intake, all before its next check.  If the reclaim finished the input meanwhile (a multi-input
+    run), it touched a run that was gone.  That bookkeeping now runs inside the retire, and the
+    intake's reads run under the registry lock while a batch can be taken, released before every
+    CUDA call and wait (rc_lock_run).
+  - **A hand-back that ran out of memory part-way could queue frames twice** (older than this
+    change).  re_enqueue moves frames into the queue one at a time.  The trivial-batch and VRAM
+    hand-backs called it unguarded, so the catch then handed back the whole batch again, moved-from
+    entries included.  All three hand-backs now treat it as fatal, as the catch alone did since
+    v0.17.87.
+  - Cell 3c now also requires the reclaimer's -vv line that it deferred a reclaim, proof that the
+    deadline passed inside the window.
+- **Codex review, round 3:** no blocker in the pipeline.  It found two in --gds-only's reclaim,
+  older than this change, which the pipeline does not touch (a staged batch completes inline):
+  - **A reclaimed worker resolved the cuFile handles through the globals at each call.**  One that
+    resumed after the next input had reopened them would write its batch into that input's output
+    (or read its archive).  Each batch now captures its input and output handles and its plain
+    descriptor at setup, and after a reclaim teardown keeps those registrations and descriptors
+    until exit instead of releasing them.  The window needs another card to take the reclaimed
+    frames: on its own, a --gds-only reclaim ends the run with exit 5, since its frames have no
+    CPU sink (v0.18.64 does the same).
+  - **A late padded write could lengthen the finished output.**  The last frame's write is rounded
+    up to the 4 KiB block, and the final ftruncate trims it.  A write still in the driver when a
+    reclaim's retry finished could land after the trim and add the padding back.  A reclaim that
+    finds a padded write outstanding now exits 5 instead.
+  - Every exit (die) on the staged path first checks that the batch is still this worker's, and
+    parks if a reclaim took it, as the checksum mismatch already did.
+  Checked on a GDS host: --gds-only decodes (a padded tail, two inputs in one run, one and two
+  cards, -t), --direct-stage, and the suite's staged-I/O stall cells, all byte-identical or as
+  designed.
+- **Codex review, round 4** (the round-3 edits alone): nothing wrong in them.  The padded-write flag
+  is cleared on every exit, and no worker that still owns its batch can park.  It also noted that the
+  ownership check ran only after a --gds-only write, so each write is now checked before it as
+  well.  The call cannot be cancelled once entered, so what is left is a worker reclaimed exactly at
+  the call's entry, the window every other check accepts.  Declined:
+  - a case that needs two outputs aliased to one file, which no check placement can close;
+  - one retained --direct-stage descriptor per reclaimed worker, a bounded leak that happens only on
+    a reclaim.
+- **Tried and reverted: slicing one batch into K launches** on two streams.  gzdec costs ~10 ms a
+  launch + 0.4 ms a frame, so K=2 and K=4 broke even (130 ms a batch, the same wall) and K=8 and 16
+  lost (166 and 267 ms).  Three cards at K=4 took 7.4 s against 4.4.  The patch is kept outside the
+  tree.
+- **Tests.**
+  - Two new -e cells in the stuck-batch reclaim section (-e 999 -> 1001):
+    - "a wedged pipelined decode hands back both batches it holds".  GZSTD_DEBUG_DECOMP_STALL gains
+      a fourth field, DEV:SECS:sync:N, which stalls the device's Nth launch.  At 2 the first batch
+      is still pending behind the stalled one.  On one card, pipelined, with batches of at most 16
+      frames, the reclaim must hand back more than one batch could hold.  Mutation-tested: a
+      reclaimer that hands back only its first batch passes the first-launch cell and fails this
+      one (exit 1, 16 of 32).  A build that holds one batch is reported NOT TESTED.
+    - "no reclaim takes a device while its worker holds unpublished frames".  The hook's
+      DEV:SECS:intake:N stalls the Nth intake that has a batch pending, between its pop and its
+      publish, past the pending batch's deadline.  Mutation-tested: a reclaimer that ignores
+      host_holds fails it (exit 1, the output differs, 16 frames reclaimed).
+  - Checked by hand on one card, pipelined:
+    - the six reclaim cells, and a worker fault holding the last batch (-d and -t);
+    - three and four streams over the registry's two entries;
+    - three inputs in one run, stdin, a one-line input and an empty one;
+    - the hybrid at 4 CPUs to a file, a corrupt archive (exit 4, the same bytes as one stream), and
+      a --tar extract.
+    All byte-identical.
+- --help and the long help give the new decompress default; ROADMAP 1.11 records what is done and
+  what is left: the H2D from pageable reader memory still holds the thread, so a cycle is upload +
+  copy-back (~73 ms), not the longest stage (~55).
+
+Suites: the CPU-only build passed 429 of 600 (the rest skipped as needing a GPU, as expected).  The
+GPU -e run failed 2 of 1001, both cells that assumed one decode stream per card.  Neither is a
+defect: a queue holds a full batch for every stream, and one or two cards now decode on two.
+- The -d --gpu-only setup-hang cell's 320 MiB input no longer exceeded one card's queue (2 x 256
+  frames).  The reader finished, teardown gave up on the setup at 6 s, and the 10 s timer the cell
+  exists for was never reached, though the run still exited 5 with the output removed.  The two -d
+  timer cells now pin --gpu-batch 64, under 320 frames at up to five streams.
+- The hybrid cell expected two cards to queue less than an explicit three.  Two now queue 1,120
+  frames (two streams each) and three 864 (one each).  The three-card arm now names --gpu-streams
+  2, compared like with like (1,632).
+The other 998 passed, and one cell skipped as this host cannot exercise it (34m31s).  After the fix
+both sections, 21 cells, rerun through the suite and pass; the setup cell reaches the 10 s timer
+(11.4 s, as in v0.19.0).
 
 ## v0.19.0 — gzstd no longer uses nvCOMP: the GPU backend is gzstd's own kernels, built from the CUDA toolkit alone; Pascal GPUs (compute capability 6.1, GTX 10xx) are supported; USE_GPU replaces USE_NVCOMP, and a static GPU build is 13 MB, not 60-80
 

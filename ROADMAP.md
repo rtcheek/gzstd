@@ -2556,6 +2556,24 @@ streams, or one thread submitting while it delivers) need it per stream, with th
 demotion and exit accounting to match.  Item 2 below is DONE in v0.18.75: the decoder's workspace
 is host arithmetic, so there is no query and no sync.
 
+**v0.19.1: ITEM 1 DONE ACROSS BATCHES, on one or two cards.**  The worker leaves each batch
+launched, with its statuses, sizes and checksums queued behind the decode into pinned memory, and
+completes it after the next batch is uploaded and launched: batch n copies back while n+1
+decodes.  `GzDecompInflight` holds two batches per device; a reclaim takes both, in sequence
+order (suite: `GZSTD_DEBUG_DECOMP_STALL=-1:60:sync:2`).  Before any intake wait that can block,
+the worker lands what it launched.  MEASURED, 64 GiB to /dev/null, `--gpu-only`: one card 5.7 ->
+3.65 s, two 4.1 -> 3.2; the default hybrid on one card at 4 CPUs 5.6-5.8 -> 4.3; `-t` one card
+4.5-4.8 -> 3.6, three 3.1-3.2 -> 2.8.  Left:
+- **Three cards and more take one stream for `-d`.**  Their copy-backs overlap, frames wait for
+  the writer's order in registered output slots (~190-250 against ~30), and each slot is paid to
+  register and again at exit (200: +0.5 s from exit_group to reaped).  Huge-page frame memory
+  fixes it (three cards 3.20 s against 3.6-4.1) but is FrameMem's rejected default (compaction
+  stalls); a slot pool that never needs that many, or one cheaper to pin, would lift the cap.
+- **The cycle is upload + copy-back (~73 ms a 2 GiB batch), not the longest stage (~55).**  The
+  H2D is from pageable reader memory and holds the thread; registered input would let it overlap.
+- **Slicing one batch into K launches does not work** (v0.19.1 attempt, reverted): gzdec has a
+  per-launch floor of ~10 ms + 0.4 ms a frame, so K=2/4 broke even and K=8/16 lost.
+
 The decompress GPU worker is deliberately simple, not optimal: each batch runs
 H2D → `GetTempSizeSync` (forced mid-submission sync) → kernel → sync → per-frame D2H,
 fully inline.  Three known inefficiencies:
