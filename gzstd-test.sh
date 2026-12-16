@@ -11069,6 +11069,42 @@ files_match "$TMPDIR/small.txt" "$TMPDIR/ultra-smallchunk.dec" \
   || fail "--ultra -22 --chunk-size=4 still correct"
 rm -f "$TMPDIR/ultra-smallchunk.zst" "$TMPDIR/ultra-smallchunk.dec"
 
+# --- Who cut the chunk below the ultra window (v0.19.2) ---
+# A chunk the user chose is named as theirs, once; only a cut the RAM budget made
+# is blamed on RAM.  Until v0.19.2 every multi-frame run under the window also
+# said "RAM budget reduced chunk ... Consider reducing -T or adding RAM", on a
+# machine with a terabyte free.  Both inputs must take the worker pool (several
+# frames, -T2): one frame takes the serial stream, which returns before the
+# check.  GZSTD_DEBUG_RAM_AVAIL_MIB=3600 makes the budget cut -T2's 128 MiB
+# ultra chunk to 64 MiB on any machine.  Zeros keep -22 quick.  MUTATION-TESTED:
+# the v0.19.1 condition fails the first cell; a warning never issued fails the
+# second.
+head -c $((8 * 1048576)) /dev/zero > "$TMPDIR/ultra-z8"
+uw_out=$("$GZSTD" -f --cpu-only --ultra -22 --chunk-size=1 -T2 \
+  -o "$TMPDIR/ultra-z8.zst" "$TMPDIR/ultra-z8" 2>&1); uw_rc=$?
+if [ "$uw_rc" -ne 0 ]; then
+  fail "--ultra: a --chunk-size below the window is named as the user's, not RAM's" "rc=$uw_rc: $(echo "$uw_out" | head -2)"
+elif ! echo "$uw_out" | grepq -- '--chunk-size=1 MiB is smaller than the ultra window'; then
+  fail "--ultra: a --chunk-size below the window is named as the user's, not RAM's" "no --chunk-size warning in: $(echo "$uw_out" | head -2)"
+elif echo "$uw_out" | grepq 'RAM budget'; then
+  fail "--ultra: a --chunk-size below the window is named as the user's, not RAM's" "blamed RAM: $(echo "$uw_out" | grep 'RAM budget')"
+else
+  pass "--ultra: a --chunk-size below the window is named as the user's, not RAM's"
+fi
+head -c $((160 * 1048576)) /dev/zero > "$TMPDIR/ultra-z160"
+uw_out=$(GZSTD_DEBUG_RAM_AVAIL_MIB=3600 "$GZSTD" -f --cpu-only --ultra -22 -T2 \
+  -o "$TMPDIR/ultra-z160.zst" "$TMPDIR/ultra-z160" 2>&1); uw_rc=$?
+if [ "$uw_rc" -ne 0 ]; then
+  fail "--ultra: a RAM budget that cuts the chunk below the window says so" "rc=$uw_rc: $(echo "$uw_out" | head -2)"
+elif ! echo "$uw_out" | grepq 'RAM budget reduced chunk to 64 MiB, below ultra window (128 MiB)'; then
+  fail "--ultra: a RAM budget that cuts the chunk below the window says so" "no RAM warning in: $(echo "$uw_out" | head -3)"
+elif ! "$GZSTD" -d -c "$TMPDIR/ultra-z160.zst" 2>/dev/null | cmp -s - "$TMPDIR/ultra-z160"; then
+  fail "--ultra: a RAM budget that cuts the chunk below the window says so" "round trip differs"
+else
+  pass "--ultra: a RAM budget that cuts the chunk below the window says so"
+fi
+rm -f "$TMPDIR"/ultra-z8 "$TMPDIR"/ultra-z8.zst "$TMPDIR"/ultra-z160 "$TMPDIR"/ultra-z160.zst
+
 # --- Progress bar format contains in: and out: ---
 # Use medium.txt to ensure at least one progress tick fires (200ms interval).
 prog_out=$("$GZSTD" -k -f --cpu-only --progress \
@@ -14262,6 +14298,71 @@ else
 fi
 
 fi  # $EXTENSIVE (--adapt GPU deadline demote/escalate + GPU decompress stuck-batch reclaim: moved to -e in v0.18.7 -- stable, untouched, and slow)
+
+# ────────────────────────────────────────────────────────────
+section "GPU decode: registered input staging (v0.19.2)"
+
+# A --gpu-only decode copies each batch's compressed frames into a registered ring
+# of four chunks (the worker and up to three helper threads) and uploads them as
+# DMAs the call only queues.  Two of its defects pass a plain round trip:
+#   * a frame staged wrong fails to decode and is retried on the CPU -- the right
+#     output at exit 0, with a WARNING -- or fails its checksum, exit 4;
+#   * a ring slot copied into before its last DMA has read it shows only on a link
+#     slower than the copy: on a Gen5 card a chunk goes up long before four more
+#     are copied, so nothing opens that window on its own.
+# So both cells assert no WARNING and every frame through the ring as well as the
+# output, and the second makes the stream sleep before each chunk's DMAs
+# (GZSTD_DEBUG_IN_STAGE_DMA_DELAY_MS), as a slow link would.  On one GPU with a
+# 16-frame batch, 1 MiB chunks hold one frame each, so the ring wraps three times.
+# The slow-link cell uses one stream and requires a reuse whose previous DMA
+# was still pending at the wait. The undelayed cell allows two streams to
+# pipeline. Both require helpers to have started.  MUTATION-TESTED: with no wait
+# for the ring slot the second cell fails and the first passes; DMAs queued
+# before the helpers' copies are done fail both.  Base64 of random bytes keeps
+# the frames entropy-coded and on the card (see the reclaim cells).
+if has_gpu 2>/dev/null; then
+  is_src="$TMPDIR/instage.bin"; is_zst="$TMPDIR/instage.zst"
+  is_out="$TMPDIR/instage.out"; is_log="$TMPDIR/instage.log"
+  head -c $((48*1048576)) /dev/urandom | base64 -w0 | head -c $((64*1048576)) > "$is_src"
+  "$GZSTD" -q -f --cpu-only --chunk-size=1 "$is_src" -o "$is_zst" 2>/dev/null
+  for is_delay in 0 20; do
+    if [[ $is_delay -eq 0 ]]; then
+      is_name="GPU decode input staging: every frame through the ring, output identical"
+      is_streams=2
+    else
+      is_name="GPU decode input staging: a ring slot waits for its last DMA (slow link)"
+      is_streams=1
+    fi
+    rm -f "$is_out"
+    rc=0
+    timeout --foreground -k 10 120 env GZSTD_DEBUG_IN_STAGE_THREADS=4 \
+      GZSTD_DEBUG_IN_STAGE_CHUNK=1048576 GZSTD_DEBUG_IN_STAGE_DMA_DELAY_MS=$is_delay \
+      "$GZSTD" -d --gpu-only --gpu-devices=1 --gpu-streams="$is_streams" --gpu-batch=16 \
+      -vv -f "$is_zst" -o "$is_out" >"$is_log" 2>&1 || rc=$?
+    is_frames=$(grep -ao 'input staging: [^;]*; [0-9]* frames' "$is_log" | grep -o '[0-9]* frames$' | grep -o '^[0-9]*')
+    if [[ $rc -eq 124 || $rc -eq 137 ]]; then
+      fail "$is_name" "TIMED OUT"
+    elif [[ $rc -ne 0 ]]; then
+      fail "$is_name" "exit $rc: $(grep -a 'ERROR' "$is_log" | head -1)"
+    elif grep -aq 'WARNING' "$is_log"; then
+      fail "$is_name" "a frame was retried: $(grep -a 'WARNING' "$is_log" | head -1)"
+    elif [[ "${is_frames:-0}" -ne 64 ]]; then
+      fail "$is_name" "${is_frames:-no} frames staged, want all 64"
+    elif ! grep -aqE 'input staging: .* staged by [2-4] thread' "$is_log"; then
+      fail "$is_name" "no staging helper started"
+    elif [[ $is_delay -ne 0 ]] && ! grep -aqE 'input staging: .*; [1-9][0-9]* pending slot reuse' "$is_log"; then
+      fail "$is_name" "no ring slot reused with a DMA pending at the wait"
+    elif files_match "$is_src" "$is_out"; then
+      pass "$is_name"
+    else
+      fail "$is_name" "output differs"
+    fi
+  done
+  rm -f "$is_src" "$is_zst" "$is_out" "$is_log"
+else
+  skip "GPU decode input staging: every frame through the ring, output identical" "no GPU"
+  skip "GPU decode input staging: a ring slot waits for its last DMA (slow link)" "no GPU"
+fi
 
 # ────────────────────────────────────────────────────────────
 section "A GPU driver that stops answering (v0.18.64)"

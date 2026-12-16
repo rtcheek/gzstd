@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.1";
+static constexpr const char * GZSTD_VERSION = "0.19.2";
 //
 // Architecture overview:
 //
@@ -2816,10 +2816,22 @@ static const size_t DEFAULT_GPU_STREAMS = 2;
 // so frames wait for the writer's order in registered output slots: ~190-250
 // slots against ~30 at one stream, each paid to register (~8 ms with cards
 // registering at once) and again at exit (200 slots: 0.85 s from exit_group to
-// reaped against 0.35 s for the contexts alone).  Huge-page frame memory would
-// cut both (three cards at s2 3.20-3.23 s), but FrameMem's plain-page default
-// stands -- see its note.  -t keeps no output and pipelines at any count
-// (DEFAULT_GPU_STREAMS): one card 4.54-4.76 -> 3.59, three 3.14-3.20 -> 2.79-2.82.
+// reaped against 0.35 s for the contexts alone).  -t keeps no output and pipelines
+// at any count (DEFAULT_GPU_STREAMS): one card 4.54-4.76 -> 3.59, three 3.14-3.20
+// -> 2.79-2.82.
+// STILL TWO IN v0.19.2, WITH THE SLOTS IN HUGE PAGES.  That cut a slot's fault and
+// registration from ~7-9 ms to ~1.3 (one thread) and its exit cost from ~140 ms a
+// GiB to ~27, and is the win at one stream: three cards 3.60-3.65 s against
+// 3.79-4.20.  It does not lift the cap.  MEASURED, three cards, the 22 GiB archive
+// to /dev/null, the span from the first batch to the last byte: one stream
+// 1.65-1.75 s, two 1.46-1.70 -- and two with every slot registered before the first
+// batch 1.14-1.32, so the pipeline is worth ~0.5 s here.  The slots take it back:
+// at one stream the cards' copy-backs take turns (71 slots), pipelined they run at
+// once and every frame ahead of the writer's order waits in one -- ~cards x 2
+// batches, 466 slots (7.3 GiB) -- registered at ~1.8 ms each with three cards
+// faulting at once, then unpinned at exit (the tail after the last byte 0.58-0.74 s
+// against ~0.47).  Four cards: the same.  What would lift it is a copy-back that
+// does not need a slot per frame ahead of the writer, not a cheaper slot.
 static const size_t DEFAULT_GPU_DECOMP_STREAMS = 2;
 static const int    GZ_DEC_PIPELINE_MAX_CARDS  = 2;
 // ONE GPU'S COMPRESS TAKES UP TO SIX STREAMS (v0.18.36): staged, and --gpu-only
@@ -16185,6 +16197,10 @@ static size_t check_ram_budget(int threads, size_t chunk_mib, const Options & op
 {
   threads = std::max(1, threads);
   uint64_t avail = get_available_ram_bytes();
+  // GZSTD_DEBUG_RAM_AVAIL_MIB=<n> stands in for the memory available here: the
+  // suite needs a budget that cuts the chunk, on any machine (test hook).
+  if (const char * h = std::getenv("GZSTD_DEBUG_RAM_AVAIL_MIB"); h && std::atoll(h) > 0)
+    avail = (uint64_t)std::atoll(h) * ONE_MIB;
   if (avail == 0) return chunk_mib;  // can't determine  skip check
 
   size_t original_mib = chunk_mib;
@@ -16507,16 +16523,26 @@ class FrameMem {
 public:
   static FrameMem & get() { static FrameMem * p = new FrameMem(); return *p; }
   bool enabled() const { return enabled_; }
+  // ONE FRESH HUGE-PAGE BLOCK, ASKED FOR ON THIS THREAD (v0.19.2): the GPU decoders'
+  // registered output slots (gz_pinned_out_slot), registered by the tens to hundreds
+  // on the GPU workers' threads and unpinned by the kernel at exit.  MEASURED, a 6.8
+  // kernel, 16 MiB blocks faulted and registered one after another: 4 KiB pages
+  // ~7.3 ms a block and ~140 ms a GiB at exit, 2 MiB pages ~1.3 ms and ~27 ms.  Plain
+  // pages stay the default (PLAIN PAGES, above): a slot is faulted once and never
+  // released, bounded by the slots' cap, not a recycler's stream of fresh blocks.
+  // Never a cached block: those are plain pages.
+  static bool & fresh_thp_here() { static thread_local bool on = false; return on; }
 
   void * alloc(size_t n) {
     size_t want;
+    const bool fresh_thp = fresh_thp_here();
     {
       std::unique_lock<std::mutex> lk(m_);
       // Under a known limit, the page and not the grain: a block another frame
       // filled to its rounded size would keep that tail resident beyond the capacity
       // the queue charges this one (Codex review).  The decoder's size classes and a
       // compress run's fixed frames still recur exactly.  Huge pages need the grain.
-      const size_t g = exact_ && !thp_ ? size_t(4096) : FRAMEMEM_GRAIN;
+      const size_t g = exact_ && !thp_ && !fresh_thp ? size_t(4096) : FRAMEMEM_GRAIN;
       want = (n + g - 1) / g * g;
       for (;;) {
       // Best fit, and not wastefully large: a 4 MiB request must not take a 16 MiB
@@ -16525,7 +16551,7 @@ public:
       // its freed 16 MiB input frames' blocks, and same-size-only reuse faulted
       // 1.78-1.96M pages against best fit's 1.47-1.52M (8 CPUs, two cards).  Under a
       // known limit, the block's own size only (set_cache_cap).
-      auto it = free_.lower_bound(want);
+      auto it = fresh_thp ? free_.end() : free_.lower_bound(want);
       if (it != free_.end() && it->first <= (exact_ ? want : want + want / 2)) {
         void * p = it->second;
         const size_t s = it->first;
@@ -16557,7 +16583,7 @@ public:
       if (live_ > peak_) peak_ = live_;
       if (draining_) ++drain_fresh_;
     }
-    void * p = map_fresh(want);
+    void * p = map_fresh(want, fresh_thp);
     if (!p) {
       { std::lock_guard<std::mutex> lk(m_); live_ -= want; }
       // The mapping failed (vm.max_map_count, RLIMIT_AS): the C allocator then,
@@ -16716,9 +16742,9 @@ private:
     ::munmap(v->second, v->first);
     free_.erase(v);
   }
-  void * map_fresh(size_t want) {
+  void * map_fresh(size_t want, bool force_thp = false) {
 #ifdef __linux__
-    if (!thp_) {
+    if (!thp_ && !force_thp) {
       void * p = ::mmap(nullptr, want, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
       if (p == MAP_FAILED) return nullptr;
 #ifdef MADV_NOHUGEPAGE
@@ -16740,7 +16766,7 @@ private:
 #endif
     return reinterpret_cast<void *>(b);
 #else
-    (void)want;
+    (void)want; (void)force_thp;
     return nullptr;
 #endif
   }
@@ -18950,6 +18976,18 @@ static void gz_retire_pinned_slot(const FrameBuf & buf) noexcept {
     release->reuse = false;
 }
 
+// Huge pages for the registered buffers -- output slots and input staging (v0.19.2)?
+// On a kernel with per-VMA locks, as the reader's blocks.  GZSTD_DEBUG_SLOT_THP=0/1
+// forces it (the A/B control).
+static bool kernel_has_per_vma_locks();   // Linux >= 6.4; defined below
+static bool gz_slot_thp() {
+  static const bool on = [] {
+    if (const char * e = ::getenv("GZSTD_DEBUG_SLOT_THP")) return *e == '1';
+    return kernel_has_per_vma_locks();
+  }();
+  return on;
+}
+
 // A registered output buffer, empty, with GZ_PINNED_SLOT_BYTES of capacity; or null
 // (the cap is reached, or a registration failed) and the caller uses an ordinary
 // FrameVec.  Call on a GPU worker thread, with its device current.  A slot must
@@ -18981,7 +19019,14 @@ static FrameBuf gz_pinned_out_slot() {
     const uint64_t reg_t0 = now_ns();
     try {
       ns = new GzPinnedSlot;
-      ns->v.reserve(GZ_PINNED_SLOT_BYTES);
+      {
+        // Its block fresh and in huge pages (FrameMem::fresh_thp_here, v0.19.2).
+        struct ThpAsk {
+          ThpAsk() { FrameMem::fresh_thp_here() = gz_slot_thp(); }
+          ~ThpAsk() { FrameMem::fresh_thp_here() = false; }
+        } thp_ask;
+        ns->v.reserve(GZ_PINNED_SLOT_BYTES);
+      }
       ns->base = ns->v.data();
       ns->bytes = ns->v.capacity();
       // FAULT THE PAGES IN FIRST, with ordinary writes (v0.19.1).  FrameMem hands
@@ -19027,6 +19072,169 @@ static std::string gz_pinned_slot_summary() {
     s += std::string(" (registration stopped: ")
          + (g_pinned_slots.why ? g_pinned_slots.why : "unknown") + ")";
   return s;
+}
+
+/*------------------------------------------------------------------------------
+ REGISTERED INPUT STAGING (v0.19.2, ROADMAP 1.11).  A decode worker uploaded each
+ frame from the reader's pageable blocks, which the driver copies through its own
+ pinned buffers while the calling thread waits -- one thread's memcpy rate, ~20
+ GB/s, ~35 ms of a 750 MiB batch on the worker's thread.  The pipelined worker
+ (v0.19.1) keeps two batches in flight, so a card's cycle was a batch's whole
+ upload + decode + checksum + copy-back over two.  MEASURED with CUDA events, one
+ H100, 2 GiB batches: 75.8 ms a batch.  Now the worker and up to three helpers
+ copy the batch into a registered buffer (four threads: ~14 ms) and each frame's
+ H2D is a DMA the call only queues (~14 ms on the card, 0.2 ms on the thread):
+ 58-59 ms a batch.  The bytes copied are the ones the driver copied before; only
+ the threads differ.
+ REGISTERING THE READER'S OWN BLOCKS INSTEAD (tried first) saves the copy but pays
+ for the reader's pool, not for a batch: ~20 ms a GiB to register and about as
+ much again at exit, and the pool held 7.7 GiB on one card and 13.4 GiB on two,
+ where two workers registering beside the readers' own allocations took 1.07 s.
+ One card won 4% on a 22 GiB archive and two cards lost 15%.  A staging buffer
+ is one batch's input, registered once and reused by every later batch, stream,
+ file and archive of the run.
+ The output slots' rules (above): registered on a GPU worker thread with its pages
+ faulted in first, never unregistered and never freed -- a range handed back can
+ return from mmap while the driver still holds the old pages -- and capped, here at
+ a sixteenth of the RAM available at first use.  Not charged to --pinned.
+------------------------------------------------------------------------------*/
+struct GzInStage { char * p = nullptr; size_t cap = 0; };
+struct GzInStages {
+  std::mutex m;
+  std::vector<GzInStage> idle;     // capacity reserved at each registration: put never throws
+  uint64_t registered = 0;         // bytes registered, ever
+  uint64_t cap = 0;                // set at first use
+  size_t   bufs = 0;               // buffers registered, ever
+  bool     refused = false;        // a registration failed: stop
+  std::atomic<uint64_t> reg_ns{0};
+};
+static GzInStages & g_in_stages = *new GzInStages;   // leaked: see above
+// A RING, NOT A BATCH (v0.19.2).  A buffer sized to the batch grew with the tuner's
+// batch and left the smaller one idle in the pool: on three cards at two streams,
+// nine buffers, 7.5 GiB, 1.0 s registering, and all of it unpinned again at exit.
+// A context's buffer is GZ_IN_STAGE_RING chunks of GZ_IN_STAGE_CHUNK instead, each
+// reused once its DMA is done -- 256 MiB whatever the batch.
+static constexpr size_t GZ_IN_STAGE_CHUNK = 64 * ONE_MIB;
+static constexpr int    GZ_IN_STAGE_RING  = 4;
+// The chunk a batch is packed into.  GZSTD_DEBUG_IN_STAGE_CHUNK=BYTES (64 KiB up to
+// the default) shrinks it, so a fixture the suite can afford wraps the ring.
+static size_t gz_in_stage_chunk() {
+  static const size_t c = [] {
+    if (const char * e = ::getenv("GZSTD_DEBUG_IN_STAGE_CHUNK")) {
+      const unsigned long long v = std::strtoull(e, nullptr, 10);
+      if (v >= 65536 && v <= GZ_IN_STAGE_CHUNK) return size_t(v);
+    }
+    return GZ_IN_STAGE_CHUNK;
+  }();
+  return c;
+}
+// GZSTD_DEBUG_IN_STAGE_DMA_DELAY_MS=N: the stream sleeps N ms before each chunk's
+// DMAs, as a slow link would, so a cell can show a ring slot is never copied into
+// before its last DMA has read it.  On a Gen5 card a chunk goes up in ~1.2 ms, long
+// before four more are copied, and nothing else opens that window.
+static int gz_in_stage_dma_delay_ms() {
+  static const int ms = [] {
+    const char * e = ::getenv("GZSTD_DEBUG_IN_STAGE_DMA_DELAY_MS");
+    return e ? std::max(0, std::min(10000, std::atoi(e))) : 0;
+  }();
+  return ms;
+}
+static void CUDART_CB gz_in_stage_dma_delay(void *) {
+  std::this_thread::sleep_for(std::chrono::milliseconds(gz_in_stage_dma_delay_ms()));
+}
+
+// A registered ring buffer, or {} when the cap is reached or a registration failed.
+// On a GPU worker thread, its device current.
+static GzInStage gz_in_stage_get() {
+  const size_t bytes = gz_in_stage_chunk() * GZ_IN_STAGE_RING;
+  const size_t want = (bytes + FRAMEMEM_GRAIN - 1) / FRAMEMEM_GRAIN * FRAMEMEM_GRAIN;
+  GzInStages & P = g_in_stages;
+  {
+    std::lock_guard<std::mutex> lk(P.m);
+    if (!P.idle.empty()) {
+      const GzInStage s = P.idle.back();
+      P.idle.pop_back();
+      return s;
+    }
+    if (P.refused) return {};
+    if (P.cap == 0) {
+      const uint64_t avail = get_available_ram_bytes();
+      P.cap = (avail ? avail : uint64_t(8) << 30) / 16;
+    }
+    if (P.registered + want > P.cap) return {};
+    try { P.idle.reserve(P.bufs + 1); } catch (...) { return {}; }
+    P.registered += want;   // claimed now; given back on failure
+    ++P.bufs;
+  }
+  // Outside the lock: tens of milliseconds.  Portable: a buffer one
+  // device registered serves every device's later streams.
+  const uint64_t t0 = now_ns();
+  void * mem = nullptr;
+  bool ok = false;
+  if (posix_memalign(&mem, FRAMEMEM_GRAIN, want) == 0 && mem) {
+#if defined(MADV_HUGEPAGE) && defined(MADV_NOHUGEPAGE)
+    (void)madvise(mem, want, gz_slot_thp() ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+#endif
+    // Faulted in first, with ordinary writes: cudaHostRegister faulting the pages
+    // itself is serialised across the process (see gz_pinned_out_slot).
+    for (size_t o = 0; o < want; o += 4096) static_cast<volatile char *>(mem)[o] = 0;
+    ok = cudaHostRegister(mem, want, cudaHostRegisterPortable) == cudaSuccess;
+    if (!ok) (void)cudaGetLastError();   // handled: the batch uploads as before
+  }
+  P.reg_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+  if (!ok) {
+    std::free(mem);                       // never registered: safe to free
+    std::lock_guard<std::mutex> lk(P.m);
+    P.registered -= want; --P.bufs;
+    P.refused = true;
+    return {};
+  }
+  return {static_cast<char *>(mem), want};
+}
+// Only once every DMA read from the ring is known complete.
+static void gz_in_stage_put(GzInStage & s) noexcept {
+  if (!s.p) return;
+  std::lock_guard<std::mutex> lk(g_in_stages.m);
+  g_in_stages.idle.push_back(s);   // within the reserved capacity: no throw
+  s = {};
+}
+// How many threads copy a batch into its staging buffer: the worker and up to three
+// helpers, one per four CPUs the run may use (8 CPUs: two).  Below two the copy is
+// the driver's own, one thread's, with a DMA after it: no staging at all.
+// ONLY WITH NO CPU DECODE POOL (--gpu-only).  The helpers must come from CPUs the run
+// does not otherwise use, and a hybrid run's pool takes every one it may.  MEASURED,
+// one H100, the default hybrid with the card forced on, a cached 22 GiB archive to
+// /dev/null: 8 CPUs 3.50-3.64 s without staging against 3.70-3.93 with one helper,
+// 12 CPUs 2.73-2.96 against 2.97-3.15 with two, the card taking fewer frames.
+// GZSTD_DEBUG_IN_STAGE_THREADS=N sets it for any run (0 or 1: off, the A/B control).
+static int gz_in_stage_threads(const Options & opt) {
+  static const int forced = [] {
+    if (const char * e = ::getenv("GZSTD_DEBUG_IN_STAGE_THREADS"))
+      return std::max(0, std::min(16, std::atoi(e)));
+    return -1;
+  }();
+  if (forced >= 0) return forced;
+  if (!opt.gpu_only) return 1;
+  return std::max(1, std::min(4, (int)gz_cpu_allowance().allowed() / 4));
+}
+static std::atomic<int> g_in_stage_threads_used{0};   // for -vv: the most a batch took
+static std::atomic<uint64_t> g_in_stage_bytes{0}, g_in_stage_frames{0}, g_in_stage_copy_ns{0};
+static std::atomic<uint64_t> g_in_stage_pending_reuses{0};   // slow-link test only
+// For -vv.
+static std::string gz_in_stage_summary() {
+  std::lock_guard<std::mutex> lk(g_in_stages.m);
+  char b[256];
+  std::snprintf(b, sizeof b, "%zu buffer(s), %.2f GiB, %.0f ms registering; %llu frames, "
+                "%.2f GiB staged by %d thread(s) in %.0f ms; %llu pending slot reuse(s)%s", g_in_stages.bufs,
+                double(g_in_stages.registered) / double(1ull << 30),
+                double(g_in_stages.reg_ns.load(std::memory_order_relaxed)) / 1e6,
+                (unsigned long long)g_in_stage_frames.load(std::memory_order_relaxed),
+                double(g_in_stage_bytes.load(std::memory_order_relaxed)) / double(1ull << 30),
+                g_in_stage_threads_used.load(std::memory_order_relaxed),
+                double(g_in_stage_copy_ns.load(std::memory_order_relaxed)) / 1e6,
+                (unsigned long long)g_in_stage_pending_reuses.load(std::memory_order_relaxed),
+                g_in_stages.refused ? " (registration refused)" : "");
+  return b;
 }
 #endif
 
@@ -29032,6 +29240,7 @@ public:
 struct CpuCompressChunk {
   size_t bytes;
   bool serial;
+  size_t planned_mib;   // the chunk before the RAM budget: --chunk-size, or the ultra window's
 };
 
 // Resolve the geometry once, before choosing a serial stream or a worker pool.
@@ -29063,6 +29272,7 @@ static CpuCompressChunk cpu_compress_chunk(const Options & opt, int threads,
     }
   }
 
+  const size_t planned_mib = chosen_mib;
   bool serial = !opt.tar_mode && (threads == 1
       || (single_frame_size > 0 && single_frame_size <= chosen_mib * ONE_MIB));
   const int pinned = opt.cpu_threads != 0 ? threads : 1;   // see check_ram_budget
@@ -29071,7 +29281,7 @@ static CpuCompressChunk cpu_compress_chunk(const Options & opt, int threads,
     serial = false;
     chosen_mib = check_ram_budget(pinned, chosen_mib, opt);
   }
-  return {std::max<size_t>(1, chosen_mib) * ONE_MIB, serial};
+  return {std::max<size_t>(1, chosen_mib) * ONE_MIB, serial, planned_mib};
 }
 
 static void compress_cpu_stream(FILE * in, FILE * out, const Options & opt, Meter * m,
@@ -43276,10 +43486,13 @@ static void compress_cpu_mt(FILE * in, FILE * out, const Options & opt, Meter * 
     g_tar_frame_csizes.clear();
   }
 
-  // Warn if RAM budget forced chunk below ultra minimum
+  // Warn if the RAM budget forced the chunk below the ultra window.  Only the
+  // budget: a --chunk-size below it was already named where it was planned, and
+  // blaming RAM for it (as this did from v0.12.1 to v0.19.1, on any machine) sent
+  // the user to cut -T or buy memory for a chunk they chose.
   {
     size_t ultra_min = ultra_min_chunk_mib(opt.level, opt.ultra);
-    if (ultra_min > 0 && chosen_mib < ultra_min) {
+    if (ultra_min > 0 && chosen_mib < ultra_min && chunk.planned_mib >= ultra_min) {
       vlog(V_ERROR, opt, "warning: RAM budget reduced chunk to "
            + std::to_string(chosen_mib) + " MiB, below ultra window ("
            + std::to_string(ultra_min) + " MiB). Consider reducing -T or adding RAM.\n");
@@ -52576,6 +52789,14 @@ static void gpu_decomp_worker(
     void * h_decomp_pinned = nullptr;
     size_t h_decomp_pinned_bytes = 0;
 
+    // Registered input staging (v0.19.2; GzInStages): this context's batch input,
+    // copied in by several threads and uploaded as DMAs.  Back to the process pool
+    // at teardown, once all DMA reads of it have completed.
+    GzInStage in_stage;
+    bool in_stage_dma_pending = false;       // cleared only by a successful stream sync
+    std::vector<size_t> in_off;   // per frame: chunk * CH + offset; SIZE_MAX = not staged
+    cudaEvent_t in_ev[GZ_IN_STAGE_RING] = {};   // after each ring chunk's last DMA
+
     // ---- A BATCH LAUNCHED AND NOT YET COMPLETED (v0.19.1) ----
     // The worker launches this context's batch, then finishes the OTHER
     // context's (download and deliver) while this one decodes, and finishes this
@@ -53497,6 +53718,7 @@ static void gpu_decomp_worker(
         const bool     staged_batch = C.pb_staged;
         // Synchronize and read back results
         checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(decomp)");
+        C.in_stage_dma_pending = false;
         rc_bail_if_reclaimed();
         uint64_t kern_elapsed_ns = (kern_t0 > 0) ? now_ns() - kern_t0 : 0;
         double comp_ms_v = double(kern_elapsed_ns) / 1e6;
@@ -55308,10 +55530,158 @@ static void gpu_decomp_worker(
           }
         }
 
+        // HOST FRAMES GO UP THROUGH REGISTERED STAGING (v0.19.2; see GzInStages).
+        // The batch's frames are packed, in order, into chunks of this context's
+        // registered ring; the worker and its helpers copy each chunk, and each frame
+        // is then a DMA the call only queues.  THE COPY AND THE DMA OVERLAP: the card
+        // takes chunk c while chunk c+1 is copied (MEASURED, one H100, 750 MiB
+        // batches: copy then DMA, 29.5 ms before the decode could start; overlapped,
+        // 19.5).  A ring slot is copied into only after the DMA of the chunk before it
+        // in that slot is done: the worker waits for its event, then lets the helpers
+        // in -- a helper makes no CUDA call.  A batch under half a chunk, a run with
+        // fewer than two copy threads, and a refused registration upload as before.
+        C.in_off.assign(C.filled, SIZE_MAX);
+        {
+          const size_t CH = gz_in_stage_chunk();
+          const int nthr = gz_in_stage_threads(opt);
+          size_t n_in = 0;
+          size_t host_bytes = 0;
+          if (!staged_batch && nthr >= 2) {
+            for (; n_in < C.filled; ++n_in) {
+              const size_t len = C.batch[n_in].len();
+              if (len == 0 || len > CH) break;    // this frame and the rest upload as before
+              host_bytes += len;
+            }
+          }
+          if (host_bytes >= CH / 2 && !C.in_stage.p) C.in_stage = gz_in_stage_get();
+          for (int r = 0; r < GZ_IN_STAGE_RING && C.in_stage.p && host_bytes >= CH / 2; ++r)
+            if (!C.in_ev[r] && cudaEventCreateWithFlags(&C.in_ev[r], cudaEventDisableTiming) != cudaSuccess) {
+              (void)cudaGetLastError();          // handled: this batch uploads as before
+              C.in_ev[r] = nullptr;
+              host_bytes = 0;
+            }
+          if (host_bytes >= CH / 2 && C.in_stage.p) {
+            // Intake completes this context's last batch before reusing it. A
+            // batch that throws leaves the worker loop and goes to teardown.
+            // Pack: a frame never straddles a chunk.  cfirst[c] is chunk c's first frame.
+            std::vector<size_t> cfirst(1, 0);
+            size_t used = 0;
+            for (size_t i = 0; i < n_in; ++i) {
+              const size_t len = C.batch[i].len();
+              if (len > CH - used) { cfirst.push_back(i); used = 0; }
+              C.in_off[i] = (cfirst.size() - 1) * CH + used;
+              used += len;
+            }
+            cfirst.push_back(n_in);
+            const size_t nchunks = cfirst.size() - 1;
+            auto slot_of = [&C, CH](size_t v) { return C.in_stage.p + (v / CH % GZ_IN_STAGE_RING) * CH + v % CH; };
+            // Split chunk c's L packed bytes into T shares, giving the first L % T
+            // shares one extra byte each.
+            auto copy_share = [&](size_t c, int k, int T) noexcept {
+              const size_t f0 = cfirst[c], f1 = cfirst[c + 1];
+              if (f0 == f1) return;
+              const size_t base = C.in_off[f0];
+              const size_t L = C.in_off[f1 - 1] + C.batch[f1 - 1].len() - base;
+              const size_t a = L / T * k + std::min<size_t>(k, L % T);
+              const size_t b = a + L / T + (size_t(k) < L % T ? 1 : 0);
+              for (size_t i = f0; i < f1; ++i) {
+                const size_t fo = C.in_off[i] - base, fl = C.batch[i].len();
+                if (fo + fl <= a) continue;
+                if (fo >= b) break;
+                const size_t s0 = std::max(a, fo), e0 = std::min(b, fo + fl);
+                std::memcpy(slot_of(base + s0), C.batch[i].ptr() + (s0 - fo), e0 - s0);
+              }
+            };
+            const uint64_t cp_t0 = now_ns();
+            std::mutex cmx;
+            std::condition_variable ccv;
+            size_t free_upto = 0;                    // chunks < this may be copied into
+            bool   abandon = false;                  // the worker unwound: helpers stop
+            std::vector<int> chunk_done(nchunks, 0); // helpers done with each chunk
+            auto helper = [&](int k, int T) noexcept {
+              for (size_t c = 0; c < nchunks; ++c) {
+                {
+                  std::unique_lock<std::mutex> lk(cmx);
+                  ccv.wait(lk, [&] { return abandon || free_upto > c; });
+                  if (abandon) return;
+                }
+                copy_share(c, k, T);
+                std::lock_guard<std::mutex> lk(cmx);
+                ++chunk_done[c];
+                ccv.notify_all();
+              }
+            };
+            std::vector<std::thread> helpers;
+            struct HelperJoin {
+              std::vector<std::thread> & h; std::mutex & m; std::condition_variable & cv; bool & stop;
+              ~HelperJoin() {
+                { std::lock_guard<std::mutex> lk(m); stop = true; }
+                cv.notify_all();
+                for (auto & t : h) if (t.joinable()) t.join();
+              }
+            } helper_join{helpers, cmx, ccv, abandon};
+            const int T = nthr;
+            try {
+              helpers.reserve((size_t)T - 1);
+              for (int k = 1; k < T; ++k) helpers.emplace_back(helper, k, T);
+            } catch (...) {
+              // Fewer helpers than shares: the worker copies the missing shares.
+            }
+            const int started = 1 + (int)helpers.size();
+            for (int u = g_in_stage_threads_used.load(std::memory_order_relaxed);
+                 u < started && !g_in_stage_threads_used.compare_exchange_weak(u, started);) {}
+            const bool slow_link = gz_in_stage_dma_delay_ms() > 0;
+            uint64_t pending_reuses = 0;
+            // An upload can throw after some DMAs were queued and before their event.
+            C.in_stage_dma_pending = true;
+            for (size_t c = 0; c < nchunks; ++c) {
+              if (c >= (size_t)GZ_IN_STAGE_RING) {
+                const cudaEvent_t ev = C.in_ev[c % GZ_IN_STAGE_RING];
+                bool was_pending = false;
+                if (slow_link) {
+                  const cudaError_t state = cudaEventQuery(ev);
+                  was_pending = state == cudaErrorNotReady;
+                  if (!was_pending) checkCuda(state, "cudaEventQuery(input staging ring)");
+                }
+                checkCuda(cudaEventSynchronize(ev), "cudaEventSynchronize(input staging ring)");
+                if (was_pending) {
+                  checkCuda(cudaEventQuery(ev), "input staging ring slot still in use before reuse");
+                  ++pending_reuses;
+                }
+              }
+              { std::lock_guard<std::mutex> lk(cmx); free_upto = c + 1; }
+              ccv.notify_all();
+              copy_share(c, 0, T);
+              for (int k = started; k < T; ++k) copy_share(c, k, T);
+              {
+                std::unique_lock<std::mutex> lk(cmx);
+                ccv.wait(lk, [&] { return chunk_done[c] >= started - 1; });
+              }
+              if (slow_link)
+                checkCuda(cudaLaunchHostFunc(C.stream, gz_in_stage_dma_delay, nullptr),
+                          "cudaLaunchHostFunc(input staging delay)");
+              for (size_t i = cfirst[c]; i < cfirst[c + 1]; ++i) {
+                C.h_comp_ptrs[i] = static_cast<char*>(C.d_comp_buf) + i * C.alloc_comp;
+                checkCuda(cudaMemcpyAsync(C.h_comp_ptrs[i], slot_of(C.in_off[i]),
+                                          C.batch[i].len(), cudaMemcpyHostToDevice, C.stream),
+                          "cudaMemcpyAsync(H2D decomp, staged)");
+              }
+              checkCuda(cudaEventRecord(C.in_ev[c % GZ_IN_STAGE_RING], C.stream),
+                        "cudaEventRecord(input staging ring)");
+            }
+            g_in_stage_copy_ns.fetch_add(now_ns() - cp_t0, std::memory_order_relaxed);
+            g_in_stage_bytes.fetch_add(host_bytes, std::memory_order_relaxed);
+            g_in_stage_frames.fetch_add(n_in, std::memory_order_relaxed);
+            if (pending_reuses)
+              g_in_stage_pending_reuses.fetch_add(pending_reuses, std::memory_order_relaxed);
+          }
+        }
+
         for (size_t i = 0; i < C.filled; ++i) {
           // Skip only what the fan-out above already read THIS batch.  Testing
           // h_comp_ptrs for null would be wrong: it persists across batches, so
           // every staged frame after the first batch would be silently skipped.
+          if (C.in_off[i] != SIZE_MAX) continue;   // uploaded through the staging buffer
           if (!(staged_prefetched && C.batch[i].src_off >= 0)) place_frame(i);
         }
 
@@ -55586,8 +55956,15 @@ static void gpu_decomp_worker(
         size_t freed = C.free_host_pinned();
         if (freed) release_pinned(freed, opt);
         // A faulted batch's status copies may still be queued into these.
-        if (C.stream) { cudaStreamSynchronize(C.stream); cudaGetLastError(); }
+        if (C.stream) {
+          if (cudaStreamSynchronize(C.stream) == cudaSuccess) C.in_stage_dma_pending = false;
+          (void)cudaGetLastError();
+        }
         C.free_meta_pinned();
+        // Completion is unknown after a failed sync. Leave that ring registered
+        // and charged to the process cap, outside the idle list.
+        if (!C.in_stage_dma_pending) gz_in_stage_put(C.in_stage);
+        for (cudaEvent_t & e : C.in_ev) if (e) { cudaEventDestroy(e); e = nullptr; }
         if (C.ev_begin) { cudaEventDestroy(C.ev_begin); C.ev_begin = nullptr; }
         if (C.ev_end)   { cudaEventDestroy(C.ev_end);   C.ev_end = nullptr; }
         if (C.stream)   { cudaStreamDestroy(C.stream);   C.stream = nullptr; }
@@ -56872,6 +57249,8 @@ gds_out_declined:
       // output is complete, so leak the array rather than free it under it.
       if (detached) (void)tunes_decomp.release();
     }
+    if (!gpu_workers.empty() && opt.verbosity >= V_DEBUG)   // built only when it prints
+      vlog(V_DEBUG, opt, "[GPU] input staging: " + gz_in_stage_summary() + "\n");
   };
 
   // GPU bringup: detect (when deferred — triggers the cuInit), select

@@ -1334,6 +1334,14 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     decline at 10.43-10.58 s; to /dev/null the cards still engage (5.8-6.2 s); into an NVMe file they still
     engage and win (8.66-8.72 against 10.12-10.18).  No keep-or-revert was needed: the decision was right
     once its input was.
+    **v0.19.2, our own decoder: the extract pool's GPU path still loses, by a near-constant ~7 s** (8-H100
+    server, node-0 CPUs, idle cards, the cached 97 GiB four-member archive into /dev/shm, three rotated rounds,
+    wall s): 8 CPUs --cpu-only 20.0-20.1, --gpu-only 27.3-28.4, the eager GZSTD_POOL_GPU start 27.0-29.4,
+    --adapt 20.5-21.3 (declined: no GPU frame, right); 16 CPUs 14.0-14.2 / 21.6-21.7 / 20.9-21.6 / 14.4-15.0.
+    The same loss at both CPU counts points at fixed costs, not the decoder (which v0.18.75 made 1.8-2.6x
+    faster): the pool starts all eight cards, by the same one-per-8-GiB rule the plain --gpu-only decode
+    takes, and its GPU decoder (PoolGpuDecoder) already writes into registered output slots but has no
+    copy-back pipeline.  Next: the card count, then the output path; measure each.
 
 50. **The CPU compress pool past 96 workers: what v0.18.71 left.**  v0.18.71 lets --adapt open an automatic CPU
     compress pool past its 96 workers a step at a time, each kept on a 10% capacity gain timed on the same frames
@@ -1353,6 +1361,44 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     not found.  The same-bytes timing sees through it; wall-clock comparisons at that level need many runs.
     (d) **The decompression cap stays at 96** (its kernel-time collapse above it was the reason for the cap); not
     revisited.
+
+51. **EVERY ZSTD LEVEL ON THE GPUs, SLOWER OR NOT -- THEN MAKE THEM FAST (the owner's goal, 2026-12-16).**  Today
+    the GPU encoder (gzenc.cu, v0.18.74) has one fixed policy, within 0.2-1.6% of zstd -3's ratio, so 50(a) sends
+    any level above 3 to the CPUs and a forced --hybrid or --gpu-only fills the archive with -3's frames.  The
+    goal is the whole range on the cards: --fast=N, -1 to -19, and --ultra -20 to -22, each at its own level's
+    ratio, built first even where the CPUs beat it, so that each can then be optimized against a working
+    baseline rather than argued about in advance.  What zstd 1.6.0 itself runs for a 16 MiB frame (its
+    parameters, from ZSTD_getCParams; wlog = window, slog = search depth, tlen = target length):
+    | levels | strategy | wlog | search | on the GPUs today |
+    |---|---|---|---|---|
+    | --fast=N, 1, 2 | fast | 19-20 | 1 | none (gzenc's one policy rates as -3) |
+    | 3, 4 | dfast | 21 | 1 | gzenc (3) |
+    | 5 | greedy | 21 | slog 3, tlen 2 | none |
+    | 6, 7 | lazy | 21 | slog 3-4, tlen 4-8 | none |
+    | 8-12 | lazy2 | 21-22 | slog 4-6, tlen 16-32 | none |
+    | 13-15 | btlazy2 | 22 | slog 4-6 | none |
+    | 16, 17 | btopt | 22-23 | tlen 48-64 | prototype E9 |
+    | 18 | btultra | 23 | tlen 64 | prototype E9 |
+    | 19-22 | btultra2 | 23-24 | slog 7-9, tlen 256-999 | prototype E9 (19) |
+    **What exists.**  E9, outside this tree (December 11-14), parses -16 to -19 on the cards: ratio within
+    -0.37 to +0.58% of libzstd's at each, and hybrid -19 on eight H100s at 3.85 GB/s, 5.4-5.7 times the CPUs
+    alone; its sequence packing is 24-bit and its -19 context 81 MiB a frame in flight.  E10 became gzenc.
+    Nothing exists for levels 5-15 (the hash-chain and binary-tree searches, greedy through btlazy2).
+    **The bar for each level.**  Every frame decodes with stock zstd (from 1.4.4, as gzenc's do); its ratio is
+    within a stated tolerance of the CPU's at that level (byte-identical output is not the goal: a parallel
+    parse need not choose zstd's sequences); the bytes do not depend on the card, the stream or the batch;
+    and the CPU-rescue path still produces the level asked for.  The default keeps 50(a) per level until that
+    level is measured faster than the CPUs on the host (per host, as --adapt decides: no constants tuned to
+    one machine); --gpu-only and --hybrid use the GPU's level from the day it lands.
+    **--ultra is the hard end.**  Measured (CHANGELOG v0.19.2): in 16 MiB frames --ultra -22 adds 0.5-0.7%
+    over -19 (zstd caps the window at the frame, wlog 24 above), and in its own 128 MiB frames 4-9%.  The first
+    is cheap on the cards (btultra2 with deeper search); the second needs 32-128 MiB frames, which the
+    24-bit packing, the 16 MiB GPU frame limit (GPU_SUBCHUNK_MAX) and the VRAM a frame takes all forbid today.
+    Do the 16 MiB-frame form first and record its ratio beside the CPU's 128 MiB frames.
+    **Order (proposed):** bring E9 in (-16 to -19, the measured win), make gzenc take --fast=N, 1, 2 and 4
+    (perhaps parameters on its policy; not tried), then greedy/lazy/lazy2 (5-12), then btlazy2 (13-15), then --ultra in
+    16 MiB frames, then the 128 MiB question.  Each level lands with its ratio and speed against the CPUs in
+    the CHANGELOG, slower or not.
 
 ## FIXED v0.17.85: the GPU intake deadlocked behind the throttle when one read stalled
 
@@ -2095,6 +2141,16 @@ window (CHANGELOG v0.17.49): 8 GPUs 28.25 to 60.25 GiB/s median, one GPU 28.94 t
   GPU, 2.93–3.14 for two, 4.84–5.39 for four and 9.15–9.56 for eight. The decision runs before the first CUDA
   call, so the device count has to come from somewhere that does not initialise CUDA. The constants must hold on
   the 2-GPU workstation too, not only here.
+  **v0.19.2 data point (no nvCOMP since v0.19.0):** one card's bring-up is now ~1.4 s, and the default
+  hybrid decode of a 22 GiB archive at 8 CPUs flips about one run in three: the bound read 3.8 s against
+  the 4.0 s price (skip, 5.05 s) or 5.7-6.0 (engage, 3.8-4.1 s), the reader's rate over the first 0.4 s
+  deciding it (1,532 against 1,746 frames/s).
+  **And the two-card ceilings hold with our own kernels** (97 GiB cached, 8 and 16 node-0 CPUs, engagement
+  forced, --gpu-devices 2/4/8, three rotated rounds, wall s): decode at 8 CPUs 8.7-9.1 / 9.0-9.4 /
+  10.4-11.2, compress 9.7-9.8 / 10.3-11.3 / 12.9-13.5, and the same order at 16.  Two cards now win
+  where nvCOMP's tied: --cpu-only took 13.6 s to decode at 8 CPUs (nvCOMP's engaged 13.7-14.1) and 18.6-18.8
+  to compress, so the default (two cards) is 1.5x and 1.8x; at 16 CPUs the decode ties (and the default
+  declines) and the compress is 1.15x.
 - **Bringup costs about a second per device.** Find where: if gzstd brings devices up one after another and the
   driver does not force that, doing them in parallel helps every GPU run. The bringup thread spent 7.5 s of
   system time in the NVIDIA driver on 8 GPUs (`os_acquire_rwlock_write`).
@@ -2566,11 +2622,28 @@ the worker lands what it launched.  MEASURED, 64 GiB to /dev/null, `--gpu-only`:
 4.5-4.8 -> 3.6, three 3.1-3.2 -> 2.8.  Left:
 - **Three cards and more take one stream for `-d`.**  Their copy-backs overlap, frames wait for
   the writer's order in registered output slots (~190-250 against ~30), and each slot is paid to
-  register and again at exit (200: +0.5 s from exit_group to reaped).  Huge-page frame memory
-  fixes it (three cards 3.20 s against 3.6-4.1) but is FrameMem's rejected default (compaction
-  stalls); a slot pool that never needs that many, or one cheaper to pin, would lift the cap.
-- **The cycle is upload + copy-back (~73 ms a 2 GiB batch), not the longest stage (~55).**  The
-  H2D is from pageable reader memory and holds the thread; registered input would let it overlap.
+  register and again at exit (200: +0.5 s from exit_group to reaped).
+  **v0.19.2: huge-page slots (a fifth the cost to pin and to unpin) did NOT lift it.**  Three
+  cards, first batch to last byte: one stream 1.65-1.75 s, two 1.46-1.70, two with every slot
+  pre-registered 1.14-1.32 -- the pipeline is worth ~0.5 s, and the slots take it back: pipelined,
+  ~cards x 2 batches of frames wait ahead of the writer (466 slots, 7.3 GiB, ~1.8 ms each with three
+  cards faulting at once, then unpinned at exit), against 71 at one stream.  A lower slot cap
+  (128-384) changed nothing.  What would lift it is a copy-back that needs no slot per frame ahead of
+  the writer: decoded frames left in VRAM until the writer's order reaches them, say, or copy-backs
+  ordered across cards (which serialises them onto one card's link rate unless bounded).
+- **DONE v0.19.2: the upload overlaps.**  Each stream's batch goes up through a registered 256 MiB
+  ring, copied by the worker and up to three helpers while the card takes the chunk before: one
+  card's batch 75.8 -> ~60 ms, wall 10% faster on one card, neutral on two (bimodal), ~4% on three.
+  **Open: the two-card bimodality looks like NUMA.**  Two node-0 cards, GPU span, 3 rounds: the
+  whole process bound to node 0 (numactl --cpunodebind=0 --membind=0) staging 1.52-1.54 s against
+  1.54-1.66 without; unbound 1.60-1.69 against 1.52-1.64.  Pinning only the GPU decode workers to
+  their card's node (sysfs numa_node; tried, reverted) was mixed: two cards mostly better
+  (1.47-1.51, one 1.79, against 1.57-1.78), three bimodal and twice worse (2.00-2.06 against
+  1.73-1.83).  The reader's blocks, the output slots and the page cache all have a node too.  --gpu-only only: in a
+  hybrid run the helpers cost the CPU pool more than the copy saves (8 CPUs +5%, 12 CPUs +7%).
+- **Left on one card: the worker thread now bounds the cycle** -- copy ~15 ms + 128 per-frame D2Hs,
+  each synced, ~40 ms.  An async bulk D2H of the batch into slots taken up front would free it, and
+  the XXH64 pass (~12 ms on the card) could move off the chain.
 - **Slicing one batch into K launches does not work** (v0.19.1 attempt, reverted): gzdec has a
   per-launch floor of ~10 ms + 0.4 ms a frame, so K=2/4 broke even and K=8/16 lost.
 

@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.1  
+**Covers:** v0.9.50 → v0.19.2  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,115 @@
 
 ---
 
+
+## v0.19.2 — a --gpu-only decode uploads each batch through a registered ring, one card 10% faster; the decoders' output slots are huge pages, a fifth the cost to pin and to unpin; three cards and more still take one stream; --ultra no longer blames RAM for a --chunk-size the user chose
+
+v0.19.1's pipeline left one card's cycle at upload + copy-back, ~73 ms a 2 GiB batch, not its
+longest stage (~55).  The upload came from the reader's pageable blocks: the driver copies those
+through its own pinned buffers on the calling thread, one thread's memcpy rate, ~35 ms of a 750 MiB
+batch (ROADMAP 1.11).
+
+- **Registered input staging.**  A batch's compressed frames are packed, in order, into a registered
+  ring of four 64 MiB chunks per stream.  The worker and up to three helper threads copy each chunk,
+  and each frame's upload is a DMA the call only queues.  The card takes chunk c while chunk c+1 is
+  copied, and a ring slot is copied into again only after its last DMA has read it (a CUDA event per
+  slot; the worker waits on it before letting the helpers in, and the helpers make no CUDA call).  A
+  batch under half a chunk, a frame larger than a chunk, a --direct-stage or GDS batch, and a refused
+  registration upload as before.  The rings follow the output slots' rules: registered on a GPU worker
+  thread with their pages faulted in first, never unregistered and never freed, capped at a sixteenth
+  of the RAM available at first use, not charged to --pinned.  -vv prints `[GPU] input staging:`.
+  - **MEASURED** with CUDA events, one H100, 2 GiB batches: a batch every 75.8 ms became 59.6 (copy
+    then DMA: 65.5; the overlap took the upload from 29.5 ms to 19.5; the ring below, ~61).  Wall s, a cached 22 GiB
+    archive (60 GiB out) to /dev/null, --gpu-only, four rotated rounds: one card 3.65-3.75 -> 3.22-3.50,
+    three cards 3.72-3.76 (one 4.41) -> 3.56-3.87, two cards 3.35-3.50 -> 3.16-3.63 (neutral: the GPU span 1.56-1.77
+    s without staging against 1.55-1.82 with it, bimodal), -t on one card 3.06-3.36 -> 3.06-3.13 (it
+    copies nothing back, and the card is the limit).
+  - **A ring, not a buffer the size of the batch** (the first build).  That one grew with the tuner's
+    batch and left the smaller buffer idle in the pool: on three cards at two streams nine buffers,
+    7.5 GiB, 1.0 s registering, all of it unpinned again at exit.  A ring is 256 MiB whatever the batch.
+  - **Registering the reader's own blocks instead** (tried first) saves the copy but pins the reader's
+    whole pool, not a batch: ~20 ms a GiB to register and about as much at exit, for 7.7 GiB on one
+    card and 13.4 GiB on two, where two workers registering beside the readers' allocations took 1.07
+    s.  One card won 4%, two lost 15%.  Reverted.
+  - **Only with no CPU decode pool (--gpu-only).**  The helpers must come from CPUs the run does not
+    otherwise use, and a hybrid run's pool takes every one it may.  MEASURED, one card, the default
+    hybrid with the card forced on: 8 CPUs 3.50-3.64 s without staging against 3.70-3.93 with one
+    helper, 12 CPUs 2.73-2.96 against 2.97-3.15 with two, the card taking fewer frames.  The thread
+    count is one per four CPUs the run may use, at most four.
+- **The decoders' output slots are huge pages** (FrameMem::fresh_thp_here: a fresh 2 MiB-aligned block
+  advised MADV_HUGEPAGE, asked for on the registering thread, never a cached block).  MEASURED, 16 MiB
+  slots faulted and registered one after another: 7.3 ms a slot in 4 KiB pages, 1.3 in 2 MiB; at exit,
+  400 slots (6.25 GiB) added 880 ms from exit_group to reaped in 4 KiB pages and 170 ms in 2 MiB
+  (about 140 and 27 ms a GiB; one slab or many made no difference).  The same kernel gate as the
+  reader's blocks (per-VMA locks, Linux 6.4+): FrameMem's plain-page default stands for everything else,
+  because huge pages faulted lazily by a recycler have stalled for seconds in compaction on this
+  server, and a slot is faulted once and never released.  Wall, the default hybrid on one card at 8
+  CPUs, the card forced on: 3.63-3.90 s -> 3.53-3.67; three cards --gpu-only, slots alone, 3.79-4.20 ->
+  3.60-3.65.
+- **Three cards and more still decode on one stream** (GZ_DEC_PIPELINE_MAX_CARDS stays 2; its comment
+  has the numbers).  Huge-page slots do not lift it.  MEASURED, three cards, the span from the first
+  batch to the last byte: one stream 1.65-1.75 s, two 1.46-1.70, and two with every slot registered
+  before the first batch 1.14-1.32, so the pipeline is worth ~0.5 s there.  The slots take it back.  At
+  one stream the cards' copy-backs take turns and 71 slots serve the run; pipelined they run at once,
+  and every frame ahead of the writer's order waits in a slot, ~cards x 2 batches: 466 slots (7.3 GiB),
+  ~1.8 ms each with three cards faulting at once, then unpinned at exit (the tail after the last byte
+  0.58-0.74 s against ~0.47).  Four cards, one run each, gained nothing either.  Capping the slots lower (128-384, the rest
+  copied back unpinned) changed nothing measurable.  What would lift it is a copy-back that does not
+  need a slot per frame ahead of the writer.  Tearing three contexts down on three threads takes the
+  same ~0.35 s as one after another: the driver serialises it.
+- **Found while measuring, not changed here: the default hybrid's GPU bring-up flips on the same
+  input.**  One card, 8 CPUs, the 22 GiB archive: about one run in three the sampler's bound (the most
+  a card could save) read 3.8 s against the 4.0 s legacy price and skipped the card, 5.05 s against
+  3.8-4.1 engaged, the reader's rate in the first 0.4 s (1,532 against 1,746 frames/s) deciding it.  The
+  price is the legacy budget (GPU_INIT_GUARD_SEC), set before v0.19 dropped nvCOMP; this host's
+  one-card bring-up is now ~1.4 s.  ROADMAP 42a has the calibrated price and the device-count-aware
+  guard this belongs to.
+- **Fixed: --ultra blamed RAM for a chunk the user chose** (since v0.12.1).  A multi-frame --ultra
+  run whose --chunk-size sat below the ultra window printed the right warning and then a second,
+  RAM budget reduced chunk to N MiB ... Consider reducing -T or adding RAM, on any machine (found
+  with 1.4 TiB free, while measuring -20 and -22 in 16 MiB frames).  The second warning fired
+  whenever the final chunk was under the window; it now fires only when the RAM budget is what
+  took it there (the chunk planned before the budget was at least the window), alongside the
+  budget's own note.  Measured while finding it, --cpu-only ratio on a text and a binary tar
+  (240 and 512 MiB): -19 2.993 / 3.806; --ultra -22 in 16 MiB frames 3.010 / 3.830 (+0.6%); in
+  its own 128 MiB frames 3.263 / 3.960 -- ultra's gain is its window, which a GPU encoder capped
+  at 16 MiB frames cannot reach.
+- **Test hooks** (named on stderr like every GZSTD_DEBUG_ variable): GZSTD_DEBUG_IN_STAGE_THREADS=N
+  (0 or 1: no staging, for any run), GZSTD_DEBUG_IN_STAGE_CHUNK=BYTES (a smaller chunk, so a small
+  fixture wraps the ring), GZSTD_DEBUG_IN_STAGE_DMA_DELAY_MS=N (the stream sleeps before each chunk's
+  DMAs, as a slow link would), GZSTD_DEBUG_SLOT_THP=0/1, GZSTD_DEBUG_RAM_AVAIL_MIB=N (the memory the
+  CPU compressor's chunk budget sees).
+- **Suite:** two cells in the default run, section "GPU decode: registered input staging", on one
+  card with 16-frame batches.  Both assert every frame through the ring, a helper started, no
+  WARNING (a frame staged wrong is retried on the CPU: the right output at exit 0) and the output.
+  The second, at one stream, sleeps 20 ms before each chunk's DMAs and requires a ring wait that
+  found its DMA still pending (the -vv count).  MUTATION-TESTED: with no wait for the ring slot the
+  second fails and the first passes, since on a Gen5 card nothing else opens that window; DMAs
+  queued before the helpers' copies were done fail both; a byte dropped from each copy and an
+  off-by-one DMA source were caught by a hand battery (exit 4, and CPU retries).
+  Two more in Ultra compression validation: a --chunk-size below the window is named as the
+  user's and not blamed on RAM (8 MiB of zeros in 1 MiB frames, -T2), and a budget cut below it
+  (GZSTD_DEBUG_RAM_AVAIL_MIB=3600 cuts -T2's 128 MiB chunk to 64) says so and round-trips.
+  MUTATION-TESTED: the v0.19.1 condition fails the first, a warning never issued the second.
+- **GPT-Sol review, round 1:**
+  - **A ring could go back to the pool with a DMA from it still queued**: an upload that threw after
+    queuing some, then a teardown whose stream sync failed.  A later input could copy into it while
+    that DMA read it.  Only the dead batch's device copy could read wrong bytes, nothing the run
+    keeps, but the ring now stays out of the pool (registered, counted against the cap) unless a
+    sync has proved its DMAs done.
+  - **The slow-link cell could pass without ever reusing a slot**: a card whose VRAM held batches of
+    four frames never wraps the ring.  Hence the 16-frame batches, the one stream and the
+    pending-wait count above.
+  - Wasted work: the stream sync before each staged batch was redundant (a context's last batch is
+    synchronized before the context takes another, and a throw ends the worker); the stageable
+    prefix is measured before anything is registered; a test-sized chunk registers a test-sized
+    ring.
+- **GPT-Sol review, round 2** (report-only, its round-1 edits as applied and built): nothing at the
+  bar in them or in FrameMem's huge-page path.  Taken: the -vv staging summary is built only at -vv
+  (it was built at every verbosity, and an allocation failure there would unwind past live threads).
+  Declined: an interleaving under which the mutants could pass the cells -- every one of ~48 ring
+  wraps would need its DMA to land in a window of microseconds against 20 ms delays, and both
+  mutants failed every run; and the events recorded for a batch's last four chunks, microseconds.
 
 ## v0.19.1 — a GPU decode on one or two cards copies one batch back while it decodes the next: one card 1.55 times as fast, two 1.27, and -t on any count; and registering an output slot no longer stalls every card at once
 
