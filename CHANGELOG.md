@@ -9,6 +9,92 @@
 ---
 
 
+## v0.19.3 — a parallel --tar extract's partitions each prefetch their share of the decode pool's frames, so its files finish together, --cpu-only 20% faster at 32 CPUs; --gpu-only takes two GPUs at most; a --gpu-only --tar decode counts its GPUs before CUDA starts; an input after every selected GPU was retired decodes on the CPU instead of exiting 2
+
+ROADMAP 49 left the extract pool's GPU path ~7 s behind --cpu-only on the 97 GiB four-member
+archive, at 8 and at 16 CPUs alike, and named two causes to try: the card count, then the plain
+decoder's output path.  The count was one, and the output path was not the other: the partitions'
+prefetch was, and it cost the CPU pool too.
+
+- **Each partition prefetches its share of the budget, no more** (TarDecodePool::prefetch_share).
+  A partition that needs its next frame waits for a permit; until now it then took every other free
+  permit too, for the frames after it.  A permit frees when its frame is taken, so the partition its
+  writers were draining took each one as it came back: its frames filled the readers' FIFO, and the
+  others' next frames queued behind them.  Its share is now the budget's ceiling over the partitions
+  still parsing, at least two; one that finishes hands its share to the rest.  -vv prints how far
+  ahead a partition ran and its share then.
+  - **FOUND by sampling each output file's allocated blocks every 200 ms** (8-H100 server, node-0
+    CPUs, the cached 97 GiB archive into /dev/shm, 32 CPUs).  Under --gpu-only the four files drifted
+    up to 6 GiB apart: from 14 to 16 s two of them gained 0.6 and 1.3 GiB while the other two finished,
+    and the last two then finished alone, two files' writes for the run's last 2-4 s.  Under --cpu-only
+    the drift was ~2 GiB on a 16-frame budget.  With shares: 1.9 GiB and 0.3 GiB, the four files ending
+    together.
+  - **MEASURED**, wall s, three rotated rounds each, on a quiet box (no other user's process, every
+    card idle): the default extract, 32 CPUs, 13.5-14.2 -> 10.5-12.8 (medians 14.1 -> 11.3), 8 CPUs
+    20.5-20.8 -> 19.5-19.7; --gpu-only, 32 CPUs, 17.0-19.9 -> 14.5-17.1 (medians 19.7 -> 16.7), 8 CPUs
+    23.2-24.2 -> 21.5-22.3.  --cpu-only, beside one other user's job on one card: 32 CPUs 13.3-14.1 ->
+    11.2-11.3, 8 CPUs 20.3-20.6 -> 19.4-19.5.
+  - **--gpu-only at 32 CPUs still spreads 2-3 s on the quiet box, whichever cards it has**: twelve
+    runs, interleaved, 14.1-16.2 on two cards beside the CPUs, 14.0-17.2 on two across the sockets,
+    14.6-18.2 on the automatic pick (which took two across the sockets every time, all eight idle).
+    And on this archive -- base64, which the CPU decodes cheaply -- it still trails the default: the
+    97 GiB written dominates both.
+  - **What it was not**, each measured first: two streams a card, the plain decoder's copy-back
+    overlap in all but name (32 CPUs: 16.5-19.5 one stream, 17.6-19.9 two); the cards' NUMA node
+    against the CPUs' (17.4-19.1 local, 17.6-20.3 remote); the GPU batch and with it the budget
+    (--gpu-batch 8, 16 and the default 49, budgets 28 to 114: 17.1-21.0, no order).  The pool already
+    decoded into registered output slots (ROADMAP 49 said otherwise; corrected).
+- **--gpu-only takes two GPUs at most.**  Its device rule, one per 8 GiB of input, gave the 97 GiB
+  archive all eight.  MEASURED, cards forced 1/2/4/8, wall s: -d to /dev/null at 8 CPUs
+  10.2-10.5 / 8.6-8.7 / 9.3-9.7 / 11.3-12.2, at 32 CPUs 6.8-10.0 / 5.2-5.3 / 5.6-6.7 / 8.3-8.6; -t at 8
+  CPUs 8.6-9.6 / 8.5 / 9.2-9.4 / 10.4-10.7; a four-member compress at 32 CPUs 11.6-14.0 / 8.4-9.6 /
+  8.6-9.8 / 11.4-11.7; the extract at 8 CPUs 23.2-23.7 / 23.1-23.4 / 24.2-24.5 / 27.3-28.4.  Past two,
+  every card cost more than it added.  A measured model in the profile still sets the count; the rule's
+  ceiling applies where none has, and the extract pool's own copy of the rule takes it too.  The defaults
+  at 8 CPUs, three rotated rounds: the extract 27.0-28.4 -> 23.6-24.7, -d 12.0-12.2 -> 8.8-8.9, -t
+  10.4-10.6 -> 8.5-8.7, the compress 16.8-17.0 -> 14.3-14.7.
+- **A --gpu-only -d or -t --tar counts its GPUs before CUDA starts.**  Only its decode pool counted
+  them, after CUDA had started every card it could see: ~0.95 s plus ~0.25 s a card, on the main thread,
+  before the extract parsed a header (3.08 s with eight).  gzstd_main's rule now sizes it by its
+  archives and masks the rest; the pool still applies its ceiling to that automatic count.  The extract
+  25.1-25.3 -> 21.5-23.0, -t --tar 12.2-12.3 -> 8.7-8.9 (--cpu-only 13.6).
+- **Fixed: every GPU of an automatic --gpu-only selection retired, the next input exited 2**
+  (Sol review).  gzstd_main masks a --gpu-only run to the cards its rule chose before CUDA starts,
+  and CUDA cannot add one after that.  A card that stalled on the first of two inputs was retired and
+  its frames finished on the CPU; the second input then had no device: `-t --gpu-only a.zst b.zst`
+  (one card for 96 MiB) checked a.zst and exited 2, no CUDA devices available, with seven idle cards
+  behind gzstd's own mask.  The plain path has done so since its mask (v0.18.4x); -t --tar did from
+  this release's.  REPRODUCED with GZSTD_DEBUG_DECOMP_STALL on both, and on the previous release for the
+  plain path.  decompress_gpu now decodes such an input on the CPU, with a warning, as the reclaimed
+  frames were and as the extract pool already decoded an archive when every GPU was retired.  A count
+  the user chose (--gpu-devices, a mask) refuses as before.
+- **A measured count is kept.**  The extract pool narrows a count the size rule gave, so a seek of a
+  few small members can take one card; a count the profile's measured model gave it keeps (Sol review).
+- **-vv says what CUDA enumerated**: `[GPU] CUDA enumerated N device(s), M usable`, the suite's proof
+  that the mask, and not only the worker count, kept to the rule's cards.
+- **Hooks.**  GZSTD_DEBUG_GPU_BYTES_PER_DEVICE now sizes the extract pool's count too.
+- **Suite.**  The cold-input cell's cached arm expects two cards, by the ceiling, with its residency
+  unknown (GZSTD_DEBUG_MINCORE_FAIL) rather than warmed, and every arm checks what CUDA enumerated.
+  New: a --gpu-only extract starts two GPUs at most, chosen before CUDA starts (three cards or more); a
+  parallel extract's partitions prefetch their share of the budget, no more (both builds: the largest
+  excess over the share at any moment, and the first share against the budget over the parse
+  threads); an automatic GPU selection retired whole decodes the next input on the CPU (plain and
+  --tar arms, two cards or more).  Each mutation-tested: without the ceiling; with --tar left out of
+  the pre-CUDA rule; without the cap (an excess of 6-9); with the share over one thread (first share
+  16, want 4); without the CPU fallback (exit 2).
+- **Sol review, round 1** (gpt-6.2-sol, xhigh): four blockers and a low.  Taken: the retired
+  selection (made general: the plain path had it too), the cell that a later valid peak could pass,
+  the cells' CUDA count and residency, the measured count.  Not taken: unmasking to CUDA order when
+  no load source answers and the random guess is out of service -- the suite pins that refusal by
+  name, with the way out, since v0.18.67.  Rounds 2-4 (the last a fresh session: two turns of the first were cut
+  off by the service's content filter) found the code sound and tightened the cells: the retirement
+  cell checks each arm's line order and that every OK line decoded the whole 64 MiB (a fallback that
+  warned and returned would print b's OK over nothing); the --tar cell passes -T 2 (a one-CPU host
+  walks serially, with no pool) and skips where the pool's memory share holds one GPU; the pipe
+  decode arm requires two devices online.  Round 4 raised the blind-ranking case again, for -t --tar
+  now that it is masked: declined as in round 1 -- the plain path has refused it by name since
+  v0.18.67, and --tar now does the same.
+
 ## v0.19.2 — a --gpu-only decode uploads each batch through a registered ring, one card 10% faster; the decoders' output slots are huge pages, a fifth the cost to pin and to unpin; three cards and more still take one stream; --ultra no longer blames RAM for a --chunk-size the user chose
 
 v0.19.1's pipeline left one card's cycle at upload + copy-back, ~73 ms a 2 GiB batch, not its

@@ -1342,6 +1342,16 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     faster): the pool starts all eight cards, by the same one-per-8-GiB rule the plain --gpu-only decode
     takes, and its GPU decoder (PoolGpuDecoder) already writes into registered output slots but has no
     copy-back pipeline.  Next: the card count, then the output path; measure each.
+    **v0.19.3: the card count was one cause, the output path not the other.**  Two cards at most (the
+    --gpu-only rule's new ceiling), counted before CUDA starts, took the 8-CPU extract from 27.0-28.4 to
+    21.5-23.0.  The rest of the gap was the partitions' greedy prefetch (each took every free permit, so
+    the files drifted up to 6 GiB apart and the last two finished alone), which cost the CPU pool too:
+    with each partition held to its share, --cpu-only 13.6-14.1 -> 11.2-11.7 at 32 CPUs.  Two streams a
+    card, the cards' NUMA node and the GPU batch each measured no difference.  Open: --gpu-only at 32
+    CPUs (14.5-17.1 on a quiet box, against the default's 10.5-12.8), whose 2-3 s spread is its own --
+    it holds on the same cards, on cards beside the CPUs and across the sockets alike; and its ~1.65 s
+    start (first bytes at 1.85 s against 0.21), which --gpu-only cannot overlap with CPU decoding.
+    The fixture is base64, cheap for the CPU to decode: try one that is not before calling it a loss.
 
 50. **The CPU compress pool past 96 workers: what v0.18.71 left.**  v0.18.71 lets --adapt open an automatic CPU
     compress pool past its 96 workers a step at a time, each kept on a 10% capacity gain timed on the same frames

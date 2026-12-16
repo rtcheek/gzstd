@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.2";
+static constexpr const char * GZSTD_VERSION = "0.19.3";
 //
 // Architecture overview:
 //
@@ -3140,6 +3140,8 @@ struct Options {
   bool gpu_streams_user_set = false; // --gpu-streams given: never re-defaulted
   bool gpu_streams_wide = false;     // the default chose DEFAULT_GPU_WIDE_STREAMS (guarded per stream)
   int gpu_devices = 0;            // 0=auto (all GPUs, compress and decompress)
+  bool gpu_devices_auto = false;  // gpu_devices is gzstd_main's automatic count, not --gpu-devices
+  bool gpu_devices_measured = false; // ...and the profile's measured model set it, not the size rule
   PinMode pin_mode = PinMode::OFF;  // empirical: pinned cudaMemcpy is slower
                                     // on our typical workloads (see CHANGELOG
                                     // v0.12.45).  Opt-in with --pinned=on.
@@ -6408,9 +6410,11 @@ static void print_help_long()
 "     server -- and --gpu-only on regular files starts the count this\n"
 "     machine's profile predicts is fastest for the input's size when\n"
 "     --calibrate FILE (compress) or --calibrate ARCHIVE (decompress and\n"
-"     -t) has measured every count, else one per 8 GiB of input; two at\n"
-"     most when most of it is not cached (the drive sets the\n"
-"     rate).  --no-profile keeps to one per 8 GiB.  --gpu-order=ranked\n"
+"     -t) has measured every count (two at most when most of the input\n"
+"     is not cached: the drive sets the rate), else one per 8 GiB of\n"
+"     input and two at most (since v0.19.3: past two, each card cost\n"
+"     more than it added, in every mode measured).  --no-profile keeps\n"
+"     to that rule.  --gpu-order=ranked\n"
 "     keeps them all, a caller's CUDA_VISIBLE_DEVICES is used as given, and\n"
 "     --adapt decides for itself: a single-file --gpu-only compress, -d or\n"
 "     -t uses the count its profile predicts is fastest -- see --adapt.\n"
@@ -11083,7 +11087,7 @@ struct AdaptPriors {
  the archive's bytes.
  Multi-file invocations do not update the single-file model, because one
  cuInit is shared across files while each file has its own writer tail; their
- count is the default's rule (one per 8 GiB of the total, or the measured model
+ count is the default's rule (one per 8 GiB of the total and two at most, or the measured model
  once it is complete), as is any count this table cannot settle (v0.18.43; all
  devices until then).  Candidates are
  1, 2, 4, ... below the device count, and the device count itself.
@@ -33716,7 +33720,11 @@ static int gz_pre_uuid_floor(const std::string & uuid)
 // skipped (its name, for the message) or when the test hook needs the UUID.  A
 // device whose capability cannot be read is kept: bringup then fails or works
 // on its own, as before this check existed.
-struct GzFloorPost { std::vector<int> ids; std::vector<std::string> skipped; };
+struct GzFloorPost {
+  std::vector<int> ids;
+  std::vector<std::string> skipped;
+  int visible = 0;   // the devices CUDA enumerated, usable or not
+};
 static const GzFloorPost & gz_floor_postcuda()
 {
   static const GzFloorPost result = []{
@@ -33726,6 +33734,7 @@ static const GzFloorPost & gz_floor_postcuda()
       cudaGetLastError();            // a handled "no device" must not linger
       return r;
     }
+    r.visible = n;
     static const bool hooked = std::getenv("GZSTD_DEBUG_GPU_CC") != nullptr;
     for (int d = 0; d < n; ++d) {
       int maj = 0, mnr = 0;
@@ -33756,6 +33765,28 @@ static const GzFloorPost & gz_floor_postcuda()
     return r;
   }();
   return result;
+}
+
+// EVERY CARD OF AN AUTOMATIC --gpu-only SELECTION RETIRED (v0.19.3, Sol review).
+// gzstd_main masks a --gpu-only run to the cards its rule chose before CUDA
+// starts, and CUDA cannot add one after that.  When an earlier input's reclaim
+// retired every card CUDA saw, the next input had none: `-t --gpu-only a.zst b.zst`
+// with a card stalled on a.zst (one card for 96 MiB) checked a.zst, then exited 2,
+// "no CUDA devices available", with seven idle cards behind gzstd's own mask --
+// since v0.18.4x, and -t --tar from this release's mask on.  decompress_gpu then
+// decodes the input on the CPU, as the reclaimed batch's frames were and as the
+// extract pool decodes an archive when every GPU was retired.  A count the user
+// chose (--gpu-devices, a mask) refuses as before.  Only after CUDA started: a
+// retired device implies it.
+static bool gz_auto_selection_retired(const Options & opt)
+{
+  if (!opt.gpu_only || !opt.gpu_devices_auto) return false;
+  const uint64_t gone = g_decomp_abandoned.load(std::memory_order_relaxed);
+  if (!gone) return false;
+  const std::vector<int> & ids = gz_floor_postcuda().ids;
+  return !ids.empty() && std::all_of(ids.begin(), ids.end(), [gone](int d) {
+    return d >= 0 && d < ADAPT_DL_MAX && (gone & (1ull << d)) != 0;
+  });
 }
 
 // Why no GPU could be used, for a --gpu-only refusal; empty when the floor is
@@ -33830,6 +33861,10 @@ static int gz_cuda_usable_count(const Options & opt, const char * who)
   const GzFloorPost & post = gz_floor_postcuda();
   g_gpuc_offered.store((int)post.ids.size(), std::memory_order_relaxed);
   std::call_once(said, [&]{
+    // What CUDA enumerated under the mask this run placed: the suite's proof that
+    // the mask, and not only the worker count, kept to the rule's cards.
+    vlog(V_DEBUG, opt, "[GPU] CUDA enumerated " + std::to_string(post.visible)
+         + " device(s), " + std::to_string(post.ids.size()) + " usable\n");
     for (const auto & sk : post.skipped)
       vlog(V_VERBOSE, opt, "[GPU] skipping " + sk + ": this build needs compute capability "
            + gz_cc_str(kGzGpuMinCc) + " or newer\n");
@@ -36883,7 +36918,9 @@ public:
   // consumer's read-ahead -- fair and starvation-free.
   struct Budget {
     std::mutex mx; std::condition_variable cv; size_t permits; int waiters = 0;
-    explicit Budget(size_t p) : permits(p) {}
+    size_t total;   // the ceiling: the start's permits and every grow()
+    explicit Budget(size_t p) : permits(p), total(p) {}
+    size_t ceiling() { std::lock_guard<std::mutex> lk(mx); return total; }
     void acquire() {
       std::unique_lock<std::mutex> lk(mx);
       ++waiters; cv.wait(lk, [&] { return permits > 0; }); --waiters; --permits;
@@ -36900,10 +36937,39 @@ public:
     // concurrency, never less.
     void grow(size_t delta) {
       if (!delta) return;
-      { std::lock_guard<std::mutex> lk(mx); permits += delta; }
+      { std::lock_guard<std::mutex> lk(mx); permits += delta; total += delta; }
       cv.notify_all();
     }
   };
+  // EACH CONSUMER PREFETCHES ITS SHARE OF THE BUDGET, NO MORE (v0.19.3).  The
+  // partitions' prefetch took every free permit, and a permit frees when its
+  // frame is taken, so the partition its writers were draining took each one as
+  // it came back: its frames filled the readers' FIFO and the others' next frames
+  // queued behind them.  On a CPU pool's 16 frames that costs a few frame decodes;
+  // on --gpu-only's 114 the four files of a 97 GiB extract drifted up to 6 GiB
+  // apart and the last two finished alone, two files' writes for the run's last
+  // 2-4 s.  A consumer that needs its next frame still waits for a permit, as
+  // before; this bounds only how far ahead it runs: the ceiling over the threads
+  // still parsing consumers, at least two (one more past the frame it waits on).
+  size_t prefetch_share() {
+    const size_t live = (size_t)std::max(1, live_dests.load(std::memory_order_relaxed));
+    return std::max<size_t>(2, budget.ceiling() / live);
+  }
+  void dest_done() { live_dests.fetch_sub(1, std::memory_order_relaxed); }
+  // What the -vv line the suite checks the cap by reports: the most frames a
+  // consumer held dispatched (the one it waits on included) and its share then;
+  // the largest EXCESS over the share at any moment, since a larger valid peak can
+  // follow a violation once other consumers finish and the share grows (Sol
+  // review); and the first share, which the suite checks against the budget over
+  // the parse threads, since a share computed too large is never exceeded.
+  // Under budget.mx, after the permit calls that take it; read after the parsers join.
+  size_t ahead_max = 0, share_at_max = 0, prefetch_excess = 0, first_share = 0;
+  void note_ahead(size_t ahead, size_t share) {
+    std::lock_guard<std::mutex> lk(budget.mx);
+    if (first_share == 0) first_share = share;
+    if (ahead > ahead_max) { ahead_max = ahead; share_at_max = share; }
+    if (ahead > share) prefetch_excess = std::max(prefetch_excess, ahead - share);
+  }
 
   struct DItem { int dest; size_t order; size_t k; bool count_read; };   // dispatch-queue item
   // Read-done queue (the decouple): the reader pool preads each dispatched
@@ -36943,6 +37009,7 @@ public:
   bool gpu_resolved = false;          // no further stream will start
   bool fallback_said = false;
   uint64_t cpu_claims = 0, gpu_claims = 0;   // eligible frames each side took
+  std::atomic<int> live_dests{1};   // threads still parsing consumers (prefetch_share)
   std::vector<Dest> dests;
 
   // GZSTD_DEBUG_POOL_GPU_FIRST=1 (test-only, with GZSTD_POOL_GPU): the CPU
@@ -37047,7 +37114,7 @@ public:
   explicit TarDecodePool(Cfg c)
     : cfg(std::move(c)), c_off(*cfg.c_off), u_off(*cfg.u_off), dopt(*cfg.dopt),
       meter(cfg.meter), budget(cfg.budget_frames), routed(tar_gpu_routed(cfg.gpu)),
-      dests(cfg.n_dest)
+      live_dests((int)std::max<size_t>(1, cfg.n_dest)), dests(cfg.n_dest)
   {
     auto note = [&](size_t k) {
       if (!tar_gpu_eligible(u_off, k)) return;
@@ -37507,6 +37574,17 @@ public:
     }
 #endif
   }
+  // The -vv line on how far the consumers ran ahead (prefetch_share).
+  void report_prefetch(const char * who, size_t parse_threads) {
+    if (dopt.verbosity < V_DEBUG || cfg.n_dest < 2) return;
+    vlog(V_DEBUG, dopt, std::string(who) + ": a partition held at most "
+         + std::to_string(ahead_max) + " frame(s) dispatched, the one it waited on included"
+         + " (its share then " + std::to_string(share_at_max) + " of a "
+         + std::to_string(budget.ceiling()) + "-frame budget over " + std::to_string(cfg.n_dest)
+         + " partitions; largest excess " + std::to_string(prefetch_excess) + "; first share "
+         + std::to_string(first_share) + " with " + std::to_string(parse_threads)
+         + " parse thread(s))\n");
+  }
   // The -v line on what the GPU streams did (after stop()).
   void report_gpu(const char * who) {
     if (dopt.verbosity < V_VERBOSE || gpu_dev_up.load(std::memory_order_relaxed) <= 0) return;
@@ -37537,18 +37615,29 @@ void TarDecodePool::spawn_gpu(GzGpuCallWatch * sw)
   int ndev = dopt.gpu_devices > 0 ? std::min(dopt.gpu_devices, dc) : dc;
   // AN EXPLICIT REQUEST STARTS THE CARDS A PLAIN DECODE OF THE SAME WORK WOULD
   // (v0.18.39-48, gzstd_main): --gpu-only one per 8 GiB of what the eligible
-  // frames decode to, a fixed --cpu-share (a hybrid) two at most -- every card
+  // frames decode to and two at most (v0.19.3: measured, a 97 GiB extract into
+  // /dev/shm at 8 CPUs took 23.2-23.7 s on one card, 23.1-23.4 on two, 24.2-24.5
+  // on four and 27.3-28.4 on the eight one per 8 GiB gave; -t --tar 10.2, 8.8,
+  // 9.5-9.9, 11.6), a fixed --cpu-share (a hybrid) two at most -- every card
   // costs ~0.5 s to start and exit whether or not it gets a frame.  Not when
   // --gpu-devices, --gpu-order=ranked or a CUDA_VISIBLE_DEVICES mask chose the set;
   // --adapt's lazy engagement and the test hook keep every card, as before.
-  if (routed && dopt.gpu_devices <= 0 && !dopt.gpu_order_ranked
-      && !std::getenv("CUDA_VISIBLE_DEVICES")) {
+  if (routed && !dopt.gpu_devices_measured && !dopt.gpu_order_ranked
+      && (dopt.gpu_devices <= 0 || dopt.gpu_devices_auto)
+      && (!std::getenv("CUDA_VISIBLE_DEVICES") || dopt.gpu_devices_auto)) {
+    // GZSTD_DEBUG_GPU_BYTES_PER_DEVICE plans that many bytes a device, as it does
+    // for gzstd_main's rule, so the suite reaches the ceiling with a small archive.
+    static const uint64_t per_dev = [] {
+      const char * h = ::getenv("GZSTD_DEBUG_GPU_BYTES_PER_DEVICE");
+      const unsigned long long v = h ? std::strtoull(h, nullptr, 10) : 0ULL;
+      return v > 0 ? (uint64_t)v : uint64_t(8) << 30;
+    }();
     const int cap = cfg.gpu == TarGpuMode::ONLY
-        ? (int)std::max<uint64_t>(1, (g_work + (8ull << 30) - 1) >> 33) : 2;
+        ? (int)std::min<uint64_t>(2, std::max<uint64_t>(1, (g_work + per_dev - 1) / per_dev)) : 2;
     if (cap < ndev) {
       vlog(V_VERBOSE, dopt, "[TAR] decode pool: " + std::to_string(cap) + " of "
            + std::to_string(ndev) + " GPU(s) for " + std::to_string(g_work >> 20) + " MiB of "
-           + (cfg.gpu == TarGpuMode::ONLY ? "work (one per 8 GiB, as --gpu-only takes)"
+           + (cfg.gpu == TarGpuMode::ONLY ? "work (one per 8 GiB, two at most, as --gpu-only takes)"
                                           : "work (two at most, as a hybrid decode takes)") + "\n");
       ndev = cap;
     }
@@ -39234,6 +39323,7 @@ public:
         // Hoisted to worker scope so the post-parse drain below can reclaim
         // frames this partition prefetched but never consumed.
         auto take_pool = [&](size_t kk) -> FrameBuf { return pool.take((int)pi, kk); };
+        const bool debug_ahead = dopt.verbosity >= V_DEBUG;   // report_prefetch's record
         std::function<FrameBuf()> producer = [&]() -> FrameBuf {
           if (next_consume > g.f1) return nullptr;
           const size_t k = next_consume;
@@ -39257,7 +39347,10 @@ public:
               // Offload: guarantee k is queued (blocking acquire; holds no permits
               // here so it can't self-deadlock the budget) then prefetch ahead.
               while (next_dispatch <= k) { pool.budget.acquire(); dispatch(next_dispatch++); }
-              while (next_dispatch <= g.f1 && pool.budget.try_acquire()) dispatch(next_dispatch++);
+              const size_t share = pool.prefetch_share();
+              while (next_dispatch <= g.f1 && next_dispatch - next_consume < share
+                     && pool.budget.try_acquire()) dispatch(next_dispatch++);
+              if (debug_ahead) pool.note_ahead(next_dispatch - next_consume, share);
               fb = take_pool(k); pool.budget.release();
             } else {                                    // inline (writers not decode-starved)
               fb = decode_seek_frame(fd, c_off, u_off, k, in_comp, in_dctx(), feed_meter, count_read);
@@ -39310,9 +39403,8 @@ public:
         // Reclaim permits for frames dispatched but never consumed.  parse()
         // does NOT always run to the end of the slice: tar-level corruption (bad
         // header checksum, truncated long-name/pax record) calls fail_data() and
-        // returns mid-slice.  The prefetch above is deliberately greedy, so this
-        // partition can be holding a large share of the budget — up to all of it
-        // when no other partition happens to be blocked at that moment.  Leaking
+        // returns mid-slice.  The prefetch above runs up to this partition's share
+        // of the budget (prefetch_share; all of it, with one partition).  Leaking
         // those permits leaves every other parse thread parked forever in
         // budget.acquire(), so a corrupt archive HANGS instead of exiting 4.
         // Guaranteed to terminate: readers and decoders are still running (they
@@ -39327,6 +39419,7 @@ public:
       }
       for (size_t pi; (pi = next_part.fetch_add(1, std::memory_order_relaxed)) < parts.size(); )
         run_part(pi);
+      if (use_pool) pool.dest_done();   // no partition left for it: its share goes to the rest
     };
     std::vector<std::thread> workers;
     workers.reserve(parts.size());
@@ -39352,6 +39445,11 @@ public:
       pool.try_spawn(true,  n_dec_max - (int)pool.readers.size());
       pool.try_spawn(false, n_dec_max - (int)pool.dworkers.size());
     }
+    // The shares are split among the threads that parse at once (prefetch_share):
+    // one a partition, or fewer when the allowance started fewer; set before any
+    // of them parses.
+    if (use_pool) pool.live_dests.store((int)std::max<size_t>(1, std::min(workers.size(), parts.size())),
+                                        std::memory_order_relaxed);
     { std::lock_guard<std::mutex> lk(auto_start_mx); auto_started = true; }
     auto_start_cv.notify_all();
     if (workers.empty()) parse_loop();
@@ -39387,6 +39485,7 @@ public:
         vlog(V_VERBOSE, dopt, b);
       }
       pool.report_gpu("[TAR] decode pool");
+      pool.report_prefetch("[TAR] decode pool", std::max<size_t>(1, workers.size()));
     }
 
     // Merge per-worker deferred lists in partition (archive) order, so
@@ -56374,6 +56473,17 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
 
 static void decompress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
 {
+  if (gz_auto_selection_retired(opt)) {   // see there: this input on the CPU, said
+    vlog(V_DEFAULT, opt, "gzstd: warning: every GPU this run selected was retired after a stall "
+                         "earlier in the run, and CUDA cannot add the cards masked before it "
+                         "started; decoding this input on the CPU\n");
+    gds_decomp_read_close(opt.verbosity);   // as below: no input inherits staged-read state
+    Options copt = opt;
+    copt.gpu_only = false;
+    copt.cpu_only = true;
+    decompress_cpu_mt(in, out, copt, m);
+    return;
+  }
   g_hyb_decomp_cpu_cap.store(0, std::memory_order_relaxed);   // this input's producer decides
   g_hyb_decomp_cap_waits.store(0, std::memory_order_relaxed);
   // This input's reader, bringup decision and first stream (v0.18.58, as compress's
@@ -66801,22 +66911,36 @@ static void apply_backend_defaults(Options & opt)
   // archive, 8 CPUs, to /dev/null: every card 8.57-9.44 s and two 7.86-8.57 (v0.18.50,
   // ROADMAP 44); with v0.18.51's queue repairs, one card 5.15-5.62, two 5.18-5.39,
   // four 5.93-5.99 (four of the eight were another user's).  --tar --gpu-only sizes
-  // its count by the input, which a tree cannot give here, and -d/-t --tar decode
-  // through their own pool (ROADMAP 42a): both still start every card.
+  // its count by the input, which a tree cannot give here: it still starts every card.
+  //
+  // A --gpu-only -d OR -t --tar TAKES THE RULE HERE (v0.19.3), sized by its archives
+  // (tar_sources: opt.inputs holds a placeholder there).  Until then only its decode
+  // pool counted, after CUDA had started -- and CUDA starts every card it can see:
+  // ~0.95 s plus ~0.25 s a card, on the main thread before the extract parses a
+  // header.  MEASURED, 8-H100 server, the 97 GiB extract at 8 CPUs: 3.08 s before the
+  // first header with all eight visible, for a pool that then used two.  Counted here,
+  // the mask leaves only the cards the run will use.  The pool still narrows a count
+  // the size rule gave (gpu_devices_auto), so a seek of a few small members can take
+  // one; a count the profile's measured model gave it keeps (gpu_devices_measured).
+  // A hybrid extract (--cpu-share, --adapt) keeps the pool's own count: the
+  // measurements that set it were --gpu-only's.
   const bool tar_hybrid_compress = opt.tar_mode && opt.mode == Mode::COMPRESS
                                    && !opt.gpu_only && !opt.list_mode;
+  const bool tar_gpu_only_decode = opt.tar_mode && opt.gpu_only && !opt.list_mode
+                                   && (opt.mode == Mode::DECOMPRESS || opt.mode == Mode::TEST);
+  const std::vector<std::string> & sized_inputs = tar_gpu_only_decode ? opt.tar_sources : opt.inputs.get();
   if (!opt.cpu_only && (!opt.adapt || !adapt_counted)
       && !opt.calibrate && opt.gpu_devices == 0 && !opt.gds_only
       && !opt.direct_stage && !opt.gpu_order_ranked
-      && (!opt.tar_mode || tar_hybrid_compress)
-      && (!opt.inputs.empty() || tar_hybrid_compress) && !::getenv("CUDA_VISIBLE_DEVICES")
+      && (!opt.tar_mode || tar_hybrid_compress || tar_gpu_only_decode)
+      && (!sized_inputs.empty() || tar_hybrid_compress) && !::getenv("CUDA_VISIBLE_DEVICES")
       && (opt.mode == Mode::COMPRESS || opt.mode == Mode::DECOMPRESS || opt.mode == Mode::TEST)) {
     uint64_t total = 0;
     // A --tar compress reads opt.tar_sources, not opt.inputs (which holds stdin there),
     // and its ceiling needs no size: neither a known file nor a stream.
     bool known = !tar_hybrid_compress;    // every input a named regular file: its size plans the count
     bool streams = !tar_hybrid_compress;  // every input a pipe, FIFO, socket or terminal: no size at all
-    if (!tar_hybrid_compress) for (const std::string & in : opt.inputs) {
+    if (!tar_hybrid_compress) for (const std::string & in : sized_inputs) {
       struct stat st {};
       // stat, never open: a named FIFO must not be opened just to be classified.
       const int r = in == "-" ? ::fstat(STDIN_FILENO, &st) : ::stat(in.c_str(), &st);
@@ -66945,6 +67069,7 @@ static void apply_backend_defaults(Options & opt)
         model = gpuc_default_choice(devices, double(total) / double(uint64_t(1) << 30),
                                     pr.dir[opt.mode == Mode::COMPRESS ? 0 : 1]);
       }
+      opt.gpu_devices_measured = model.n > 0;   // the extract pool keeps a measured count
       n = model.n > 0
           ? model.n
           : (int)std::min<uint64_t>((uint64_t)devices,
@@ -66956,7 +67081,7 @@ static void apply_backend_defaults(Options & opt)
           cold = true;
         } else {
           double out = 0.0;   // bytes outside the page cache
-          for (const std::string & in : opt.inputs) {
+          for (const std::string & in : sized_inputs) {
             struct stat st {};
             const bool redirect = in == "-";   // adapt_path_residency("") probes fd 0
             if ((redirect ? ::fstat(STDIN_FILENO, &st) : ::stat(in.c_str(), &st)) != 0) continue;
@@ -66968,6 +67093,27 @@ static void apply_backend_defaults(Options & opt)
         if (cold) n = 2;
       }
 #endif
+      // TWO AT MOST BY THE RULE (v0.19.3).  One per 8 GiB was fitted to nvCOMP,
+      // whose cards each added throughput; on gzstd's own kernels every card past
+      // the second costs more than it adds, in every mode and at every CPU budget
+      // measured -- and a decode on one or two cards runs v0.19.1's copy-back
+      // pipeline, which three or more give up (GZ_DEC_PIPELINE_MAX_CARDS).
+      // MEASURED, 8-H100 server, idle cards, a cached 97 GiB tar archive (73 GiB
+      // compressed) and its four 24 GiB members, --gpu-only to /dev/null, two
+      // rotated rounds, wall s, cards 1 / 2 / 4 / 8 (8 = this rule's count):
+      //   -d, 8 CPUs     10.2-10.5   8.6-8.7    9.3-9.7    11.3-12.2   (--cpu-only 13.6)
+      //   -d, 32 CPUs     6.8-10.0   5.2-5.3    5.6-6.7     8.3-8.6    (4.2-4.9)
+      //   -d, 256 CPUs    6.6-8.0    5.1-5.3    5.6-6.7     8.5-9.1    (1.9-2.0)
+      //   -t, 8 CPUs      8.6-9.6    8.5        9.2-9.4    10.4-10.7   (13.7)
+      //   -t, 32 CPUs     6.3-9.4    4.6-4.9    5.3-6.2     6.7-7.2    (4.3-4.4)
+      //   -t, 256 CPUs    6.6-7.2    4.5-4.9    4.3-5.3     6.0-6.4    (1.9)
+      //   compress, 8    15.7-15.8  14.2-14.5  14.3-15.3   16.6-16.8   (18.7-18.8)
+      //   compress, 32   11.6-14.0   8.4-9.6    8.6-9.8    11.4-11.7   (4.6)
+      //   compress, 256  14.0-16.1   9.4-10.1   8.9-9.6    10.8-11.1   (4.2)
+      // A measured model (--calibrate, --adapt) is this host's own and is not capped;
+      // a cold input was already held to two above, with its own reason.
+      bool ceiling = false;
+      if (model.n <= 0 && n > 2) { n = 2; ceiling = true; }
       char tb[32]; human_bytes(double(total), tb, sizeof(tb));
       const char * cold_why = cold ? "; two at most from a cold input, whose drive sets the rate" : "";
       if (model.n > 0)
@@ -66975,7 +67121,9 @@ static void apply_backend_defaults(Options & opt)
             + (opt.mode == Mode::COMPRESS ? "compress" : "decompress") + " model: " + model.why
             + cold_why + "; --gpu-devices sets the count)";
       else
-        why = std::string(tb) + " of input (one per 8 GiB: each costs ~0.5 s to start" + cold_why
+        why = std::string(tb) + " of input (one per 8 GiB" + (ceiling ? ", two at most" : "")
+            + ": each costs ~0.5 s to start" + (ceiling ? ", and past two each costs more than it adds" : "")
+            + cold_why
             + "; --gpu-devices sets the count)";
       // The model can choose every card, which the rule never reports: say it.
       if (model.n > 0 && n == devices)
@@ -66984,6 +67132,7 @@ static void apply_backend_defaults(Options & opt)
     }
     if (n > 0 && n < devices) {
       opt.gpu_devices = n;
+      opt.gpu_devices_auto = true;
       vlog(V_VERBOSE, opt, "[GPU] devices: " + std::to_string(n) + " of " + std::to_string(devices)
            + " for " + why + "\n");
     }

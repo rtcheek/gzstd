@@ -681,8 +681,13 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=637
-$EXTENSIVE && EXPECTED_TESTS=1001
+EXPECTED_TESTS=644
+$EXTENSIVE && EXPECTED_TESTS=1008
+# v0.19.3 (the extract arc): +1 cell on both builds (a parallel extract's partitions
+# prefetch their share) and +2 GPU cells (a --gpu-only --tar extract starts two GPUs; an
+# automatic selection retired whole decodes the next input on the CPU): 641 -> 644,
+# -e 1005 -> 1008; no-GPU delta +2.  641: v0.19.2's default GPU run MEASURED 639 cells
+# (638 passed, 1 skipped) where this said 637, before its two --ultra cells.
 # v0.19.1 (the GPU decode pipeline): +2 -e GPU cells in the stuck-batch reclaim section
 # (a wedged card holding two batches hands back both; no reclaim while the worker holds
 # frames it has popped but not yet published): -e 999 -> 1001; -e no-GPU delta +2.
@@ -1164,8 +1169,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=208   # + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=296   # + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=212   # + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=300   # + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -2524,6 +2529,49 @@ rm -rf "$TT"
 LAST_TEST_MS=$(( $(now_ms) - t0 ))
 [[ -z "$why" ]] && pass "--stats-json cpu.threads on decode is the CPU pool that decoded" \
   || fail "--stats-json cpu.threads on decode is the CPU pool that decoded" "got$why"
+
+# A PARALLEL EXTRACT'S PARTITIONS EACH PREFETCH THEIR SHARE OF THE DECODE POOL'S
+# BUDGET, NO MORE (v0.19.3).  Each took every free permit, and a permit frees when
+# its frame is taken, so the partition its writers were draining took each one as
+# it came back and the others' next frames queued behind its: a 97 GiB four-member
+# extract's files drifted up to 6 GiB apart and the last two finished alone
+# (--gpu-only 17.2-21.0 s, --cpu-only 13.0-14.1; fair shares 14.8 and 11.1).  Here
+# four 16 MiB members in 1 MiB frames, the shared decoders forced and -T 8: a
+# 16-frame budget, a share of 4.  The -vv line reports the largest excess over the
+# share at any moment (a larger valid peak can follow a violation once other
+# partitions finish and the share grows), and the first share, checked against the
+# budget over the parse threads (a share computed too large is never exceeded).  CPU
+# decoders only, so both builds run it.  MUTATION-TESTED: without the cap a
+# partition runs past its share; with the share computed over one thread, the first
+# share is the whole budget.
+t0=$(now_ms); why=""
+FP="$TMPDIR/fairpf"; rm -rf "$FP"; mkdir -p "$FP/src" "$FP/x"
+( set +o pipefail
+  for i in 1 2 3 4; do head -c 12582912 /dev/urandom | base64 -w 76 > "$FP/src/m$i.txt"; done )
+"$GZSTD" -q -f --tar --cpu-only --chunk-size 1 -C "$FP/src" . -o "$FP/a.tzst" 2>/dev/null || why+=" tar:$?"
+fp_rc=0
+GZSTD_FORCE_POOL=1 timeout --foreground -k 10 120 "$GZSTD" -vv -d --tar --cpu-only -T 8 "$FP/a.tzst" -C "$FP/x" \
+  >/dev/null 2>"$FP/err" || fp_rc=$?
+[[ $fp_rc -eq 0 ]] || why+=" exit:$fp_rc"
+fp_line=$(tr '\r' '\n' < "$FP/err" | grep -a 'a partition held at most' | head -1)
+fp_threads=0
+if [[ "$fp_line" =~ at\ most\ ([0-9]+)\ frame.*share\ then\ ([0-9]+)\ of\ a\ ([0-9]+)-frame\ budget\ over\ ([0-9]+)\ partitions\;\ largest\ excess\ ([0-9]+)\;\ first\ share\ ([0-9]+)\ with\ ([0-9]+)\ parse ]]; then
+  fp_a=${BASH_REMATCH[1]} fp_budget=${BASH_REMATCH[3]} fp_n=${BASH_REMATCH[4]}
+  fp_excess=${BASH_REMATCH[5]} fp_first=${BASH_REMATCH[6]} fp_threads=${BASH_REMATCH[7]}
+  (( fp_n >= 2 )) || why+=" partitions:$fp_n"
+  fp_want=$(( fp_threads > 0 ? fp_budget / fp_threads : 0 )); (( fp_want >= 2 )) || fp_want=2
+  (( fp_first == fp_want )) || why+=" first-share-$fp_first-want-$fp_want"
+  (( fp_a >= 1 && fp_excess == 0 )) || why+=" held-$fp_a-excess-$fp_excess"
+else
+  why+=" no-prefetch-line:[$(tr '\r' '\n' < "$FP/err" | grep -a 'TAR\]' | head -3 | tr '\n' ' ')]"
+fi
+diff -r "$FP/src" "$FP/x" >/dev/null 2>&1 || why+=" tree-differs"
+rm -rf "$FP"
+LAST_TEST_MS=$(( $(now_ms) - t0 ))
+fp_t="a parallel extract's partitions prefetch their share of the budget, no more"
+if [[ -n "$why" ]]; then fail "$fp_t" "got$why"
+elif (( fp_threads < 2 )); then skip_host "$fp_t" "fewer than two parse threads started"
+else pass "$fp_t"; fi
 
 # The GPU build's nvCOMP compress path wrote no --stats-json file at all until
 # v0.17.79, at exit 0 (the cell above passes --cpu-only, so it never saw that).
@@ -9211,38 +9259,43 @@ PYEOF_GM_MASK
   # it needs three cards (two of two is no cap).  GZSTD_DEBUG_GPU_BYTES_PER_DEVICE
   # plans a quarter of the 32 MiB fixture per device, so the rule asks for four
   # (every card on a three-GPU host): --cold, and an input evicted from the page
-  # cache, must take two; the same input cached keeps the plan.
+  # cache, must take two for the cold reason; the same input with its residency
+  # unknown (GZSTD_DEBUG_MINCORE_FAIL: counted as cached, whatever the page cache
+  # holds) takes two for the rule's own ceiling (v0.19.3: one per 8 GiB, two at
+  # most).  Every arm also checks what CUDA enumerated (-vv, v0.19.3, Sol review):
+  # two workers on a mask that let every card through would pass the rest.
   gp_t="a pipe starts two GPUs, and a cold --gpu-only input two, not every card"
   gp_dc="$(cd "$(dirname "$0")" && pwd)/scripts/drop_cache"
   if [[ "${GPU_ALL_DEVICES:-}" == *,*,* && "${GPU_ALL_DEVICES:-}" == "${GPU_HOST_UUIDS:-}" ]] \
      && (( ${#mg_cards[@]} >= 3 )); then
     gp_why=""
     gp_n=$gpu_listed_n
-    gp_err() { tr '\r' '\n' < "$TMPDIR/gpd.err" | grep -ah 'GPU\] devices\|online' | tr '\n' ' '; }
+    gp_err() { tr '\r' '\n' < "$TMPDIR/gpd.err" | grep -ah 'GPU\] devices\|CUDA enumerated\|online' | tr '\n' ' '; }
+    gp_vis() { grep -qaF '[GPU] CUDA enumerated 2 device(s)' "$TMPDIR/gpd.err"; }
     cat "$TMPDIR/large.bin" | env -u CUDA_VISIBLE_DEVICES timeout --foreground -k 10 120 "$GZSTD" \
-      --gpu-only -v -c 2>"$TMPDIR/gpd.err" > "$TMPDIR/gpd.zst" || gp_why+=" pipe:rc=$?"
+      --gpu-only -vv -c 2>"$TMPDIR/gpd.err" > "$TMPDIR/gpd.zst" || gp_why+=" pipe:rc=$?"
     "$GZSTD" -d -q -c "$TMPDIR/gpd.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || gp_why+=" pipe:bytes"
-    { grep -qaE "\[GPU\] devices: 2 of $gp_n for a pipe" "$TMPDIR/gpd.err" \
+    { grep -qaE "\[GPU\] devices: 2 of $gp_n for a pipe" "$TMPDIR/gpd.err" && gp_vis \
         && grep -qa '2 device workers online' "$TMPDIR/gpd.err"; } || gp_why+=" pipe:[$(gp_err)]"
     cat "$TMPDIR/gpd.zst" | env -u CUDA_VISIBLE_DEVICES timeout --foreground -k 10 120 "$GZSTD" \
-      -d --gpu-only -v -c 2>"$TMPDIR/gpd.err" | cmp -s - "$TMPDIR/large.bin" || gp_why+=" pipe-d:bytes"
-    grep -qaE "\[GPU\] devices: 2 of $gp_n for a pipe" "$TMPDIR/gpd.err" || gp_why+=" pipe-d:[$(gp_err)]"
+      -d --gpu-only -vv -c 2>"$TMPDIR/gpd.err" | cmp -s - "$TMPDIR/large.bin" || gp_why+=" pipe-d:bytes"
+    { grep -qaE "\[GPU\] devices: 2 of $gp_n for a pipe" "$TMPDIR/gpd.err" && gp_vis \
+        && grep -qaF '[GPU] 2 device(s) online' "$TMPDIR/gpd.err"; } || gp_why+=" pipe-d:[$(gp_err)]"
     gp_pd=$(( $(stat -c %s "$TMPDIR/large.bin") / 4 ))
-    gp_want=$(( gpu_working_n < 4 ? gpu_working_n : 4 ))   # what must START
     gp_run() {   # name, extra flag
       env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_GPU_BYTES_PER_DEVICE=$gp_pd timeout --foreground -k 10 120 \
-        "$GZSTD" --gpu-only $2 -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/gpd.zst" 2>"$TMPDIR/gpd.err" \
+        "$GZSTD" --gpu-only $2 -vv -k -f "$TMPDIR/large.bin" -o "$TMPDIR/gpd.zst" 2>"$TMPDIR/gpd.err" \
         || gp_why+=" $1:rc=$?"
       "$GZSTD" -d -q -c "$TMPDIR/gpd.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || gp_why+=" $1:bytes"
     }
     gp_cold() {
       { grep -qaE "\[GPU\] devices: 2 of $gp_n for .*two at most from a cold input" "$TMPDIR/gpd.err" \
-          && grep -qa '2 device workers online' "$TMPDIR/gpd.err"; } || gp_why+=" $1:[$(gp_err)]"
+          && gp_vis && grep -qa '2 device workers online' "$TMPDIR/gpd.err"; } || gp_why+=" $1:[$(gp_err)]"
     }
     gp_run coldflag --cold; gp_cold coldflag
-    cat "$TMPDIR/large.bin" > /dev/null
-    gp_run cached ""
-    { grep -qa "$gp_want device workers online" "$TMPDIR/gpd.err" \
+    GZSTD_DEBUG_MINCORE_FAIL=1 gp_run cached ""
+    { grep -qaE "\[GPU\] devices: 2 of $gp_n for .*one per 8 GiB, two at most: each costs" "$TMPDIR/gpd.err" \
+        && gp_vis && grep -qa '2 device workers online' "$TMPDIR/gpd.err" \
         && ! grep -qa 'from a cold input' "$TMPDIR/gpd.err"; } || gp_why+=" cached:[$(gp_err)]"
     gp_evicted=""
     if [[ -x "$gp_dc" ]] && command -v python3 >/dev/null 2>&1 \
@@ -9257,6 +9310,107 @@ PYEOF_GM_MASK
     skip_host "$gp_t" "fewer than three GPUs"
   else
     skip_host "$gp_t" "a caller's CUDA_VISIBLE_DEVICES, or fewer than 3 GPUs with ${mg_min_mib} MiB free"
+  fi
+
+  # A --gpu-only -d --tar EXTRACT STARTS TWO GPUs AT MOST, CHOSEN BEFORE CUDA
+  # STARTS (v0.19.3), as the plain decode does.  Until then only the decode pool
+  # counted, after CUDA had started every card it could see (~0.25 s a card on
+  # the main thread: 3.08 s before a 97 GiB extract parsed its first header), and
+  # it took one per 8 GiB, eight there, where every card past two cost more than
+  # it added (23.1-23.4 s on two, 27.3-28.4 on eight).  GZSTD_DEBUG_GPU_BYTES_PER_DEVICE
+  # =1 MiB makes the rule ask for every card on this ~60 MiB archive: gzstd_main
+  # must take two, by its ceiling, CUDA enumerate two, and the pool decode on
+  # two.  Residency unknown (GZSTD_DEBUG_MINCORE_FAIL), so a fixture the page
+  # cache dropped cannot take two for the cold reason instead.  -T 2: a host
+  # that allows one CPU walks the archive serially, with no pool (Sol review).
+  # Like the cell above: no mask, three cards or more.  MUTATION-TESTED: with --tar decodes
+  # left out of the pre-CUDA rule, or without its ceiling, this fails.
+  px_t="a --gpu-only --tar extract starts two GPUs at most"
+  if [[ "${GPU_ALL_DEVICES:-}" == *,*,* && "${GPU_ALL_DEVICES:-}" == "${GPU_HOST_UUIDS:-}" ]] \
+     && (( ${#mg_cards[@]} >= 3 )); then
+    px="$TMPDIR/pxcap"; rm -rf "$px"; mkdir -p "$px/src" "$px/o"
+    ( set +o pipefail
+      for px_i in 1 2 3; do head -c $((18*1048576)) /dev/urandom | base64 -w 76 > "$px/src/m$px_i.txt"; done )
+    "$GZSTD" -q -f --tar --cpu-only --chunk-size=1 -C "$px/src" . -o "$px/a.tzst" 2>/dev/null
+    px_rc=0
+    env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_GPU_BYTES_PER_DEVICE=1048576 GZSTD_DEBUG_MINCORE_FAIL=1 \
+      timeout --foreground -k 10 180 "$GZSTD" -d --tar --gpu-only -T 2 -vv "$px/a.tzst" -C "$px/o" \
+      >/dev/null 2>"$px/err" || px_rc=$?
+    px_log=$(tr '\r' '\n' < "$px/err" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
+    if [[ $px_rc -ne 0 ]]; then
+      fail "$px_t" "rc=$px_rc: $(grep -a 'decode pool\|rror' <<< "$px_log" | tail -3 | tr '\n' ' ')"
+    elif ! grep -qaE '\[GPU\] devices: 2 of [0-9]+ for .*one per 8 GiB, two at most' <<< "$px_log"; then
+      fail "$px_t" "no pre-CUDA two-card line: $(grep -a 'GPU\] devices\|decode pool' <<< "$px_log" | head -3 | tr '\n' ' ')"
+    elif ! grep -qaF '[GPU] CUDA enumerated 2 device(s)' <<< "$px_log"; then
+      fail "$px_t" "the mask let more through: $(grep -a 'CUDA enumerated' <<< "$px_log" || echo 'no CUDA count line')"
+    elif grep -qaE '\[TAR\] memory: 1 of 2 GPU\(s\)' <<< "$px_log"; then
+      skip_host "$px_t" "the decode pool's memory share holds one GPU on this host"
+    elif ! grep -qaE 'decode pool: GPU decode on 2 device\(s\)' <<< "$px_log"; then
+      fail "$px_t" "not two devices: $(grep -a 'decode pool: GPU decode' <<< "$px_log" | head -2 | tr '\n' ' ')"
+    elif ! grep -qaE 'decode pool: 2 GPU stream\(s\), [1-9][0-9]* frame\(s\) GPU-decoded' <<< "$px_log"; then
+      fail "$px_t" "no frame decoded on the GPUs: $(grep -a 'GPU-decoded' <<< "$px_log" | head -1)"
+    elif ! diff -r "$px/src" "$px/o" >/dev/null 2>&1; then
+      fail "$px_t" "extracted tree differs"
+    else
+      pass "$px_t"
+    fi
+    rm -rf "$px"
+  elif [[ "${GPU_ALL_DEVICES:-}" != *,*,* ]]; then
+    skip_host "$px_t" "fewer than three GPUs"
+  else
+    skip_host "$px_t" "a caller's CUDA_VISIBLE_DEVICES, or fewer than 3 GPUs with ${mg_min_mib} MiB free"
+  fi
+
+  # AN AUTOMATIC SELECTION RETIRED WHOLE DECODES THE NEXT INPUT ON THE CPU (v0.19.3,
+  # Sol review).  gzstd_main masks a --gpu-only run to the cards its rule chose
+  # before CUDA starts, and CUDA cannot add one after that: a card stalled on the
+  # first of two inputs (GZSTD_DEBUG_DECOMP_STALL, the reclaim cells' hook) was
+  # retired, its frames finished on the CPU, and the second input exited 2, "no
+  # CUDA devices available", with every other card behind gzstd's own mask --
+  # since v0.18.4x for -t of two files, and -t --tar from this release's mask on
+  # (until then --tar started CUDA on every card, and decoded the second archive
+  # on another).  Now the second input is decoded on the CPU, with a warning.  One
+  # card for these 96 MiB, so two cards or more; no mask (a count the caller chose
+  # still refuses).  MUTATION-TESTED: without the fallback both arms exit 2.
+  rt_t="an automatic GPU selection retired whole decodes the next input on the CPU"
+  if [[ "${GPU_ALL_DEVICES:-}" == *,* && "${GPU_ALL_DEVICES:-}" == "${GPU_HOST_UUIDS:-}" ]] \
+     && (( ${#mg_cards[@]} >= 2 )); then
+    rt="$TMPDIR/rtsel"; rm -rf "$rt"; mkdir -p "$rt/a" "$rt/b"; rt_why=""
+    ( set +o pipefail
+      for x in a b; do head -c $((48*1048576)) /dev/urandom | base64 -w0 | head -c $((64*1048576)) > "$rt/$x/m.txt"; done )
+    for x in a b; do
+      "$GZSTD" -q -f --cpu-only --chunk-size=1 "$rt/$x/m.txt" -o "$rt/$x.zst" 2>/dev/null || rt_why+=" zst-$x"
+      "$GZSTD" -q -f --tar --cpu-only --chunk-size=1 -C "$rt/$x" . -o "$rt/$x.tzst" 2>/dev/null || rt_why+=" tzst-$x"
+    done
+    rt_arm() {   # name, the order its lines must come in, then the inputs
+      local arm=$1 want=$2 rc=0 log; shift 2
+      env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_DECOMP_STALL=-1:60 timeout --foreground -k 10 120 \
+        "$GZSTD" -t --gpu-only --no-profile -v "$@" >"$rt/log" 2>&1 || rc=$?
+      log=$(tr '\r' '\n' < "$rt/log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
+      if [[ $rc -ne 0 ]]; then rt_why+=" $arm:rc=$rc[$(grep -a 'ERROR\|devices:' <<< "$log" | head -2 | tr '\n' ' ')]"
+      elif ! grep -qaE '\[GPU\] devices: 1 of [0-9]+ for' <<< "$log"; then rt_why+=" $arm:not-one-card"
+      elif ! grep -qa 'batch wedged .* past its deadline.*retiring the device' <<< "$log"; then rt_why+=" $arm:no-retire"
+      else
+        # a checked, the warning, then b checked -- on the CPU, after it (Sol review).
+        # -t of files prints each as it ends (AWB); -t --tar prints every archive's
+        # result at the end, after the warning b's check printed (WAB).  An OK line
+        # counts only with the whole 64 MiB decoded: a fallback that warned and
+        # returned would print b's OK over nothing.
+        local seq
+        seq=$(grep -aE '/[ab](\.tzst)? : OK.* => 64\.0[0-9] MiB|every GPU this run selected was retired' <<< "$log" \
+              | sed -E 's#.*/a(\.tzst)? : OK.*#A#; s#.*/b(\.tzst)? : OK.*#B#; s#.*every GPU this run selected.*#W#' \
+              | tr -d '\n')
+        [[ "$seq" == "$want" ]] || rt_why+=" $arm:sequence-${seq:-none}-want-$want"
+      fi
+    }
+    rt_arm plain AWB "$rt/a.zst" "$rt/b.zst"
+    rt_arm tar WAB --tar "$rt/a.tzst" "$rt/b.tzst"
+    rm -rf "$rt"
+    [[ -z "$rt_why" ]] && pass "$rt_t" || fail "$rt_t" "$rt_why"
+  elif [[ "${GPU_ALL_DEVICES:-}" != *,* ]]; then
+    skip_host "$rt_t" "fewer than two GPUs"
+  else
+    skip_host "$rt_t" "a caller's CUDA_VISIBLE_DEVICES, or fewer than 2 GPUs with ${mg_min_mib} MiB free"
   fi
 
   # A HYBRID -d OR -t OF A NAMED FILE STARTS TWO GPUs (v0.18.46).  The cards share
