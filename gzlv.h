@@ -1,0 +1,80 @@
+#pragma once
+#include <stddef.h>
+#include <cuda_runtime_api.h>
+
+// gzlv: gzstd's GPU encoder for the zstd levels gzenc (one fixed, -3-class policy) does
+// not run.  The card finds the matches and parses each frame; the host writes the frame
+// with libzstd's ZSTD_compressSequences at the level asked for, so its entropy stage is
+// stock zstd's.  See gzlv.cu's opening comment.
+//
+// One context per CUDA stream.  Its life:
+//   gzlv_parse_async  enqueues one batch on the caller's stream (frames already in VRAM);
+//   gzlv_fetch        after that stream completes: the sequences and the frames to the host
+//                     (gzlv_fetch_host: the sequences only, where the caller kept the frames);
+//   gzlv_write_frame  each frame on any thread (distinct frames in parallel), into host memory.
+// The context holds the batch from parse to the last write; the next parse may follow.
+// Every int return is a cudaError_t (0 = success).
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct gzlv_ctx gzlv_ctx;
+
+// 1 when this build serves `level` on the card: libzstd 1.5.0 or later, and a level this
+// encoder has a parse for (4 to 22).  0 otherwise; the caller keeps its own policy.
+int gzlv_level_supported(int level);
+// The largest frame, in bytes, a context at `level` takes (0: the level is not served).
+// No CUDA call: the caller asks before its devices start.
+size_t gzlv_frame_max(int level);
+
+// max_chunk is a positive byte count, at most 16 MiB for levels 4-19 or 128 MiB
+// for 20-22. The full windows at 20, 21, 22 take 32, 64, 128 MiB respectively.
+// Smaller chunks cap the available history. Both size queries return 0 for
+// unsupported shapes, including batches whose sequence offsets may overflow.
+//
+// Device bytes per context, in addition to the caller's input and output.
+size_t gzlv_device_bytes(int level, size_t batch, size_t max_chunk);
+// Estimated pinned bytes including gzlv_fetch's lazy input copy, before
+// registration rounding or growth of the sequence buffer.
+size_t gzlv_host_bytes(int level, size_t batch, size_t max_chunk);
+// The largest frame gzlv_write_frame writes for `bytes` of input (ZSTD_compressBound).
+size_t gzlv_frame_bound(size_t bytes);
+
+// On the current device.  NULL with *err set (a cudaError_t, or cudaErrorInvalidValue for
+// an unsupported request) on failure.
+gzlv_ctx * gzlv_create(int level, size_t batch, size_t max_chunk, int * err);
+// Optional low-memory parse for levels 16-22. Pass the same tile_bytes to
+// sizing and creation. Zero selects the ordinary batch parse. Otherwise use
+// at least 256 KiB, rounded down to whole 256 KiB price regions. One eighth
+// of max_chunk (16 MiB at 128 MiB) is enough to reuse the sort key storage.
+// Only candidate rows are tiled. Match history, frame boundaries, writer,
+// pinned host sizing and the async interface are unchanged.
+size_t gzlv_device_bytes_tiled(int level, size_t batch, size_t max_chunk, size_t tile_bytes);
+gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chunk, size_t tile_bytes, int * err);
+void gzlv_destroy(gzlv_ctx * ctx);
+
+// Parse `nb` frames: frame i is h_sizes[i] bytes at d_in_base + i * in_stride (device).
+// The work runs after everything already on `stream`, and `stream` waits for it.
+int gzlv_parse_async(gzlv_ctx * ctx, const void * d_in_base, size_t in_stride,
+                     const size_t * h_sizes, size_t nb, cudaStream_t stream);
+
+// Waits for `stream`, then copies the batch's sequences and its frames to the host.
+int gzlv_fetch(gzlv_ctx * ctx, cudaStream_t stream);
+// As gzlv_fetch, but the writer reads frame i from h_src + i * h_stride, the caller's
+// host copy of the input, which must hold until the batch's last gzlv_write_frame: the
+// frames are not copied back.
+int gzlv_fetch_host(gzlv_ctx * ctx, cudaStream_t stream, const void * h_src, size_t h_stride);
+
+// Writes frame i of the fetched batch into dst (cap bytes): a zstd frame at the context's
+// level, with its content size and WITHOUT the content checksum (the caller stamps it, as
+// for gzenc's frames).  zstd_cctx: the calling thread's own ZSTD_CCtx.  verify != 0 also
+// decodes the frame and compares it with the input.  Returns the frame's size, or 0.
+// *how (optional): 0 written from the card's parse, 1 compressed on the CPU instead (a
+// small or degenerate frame, or a parse past its bounds), 2 failed.
+size_t gzlv_write_frame(gzlv_ctx * ctx, size_t i, void * dst, size_t cap,
+                        void * zstd_cctx, int verify, int * how);
+
+#ifdef __cplusplus
+}
+#endif

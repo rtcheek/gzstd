@@ -313,7 +313,12 @@ if(GZSTD_GPU)
   # The GPU-verify byte-compare kernel and gzstd's own GPU zstd encoder (gzenc.cu,
   # v0.18.74) and decoder (gzdec.cu, v0.18.75), which replaced nvCOMP's batched
   # compressor and decompressor; all nvcc-compiled.
-  target_sources(gzstd PRIVATE gpuverify.cu gzenc.cu gzdec.cu)
+  target_sources(gzstd PRIVATE gpuverify.cu gzenc.cu gzdec.cu gzlv.cu)
+  # gzlv.cu (v0.19.4, the GPUs' levels 4-22) issues its kernels on each host
+  # thread's own default stream, bridged to the caller's stream by events: one
+  # device's intake thread drives its streams' parses in order on it.  That file
+  # only -- the rest of gzstd names its streams.
+  set_source_files_properties(gzlv.cu PROPERTIES COMPILE_OPTIONS "--default-stream=per-thread")
   # gzenc.cu and gzdec.cu are C++17 (as the host code is); nvcc's own default has moved between releases.
   set_property(TARGET gzstd PROPERTY CUDA_STANDARD 17)
   set_property(TARGET gzstd PROPERTY CUDA_STANDARD_REQUIRED ON)

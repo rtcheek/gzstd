@@ -1362,7 +1362,14 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     (the GPU encoder's one fixed level: nvCOMP's, and from v0.18.74 gzstd's own at the same level), so hybrid gives a level above 3 neither its ratio nor GPU speed.  The owner chose:
     a level named above 3 with no backend is --cpu-only (option A of three; B, a GPU backup copy of the CPU's
     in-flight frames with cancellation, was not taken).  What would change this: a GPU encoder at zstd's levels
-    (the GPU-encoder idea), which no library offers.
+    (the GPU-encoder idea), which no library offers.  **That landed in v0.19.4 (ROADMAP 51):** the GPUs now
+    compress -4 to -22 at the level named, and win -16 to -19 by 1.5-2.5 times at a ratio within 0.5% (a
+    cached 4 GiB tar on 8 H100s).  **DECIDED 2026-12-17 (the owner): -4 to -19 are hybrid by default again
+    (v0.19.4)**, and the same day, once the GPU parse took --ultra's own window (52(a)), **--ultra -20 to -22
+    too** -- with the regular-data gap (52(g)) known and accepted.  Only a libzstd older than 1.5.0, where the
+    GPUs write -3's frames, keeps a named level on the CPUs.  At 4-15 hybrid's
+    own bringup sample decides, -3's rules; from -16 the size rule of a default compress asks the gate's
+    question of the whole job (gz_lv_size_call), and a pipe waits for its first frame before it starts a card.
     (b) **A first run learns slowly at high levels.**  A step's timings take about three frames' time (eight
     copies before, then each again and a new worker's), ~15 s a step at level 19, so a 90 s first run ended with
     its last step still timing, and the next run finished the climb.  Shorter copies (a slice of a frame) would
@@ -1379,17 +1386,47 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     ratio, built first even where the CPUs beat it, so that each can then be optimized against a working
     baseline rather than argued about in advance.  What zstd 1.6.0 itself runs for a 16 MiB frame (its
     parameters, from ZSTD_getCParams; wlog = window, slog = search depth, tlen = target length):
-    | levels | strategy | wlog | search | on the GPUs today |
+    | levels | strategy | wlog | search | on the GPUs (v0.19.4) |
     |---|---|---|---|---|
-    | --fast=N, 1, 2 | fast | 19-20 | 1 | none (gzenc's one policy rates as -3) |
-    | 3, 4 | dfast | 21 | 1 | gzenc (3) |
-    | 5 | greedy | 21 | slog 3, tlen 2 | none |
-    | 6, 7 | lazy | 21 | slog 3-4, tlen 4-8 | none |
-    | 8-12 | lazy2 | 21-22 | slog 4-6, tlen 16-32 | none |
-    | 13-15 | btlazy2 | 22 | slog 4-6 | none |
-    | 16, 17 | btopt | 22-23 | tlen 48-64 | prototype E9 |
-    | 18 | btultra | 23 | tlen 64 | prototype E9 |
-    | 19-22 | btultra2 | 23-24 | slog 7-9, tlen 256-999 | prototype E9 (19) |
+    | --fast=N, 1, 2 | fast | 19-20 | 1 | gzenc's one policy: -3's ratio, at least as small as asked |
+    | 3 | dfast | 21 | 1 | gzenc |
+    | 4 | dfast | 21 | 1 | gzlv lazy family |
+    | 5 | greedy | 21 | slog 3, tlen 2 | gzlv lazy family |
+    | 6, 7 | lazy | 21 | slog 3-4, tlen 4-8 | gzlv lazy family |
+    | 8-12 | lazy2 | 21-22 | slog 4-6, tlen 16-32 | gzlv lazy family |
+    | 13-15 | btlazy2 | 22 | slog 4-6 | gzlv lazy family |
+    | 16, 17 | btopt | 22-23 | tlen 48-64 | gzlv optimal family (E9) |
+    | 18 | btultra | 23 | tlen 64 | gzlv optimal family (E9) |
+    | 19-22 | btultra2 | 23-24 | slog 7-9, tlen 256-999 | gzlv optimal family (E9); 20-22 in 16 MiB frames |
+    **DONE v0.19.4 (gzlv.cu), -4 to -22.**  The cards find the matches and parse each frame; the host writes
+    it with ZSTD_compressSequences at the level named, so libzstd's own entropy stage and block splitting make
+    the frame and every frame decodes with stock zstd.  Two families: the lazy (4-15; E3/E4's candidate walk
+    and segment parse) and the optimal (16-22; E9's k=8/k=4/k=3 match finders and a two-pass price DP).
+    MEASURED, 8-H100 server, a cached 4 GiB tar, size against --cpu-only at the same level: -4 to -12 smaller
+    (-6 6.8%, -12 2.8%), -16 0.5% smaller, -19 0.26% larger; time, --cpu-only / --gpu-only / --hybrid: -6
+    1.3-1.4 / 3.3-3.4 / 1.1-1.3 s, -12 3.0-3.5 / 3.5-3.6 / 2.9-3.0, -16 7.8-8.1 / 5.4 / 5.2, -19 15.2-15.9 /
+    6.1-6.3 / 6.1-6.3.  --ultra -22 on 768 MiB: 3.4-3.8 s against 66.8, 5% larger (its window is the 16 MiB
+    frame).  Byte-exact through zstd and gzstd at every level; the bytes do not depend on the card, stream or
+    batch.  A card parses ~3 GB/s at -6 (and delivers it, with six streams), 0.5 at -16, 0.38 at -19, 0.29
+    at -22: from -16 the cards' kernels are the limit (per 100 MB, -19: match finding 105 ms, DP passes 38 and
+    111).  Levels 1, 2 and --fast=N still run gzenc's one policy (-3's ratio) -- see (v): they are next.
+    **What is left:** (i) ~~the default~~ DONE v0.19.4: -4 to -19 hybrid, 50(a) above; its priors (one core's
+    rate a level, a card's, a card's start) are this server's H100s -- per-host pricing, as --adapt's, is
+    open, and a slower card (the fleet's 2080 Ti and 1080 Ti) makes the size rule start cards a small input
+    does not repay; (ii) the optimal family's kernels (DP pass 2 is 45% of -16's card
+    time, the three radix sorts most of the match finding's 38%); (iii) ~~--ultra in its own 32-128 MiB
+    frames~~ DONE v0.19.4 (52(a)): -22 4 GiB on four cards 6.3 s at +0.29% against 78 on 128 cores; (iv) CUDA's start-up, ~0.9 s of cuInit (two driver ioctls, measured) plus ~0.15-0.3 s a card,
+    serialized in the driver -- the planner starts only the cards an input repays, and --hybrid hides it
+    behind the CPUs; (v) **NEXT, the owner's directive (2026-12-17): the rest of the range, on the cards and
+    in hybrid, in every mode** -- -1 and -2 at their own levels (zstd's fast and dfast strategies), and the
+    negative levels, --fast=N (fast with zstd's acceleration), each at its own level's ratio, through
+    --gpu-only, --hybrid, --gds-only, --direct-stage and --tar.  Not to be argued away by this server's
+    numbers: here a GPU run at -1 to -3 is bound by the host (gzenc -3, one card 7.4 GB/s, eight 9.5), so
+    a lighter policy buys no time on THIS box, but a host with slow CPUs and fast cards is the case these
+    levels exist for, and an unforeseen one may be too -- build it, then measure.  First the CPUs must have
+    the negative levels at all: gzstd clamps --fast=N to level 1 (a warning past 1), and a bare --fast is
+    level 1 where zstd's is -1, without a word.  libzstd has had them since 1.3.4, so every library gzstd
+    builds against takes them.
     **What exists.**  E9, outside this tree (December 11-14), parses -16 to -19 on the cards: ratio within
     -0.37 to +0.58% of libzstd's at each, and hybrid -19 on eight H100s at 3.85 GB/s, 5.4-5.7 times the CPUs
     alone; its sequence packing is 24-bit and its -19 context 81 MiB a frame in flight.  E10 became gzenc.
@@ -1397,18 +1434,71 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     **The bar for each level.**  Every frame decodes with stock zstd (from 1.4.4, as gzenc's do); its ratio is
     within a stated tolerance of the CPU's at that level (byte-identical output is not the goal: a parallel
     parse need not choose zstd's sequences); the bytes do not depend on the card, the stream or the batch;
-    and the CPU-rescue path still produces the level asked for.  The default keeps 50(a) per level until that
-    level is measured faster than the CPUs on the host (per host, as --adapt decides: no constants tuned to
-    one machine); --gpu-only and --hybrid use the GPU's level from the day it lands.
+    and the CPU-rescue path still produces the level asked for.  The default kept 50(a) per level until that
+    level was measured faster than the CPUs; v0.19.4 made every level hybrid (above), whose run decides
+    whether the cards start; --gpu-only and --hybrid use the GPU's level from the day it lands.
     **--ultra is the hard end.**  Measured (CHANGELOG v0.19.2): in 16 MiB frames --ultra -22 adds 0.5-0.7%
     over -19 (zstd caps the window at the frame, wlog 24 above), and in its own 128 MiB frames 4-9%.  The first
     is cheap on the cards (btultra2 with deeper search); the second needs 32-128 MiB frames, which the
-    24-bit packing, the 16 MiB GPU frame limit (GPU_SUBCHUNK_MAX) and the VRAM a frame takes all forbid today.
-    Do the 16 MiB-frame form first and record its ratio beside the CPU's 128 MiB frames.
+    24-bit packing, the 16 MiB GPU frame limit (GPU_SUBCHUNK_MAX) and the VRAM a frame takes all forbade.
+    **Both done in v0.19.4** (52(a)): the window as the frame, -22 +0.44% against the CPUs' 128 MiB frames.
     **Order (proposed):** bring E9 in (-16 to -19, the measured win), make gzenc take --fast=N, 1, 2 and 4
     (perhaps parameters on its policy; not tried), then greedy/lazy/lazy2 (5-12), then btlazy2 (13-15), then --ultra in
     16 MiB frames, then the 128 MiB question.  Each level lands with its ratio and speed against the CPUs in
     the CHANGELOG, slower or not.
+
+52. **AUDIT THE nvCOMP-ERA RULES (the owner, 2026-12-17).**  "The nvCOMP usage may become a curse because we've
+    written so many rules around it, it's defined our culture, and suddenly we've been liberated, and now have to
+    question all of those choices we made in the nvCOMP constraint era."  nvCOMP was a closed library with one
+    fixed level (about -3), a 16 MiB chunk cap and a slow decoder, and gzstd's rules priced the GPUs as nvCOMP
+    made them.  Since v0.19.0 the GPU code is gzstd's own (gzenc, gzdec, gzlv), so for each rule whose reason is
+    a limit, ask whose limit it is -- physics (PCIe, cuInit) or nvCOMP's -- and measure again.  Inventory,
+    2026-12-17 (sites in gzstd.cpp):
+    (a) **The 16 MiB GPU frame (GPU_SUBCHUNK_MAX, 21 sites)**: nvCOMP's per-chunk cap (v0.9.21, under
+    HAVE_NVCOMP), kept by gzenc, gzdec and gzlv.  It caps --ultra's window at the frame (-22: 5% larger than the
+    CPUs' 128 MiB frames, 768 MiB of a /usr tar) and sends frames above 16 MiB to the CPU decoder.  gzlv's own
+    limits are real but modest: its DP packs offsets in 24 bits (a window below 16 MiB; a 24-byte entry cost E9
+    2-3%), and its VRAM is 64-80 bytes a position: from -16 a 16 MiB frame takes 1.16 GiB (-16, -17) or 1.28
+    (-18 up) of its own, beside 1.77 GiB the batch shares (gzlv_device_bytes, MEASURED; at 4-15 0.2 and 0.5).
+    Of a frame's: 1 GiB is its match lists, up to 8 candidates a position at 8 bytes each, which the cards find
+    for every position at once where libzstd finds them as its parse reaches each; 128 MiB HC3's 3-byte
+    matches, 128 MiB the sequences' worst case.  Shared: 1 GiB the k=8 walk's frontier (the same shape), 384
+    MiB sort keys and positions and 128 MiB prefixes (the radix sort that stands in for hash chains and binary
+    trees), 256 MiB block-split fingerprints, 128 MiB sort scratch.  All of it scales with the frame, so a 128
+    MiB frame needs ~24.4 GiB -- an H100's, not a 2080 Ti's -- unless the lists are made a tile at a time, the
+    window's source and sort kept whole.  **DONE v0.19.4 for compress (with Codex Astra):** the DP node keeps
+    20 bytes with a distance past 2^24 (stored as the repcode it becomes), plan_for takes 128 MiB at 20-22, the
+    per-position cost fell 77 bytes (24.4 -> 14.8 GiB at -22, 128 MiB), and a tiled parse makes the lists a tile
+    at a time (5.2 GiB in 16 MiB tiles, byte-identical, 1.4-1.7x the parse).  gz_gpu_frame_cap is the one
+    question every compress site asks; the frame is --ultra's window on every GPU path.  Still 16 MiB:
+    -20..-22 in --chunk-size frames below the window, -1..-19's frames (a larger frame would raise their ratio
+    too: measured on the CPUs, -19 in 128 MiB frames with a 16 MiB window 271,283,682 bytes against 16 MiB
+    frames' ~276.4M on 768 MiB of a tar -- untried on the cards), the GPU decoder (f) and the GPU verify.
+    Open: a 2080 Ti / 1080 Ti run of the tiled path (only simulated here, with 9.3 GiB of an H100 free: -22 one
+    stream, 7.4 s for 768 MiB); intermediate tiles (24, 48 MiB); a slot sized to a smaller input (a 40 MiB
+    input at -22 still sizes 128 MiB slots).
+    (b) **The fixed level (GZ_GPU_LEVEL_EQUIV, "the encoder's one policy", 10 sites)**: 50(a) was its child,
+    reversed in v0.19.4.
+    (c) **The start-up price (GPU_INIT_GUARD_SEC, the legacy 4.0 s, 17 sites)**: priced on -3, where a frame is
+    cheap for a core; at -12 on 8 CPUs it keeps hybrid on the CPUs for 3.8 s where --gpu-only takes 1.74.  A
+    calibrated price exists (--calibrate, 42a); a per-level one does not.
+    (d) **One GPU batch, 128 MiB (gpu_min_useful_bytes, 22 sites) and one CPU wave (gz_input_one_cpu_wave)**:
+    -3's break-evens; from -16 v0.19.4 replaced them with the gate's question (gz_lv_size_call), 4-15 not yet.
+    (e) **Trivially compressed frames to the CPU (17 sites)**: a PCIe copy-back argument from nvCOMP's output
+    path; re-measure with gzenc and gzlv, whose frames stay on the host.
+    (f) **Decode takes frames of 16 MiB or less to the GPUs (5 sites)**: nvCOMP's decode cap; gzdec's own
+    limit is not measured.  Every --ultra file now has larger frames (the cards' and the CPUs'), so its decode
+    and the GPU verify are the CPUs'.
+    (g) **Highly regular data from -16 (found 2026-12-17; the owner wants the WHY found, 2026-12-17 -- next,
+    with 51(v)).**  The GPU parse's match walk stops at 256
+    candidates, and its local price cannot see a block's literals collapsing to one symbol, so on regular data
+    the cards wrote 2-3 times the CPUs' size (seq's output at -19, 40 MiB: 1,223,837 bytes against 566,074).
+    v0.19.4 added a record matcher (fixed-width records of 4-8 bytes, one changing column; Codex Astra) that
+    beats libzstd there by 2-3 times, but every 7th integer, one per line (records of varying width), is still
+    33-45% larger on the cards at -9 to -22.  Next (Astra's diagnosis): a deeper walk (2,048 took -20 from
+    1,347,818 to 1,188,570 bytes in its simulation) and a price that sees run-wide literal savings.  Before
+    libzstd 1.5.4 the record matcher is off (that libzstd refuses its block splits), so the gap there is
+    the old one: against 1.5.1, seq at -19 is 1,245,133 bytes from the cards, 994,836 from the CPUs.
 
 ## FIXED v0.17.85: the GPU intake deadlocked behind the throttle when one read stalled
 

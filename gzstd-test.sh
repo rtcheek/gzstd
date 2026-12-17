@@ -681,8 +681,19 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=644
-$EXTENSIVE && EXPECTED_TESTS=1008
+EXPECTED_TESTS=650
+$EXTENSIVE && EXPECTED_TESTS=1014
+# The embedded-kernel stack cell adds one in both modes. It needs cuobjdump
+# and cubins, independent of whether CUDA devices are visible at runtime.
+# v0.19.4 (the GPUs compress at the level named): +3 GPU cells (every frame from the cards'
+# parse at -4/-9/-16/-19, decoded by zstd and gzstd; the verified path writes the default's
+# bytes, and a --tar round trip; the --hybrid CPU gate opens with no card): 644 -> 647,
+# -e 1008 -> 1011; no-GPU deltas +3.  Then -4 to -19 keep the default hybrid (the
+# level-above-3 cell now pins --ultra alone) and +1 GPU cell (from -16 to -19 the size
+# rule asks the gate's question; a small pipe starts no card): 647 -> 648, -e 1011 ->
+# 1012; no-GPU deltas +1.  And one GPU cell (--ultra on the GPUs in the level's own
+# window, tiled where a card cannot hold it): 648 -> 649, -e 1012 -> 1013; no-GPU
+# deltas +1.  DERIVED.
 # v0.19.3 (the extract arc): +1 cell on both builds (a parallel extract's partitions
 # prefetch their share) and +2 GPU cells (a --gpu-only --tar extract starts two GPUs; an
 # automatic selection retired whole decodes the next input on the CPU): 641 -> 644,
@@ -1169,8 +1180,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=212   # + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=300   # + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=217   # + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=305   # + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -8729,7 +8740,10 @@ PYEOF
   # a pipe its CPUs keep up with paid for the cards' start (4 CPUs, a cached 24 GiB
   # archive through `cat` to /dev/null: 7.37-7.93 s against --cpu-only's 7.00-7.02).
   # So an input that ends below a batch, or that the pool keeps up with, starts none,
-  # and two -19 workers fed 48 one-MiB frames at once start them.
+  # and two -3 workers fed 256 one-MiB frames at once start them.  FROM -4 (v0.19.4)
+  # THE SAMPLER DOES NOT DECIDE: the CPU gate holds a pipe's frames for the cards, and
+  # its own wait starts them once a frame and more has been read -- two -19 workers fed
+  # 48 one-MiB frames, until v0.19.4 this cell's sampler arm.
   sg_why=""
   sg_dec() { tr '\r' '\n' < "$1" | grep -o '\[GPU\] pipe: .*-> [a-zA-Z ]*' | head -1; }
   head -c $((8*1048576)) /dev/urandom > "$TMPDIR/sg8.bin" 2>/dev/null
@@ -8737,15 +8751,23 @@ PYEOF
     "$GZSTD" -vv -c > "$TMPDIR/sgp1.zst" 2> "$TMPDIR/sgp.log"
   sg_d=$(sg_dec "$TMPDIR/sgp.log")
   [[ "$sg_d" == *"input ended with the CPU pool keeping up -> no GPUs" ]] || sg_why+=" [1 MiB piped compress: ${sg_d:-no pipe decision}]"
-  seq 1 20000000 | head -c $((48*1048576)) > "$TMPDIR/sgseq.bin"
-  # (--hybrid: since v0.18.72 a level named above 3 is --cpu-only by default.)
+  seq 1 60000000 | head -c $((256*1048576)) > "$TMPDIR/sgseq.bin"
   rc=0; cat "$TMPDIR/sgseq.bin" | GZSTD_DEBUG_GPU_MIN_BYTES=8388608 GZSTD_DEBUG_GPU_GUARD_SEC=60 \
-    "$GZSTD" -vv --hybrid -T2 -19 --chunk-size=1 -c > "$TMPDIR/sgp8.zst" 2> "$TMPDIR/sgp.log" || rc=$?
+    "$GZSTD" -vv --hybrid -T2 -3 --chunk-size=1 -c > "$TMPDIR/sgp8.zst" 2> "$TMPDIR/sgp.log" || rc=$?
   sg_d=$(sg_dec "$TMPDIR/sgp.log")
   [[ "$sg_d" == *"the CPU pool fell behind -> start the GPUs" ]] || sg_why+=" [behind piped compress: ${sg_d:-no pipe decision}]"
   "$GZSTD" -d -q -c "$TMPDIR/sgp8.zst" 2>/dev/null | cmp -s - "$TMPDIR/sgseq.bin" && [[ $rc -eq 0 ]] \
     || sg_why+=" [behind piped compress: exit $rc or the archive does not round-trip]"
-  rm -f "$TMPDIR/sgseq.bin"
+  # -19, behind the CPU gate: its wait's decision.  (--hybrid: a libzstd before 1.5.0
+  # keeps a named level on the CPUs by default.)
+  head -c $((48*1048576)) "$TMPDIR/sgseq.bin" > "$TMPDIR/sgseq48.bin"
+  rc=0; cat "$TMPDIR/sgseq48.bin" | GZSTD_DEBUG_GPU_MIN_BYTES=8388608 GZSTD_DEBUG_GPU_GUARD_SEC=60 \
+    "$GZSTD" -vv --hybrid -T2 -19 --chunk-size=1 -c > "$TMPDIR/sgp8.zst" 2> "$TMPDIR/sgp.log" || rc=$?
+  sg_d=$(sg_dec "$TMPDIR/sgp.log")
+  [[ "$sg_d" == *"a frame and more read -> start the GPUs"* ]] || sg_why+=" [-19 piped compress: ${sg_d:-no pipe decision}]"
+  "$GZSTD" -d -q -c "$TMPDIR/sgp8.zst" 2>/dev/null | cmp -s - "$TMPDIR/sgseq48.bin" && [[ $rc -eq 0 ]] \
+    || sg_why+=" [-19 piped compress: exit $rc or the archive does not round-trip]"
+  rm -f "$TMPDIR/sgseq.bin" "$TMPDIR/sgseq48.bin"
   cat "$sg_zst" | GZSTD_DEBUG_GPU_MIN_BYTES=4194304 GZSTD_DEBUG_GPU_GUARD_SEC=60 \
     "$GZSTD" -d -vv -c 2> "$TMPDIR/sgp.log" | cmp -s - "$sg_src" || sg_why+=" [piped -d: wrong bytes]"
   sg_d=$(sg_dec "$TMPDIR/sgp.log")
@@ -8830,7 +8852,9 @@ PYEOF
   #   default  -- 160 MiB trickled past a 1 s guard WITHOUT --adapt: no GPUs (v0.18.68;
   #               until then the control arm, where CUDA started);
   #   kept up  -- the same trickle under --adapt: no GPUs, however long it sends;
-  #   behind   -- two -19 workers fed 48 one-MiB frames at once: GPUs start.
+  #   behind   -- two -3 workers fed 256 one-MiB frames at once: GPUs start.  (-3: from
+  #               -4 the CPU gate's own wait decides a pipe, not this sampler -- v0.19.4,
+  #               and the cell before last.)
   sg_why=""
   for i in 1 2 3 4 5; do cat "$TMPDIR/large.bin"; done > "$TMPDIR/ap160.bin"
   ap_trickle() { local i; for i in 0 1 2 3 4 5 6 7 8 9; do
@@ -8851,9 +8875,9 @@ PYEOF
   ! tr '\r' '\n' < "$TMPDIR/ap.log" | grepq 'device workers online' \
     || sg_why+=" [kept up: GPU workers started]"
   "$GZSTD" -d -q -c "$TMPDIR/ap.zst" 2>/dev/null | cmp -s - "$TMPDIR/ap160.bin" || sg_why+=" [kept up: bytes]"
-  seq 1 20000000 | head -c $((48*1048576)) > "$TMPDIR/apseq.bin"
+  seq 1 60000000 | head -c $((256*1048576)) > "$TMPDIR/apseq.bin"
   cat "$TMPDIR/apseq.bin" | GZSTD_DEBUG_GPU_MIN_BYTES=8388608 GZSTD_DEBUG_GPU_GUARD_SEC=60 \
-    "$GZSTD" -vv --adapt --no-profile --hybrid -T2 -19 --chunk-size=1 -c > "$TMPDIR/ap.zst" 2> "$TMPDIR/ap.log"
+    "$GZSTD" -vv --adapt --no-profile --hybrid -T2 -3 --chunk-size=1 -c > "$TMPDIR/ap.zst" 2> "$TMPDIR/ap.log"
   rc=${PIPESTATUS[1]}
   [[ $rc -eq 0 ]] || sg_why+=" [behind: exit $rc]"
   [[ "$(ap_dec "$TMPDIR/ap.log" '\[ADAPT\] pipe: .*')" == *"fell behind -> start the GPUs" ]] \
@@ -14519,6 +14543,145 @@ else
 fi
 
 # ────────────────────────────────────────────────────────────
+section "GPU compression at the level named (v0.19.4)"
+
+# From -4 the cards find the matches and parse each frame, and libzstd writes the
+# frame at the level named (gzlv.cu).  A parse the writer refuses, or one that
+# never ran, falls back to the CPU at the same level: the right bytes at exit 0.
+# So a round trip proves nothing about the cards, and the first cell also asserts
+# -v's count of frames written from their parse.  The second asserts that the two
+# ways a batch leaves the writer -- straight into the drain's buffers (the
+# default), or up to the card for the GPU verify and back -- write the same bytes,
+# and a --tar create through it.  The fixture is the start of the gzstd binary:
+# real code, real matches, deterministic for a build (twice over: 6 MiB from a smaller one).  MUTATION-TESTED: a writer
+# that compresses every frame on the CPU fails the first cell; frames sent up
+# without their last byte fail the second; one copied short fails both.
+if has_gpu 2>/dev/null; then
+  gl_src="$TMPDIR/gl.bin"; gl_zst="$TMPDIR/gl.zst"; gl_cpu="$TMPDIR/gl-cpu.zst"
+  gl_out="$TMPDIR/gl.out"; gl_log="$TMPDIR/gl.log"
+  { cat "$GZSTD" "$GZSTD"; } | head -c $((6*1048576)) > "$gl_src"
+  gl_why=""
+  for gl_l in 4 9 16 19; do
+    rm -f "$gl_zst" "$gl_out"
+    rc=0
+    timeout --foreground -k 10 180 "$GZSTD" --gpu-only --gpu-devices=1 --chunk-size=1 -$gl_l \
+      -v -f "$gl_src" -o "$gl_zst" > "$gl_log" 2>&1 || rc=$?
+    if [[ $rc -ne 0 ]]; then gl_why+=" [-$gl_l: exit $rc]"; continue; fi
+    grep -aq "\[GPU\] level $gl_l: 6 of 6 GPU frames written from the cards' parse, 0 compressed" "$gl_log" \
+      || gl_why+=" [-$gl_l: $(tr '\r' '\n' < "$gl_log" | grep -ao 'level [0-9]*: [0-9]* of [0-9]* GPU frames[^,]*, [0-9]* comp' | head -1 || echo 'no frame count')]"
+    "$GZSTD" -q -d --cpu-only -c "$gl_zst" 2>/dev/null | cmp -s - "$gl_src" || gl_why+=" [-$gl_l: gzstd -d differs]"
+    if command -v zstd >/dev/null 2>&1; then
+      zstd -q -d -c "$gl_zst" 2>/dev/null | cmp -s - "$gl_src" || gl_why+=" [-$gl_l: zstd -d differs]"
+    fi
+    "$GZSTD" -q -f --cpu-only --chunk-size=1 -$gl_l "$gl_src" -o "$gl_cpu" 2>/dev/null
+    gl_g=$(stat -c %s "$gl_zst"); gl_c=$(stat -c %s "$gl_cpu" 2>/dev/null || echo 0)
+    (( gl_c > 0 && gl_g * 100 <= gl_c * 103 )) || gl_why+=" [-$gl_l: $gl_g B against the CPU's $gl_c]"
+  done
+  [[ -z "$gl_why" ]] && pass "GPU compress at -4, -9, -16, -19: every frame from the cards' parse, decoded by zstd and gzstd" \
+    || fail "GPU compress at -4, -9, -16, -19: every frame from the cards' parse, decoded by zstd and gzstd" "$gl_why"
+
+  gl_why=""
+  gl_ver="$TMPDIR/gl-ver.zst"
+  rc=0
+  timeout --foreground -k 10 180 "$GZSTD" -q --gpu-only --gpu-devices=1 --chunk-size=1 -9 -f "$gl_src" -o "$gl_zst" 2>/dev/null || rc=$?
+  [[ $rc -eq 0 ]] || gl_why+=" [default: exit $rc]"
+  rc=0
+  timeout --foreground -k 10 180 "$GZSTD" --gpu-only --gpu-devices=1 --chunk-size=1 -9 --verify --verify-engine=gpu \
+    -f "$gl_src" -o "$gl_ver" > "$gl_log" 2>&1 || rc=$?
+  [[ $rc -eq 0 ]] || gl_why+=" [--verify-engine=gpu: exit $rc]"
+  ! grep -aq 'WARNING' "$gl_log" || gl_why+=" [--verify-engine=gpu: $(grep -a 'WARNING' "$gl_log" | head -1 | cut -c1-120)]"
+  cmp -s "$gl_zst" "$gl_ver" || gl_why+=" [the verified frames differ from the default's]"
+  mkdir -p "$TMPDIR/gl-t/d" "$TMPDIR/gl-x"
+  cp "$gl_src" "$TMPDIR/gl-t/d/a.bin"; head -c 300000 "$gl_src" > "$TMPDIR/gl-t/d/b.bin"; echo small > "$TMPDIR/gl-t/d/c.txt"
+  rc=0
+  timeout --foreground -k 10 180 "$GZSTD" -q --tar --gpu-only --gpu-devices=1 -9 -f -o "$TMPDIR/gl.tzst" -C "$TMPDIR/gl-t" d 2>/dev/null || rc=$?
+  [[ $rc -eq 0 ]] || gl_why+=" [--tar: exit $rc]"
+  rc=0; "$GZSTD" -q -d --tar "$TMPDIR/gl.tzst" -C "$TMPDIR/gl-x" 2>/dev/null || rc=$?
+  [[ $rc -eq 0 ]] && diff -r "$TMPDIR/gl-t/d" "$TMPDIR/gl-x/d" >/dev/null 2>&1 || gl_why+=" [--tar: extract exit $rc or differs]"
+  [[ -z "$gl_why" ]] && pass "GPU compress at -9: the verified path writes the default's bytes; --tar round trip" \
+    || fail "GPU compress at -9: the verified path writes the default's bytes; --tar round trip" "$gl_why"
+
+  # --hybrid from -16 holds the CPU workers off the frames the cards will finish
+  # first (HybridSched::arm_lv_gate): a CPU frame there takes seconds.  When no card
+  # comes the gate must open, or the CPU workers wait for ever on a queue nobody
+  # else drains.  Four ways, each asserted by the line that names what opened it:
+  # every worker failing its bringup (the last to retire opens it), no GPU at all
+  # (the bringup's own retirement), a bringup that hangs (given up on 6 s after the
+  # reader is done), and a pipe held open (the reader is not done, so the gate's own
+  # timer, 5 s past its estimate of the cards' startup).  The first three raise that
+  # timer past the cell's timeout (GZSTD_DEBUG_LV_GATE_GIVE_UP_SEC) so it cannot
+  # stand in for the path under test on a host whose CUDA starts slowly; the FIFO's
+  # writer sends EOF only after a CPU worker has taken a frame, so the wakeup on EOF
+  # cannot stand in for the gate's own.  MUTATION-TESTED: a bringup that does not
+  # retire fails the first two runs; a gate blind to the abandoned startup, the
+  # third; no timer, the fourth; a gate that opens without waking the CPU workers,
+  # the third and the fourth.
+  gl_why=""
+  gl_fifo="$TMPDIR/gl.fifo"; gl_pipe_src="$TMPDIR/gl-pipe.bin"
+  head -c $((4*1048576)) "$gl_src" > "$gl_pipe_src"
+  for gl_case in fail none hang pipe; do
+    rm -f "$gl_zst"
+    rc=0
+    case $gl_case in
+      fail|none|hang)
+        case $gl_case in
+          fail)
+            gl_env=GZSTD_DEBUG_FAIL_GPU_BRINGUP=all
+            gl_trigger='bringup failed (cudaSetDevice: out of memory (GZSTD_DEBUG_FAIL_GPU_BRINGUP))'
+            gl_open='no GPU worker remains' ;;
+          none)
+            gl_env=CUDA_VISIBLE_DEVICES=none
+            gl_trigger='[GPU] no devices found; hybrid running CPU-only'
+            gl_open='no GPU worker remains' ;;
+          hang)
+            gl_env=GZSTD_DEBUG_GPU_HANG=bringup
+            gl_trigger='[STALL] GPU bringup: stalling until it is given up on'
+            gl_open="the GPUs' startup was given up on" ;;
+        esac
+        gl_in="$gl_src"
+        env "$gl_env" GZSTD_DEBUG_LV_GATE_GIVE_UP_SEC=90 timeout --foreground -k 10 60 "$GZSTD" \
+          --hybrid -19 -T2 --gpu-devices=1 --chunk-size=8 -vv -f "$gl_src" -o "$gl_zst" > "$gl_log" 2>&1 || rc=$? ;;
+      pipe)
+        gl_in="$gl_pipe_src"; : > "$gl_log"
+        gl_trigger='[STALL] GPU bringup: stalling until it is given up on'
+        gl_open='no GPU was ready in 5 s'
+        rm -f "$gl_fifo"
+        mkfifo "$gl_fifo" || { gl_why+=" [pipe: mkfifo failed]"; continue; }
+        (
+          cat "$gl_pipe_src" || exit 1
+          for ((gl_i=0; gl_i<600; ++gl_i)); do
+            if grep -aqF "[HYBRID] -19: $gl_open;" "$gl_log" \
+                && grep -aqE '\[CPU/T[0-9]+\] take seq=0 ' "$gl_log"; then
+              exit 0
+            fi
+            sleep 0.05
+          done
+          exit 1
+        ) > "$gl_fifo" 2>/dev/null &
+        gl_wp=$!
+        env -u GZSTD_DEBUG_LV_GATE_GIVE_UP_SEC GZSTD_DEBUG_GPU_HANG=bringup \
+          timeout --foreground -k 10 60 "$GZSTD" --hybrid -19 -T2 --gpu-devices=1 --chunk-size=4 \
+          -vv -c < "$gl_fifo" > "$gl_zst" 2> "$gl_log" || rc=$?
+        if [[ $rc -ne 0 ]]; then kill "$gl_wp" 2>/dev/null; fi
+        wait "$gl_wp" 2>/dev/null || gl_why+=" [pipe: no CPU take before EOF or writer failed]" ;;
+    esac
+    [[ $rc -eq 0 ]] || { gl_why+=" [$gl_case: exit $rc]"; continue; }
+    "$GZSTD" -q -d --cpu-only -c "$gl_zst" 2>/dev/null | cmp -s - "$gl_in" || gl_why+=" [$gl_case: round trip differs]"
+    grep -aq '\[HYBRID\] -19: a CPU worker takes a frame only while' "$gl_log" || gl_why+=" [$gl_case: the gate was not armed]"
+    grep -aqF "$gl_trigger" "$gl_log" || gl_why+=" [$gl_case: did not exercise $gl_trigger]"
+    grep -aqF "[HYBRID] -19: $gl_open;" "$gl_log" || gl_why+=" [$gl_case: missing gate release: $gl_open]"
+  done
+  [[ -z "$gl_why" ]] && pass "--hybrid -19 with no card coming: the CPU gate opens, at once or on its timer" \
+    || fail "--hybrid -19 with no card coming: the CPU gate opens, at once or on its timer" "$gl_why"
+  rm -rf "$gl_src" "$gl_zst" "$gl_cpu" "$gl_out" "$gl_log" "$gl_ver" "$TMPDIR/gl-t" "$TMPDIR/gl-x" "$TMPDIR/gl.tzst" \
+    "$gl_fifo" "$gl_pipe_src"
+else
+  skip "GPU compress at -4, -9, -16, -19: every frame from the cards' parse, decoded by zstd and gzstd" "no GPU"
+  skip "GPU compress at -9: the verified path writes the default's bytes; --tar round trip" "no GPU"
+  skip "--hybrid -19 with no card coming: the CPU gate opens, at once or on its timer" "no GPU"
+fi
+
+# ────────────────────────────────────────────────────────────
 section "A GPU driver that stops answering (v0.18.64)"
 
 # 2026-11-24, 8-GPU server: one card's firmware crashed and the driver held its
@@ -17934,62 +18097,251 @@ fi  # $EXTENSIVE (decompress tail-aware GPU intake + --direct-stage decompress, 
 
 section "Sliding-window compression"
 
-# A LEVEL ABOVE 3 KEEPS THE DEFAULT OFF THE GPUS (v0.18.72, ROADMAP 50(a)): the GPUs
-# compress at one fixed level, about -3, so hybrid gave -19 neither its ratio nor
-# GPU speed.  The decision is made before any device is asked about, so a GPU build
-# shows it with or without cards; a CPU-only build has nothing to decide.
+# A NAMED LEVEL KEEPS THE DEFAULT HYBRID, --ultra INCLUDED (v0.19.4).  A named level
+# above 3 kept it off the GPUs from v0.18.72 (ROADMAP 50(a)), when the GPUs compressed
+# at one fixed level, about -3, and hybrid gave -19 neither its ratio nor GPU speed.
+# Since v0.19.4 they compress at the level named, in --ultra's own window, so every
+# level keeps the default on libzstd 1.5.0 and newer. Check the startup verdict
+# so a silent backend change fails too.
+la_level_backend=hybrid
+if ! gz_lib_at_least 1.5.0; then
+  la_level_backend=cpu-only
+fi
 if has_gpu_build; then
   la_why=""
-  la_run() {   # la_run WANT-LINE(yes|no) LABEL ARGS...
+  la_run() {   # la_run BACKEND LABEL ARGS...
     local want=$1 label=$2 rc=0; shift 2
     "$GZSTD" -v "$@" > /dev/null 2> "$TMPDIR/la.err" < "$TMPDIR/small.txt" || rc=$?
     [[ $rc -eq 0 ]] || la_why+=" [$label: exit $rc]"
-    if grep -q '\[BACKEND\] -[0-9]* is above the level the GPUs compress at' "$TMPDIR/la.err"; then
-      [[ $want == yes ]] || la_why+=" [$label: kept off the GPUs]"
-    else
-      [[ $want == no ]] || la_why+=" [$label: not kept off the GPUs]"
-    fi
+    grep -qE "^\[STARTUP\].* COMPRESS \($want[,)]" "$TMPDIR/la.err" \
+      || la_why+=" [$label: expected $want]"
   }
-  la_run yes -19 -19 -c
-  la_run yes --best --best -c
-  la_run yes -4 -4 -c
-  la_run no -3 -3 -c
-  la_run no default -c
-  la_run no "-19 --hybrid" -19 --hybrid -c
-  has_gpu 2>/dev/null && la_run no "-19 --gpu-only" -19 --gpu-only -c
-  la_run no "-19 --gpu-batch" -19 --gpu-batch 8 -c
-  la_run no "-19 --cpu-only" -19 --cpu-only -c
+  for la_level in 20 21 22; do
+    la_run "$la_level_backend" "--ultra -$la_level" --ultra "-$la_level" -c
+  done
+  la_run "$la_level_backend" -19 -19 -c
+  la_run "$la_level_backend" --best --best -c
+  la_run "$la_level_backend" -4 -4 -c
+  la_run hybrid -3 -3 -c
+  la_run hybrid default -c
+  la_run "$la_level_backend" "-22 (no --ultra: -19)" -22 -c
+  la_run hybrid "--ultra -22 --hybrid" --ultra -22 --hybrid -c
+  has_gpu 2>/dev/null && la_run gpu-only "--ultra -22 --gpu-only" --ultra -22 --gpu-only -c
+  la_run hybrid "--ultra -22 --gpu-batch" --ultra -22 --gpu-batch 8 -c
+  la_run cpu-only "--ultra -22 --cpu-only" --ultra -22 --cpu-only -c
   "$GZSTD" -q -f -o "$TMPDIR/la.zst" "$TMPDIR/small.txt" 2>/dev/null
   rc=0; "$GZSTD" -v -d -19 -c "$TMPDIR/la.zst" 2> "$TMPDIR/la.err" | cmp -s - "$TMPDIR/small.txt" || rc=1
   [[ $rc -eq 0 ]] || la_why+=" [-d -19: wrong bytes]"
   ! grep -q '\[BACKEND\]' "$TMPDIR/la.err" || la_why+=" [-d -19: decompression kept off the GPUs]"
   mkdir -p "$TMPDIR/la-t"; cp "$TMPDIR/small.txt" "$TMPDIR/la-t/"
   rc=0; "$GZSTD" -v -f --tar -19 -o "$TMPDIR/la.tzst" -C "$TMPDIR" la-t 2> "$TMPDIR/la.err" || rc=$?
-  [[ $rc -eq 0 ]] && grep -q '\[BACKEND\] -19 is above' "$TMPDIR/la.err" || la_why+=" [--tar -19: exit $rc or not kept off]"
+  [[ $rc -eq 0 ]] && grep -qE "^\[STARTUP\].* COMPRESS \($la_level_backend[,)]" "$TMPDIR/la.err" \
+    || la_why+=" [--tar -19: exit $rc, expected $la_level_backend]"
+  rc=0; "$GZSTD" -v -f --tar --ultra -20 -o "$TMPDIR/la.tzst" -C "$TMPDIR" la-t 2> "$TMPDIR/la.err" || rc=$?
+  [[ $rc -eq 0 ]] && grep -qE "^\[STARTUP\].* COMPRESS \($la_level_backend[,)]" "$TMPDIR/la.err" \
+    || la_why+=" [--tar --ultra -20: exit $rc, expected $la_level_backend]"
   # --calibrate prices the GPUs at the level it is given, so the rule leaves it
   # alone (Codex review: its hybrid passes are skipped on a --cpu-only run).  The
   # rule's own line is the observable: a FILE that is not there ends the run right
   # after it, where a real calibration takes ~12 s.
-  "$GZSTD" -v --calibrate -19 "$TMPDIR/la-no-such" > /dev/null 2> "$TMPDIR/la.err"
-  grep -q 'is not a readable regular file' "$TMPDIR/la.err" || la_why+=" [--calibrate -19: $(head -c 120 "$TMPDIR/la.err")]"
-  ! grep -q '\[BACKEND\]' "$TMPDIR/la.err" || la_why+=" [--calibrate -19 kept off the GPUs]"
-  # --adapt does not file such a run as a cpu-only rate (Codex review): its CPUs ran
-  # because of the level, and a -3 would be compared with it.  Trickled over ~4.5 s,
-  # past the 4 s floor below which no backend rate is filed at all.
-  la_x="$TMPDIR/la-x"; rm -rf "$la_x"; mkdir -p "$la_x"; head -c 2000000 "$TMPDIR/large.bin" > "$TMPDIR/la.bin"
-  { for i in 0 1 2 3 4 5 6 7 8 9; do
-      dd if="$TMPDIR/la.bin" bs=200000 skip=$i count=1 status=none; sleep 0.45; done; } \
-    | env XDG_CACHE_HOME="$la_x" GZSTD_DEBUG_ADAPT_SAVE_MIN_MS=0 "$GZSTD" -q --adapt -19 -c > "$TMPDIR/la.zst" 2>/dev/null
-  rc=${PIPESTATUS[1]}
-  [[ $rc -eq 0 ]] && "$GZSTD" -q -dc "$TMPDIR/la.zst" | cmp -s - "$TMPDIR/la.bin" || la_why+=" [--adapt -19: exit $rc or wrong bytes]"
-  grep -q '"runs"' "$la_x/gzstd/profile.json" 2>/dev/null || la_why+=" [--adapt -19: no profile written]"
-  ! grep -q '"overall_gibs_cpu"' "$la_x/gzstd/profile.json" 2>/dev/null || la_why+=" [--adapt -19: filed as a cpu-only rate]"
-  rm -rf "$la_x" "$TMPDIR/la.bin"
+  "$GZSTD" -v --calibrate --ultra -22 "$TMPDIR/la-no-such" > /dev/null 2> "$TMPDIR/la.err"
+  grep -q 'is not a readable regular file' "$TMPDIR/la.err" || la_why+=" [--calibrate --ultra -22: $(head -c 120 "$TMPDIR/la.err")]"
+  ! grep -q '\[BACKEND\]' "$TMPDIR/la.err" || la_why+=" [--calibrate --ultra -22 kept off the GPUs]"
   rm -rf "$TMPDIR/la-t" "$TMPDIR/la.tzst" "$TMPDIR/la.zst" "$TMPDIR/la.err"
-  [[ -z "$la_why" ]] && pass "a compression level named above 3 keeps the default off the GPUs" \
-    || fail "a compression level named above 3 keeps the default off the GPUs" "$la_why"
+  [[ -z "$la_why" ]] && pass "a named level keeps the default hybrid, --ultra included" \
+    || fail "a named level keeps the default hybrid, --ultra included" "$la_why"
 else
-  skip "a compression level named above 3 keeps the default off the GPUs" "no GPU build"
+  skip "a named level keeps the default hybrid, --ultra included" "no GPU build"
+fi
+
+# FROM -16 TO -19 A DEFAULT COMPRESS'S SIZE RULE IS THE GATE'S QUESTION (v0.19.4):
+# does the CPU path finish first, or the cards, start and exit included
+# (gz_lv_size_call) -- not -3's one GPU batch, which sent a 16 MiB -19 input to one
+# core for 6.2 s that the cards finished in 1.5.  A pipe waits for its first frame
+# before it starts a card, and one that ends sooner takes the same rule: `echo hi |
+# gzstd -19` paid the cards' start, ~2 s.  The suite zeroes the size rules
+# (GZSTD_DEBUG_GPU_MIN_BYTES=0); a batch of 128 MiB turns them back on here.
+if [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
+  ls_why=""
+  ls_env=(env GZSTD_DEBUG_GPU_MIN_BYTES=134217728)
+  ( set +o pipefail; seq 1 3000000 | head -c $((8*1048576)) > "$TMPDIR/ls.bin" )
+  # 1. A named 4 KiB at -19: the CPUs win.  At -12, -3's batch rule decides still.
+  rc=0; "${ls_env[@]}" "$GZSTD" -v -19 -f -c "$TMPDIR/small.txt" 2> "$TMPDIR/ls.err" > /dev/null || rc=$?
+  [[ $rc -eq 0 ]] || ls_why+=" [small named -19: exit $rc]"
+  grep -q '\[GPU\] input -19: the CPUs would take ~[0-9.]* s for 1 frame, the cards ~[0-9.]* s; cpu-only' \
+    "$TMPDIR/ls.err" || ls_why+=" [4 KiB -19: $(grep -m1 -o 'GPU\] input[^;]*;[^ ]* [a-z-]*' "$TMPDIR/ls.err")]"
+  rc=0; "${ls_env[@]}" "$GZSTD" -v -12 -f -c "$TMPDIR/small.txt" 2> "$TMPDIR/ls.err" > /dev/null || rc=$?
+  [[ $rc -eq 0 ]] || ls_why+=" [small named -12: exit $rc]"
+  grep -q '< one GPU batch' "$TMPDIR/ls.err" && ! grep -q '\[GPU\] input -12:' "$TMPDIR/ls.err" \
+    || ls_why+=" [4 KiB -12: not -3's rule]"
+  # 2. The suite's batch of 0 keeps this rule off too.
+  rc=0; "$GZSTD" -v -19 -f -c "$TMPDIR/small.txt" 2> "$TMPDIR/ls.err" > /dev/null || rc=$?
+  [[ $rc -eq 0 ]] || ls_why+=" [small named -19 with size gate off: exit $rc]"
+  ! grep -q '\[GPU\] input -19:' "$TMPDIR/ls.err" || ls_why+=" [a batch of 0: the rule ran]"
+  # 3. 8 MiB at -19 is one frame, ~3 s on a core: the cards win, and write it.
+  rc=0; "${ls_env[@]}" "$GZSTD" -v -19 -f -c "$TMPDIR/ls.bin" 2> "$TMPDIR/ls.err" > "$TMPDIR/ls.zst" || rc=$?
+  grep -q '\[GPU\] input -19: .*; hybrid' "$TMPDIR/ls.err" || ls_why+=" [8 MiB -19: not hybrid]"
+  [[ $rc -eq 0 ]] && "$GZSTD" -q -dc "$TMPDIR/ls.zst" | cmp -s - "$TMPDIR/ls.bin" || ls_why+=" [8 MiB -19: exit $rc or wrong bytes]"
+  # 4. A pipe that ends inside its first frame starts no card; 8 MiB starts them.
+  rc=0; cat "$TMPDIR/small.txt" | "${ls_env[@]}" "$GZSTD" -vv -19 -c 2> "$TMPDIR/ls.err" > "$TMPDIR/ls.zst" || rc=$?
+  grep -q '\[GPU\] pipe -19: .*; no GPUs' "$TMPDIR/ls.err" || ls_why+=" [4 KiB pipe: no verdict]"
+  ! grep -q 'ready, semaphore' "$TMPDIR/ls.err" || ls_why+=" [4 KiB pipe: a card started]"
+  [[ $rc -eq 0 ]] && "$GZSTD" -q -dc "$TMPDIR/ls.zst" | cmp -s - "$TMPDIR/small.txt" || ls_why+=" [4 KiB pipe: exit $rc or wrong bytes]"
+  rc=0; cat "$TMPDIR/ls.bin" | "${ls_env[@]}" "$GZSTD" -v -19 -c 2> "$TMPDIR/ls.err" > "$TMPDIR/ls.zst" || rc=$?
+  grep -q '\[GPU\] pipe -19: .*; start the GPUs' "$TMPDIR/ls.err" || ls_why+=" [8 MiB pipe: did not start them]"
+  [[ $rc -eq 0 ]] && "$GZSTD" -q -dc "$TMPDIR/ls.zst" | cmp -s - "$TMPDIR/ls.bin" || ls_why+=" [8 MiB pipe: exit $rc or wrong bytes]"
+  rm -f "$TMPDIR/ls.bin" "$TMPDIR/ls.zst" "$TMPDIR/ls.err"
+  [[ -z "$ls_why" ]] && pass "from -16 to -19 a default compress's size rule asks the gate's question" \
+    || fail "from -16 to -19 a default compress's size rule asks the gate's question" "$ls_why"
+elif has_gpu 2>/dev/null; then
+  skip_host "from -16 to -19 a default compress's size rule asks the gate's question" "libzstd before 1.5.0"
+else
+  skip "from -16 to -19 a default compress's size rule asks the gate's question" "no GPU"
+fi
+
+# --ultra RUNS ON THE GPUS IN THE LEVEL'S OWN WINDOW (v0.19.4).  A GPU frame was 16
+# MiB at most (nvCOMP's cap, kept), so -20..-22 on the cards wrote 16 MiB windows,
+# 5% larger at -22 than the CPUs' 128.  The GPU parse now takes the level's window
+# as the frame: 32 MiB at -20.  A card that cannot hold a whole frame's lists parses
+# it in tiles, the same bytes (GZSTD_DEBUG_GPU_FREE_MIB stands in for a small card's
+# free VRAM); one where nothing fits drops the stream -- a retry that lost its tile
+# went round for ever -- and the CPUs finish.  The GPU decoder takes 16 MiB frames at
+# most, so --verify checks these on the CPU pool.  --direct-stage stages the frame.
+lu_device=(env)
+lu_host_no=""
+if [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
+  lu_visible=${CUDA_VISIBLE_DEVICES-${GPU_HOST_UUIDS:-}}
+  if [[ $lu_visible =~ ^GPU-[^,]+(,GPU-[^,]+)*$ ]]; then
+    # The whole-frame control needs ~3.7 GiB of workspace, input/output slots
+    # and a context. Pick a visible card with room at the 90% stream budget.
+    lu_card=$(gpu_uuids_by_free 4608 "$lu_visible" | sed -n '1p')
+    if [[ -n $lu_card ]]; then
+      lu_device+=("CUDA_VISIBLE_DEVICES=$lu_card")
+    elif [[ -n $(gpu_uuids_by_free 0 "$lu_visible") ]]; then
+      lu_host_no="the whole-frame control needs 4608 MiB free on one visible card"
+    fi
+  fi
+fi
+if [[ -n $lu_host_no ]]; then
+  skip_host "--ultra runs on the GPUs in the level's own window, tiled where it must be" "$lu_host_no"
+elif [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
+  lu_why=""
+  ( set +o pipefail; seq 1 6000000 | head -c $((40*1048576+123)) > "$TMPDIR/lu.bin" )
+  # One stream and batch of one make the hook's budget a single frame's budget.
+  lu_gpu=(--gpu-only --ultra -20 --gpu-streams=1 --gpu-batch=1 --gpu-mem-frac=0.90)
+  # 1. A 32 MiB frame and a short tail, both from the cards' parse.
+  rc=0; "${lu_device[@]}" "$GZSTD" "${lu_gpu[@]}" -v -f -o "$TMPDIR/lu.zst" "$TMPDIR/lu.bin" 2> "$TMPDIR/lu.err" || rc=$?
+  [[ $rc -eq 0 ]] || lu_why+=" [--gpu-only -20: exit $rc]"
+  grep -q "\[ULTRA\] -20: 32 MiB frames, the level's window" "$TMPDIR/lu.err" || lu_why+=" [not 32 MiB frames]"
+  grep -q "\[GPU\] level 20: 2 of 2 GPU frames written from the cards' parse" "$TMPDIR/lu.err" \
+    || lu_why+=" [$(grep -m1 -o '\[GPU\] level 20: [0-9]* of [0-9]*' "$TMPDIR/lu.err" || echo 'no parse line')]"
+  ! grep -q 'the GPU parse takes each .* in .* tiles' "$TMPDIR/lu.err" \
+    || lu_why+=" [the whole-frame control used tiles]"
+  "$GZSTD" -q -dc "$TMPDIR/lu.zst" | cmp -s - "$TMPDIR/lu.bin" || lu_why+=" [round trip]"
+  if command -v zstd >/dev/null 2>&1; then
+    zstd -q -dc "$TMPDIR/lu.zst" | cmp -s - "$TMPDIR/lu.bin" || lu_why+=" [stock zstd round trip]"
+  fi
+  # 2. Both caps require tiles. The tail ends partway through a tile.
+  for lu_free in 3000 2200; do
+    rc=0; "${lu_device[@]}" GZSTD_DEBUG_GPU_FREE_MIB="$lu_free" "$GZSTD" "${lu_gpu[@]}" -v -f -o "$TMPDIR/lu-t.zst" \
+      "$TMPDIR/lu.bin" 2> "$TMPDIR/lu.err" || rc=$?
+    grep -q '\] the GPU parse takes each 32 MiB frame in [0-9]* MiB tiles' "$TMPDIR/lu.err" \
+      || lu_why+=" [$lu_free MiB free: no tiles]"
+    grep -q 'level 20: 2 of 2 GPU frames written from the cards' "$TMPDIR/lu.err" \
+      || lu_why+=" [$lu_free MiB free: GPU parse fell back]"
+    [[ $rc -eq 0 ]] && cmp -s "$TMPDIR/lu.zst" "$TMPDIR/lu-t.zst" \
+      || lu_why+=" [$lu_free MiB free: exit $rc or other bytes]"
+  done
+  # 3. Nothing fits: the stream is dropped, not retried for ever; the CPUs finish.
+  head -c $((2*1048576)) "$TMPDIR/lu.bin" > "$TMPDIR/lu2.bin"
+  rc=0; "${lu_device[@]}" GZSTD_DEBUG_GPU_FREE_MIB=1000 timeout --foreground -k 10 120 "$GZSTD" "${lu_gpu[@]}" -v -f \
+    -o "$TMPDIR/lu-t.zst" "$TMPDIR/lu2.bin" 2> "$TMPDIR/lu.err" || rc=$?
+  if [[ $rc -eq 124 || $rc -eq 137 ]]; then lu_why+=" [1000 MiB free: TIMED OUT, the retry did not end]"
+  else
+    [[ $rc -eq 0 ]] || lu_why+=" [1000 MiB free: exit $rc]"
+    grep -q 'skipping device' "$TMPDIR/lu.err" || lu_why+=" [1000 MiB free: the device was not skipped]"
+    "$GZSTD" -q -dc "$TMPDIR/lu-t.zst" | cmp -s - "$TMPDIR/lu2.bin" || lu_why+=" [1000 MiB free: round trip]"
+  fi
+  # 4. --verify: the CPU pool, said so; asked for the GPU's, warned.
+  rc=0; "${lu_device[@]}" "$GZSTD" "${lu_gpu[@]}" --verify -v -f -o "$TMPDIR/lu-t.zst" "$TMPDIR/lu.bin" 2> "$TMPDIR/lu.err" || rc=$?
+  grep -q '\[VERIFY\] engine: CPU .*the GPU decoder takes 16 MiB frames at most; these are 32 MiB' "$TMPDIR/lu.err" \
+    || lu_why+=" [--verify: $(grep -m1 -o '\[VERIFY\] engine: [A-Z]*' "$TMPDIR/lu.err" || echo 'no engine line')]"
+  [[ $rc -eq 0 ]] && cmp -s "$TMPDIR/lu.zst" "$TMPDIR/lu-t.zst" || lu_why+=" [--verify: exit $rc or other bytes]"
+  rc=0; "${lu_device[@]}" "$GZSTD" "${lu_gpu[@]}" --verify --verify-engine=gpu -f -o "$TMPDIR/lu-t.zst" "$TMPDIR/lu.bin" \
+    2> "$TMPDIR/lu.err" || rc=$?
+  [[ $rc -eq 0 ]] && cmp -s "$TMPDIR/lu.zst" "$TMPDIR/lu-t.zst" \
+    || lu_why+=" [--verify-engine=gpu: exit $rc or other bytes]"
+  grep -q 'warning: --verify-engine=gpu: the GPU decoder takes 16 MiB frames at most' "$TMPDIR/lu.err" \
+    || lu_why+=" [--verify-engine=gpu: not warned]"
+  # 5. --direct-stage stages the 32 MiB frames: the same bytes.
+  lu_note=""
+  if LC_ALL=C dd if="$TMPDIR/lu.bin" of=/dev/null iflag=direct bs=4096 count=1 status=none 2> "$TMPDIR/lu.err"; then
+    rc=0; "${lu_device[@]}" "$GZSTD" "${lu_gpu[@]}" --direct-stage -v -f -o "$TMPDIR/lu-t.zst" "$TMPDIR/lu.bin" \
+      2> "$TMPDIR/lu.err" || rc=$?
+    grep -q '\[DSTAGE\] .* in 32 MiB frames' "$TMPDIR/lu.err" || lu_why+=" [--direct-stage: not 32 MiB frames]"
+    [[ $rc -eq 0 ]] && cmp -s "$TMPDIR/lu.zst" "$TMPDIR/lu-t.zst" || lu_why+=" [--direct-stage: exit $rc or other bytes]"
+  elif grep -qE 'Invalid argument|Operation not supported' "$TMPDIR/lu.err"; then
+    lu_note="[--direct-stage skipped: fixture filesystem refused O_DIRECT]"
+  else
+    lu_why+=" [--direct-stage probe: $(cat "$TMPDIR/lu.err")]"
+  fi
+  rm -f "$TMPDIR/lu.bin" "$TMPDIR/lu2.bin" "$TMPDIR/lu.zst" "$TMPDIR/lu-t.zst" "$TMPDIR/lu.err"
+  [[ -z "$lu_why" ]] && pass "--ultra runs on the GPUs in the level's own window, tiled where it must be" "$lu_note" \
+    || fail "--ultra runs on the GPUs in the level's own window, tiled where it must be" "$lu_why"
+elif has_gpu 2>/dev/null; then
+  skip_host "--ultra runs on the GPUs in the level's own window, tiled where it must be" "libzstd before 1.5.0"
+else
+  skip "--ultra runs on the GPUs in the level's own window, tiled where it must be" "no GPU"
+fi
+
+# NO GPU KERNEL NEEDS MORE STACK THAN A CONTEXT STARTS WITH (v0.19.4).  CUDA gives each
+# context 1 KiB of stack a thread; the first launch of a kernel that wants more grows
+# the context's local memory for every resident thread on the card -- ~400-660 MiB on an
+# H100, taken at that launch and counted by no VRAM estimate.  The GPU parse's k_seed
+# wanted 2.5 KiB: where another process held the card, that launch failed, the error
+# was erased before anything read it, and the parse priced from seeds never written --
+# frames 18-25% larger without a word.  A composition with another process's
+# allocation cannot be staged here. cuobjdump checks the embedded cubins.
+ks_label="embedded GPU kernels use at most 1 KiB of stack"
+ks_counted=0
+if has_gpu_build && command -v cuobjdump >/dev/null 2>&1; then
+  ks_counted=1
+  ks_rc=0
+  cuobjdump -res-usage "$GZSTD" > "$TMPDIR/ks.usage" 2> "$TMPDIR/ks.err" || ks_rc=$?
+  if ! grep -q 'STACK:' "$TMPDIR/ks.usage" &&
+      ks_elf=$(cuobjdump --list-elf "$GZSTD" 2>/dev/null) &&
+      ! grep -qE '^[[:space:]]*ELF file[[:space:]]+[0-9]+:' <<< "$ks_elf" &&
+      ks_ptx=$(cuobjdump --list-ptx "$GZSTD" 2>/dev/null) &&
+      grep -qE '^[[:space:]]*PTX file[[:space:]]+[0-9]+:' <<< "$ks_ptx"; then
+    ks_counted=0
+    skip "$ks_label" "PTX-only build"
+  elif (( ks_rc != 0 )); then
+    fail "$ks_label" "cuobjdump exit $ks_rc: $(head -n 1 "$TMPDIR/ks.err")"
+  elif ks_note=$(awk '
+    /^[[:space:]]*arch[[:space:]]*=/ { arch = $NF }
+    /^[[:space:]]*Function[[:space:]]/ { fn = $2 }
+    /STACK:/ {
+      if (!match($0, /STACK:[[:space:]]*[0-9]+([[:space:]]|$)/)) { ++bad; next }
+      ++n
+      bytes = substr($0, RSTART + 6, RLENGTH - 6) + 0
+      if (bytes > 1024 && ++over <= 3)
+        note = note (over == 1 ? "" : ", ") bytes " B " arch " " substr(fn, 1, 90)
+    }
+    END {
+      if (bad) { print "unreadable STACK field in cuobjdump output"; exit 1 }
+      if (!n) { print "cuobjdump found no stack records in a GPU build"; exit 1 }
+      if (over) { print note; exit 1 }
+      print n " stack records, none over 1 KiB"
+    }' "$TMPDIR/ks.usage"); then
+    pass "$ks_label" "$ks_note"
+  else
+    fail "$ks_label" "$ks_note"
+  fi
+  rm -f "$TMPDIR/ks.usage" "$TMPDIR/ks.err"
+elif has_gpu_build; then
+  skip "$ks_label" "no cuobjdump"
+else
+  skip "$ks_label" "CPU-only build"
 fi
 
 # THE ONE-FRAME POOL TAKES THE WORKERS THE MEMORY HOLDS (v0.18.72): sized from the
@@ -18872,12 +19224,18 @@ PYEOF
   if (( bs_mid > 2 )); then
     grep -aq 'does not stage: enough CPUs' "$bs_log" || why+=" [$bs_mid CPUs]"
   fi
-  # A named level at or below the GPUs' own keeps the default and does not stage;
-  # one above it is --cpu-only before staging is asked (v0.18.72).
+  # A named level does not stage. With an older libzstd the CPU-only decision
+  # has already been made for levels above 3 when the staging rule runs.
   "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -2 -f -c "$bs_src" 2> "$bs_log" > /dev/null
   grep -aq 'does not stage: a compression level' "$bs_log" || why+=" [-2]"
+  bs_level_decline='does not stage: a compression level'
+  if [[ $la_level_backend == cpu-only ]]; then
+    bs_level_decline='does not stage: a backend was named, or implied'
+  fi
   "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -19 -f -c "$bs_src" 2> "$bs_log" > /dev/null
-  grep -aq '\[BACKEND\] -19 is above the level the GPUs compress at' "$bs_log" || why+=" [-19]"
+  grep -aq "$bs_level_decline" "$bs_log" || why+=" [-19]"
+  "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv --ultra -20 -f -c "$bs_src" 2> "$bs_log" > /dev/null
+  grep -aq "$bs_level_decline" "$bs_log" || why+=" [--ultra -20]"
   "${bs_env[@]}" taskset -c "$bs_lo" "$GZSTD" -vv -f -c "$bs_src" 2> "$bs_log" | cat > /dev/null
   grep -aq 'does not stage: the output could not be discarded' "$bs_log" || why+=" [pipe]"
   "${bs_env[@]}" GZSTD_DEBUG_AUTO_STAGE=0 taskset -c "$bs_lo" "$GZSTD" -vv -f -c "$bs_src" 2> "$bs_log" > /dev/null
@@ -26476,6 +26834,10 @@ if (( HOST_UNEXERCISABLE > 0 )); then
   else
     EXPECTED_WHY="${EXPECTED_WHY%)}, -$HOST_UNEXERCISABLE this host could not exercise)"
   fi
+fi
+if (( ! ks_counted )); then
+  EXPECTED_HERE=$((EXPECTED_HERE - 1))
+  EXPECTED_WHY+=" (embedded GPU stack check unavailable)"
 fi
 if [[ $TOTAL_RAN -ne $EXPECTED_HERE ]]; then
   printf "\n  ${C_DIM}note: expected %d on this host%s but %d ran — please update EXPECTED_TESTS.${C_RESET}\n" \

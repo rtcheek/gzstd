@@ -1,12 +1,239 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.2  
+**Covers:** v0.9.50 → v0.19.4  
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
 - **Workstation 2 (from v0.18.36):** 61 GiB RAM, 16-core / 32-thread CPU, 1× NVIDIA RTX 5090 (32 GiB VRAM, PCIe Gen5), Gen4 NVMe ~5.9 GiB/s O_DIRECT read
 
 ---
+
+
+## v0.19.4 — the GPUs compress at the level named, -4 to -22, in every GPU mode and under --tar: smaller than the CPUs' output to -16, 1.5-2.5 times as fast from -16, and --ultra in its own window, 128 MiB frames at -22, 12 times as fast as the CPUs at 0.3% larger; every level is hybrid by default; --gpu-only starts only the cards an input repays; a --hybrid run from -16 keeps its CPUs off the frames the cards would finish first
+
+ROADMAP 51 asked for every zstd level on the cards.  Until now they had one policy, gzenc.cu's,
+about -3's ratio, so 50(a) sent a named level above 3 to the CPUs and a forced --gpu-only or --hybrid
+wrote -3's frames whatever level was named.  With the levels on the cards, the owner reversed 50(a)
+for every level (below), and opened an audit of every rule the nvCOMP years left (ROADMAP 52): its first
+casualty was the 16 MiB GPU frame, which had kept --ultra's window off the cards.
+
+- **The GPUs compress -4 to -22 at the level named** (gzlv.cu).  The card finds the matches and
+  parses each frame; the host writes it with ZSTD_compressSequences at that level, so libzstd's own
+  block splitting and entropy stage make the frame and any zstd decodes it.  Two families: the lazy
+  (4-15) and the optimal (16-22: a k=8, k=4 and k=3 match finder, then a two-pass price DP), brought
+  in from the E3/E4 and E9 prototypes.  Repeated offsets are resolved into repcodes at every level:
+  libzstd's automatic resolution starts only at -10, and without it the frames were 10.8% larger at -4
+  and 10.4% at -9.  Needs libzstd 1.5.0 (before it, the GPUs compress at a fixed -3 and -v says so);
+  before 1.5.4 its blocks are a fixed 128 KiB, which is all those releases accept.  Levels 1, 2 and
+  --fast=N stay on gzenc: -3's ratio, at least as small as the level asked, at the GPU path's floor of
+  start-up and PCIe.
+  - **MEASURED**, 8-H100 server, 128 cores, a cached 4 GiB tar of /usr, two rotated rounds, wall s,
+    --cpu-only / --gpu-only / --hybrid, and the GPUs' output against the CPUs' at that level:
+
+    | level | --cpu-only | --gpu-only | --hybrid | GPU size |
+    |---|---|---|---|---|
+    | -6 | 1.34-1.40 | 3.33-3.40 | 1.05-1.32 (stayed on the CPUs) | 6.8% smaller |
+    | -12 | 3.01-3.50 | 3.48-3.56 | 2.88-2.96 (stayed on the CPUs) | 2.8% smaller |
+    | -16 | 7.80-8.07 | 5.40-5.42 | 5.17 | 0.5% smaller |
+    | -19 | 15.22-15.93 | 6.14-6.28 | 6.10-6.31 | 0.26% larger |
+
+    The GPUs' -6 is smaller than the CPUs' -12.  --ultra -22 on 768 MiB was 3.4-3.8 s against 66.8 and
+    5% larger while a GPU frame stopped at 16 MiB; in the level's own window (below), 0.44% larger.
+  - **Against the zstd 1.6.0 command line** (zstd -T0, the same tar, 256 threads): zstd -6 2.56 s at
+    ratio 2.476, the GPUs' -6 3.3 s at 2.658; zstd -12 4.36 s at 2.631, the GPUs' -12 3.5 s at 2.689;
+    zstd -16 10.05 s at 2.688, the GPUs' 5.4 s at 2.674; zstd -19 23.22 s at 2.843, the GPUs' 6.2 s at
+    2.775 (zstd's one frame keeps its whole window; gzstd's frames are independent).  gzstd -d of
+    gzstd's output 0.43-0.47 s against zstd -d's 2.9-3.4.  Every output, both tools' at every level,
+    decoded byte-exact with both.
+  - **Every mode**: --gpu-only, --hybrid, --gds-only, --direct-stage, each with and without --tar, at
+    -4, -9, -16, -19 and --ultra -22, 90 runs of 768 MiB: every one exit 0 and byte-exact through zstd
+    -d and gzstd --gpu-only -d.  The bytes do not depend on the card, stream or batch (two runs
+    compared at -6 and -19; Sol's kernel changes below were held to them at 4-22 on four inputs).  The
+    frames stay on the host unless something reads them on the card (--gds-only's pack, the GPU verify):
+    written there, sent up and read straight back, they crossed the bus twice for nothing.
+  - **Where the time goes** (CUDA events, one H100, per 100 MB): -6 31 ms on the card, -16 193, -19
+    256, -22 343.  From -16 the kernels are the limit: at -19 match finding 105 ms, the DP's passes 38
+    and 111.
+- **A GPU compress from -4 starts only the cards its input repays** (--gpu-only, and --hybrid of a file
+  of known size).  A card takes ~0.8 s to start (cuInit, its context, its buffers) and parses ~2 GB/s at
+  4-15, 0.5 at -16, 0.27 at -19 and 0.22 at -22 end to end, so about the square root of input / (rate x
+  0.8 s) cards finish soonest; -v names the count and why, and the rest are masked before CUDA starts.
+  MEASURED, the same tar, --gpu-only, wall s, cards 1 / 2 / 3 / 4 / 5 / 6 / 8: -16 - / 6.01 / 5.64 /
+  5.81-6.02 / - / - / 7.24 (the rule: 3; it took all 8); -19 - / 7.35 / - / 6.27-6.69 / 6.63 / 6.80 /
+  7.76 (4); -22 4 cards 7.01, 6 7.48, 8 8.09 (5).  On six streams (below), -6 cards 1 / 2 / 3: 3.22-3.64
+  / 3.07-3.28 / 3.81-3.91 (2), -12 3.68-3.80 / 3.44-3.48 / 3.73-3.86 (2); 16 GiB at -6, cards 2 / 3 / 5:
+  5.89-6.18 / 5.82-6.01 / 7.11-8.98 (3).  (--cpu-only there: 3.02 s.  The CPUs of this host beat the
+  cards at -6 at any size.)
+- **Levels 4-15 take six GPU streams.**  A card parses -6 at ~3 GB/s, and each 16 MiB frame then takes
+  the host ~40 ms to write, so a card needs about ten frames writing at once to keep up -- and a stream
+  holds a batch of 4.  MEASURED, the same tar, three rotated rounds, mean wall s, 4 / 6 streams: -6 one
+  card 3.80 / 3.17, two 3.48 / 3.21; -9 one 3.83 / 3.33; -12 two 3.59 / 3.36; two streams, one card, -6:
+  5.35.  On 16 GiB one card's batches then run at 3.1 GB/s, its kernels' rate.  From -16 the parse is the
+  limit and two streams are as fast as four or faster (-16 on three cards 5.74 / 6.06).
+- **A --hybrid run from -16 keeps its CPU workers off the frames the cards would finish first.**  A CPU
+  frame there takes 2 s at -16, 6.3 at -19 and 9.4 at -22, and the CPUs took them while the cards were
+  starting, then the run waited on its slowest CPU frames: hybrid -19 took 15.7 s on the tar and 8.54 on
+  768 MiB, against 6.6 and 3.2 on the cards alone.  A CPU worker now takes a frame only while the cards'
+  start-up plus the frames left at their rate exceed two CPU frames' time (the larger of a per-level
+  prior, the measured mean and the oldest frame still running), so the CPUs take the head start and the
+  tail the cards cannot cover, and none from the middle.  Now -19 6.1-6.3 s and 3.1-3.3, the cards
+  alone's; -16 5.2, beside --gpu-only's 5.4 and --cpu-only's 7.8-8.1.  With no card coming the gate
+  opens and -vv says why: the last GPU worker retired, the GPUs' start-up was given up on, no GPU was
+  ready in 5 s, or frames waited and the GPUs finished none.  Every failure tried -- every card's bringup
+  refused, one card's, a fault after 0 and after 1 frames, the VRAM reserve or every bringup allocation
+  refused, a refused launch, no GPU visible, a hang at bringup, context creation or release, a fixed
+  --cpu-share, input from a pipe -- exits 0 byte-exact.  Adaptive --hybrid only: --cpu-share's fixed
+  split is the user's.
+- **--ultra runs on the GPUs in the level's own window** (ROADMAP 52(a), with Codex Astra): a GPU frame
+  was 16 MiB at most, nvCOMP's cap, kept by every GPU path, so -20 to -22 on the cards wrote 16 MiB
+  windows, 5% larger at -22 than the CPUs' 128.  The parse now takes the window as its frame: -20 32 MiB,
+  -21 64, -22 128.  Distances past 2^24 ride in the same 20-byte DP node (an explicit match's distance
+  stored as the repcode it becomes); the sequence offsets' 32-bit scan refuses a batch that could
+  overflow it.  gz_gpu_frame_cap asks gzlv (gzlv_frame_max, no CUDA call) and every GPU path cuts the
+  window's frame: --gpu-only, --hybrid, --gds-only (cuFile posix=0: peer-to-peer at 128 MiB), --direct-
+  stage, --tar.  --verify checks those frames on the CPU pool, since the GPU decoder takes 16 MiB frames
+  at most (asked for, --verify-engine=gpu warns).
+  - **77 bytes a position less, at every level from -16** (byte-identical at 4-22, 2-7% faster from
+    -16): the k=8 walk writes into the candidate lists in place, its frontier gone, and the dead sort
+    inputs hold the segment scan.  -22 at 128 MiB: 24.4 GiB a stream at batch 1, now 14.8.
+  - **A card that cannot hold a frame's lists parses it in tiles**: the whole frame sorted once, each
+    position finding its sorted rank through an inverse permutation, the lists built a tile at a time.
+    The same matches, the same bytes (21 cases, levels 16-22, tiles 8-32 MiB), in a third of the memory
+    at 1.4-1.7 times the parse: -22 at 128 MiB 14.8 GiB 3.6 s whole, 6.2 GiB 5.2 s in 32 MiB tiles, 5.2
+    GiB 6.1 s in 16.  A stream sizes the whole frame first, then the largest tile whose batch 1 fits;
+    a failed allocation steps to a smaller tile before the stream is dropped.  With 9.3 GiB of an H100
+    free (an 11 GiB card's share), -22 ran one stream in 16 MiB tiles, 7.4 s for 768 MiB, same bytes.
+  - **MEASURED**, 8-H100 server, a cached tar of /usr, wall s:
+
+    | input | --cpu-only (128 cores) | GPUs | GPU size |
+    |---|---|---|---|
+    | 768 MiB, -20 | | 3.1, one card | 271,125,500 |
+    | 768 MiB, -21 | | 3.6, one card | 266,592,836 |
+    | 768 MiB, -22 | 65, 263,521,852 | 4.0 one card, 2.9 default on four | 264,677,484 (+0.44%) |
+    | 4 GiB, -22 | 77.9, 1,429,942,942 | 15.1 / 9.8 / 6.6 on 1 / 2 / 4 cards; default on four 6.3-6.4 | 1,434,141,260 (+0.29%) |
+
+    Stock zstd -T0 --ultra -22, one frame: 4 GiB in 284.9 s, 1,394,209,744 bytes (2.8% smaller than the
+    cards', 45 times as long as four of them).  Every output above decoded byte-exact by zstd.
+- **The GPU parse finds fixed-width records** (Codex Astra): on highly regular data the cards wrote
+  2-3 times the CPUs' size from -19 (seq's output, 40 MiB: -19 1,223,837 bytes against libzstd's
+  566,074, -22 1,297,539 against 391,599), and -20's larger window came out larger than -19.  The match
+  walk stops at 256 candidates, and a local price cannot see a block's literal stream collapsing to one
+  symbol.  A warp a segment now looks for records of 4-8 bytes copied from one distance but for one
+  column, verifies every byte, and the writer encodes such a frame a second way, keeping the smaller:
+  seq -19 250,460, -22 125,335 (a third of libzstd's); seq -w -22 52,969 against 146,312.  Data it does
+  not match is untouched: a tar byte-identical at every level, the same speed.  Not every regular input
+  is a record: every 7th integer, one per line, is still 33-45% larger on the cards (ROADMAP 52); a CSV
+  of log lines was 0.2-1.7% smaller on the cards already.
+- **Every level is hybrid by default** (50(a) reversed, the owner's call, -4 to -19 first and then
+  --ultra): a named level keeps the default, as -3 does, and hybrid's own measures decide whether the
+  cards start.  Only a libzstd older than 1.5.0, where the GPUs write -3's frames, keeps it on the CPUs.
+  MEASURED, 8-H100 server, 768 MiB of a /usr tar, default / --cpu-only, wall s, two rotated rounds: on 8
+  CPUs -16 2.60-2.61 / 17.84-18.03, -19 4.01-4.03 / 33.78-34.01; on 32 CPUs -16 2.51-2.68 / 5.03-5.08, -19
+  3.64-4.07 / 9.54-9.77 (one of the two cards then busy with another user's work: 3.0 s on two idle ones);
+  on 128 cores -16 stays on the CPUs (2.52 s, --hybrid 2.71), -19 3.26, --ultra -22 2.9 on four cards
+  (65).  A 4 GiB tar at -6 and -12 stays on the CPUs as hybrid (1.42-1.45 / 1.32-1.51 s, 2.98-3.27 /
+  2.76-2.98), as the table above has it.
+  - **From -16 the size rule of a default compress asks the gate's question** of the whole job: does the
+    CPU path finish first -- its rounds of frames over its workers at one core's rate, zstd's own workers
+    inside a lone frame, the last wave's slowest frame -- or the cards, their start and exit and their
+    parse at the planner's count.  -3's rules (one GPU batch, 128 MiB; frames fewer than the CPU workers)
+    sent one 16 MiB frame at -19 to one core for 6.18 s that the cards finished in 1.28-1.45.  Now, 128
+    cores, default wall s: -16 stays on the CPUs to 768 MiB (8 MiB 0.74, 64 MiB 1.53); -17 8 MiB 1.41
+    (--cpu-only 1.70); -19 1 MiB 0.15 on the CPUs, 8 MiB 1.35, 16 MiB 1.36, 64 MiB 1.51 (--cpu-only 2.96 /
+    7.65 / 7.91).  -v prints both estimates.  -4 to -15 keep -3's rules, where hybrid's start-up price
+    already holds the cards off an input either would move (ROADMAP 52).  To -22, an --ultra frame
+    measured as the window it will be: -22 4 KiB 0.01 s and 1 MiB 0.15 on the CPUs, 8 MiB 2.0 and 64
+    MiB 2.1 on the cards; -20 the same split.
+  - **A pipe from -16 waits for its first frame before it starts a card**: the gate starts the cards at
+    once, so `echo hi | gzstd -19` paid their start, 1.64 s, and 1 MiB 2.16 against 0.16 on one core.  A
+    pipe that ends inside its first frame takes the same rule at one core a frame (the hybrid pool's): now
+    0.03 s and 0.17, and 8 MiB at -19 starts them (1.72-2.20 s, --cpu-only 3.14-3.23).  And the gate prices
+    the frame on offer at its own length, a short last frame no longer a whole one.  A GPU fault on a
+    default -19 pipe now exits 5, as on any pipe whose cards engage (-3's too): a pipe cannot be rebuilt.
+- **A stream's host staging is pinned by registration**, not cudaHostAlloc, which holds a lock in the
+  driver that every other card's context creation waits on.  MEASURED, 8 H100s: a context took 1065 ms
+  beside a thread pinning 256 MiB at a time, 138 ms alone; 8 cards at -19 came up over 5.4 s, the last
+  two after the work was gone.  2 MiB-aligned, faulted in with ordinary writes, then registered: 23.6 ms
+  for 256 MiB against 187.7, a context beside it 241 ms.
+- **Fixed, older than this release: a decode of frames over 16 MiB printed a three-line warning under -q**
+  ("first frame decompresses to 128 MiB (GPU max: 16 MiB) ... Falling back to CPU-only decompression"):
+  it was shown at every verbosity, and every --ultra file has such frames, the CPUs' as before and now
+  the cards'.  A warning under --gpu-only, which it overrides; a -v note otherwise.
+- **Fixed, older than this release:** a stream whose buffers were rebuilt (bringup's halve-until-it-fits
+  retry) lost its ownership of --gds-only's peer-to-peer pack, so the retried stream came back without
+  the pack buffer.  StreamCtx's reset now keeps it, as it keeps the stream and checksum handles.
+- **Review: Sol, four rounds.**  The first, on the new code's failure paths: a frame writer's exception
+  now reaches its batch after every writer is joined; a failed finish clears its stream; error paths
+  synchronize before a buffer is freed; the VRAM and pinned ledgers reserve before they allocate.  The
+  second rebuilt the hybrid gate on one count of GPU workers yet to retire, and found its frames-left
+  estimate reset every scheduler tick.  The third, on speed: the DP probes one word per repcode and
+  extends only on a hit (its passes 4-7% shorter at -16 to -22, bytes unchanged); the host block splitter
+  makes one pass over its histograms (40-58% less splitter time); levels with a 4-byte minimum match no
+  longer allocate HC3's buffer.  Its HC3 rewrite, reading both ends from the source in place of the
+  gathered prefixes, was 4.5% slower at -19 and -22 (match finding 105 -> 110 ms per 100 MB) and was
+  not kept.  The fourth, on --ultra and every level's hybrid default: a pipe priced the cards it might
+  start at the provisional count of eight before the GPUs were counted, so a one-card host priced eight
+  (the mask's count, or the driver's device files, now); the pipe's price waits on the producer's
+  second block, woken by it, not polled; the --verify pool sized its queue for 16 MiB frames where
+  --ultra's are 32-128 MiB; a one-card --gpu-only input wide enough for six streams required them at
+  -20 to -22 as at -4 to -15, so a small card fell to two; the record runs are skipped before libzstd
+  1.5.4, which takes only full 128 KiB blocks ahead of the last (MEASURED against 1.5.1: without the
+  gate libzstd refused every frame the cards parsed, a --gpu-only -19 writing 0 of 3 from them, all on
+  the CPU; with it 3 of 3, decoded by zstd 1.5.1); and the suite's level cells read the backend from
+  the startup line, not a GPU-free absence.  Its second turn, on the fix below, found no path left
+  where a failed launch goes unread; it added a last-error read ahead of each CUB call, so a failed
+  launch reports itself and not CUB's invalid device ordinal, and made the stack cell fail a cuobjdump
+  that exits nonzero after a partial report.
+- **Two --ultra compresses on one card: one wrote frames 18-25% larger, without a word.**  The GPU
+  parse's seed kernel built its 1,544-byte table on the stack, past the 1 KiB a CUDA context starts
+  with, so its first launch grew the context's local memory by ~400-660 MiB on an H100, counted by no
+  VRAM estimate.  Where another process held that memory the launch failed, and the next
+  cudaFuncSetAttribute, ahead of every DP launch, erased the error (MEASURED: the only one of 16
+  runtime calls tried that clears a launch's pending error); the DP priced from seeds never written.
+  MEASURED, two default --ultra -22 runs of 384 MiB on one 94 GB card with 74 GiB held: one of the
+  two 144,003,926 bytes against 115,257,693, every round, or rebuilt on the CPUs in 63-71 s where the
+  card takes 6.  The seed is built in shared memory now (no stack, the same bytes at every level), the
+  DP collects any pending error before it sets an attribute, and the parse clears the thread's last
+  error on entry and on failure, since CUB reads a stale one as its own and its retry failed invalid
+  device ordinal.  Six rounds on two cards since: both runs 115,257,693 bytes, on the GPU, 5.9-6.6 s.
+  A new cell reads every kernel's stack from the binary (cuobjdump) and fails one over 1 KiB.
+- **GPU extract, settled: the CPUs win, at every CPU count, on real data.**  A 4 GiB tar at ratio 2.4:
+  -d --cpu-only 0.35-0.54 s, --gpu-only 1.52-1.57, the default 0.32-0.59; the extract into tmpfs
+  1.62-1.99 / 2.89-3.36 / 1.63-1.91.  16 GiB at 8 CPUs: 1.81-1.83 / 2.29-2.57 (two cards; four
+  3.57-3.63) / 1.85-1.88; at every CPU 0.71 / 2.06-2.08 / 0.71-0.85.  Past start-up two cards decode ~13
+  GB/s against 9.4 for 8 cores and 24 for all of them: a crossover near 35 GB at 8 CPUs and none from 32.
+  The default stays on the CPUs, correctly.
+- **CUDA's start-up is the driver's.**  cuInit takes ~0.9 s, 0.53 of it in one resource-manager ioctl and
+  0.22 in another (strace), plus ~0.3 s a visible card; contexts ~0.15-0.3 s each, serialized in the
+  driver.  Persistence mode does not change it (the server's one persistent card: 0.83-0.91 s, the others
+  0.89).  Exit costs ~0.27 s of address-space teardown, as --cpu-only's, plus ~0.14 s a card; resetting
+  the cards in parallel first does not help (the driver serializes that too: 3 cards 0.63 s plain against
+  0.34 + 0.36).  What gzstd controls: --gpu-only masks the cards it will not use before cuInit, and
+  --hybrid hides start-up behind the CPUs.
+- **Tests:** a section, GPU compression at the level named: every frame of -4, -9, -16 and -19 from the
+  cards' parse, decoded by zstd and gzstd; the verified path writes the default's bytes, and a --tar
+  round trip; and --hybrid -19 with no card coming, four ways (every bringup failing, no GPU, a hung
+  bringup, a held pipe), each asserted by the line that names what opened the gate -- mutation-tested
+  against four mutants of the gate, each caught.  644 -> 647, -e 1008 -> 1011.  Then the level-above-3
+  cell pins --ultra alone (and -4 to -19 not kept off, --tar and --calibrate too), and a cell for the size
+  rule from -16: a 4 KiB input on the CPUs and 8 MiB hybrid by its own line, -12 still -3's rule, the
+  suite's batch of 0 keeping it off, a 4 KiB pipe starting no card and an 8 MiB one starting them --
+  mutation-tested, the old rule and none at all, the size rule off and the pipe's wait gone, each caught.
+  647 -> 648, -e 1011 -> 1012.  Then that cell pins every named level hybrid, --ultra too, by the
+  backend its startup line names (the build before it caught), and a cell for --ultra on the cards, on
+  a card with 4.5 GiB free: 40 MiB at -20 from the cards' parse, no tiles in the whole-frame control,
+  the same bytes in tiles at 3000 and 2200 MiB free (GZSTD_DEBUG_GPU_FREE_MIB, a new hook, caps the
+  free VRAM the compress worker sees), stock zstd decoding them, a stream dropped and the CPUs finishing
+  at 1000, --verify on the CPU pool and its warning, --direct-stage's 32 MiB frames the same bytes where
+  the filesystem takes O_DIRECT -- mutation-tested, the tile lost across a retry (exit 5) and the verify
+  fallback gone, each caught.  648 -> 649, -e 1012 -> 1013.  And a cell that reads every kernel's stack
+  from the binary, failing one over the 1 KiB a context starts with (the build before the seed's fix
+  caught, k_seed at 2,520 bytes).  649 -> 650, -e 1013 -> 1014.  The two pipe-gate cells (the default's
+  and --adapt's) fed two -19 workers to see the sampler say the CPU pool fell behind; from -4 the CPU gate
+  holds a pipe's frames and its own wait decides, and when it started the cards it said nothing, so both
+  failed with no decision to read.  The wait now says so at -v (a frame and more read -> start the GPUs),
+  the sampler's arms run at -3, where it still decides, and a -19 arm asserts the wait -- the build
+  before it caught.
 
 
 ## v0.19.3 — a parallel --tar extract's partitions each prefetch their share of the decode pool's frames, so its files finish together, --cpu-only 20% faster at 32 CPUs; --gpu-only takes two GPUs at most; a --gpu-only --tar decode counts its GPUs before CUDA starts; an input after every selected GPU was retired decodes on the CPU instead of exiting 2

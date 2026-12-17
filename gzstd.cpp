@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.3";
+static constexpr const char * GZSTD_VERSION = "0.19.4";
 //
 // Architecture overview:
 //
@@ -198,6 +198,7 @@ static int gz_try_pool(std::vector<std::thread> & v, int n, F && start)
  #include <cuda_runtime.h>
  #include "gzenc.h"      // gzstd's own GPU zstd encoder (gzenc.cu, v0.18.74)
  #include "gzdec.h"      // gzstd's own GPU zstd decoder (gzdec.cu, v0.18.75)
+ #include "gzlv.h"       // the GPUs' levels 4-22: the card parses, libzstd writes (gzlv.cu, v0.19.4)
 
 /*======================================================================
  THE OLDEST GPU THIS BUILD RUNS ON (v0.17.77; Pascal 6.1 since v0.19.0)
@@ -2765,6 +2766,39 @@ static const size_t SINGLE_FRAME_STREAM_MIN = size_t(256) * ONE_MIB;
 // references it from CPU-visible code (dead branch when cpu_only, but it must
 // compile), and v0.14.81 broke USE_NVCOMP=OFF builds by guarding it.
 static const size_t GPU_SUBCHUNK_MAX = size_t(16) * ONE_MIB;
+// The zstd level gzenc.cu's fixed-policy frames compare with (within 1.6% and 0.2%
+// of zstd -3's ratio, v0.18.74; nvCOMP's sat between -1 and -3).  A level above it
+// runs on the GPUs as gzlv.cu (v0.19.4), and a level named above it keeps the
+// default hybrid -- off the GPUs only with a libzstd older than 1.5.0 (ROADMAP
+// 50(a), apply_backend_defaults).
+static constexpr int GZ_GPU_LEVEL_EQUIV = 3;
+#ifdef GZSTD_GPU
+// What one card parses at a level above 3 (gzlv.cu), GB/s.  MEASURED, one H100,
+// --gpu-only on a cached 768 MiB file, startup taken out: 0.5 at 16, 0.27 at 19; 17,
+// 18 and 20-22 placed between and past them.  At 4-15, ~1.0 on two streams; on the
+// six they now take, one card's batches ran at 3.1 GB/s at -6 (16 GiB), its kernels'
+// rate, and 2.0 is the planner's fit: MEASURED, 8-H100 server, --gpu-only, two
+// rotated rounds, wall s, a 16 GiB tar at -6, cards 2 / 3 / 5: 5.89-6.18 / 5.82-6.01
+// / 7.11-8.98 (1.0 picked 5; 2.0 picks 3); 4 GiB at -6, cards 1 / 2 / 3: 3.22-3.64 /
+// 3.07-3.28 / 3.81-3.91, at -12 3.68-3.80 / 3.44-3.48 / 3.73-3.86 (2.0 picks 2).
+// The device planner and the hybrid's CPU gate (HybridSched::arm_lv_gate, from 16)
+// both read it.
+static inline double gz_lv_card_gbs(int level)
+{
+  return level <= 15 ? 2.0 : level == 16 ? 0.5 : level == 17 ? 0.4
+       : level == 18 ? 0.33 : level == 19 ? 0.27 : 0.22;
+}
+// What one CPU core compresses at a level from 16, MiB/s: MEASURED, zstd -T1, a
+// 16 MiB frame of a /usr tar (re-measured v0.19.4: -16 8.69, -19 2.72 MB/s; and
+// below, for the record, -4 153, -6 77.6, -9 53.9, -12 25.7, -15 10.7).  The
+// hybrid's CPU gate (HybridSched::arm_lv_gate) and the size rule of a default
+// compress (gz_lv_size_call) read it.
+static inline double gz_lv_core_mibs(int level)
+{
+  static const double r[] = { 8.1, 4.6, 3.7, 2.5, 2.0, 2.0, 1.7 };   // -16 .. -22
+  return r[std::min(22, std::max(16, level)) - 16];
+}
+#endif
 // --direct-stage, plain file: O_DIRECT readers filling the pinned pool ahead of
 // the GPU (dstage_read_plain); --read-threads overrides, for a striped array.
 // TWO IS THE DOUBLE BUFFER: one large read in flight while the other hands its
@@ -3276,6 +3310,28 @@ struct Options {
   bool tar_dest_set = false;             // -C/--directory was typed (refused without --tar)
 };
 
+// THE GPU FRAME (v0.19.4): 16 MiB at most (GPU_SUBCHUNK_MAX -- nvCOMP's per-chunk cap,
+// kept by gzenc, gzdec and gzlv: ROADMAP 52(a)), except an --ultra compress the GPU
+// parse serves in the level's own window (gzlv_frame_max): -20 32 MiB, -21 64, -22
+// 128, the frames a --cpu-only --ultra run makes.  Every GPU path: --gds-only and
+// --direct-stage size their staging to the frame (measured byte-identical to the
+// ordinary path's at -20 and -22, --tar and --verify too).  Asked before
+// any device starts (gzlv_frame_max makes no CUDA call).  Outside #ifdef GZSTD_GPU:
+// the --verify pool's sizing, shared code, reads it.
+static int ultra_window_log(int level, bool ultra);   // defined below
+static size_t gz_gpu_frame_cap(const Options & opt)
+{
+#ifdef GZSTD_GPU
+  if (opt.mode == Mode::COMPRESS && opt.ultra && opt.level >= 20) {
+    const int wlog = ultra_window_log(opt.level, opt.ultra);
+    const size_t lv_max = wlog > 24 && wlog <= 27 ? gzlv_frame_max(opt.level) : 0;
+    if (lv_max > GPU_SUBCHUNK_MAX) return std::min(size_t(1) << wlog, lv_max);
+  }
+#else
+  (void)opt;
+#endif
+  return GPU_SUBCHUNK_MAX;
+}
 // DECLARED HERE, OUTSIDE #ifdef GZSTD_GPU, BECAUSE ITS READERS ARE.  The two
 // setters are GPU-only, but the rebuild driver that reports the cause is shared
 // code compiled in both configurations -- putting these beside the other GDS
@@ -4746,9 +4802,8 @@ static void print_help()
 "                      frame (--sliding-window, CPU only); slow, 8+ GiB\n"
 "\n"
 "Backend (auto is RUNTIME-DEPENDENT: small inputs and warm regular-file\n"
-"decompress go cpu-only; a compression level named above 3 goes\n"
-"cpu-only (the GPUs compress at one fixed level, about -3); otherwise\n"
-"hybrid.\n"
+"decompress go cpu-only; otherwise hybrid, at the level named, --ultra\n"
+"too.\n"
 "--adapt may override from the measured per-machine profile):\n"
 "  --cpu-only          CPU multithreaded, no GPU\n"
 "  --gpu-only          GPU only; CPU still rescues/rebuilds on failure\n"
@@ -5790,7 +5845,8 @@ static void print_help_long()
 "\n"
 "  --ultra\n"
 "     Enable ultra levels.  Sets a large window (32-128 MiB depending\n"
-"     on level) which can blow RAM budgets with many threads.\n"
+"     on level) which can blow RAM budgets with many threads.  Each\n"
+"     frame grows to the window, on the GPUs (v0.19.4) as on the CPUs.\n"
 "\n"
 "  --max (v0.18.72; zstd 1.5.7's)\n"
 "     Maximum compression, as zstd's: every search parameter at its\n"
@@ -5813,15 +5869,31 @@ static void print_help_long()
 "gzstd picks a backend automatically based on hardware and operation:\n"
 "  * no GPU:                                  --cpu-only\n"
 "  * compress, decompress and -t, GPU present: --hybrid (CPU + GPU)\n"
-"  * compress at a named level above 3:        --cpu-only (v0.18.72)\n"
 "  * inputs too small to fill one GPU batch:  --cpu-only\n"
 "\n"
-"A LEVEL ABOVE 3 COMPRESSES ON THE CPUS.  The GPUs compress at one\n"
-"fixed level, between -1 and -3 in ratio, so at -19 their frames are\n"
-"-3's while the CPU's level-19 frames set the wall clock: measured on\n"
-"128 cores and 8 H100s, hybrid -19 was 12-14 s and 4.37 GB, --cpu-only\n"
-"-19 20-30 s and 3.71 GB, and --cpu-only -3 2.7 s and 4.22 GB.  --hybrid,\n"
-"--gpu-only or a GPU tuning flag (below) uses the GPUs at any level.\n"
+"-4 TO -22 ARE HYBRID BY DEFAULT, AS -3 IS (v0.19.4; v0.18.72-v0.19.3\n"
+"ran them on the CPUs).  The GPUs compress at the level named, -4 to\n"
+"-22: the cards find the matches and parse each frame, and libzstd\n"
+"writes the frame at that level, so any zstd decodes it (-1 to -3:\n"
+"gzstd's own GPU encoder, about -3's ratio).  Hybrid starts them only\n"
+"where they pay; from -16, an input the CPUs would finish first (a few\n"
+"frames on many cores: -v gives both estimates) stays on the CPUs.\n"
+"Measured on 128 cores and 8 H100s, a 4 GiB tar, --cpu-only /\n"
+"--gpu-only / --hybrid, s: -6 1.3-1.4 / 3.3-3.4 / 1.1-1.3 (the GPUs'\n"
+"output 6.8% smaller, smaller than the CPUs' -12); -12 3.0-3.5 /\n"
+"3.5-3.6 / 2.9-3.0 (2.8% smaller); -16 7.8-8.1 / 5.4 / 5.2 (0.5%\n"
+"smaller); -19 15.2-15.9 / 6.1-6.3 / 6.1-6.3 (0.3% larger).  --hybrid\n"
+"stayed on the CPUs at -6 and -12, where they were faster.  About\n"
+"1.5-2 s of each GPU run is CUDA's own start-up, which a larger input\n"
+"repays; --gpu-only starts only the cards the input repays (-v names\n"
+"them).  --ultra (-20 to -22) runs on the GPUs in the level's own\n"
+"window, frames of 32-128 MiB; a card that cannot hold a whole frame's\n"
+"matches parses it in tiles, the same bytes, slower.  At -22, the 4\n"
+"GiB tar: --cpu-only 78 s, --hybrid on four cards 6.3-6.4 s and 0.3%\n"
+"larger (stock zstd -T0, one frame: 285 s, 2.8% smaller).  Some\n"
+"highly regular data still comes out larger on the cards from -16\n"
+"(every 7th integer, one per line: a third larger); --cpu-only keeps\n"
+"the CPUs' ratio.\n"
 "\n"
 "HYBRID DECIDES FOR ITSELF WHETHER THE GPUS ARE WORTH STARTING.  The\n"
 "CPU workers start at once.  A background thread measures how fast\n"
@@ -6086,9 +6158,10 @@ static void print_help_long()
 "     --tar (v0.18.34), sources that reach 16 GiB between them within the\n"
 "     first 4,096 entries -- PCIe Gen4 or newer, and no option that names a\n"
 "     backend, tunes the GPU or hybrid, or sets a compression level or zstd\n"
-"     parameter (the GPU has one fixed level).  Inputs must be regular and\n"
-"     accept O_DIRECT.  --verify, --keep-going, --no-check, --chunk-size,\n"
-"     --mmap=on, --no-direct-read and calibration keep the ordinary path.\n"
+"     parameter (staging was measured at the default level).  Inputs\n"
+"     must be regular and accept O_DIRECT.  --verify, --keep-going,\n"
+"     --no-check, --chunk-size, --mmap=on, --no-direct-read and\n"
+"     calibration keep the ordinary path.\n"
 "     Several inputs and --tar stage since v0.18.34: 4 CPUs, two 64 GiB\n"
 "     inputs 31.8-32.0 s against hybrid's 39.5-43.2; a 64 GiB --tar\n"
 "     17.6-17.8 against 24.3-25.5.  Hybrid\n"
@@ -12157,15 +12230,20 @@ static uint64_t known_input_size(const Options & opt, FILE * in)
 // which is how the suite keeps exercising the GPU paths on small fixtures.  Test
 // hook only, same shape as GZSTD_DEBUG_ADAPT_SAVE_MIN_MS.
 // The frame the gate measures a batch in.  Clamp the chunk to the GPU's real
-// per-subchunk ceiling: compress_gpu hard-clamps chosen_mib to GPU_SUBCHUNK_MAX
+// per-subchunk ceiling: compress_gpu hard-clamps chosen_mib to gz_gpu_frame_cap
 // (a larger host chunk would overflow the device input slot), so --chunk-size=256
 // does NOT give the GPU 256 MiB frames — it still gets 16.  Sizing the gate off
 // the unclamped request made the bound 16x the geometry the run would actually
 // use, and routed inputs the GPU could easily have filled to the CPU instead.
+// --ultra's frame is its window where the run will cut one (compress_gpu raises an
+// unset chunk to it, v0.19.4): measured in 16 MiB, a 4 GiB -22 input was 256 frames
+// to the size rule where the run makes 32.
+static size_t ultra_min_chunk_mib(int level, bool ultra);   // defined below
 static uint64_t gpu_gate_frame_bytes(const Options & opt)
 {
-  return std::min<uint64_t>(std::max<size_t>(1, opt.chunk_mib),
-                            GPU_SUBCHUNK_MAX / ONE_MIB) * 1024 * 1024;
+  size_t mib = std::max<size_t>(1, opt.chunk_mib);
+  if (!opt.chunk_user_set && opt.ultra) mib = std::max(mib, ultra_min_chunk_mib(opt.level, opt.ultra));
+  return std::min<uint64_t>(mib, gz_gpu_frame_cap(opt) / ONE_MIB) * 1024 * 1024;
 }
 static uint64_t gpu_min_useful_bytes(const Options & opt)
 {
@@ -12195,12 +12273,101 @@ static uint64_t gpu_min_useful_bytes(const Options & opt)
 // `work` is in the gate's domain, uncompressed bytes, and must be KNOWN: a caller
 // that cannot size its input (a pipe) does not ask.
 #ifdef GZSTD_GPU
-static bool gz_input_below_gpu_batch(const Options & opt, uint64_t work)
+// A DEFAULT COMPRESS FROM -16: ITS SIZE RULE IS THE GATE'S OWN QUESTION (v0.19.4).
+// The size rules of a default compress -- one GPU batch (gpu_min_useful_bytes,
+// here, in compress_gpu and in apply_backend_defaults) and one CPU wave
+// (gz_input_one_cpu_wave) -- were priced at -3, where a 16 MiB frame takes a core
+// ~0.1 s and no input below a batch repays CUDA's start.  From -16 a default
+// compress is hybrid (v0.19.4), its CPU workers held off the frames the cards
+// would finish first (HybridSched::arm_lv_gate), its cards started at once, and a
+// frame takes one core 2 s at -16 and 6.2 at -19: those rules sent a 16 MiB -19
+// input to one core for 6.18 s that the cards finished in 1.46 (MEASURED, 8-H100
+// server).  So from -16 to -19 the size rule asks what the gate asks, of the whole
+// job: does the CPU path finish first -- its rounds of frames over its workers at
+// one core's rate (gz_lv_core_mibs), zstd's own workers inside a frame -- or the
+// cards: their start and their parse at the planner's count (gz_lv_card_gbs).
+// Below -16 the -3 rules stand, since a hybrid run there weighs the CPU's time
+// left against its bringup price (GPU_INIT_GUARD_SEC) and engages no card for an
+// input either rule would move; -20 to -22 stay on the CPUs (apply_backend_defaults).
+// Not for decompression, whose callers share gz_input_below_gpu_batch.
+struct GzLvSizeCall {
+  bool     gated  = false;   // from -16 to -19, a compress: this call decides
+  bool     cpu    = false;   // the CPU path finishes first
+  double   cpu_s  = 0.0, gpu_s = 0.0;
+  uint64_t frames = 0;
+};
+// frame_workers: the CPU path would be compress_cpu_mt's, whose lone frames take
+// zstd's own workers; a pipe already in the hybrid pool compresses a frame on one core.
+// cards: the count the run will start (a pipe's rule); 0 = the planner's for `work`.
+static GzLvSizeCall gz_lv_size_call(const Options & opt, uint64_t work, bool frame_workers = true,
+                                    int cards_given = 0)
+{
+  GzLvSizeCall c;
+  if (opt.mode != Mode::COMPRESS || opt.level < 16 || opt.level > 22
+      || !gzlv_level_supported(opt.level)) return c;
+  c.gated = true;
+  const uint64_t frame = gpu_gate_frame_bytes(opt);
+  c.frames = std::max<uint64_t>(1, work / frame + (work % frame != 0));
+  const uint64_t workers = (uint64_t)std::max(1, resolve_cpu_threads(opt.cpu_threads));
+  const uint64_t rounds = (c.frames + workers - 1) / workers;
+  // A FRAME'S TIME ON THE CPU PATH.  With fewer frames than workers, compress_cpu_mt
+  // gives each frame zstd's own workers, up to 4, in 4 MiB jobs; each job also reads
+  // zstd's overlap (ZSTDMT: the window >> (9 - overlapLog), overlapLog 9 for
+  // btultra2, 8 for btultra and btopt), so a frame takes its jobs' waves of a job
+  // plus that overlap -- or one core's whole frame, if that is less.  The last wave
+  // of several frames then ends with its slowest, ~1.5 times a frame at the mean
+  // rate (the gate measured 0.7-4.0 s at -16, median 2.35); the waves before it
+  // overlap, a worker taking the next frame as it ends one.  MEASURED, 8-H100 server,
+  // --cpu-only, 8 / 16 / 64 MiB of a /usr tar, s: -16 0.76 / 0.90 / 1.55, -17 1.70 /
+  // 2.07 / 2.91, -18 2.06 / 2.53 / 3.51, -19 2.96 / 7.65 / 7.91 (modelled -16 0.74 /
+  // 0.74 / 1.11, -17 1.74 / 1.74 / 2.6, -19 3.2 / 4.8 / 7.2); 768 MiB at -16, 48
+  // frames over 96 workers, 2.44-2.61 (modelled 2.2); over 32 CPUs 5.03-5.08
+  // (5.0), over 8 17.8-18.0 (15); at -19 over 32 9.5-9.8 (15), over 8 33.8-34.0
+  // (47) -- a /usr tar is faster at -19 than one frame of it.
+  const double mib = 1048576.0, core = gz_lv_core_mibs(opt.level) * mib;
+  const uint64_t fbytes = std::min<uint64_t>(std::max<uint64_t>(work, 1), frame);
+  const uint64_t job = uint64_t(4) << 20, jobs = (fbytes + job - 1) / job;
+  const uint64_t per = std::max<uint64_t>(1, std::min<uint64_t>({ 4, jobs, workers / std::min(c.frames, workers) }));
+  double frame_s = double(fbytes) / core;
+  if (per > 1 && frame_workers) {
+    const ZSTD_compressionParameters cp = ZSTD_getCParams(opt.level, fbytes, 0);
+    const int olog = cp.strategy >= ZSTD_btultra2 ? 9 : 8;
+    const double overlap = double(uint64_t(1) << cp.windowLog) / double(uint64_t(1) << (9 - olog));
+    const double mt_s = double((jobs + per - 1) / per) * (double(std::min(job, fbytes)) + overlap) / core;
+    frame_s = std::min(frame_s, mt_s);
+  }
+  c.cpu_s = double(rounds - 1) * frame_s + frame_s * (c.frames > 1 ? 1.5 : 1.0);
+  // The cards' whole run: CUDA's start, each card's start and exit (1.05 s + 0.4 s
+  // a card), and their parse, at the planner's count.  MEASURED, 8-H100 server, one
+  // 16 MiB frame at -19, wall s through exit, a file / a pipe: one card 1.45 / 1.56,
+  // two 1.87 / 2.26, three 2.31 / 2.40; one card at -16 1.38-1.46, -17 1.48-1.50,
+  // -18 1.36-1.37.  (The gate's own 1.5 + 0.3 is when the cards are READY inside a
+  // run already started, which pays no exit.)
+  const double gb = double(work) / 1e9, rate = gz_lv_card_gbs(opt.level);
+  const double cards = cards_given > 0 ? double(cards_given)
+                     : std::max(1.0, std::round(std::sqrt(gb / (rate * 0.8))));
+  c.gpu_s = 1.05 + 0.4 * cards + gb / (cards * rate);
+  c.cpu = c.cpu_s <= c.gpu_s;
+  return c;
+}
+static std::string gz_lv_size_note(const Options & opt, const GzLvSizeCall & c)
+{
+  char b[200];
+  std::snprintf(b, sizeof(b), "-%d: the CPUs would take ~%.1f s for %llu frame%s, the cards ~%.1f s",
+                opt.level, c.cpu_s, (unsigned long long)c.frames, c.frames == 1 ? "" : "s", c.gpu_s);
+  return b;
+}
+static bool gz_input_below_gpu_batch(const Options & opt, uint64_t work,
+                                     GzLvSizeCall * lv_out = nullptr)
 {
   if (opt.backend_user_set || opt.cpu_only || opt.gpu_only || !opt.hybrid
       || opt.cpu_share >= 0.0 || opt.tar_mode) return false;
   const uint64_t bound = gpu_min_useful_bytes(opt);   // 0 (the suite's hook): no gate
-  return bound > 0 && work < bound;
+  if (bound == 0) return false;
+  const GzLvSizeCall lv = gz_lv_size_call(opt, work);
+  if (lv_out) *lv_out = lv;
+  if (lv.gated) return lv.cpu;
+  return work < bound;
 }
 
 // FEWER FRAMES THAN CPU WORKERS, AT ANY SIZE (v0.18.30).  Above one GPU batch the
@@ -12239,6 +12406,10 @@ static bool gz_input_one_cpu_wave(const Options & opt, uint64_t work, size_t fra
   const uint64_t chunk = std::max<size_t>(1, frame_bytes);
   const uint64_t frames = work / chunk + (work % chunk != 0);
   if (frames_out) *frames_out = frames;
+  // From -16 every frame does NOT start at once: the gate holds the CPU workers
+  // off the frames the cards will finish first.  gz_lv_size_call decides there.
+  if (opt.mode == Mode::COMPRESS && opt.level >= 16 && gzlv_level_supported(opt.level))
+    return false;
   return frames < (uint64_t)resolve_cpu_threads(0);
 }
 #ifndef _WIN32
@@ -18667,7 +18838,17 @@ public:
     bool   done;          // producer has called set_done()
     double front_ratio;   // compressed/decompressed ratio of front task (-1.0 if empty or unknown)
     bool   at_capacity;   // queue has reached a producer cap
+    size_t front_len;     // the front task's input bytes (0 if empty)
   };
+
+  // Check a scheduler change once under the queue lock before waking the pool.
+  // The predicate has the same locking contract as wait_for_cpu's.
+  template<class MayTake>
+  void notify_cpu_waiters_if(MayTake may_take)
+  {
+    std::lock_guard<std::mutex> lk(m_);
+    if (!q_.empty() && may_take(queue_state_locked())) cpu_cv_.notify_all();
+  }
 
   // Blocking wait for CPU workers in hybrid mode.
   // Replaces poll+sleep(1ms) loops with a proper CV wait that wakes
@@ -18819,7 +19000,8 @@ private:
         || (max_bytes_ > 0 && !q_.empty() && queued_bytes_ >= max_bytes_);
   }
   QueueState queue_state_locked() const {
-    return { q_.size(), done_, front_ratio_locked(), at_capacity_locked() };
+    return { q_.size(), done_, front_ratio_locked(), at_capacity_locked(),
+             q_.empty() ? size_t(0) : q_.front().len() };
   }
 
   // Peek at front task's compression ratio.  CALLER MUST HOLD m_.
@@ -18990,6 +19172,42 @@ static bool gz_slot_thp() {
     return kernel_has_per_vma_locks();
   }();
   return on;
+}
+
+// A STREAM'S STAGING, PINNED BY REGISTRATION (v0.19.4).  cudaHostAlloc holds a lock
+// in the driver that every other card's context creation waits on: MEASURED, 8
+// H100s, a context took 1065 ms beside a thread pinning 256 MiB at a time and 138
+// ms alone -- 8 cards at -19 came up over 5.4 s, the last two after the work was
+// gone.  2 MiB-aligned, faulted in with ordinary writes, then registered: 23.6 ms
+// for 256 MiB against 187.7, and a context beside it 241 ms.  Null where both
+// this and cudaHostAlloc fail.
+static void * gz_pin_alloc(size_t bytes, bool & registered) {
+  registered = false;
+  const size_t want = (bytes + FRAMEMEM_GRAIN - 1) / FRAMEMEM_GRAIN * FRAMEMEM_GRAIN;
+  void * mem = nullptr;
+  if (want && posix_memalign(&mem, FRAMEMEM_GRAIN, want) == 0 && mem) {
+#if defined(MADV_HUGEPAGE) && defined(MADV_NOHUGEPAGE)
+    (void)madvise(mem, want, gz_slot_thp() ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+#endif
+    for (size_t o = 0; o < want; o += 4096) static_cast<volatile char *>(mem)[o] = 0;
+    if (cudaHostRegister(mem, want, cudaHostRegisterDefault) == cudaSuccess) {
+      registered = true;
+      return mem;
+    }
+    (void)cudaGetLastError();
+    std::free(mem);
+  }
+  mem = nullptr;
+  if (cudaHostAlloc(&mem, bytes, cudaHostAllocDefault) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return nullptr;
+  }
+  return mem;
+}
+static void gz_pin_free(void * mem, size_t, bool registered) {
+  if (!mem) return;
+  if (registered) { cudaHostUnregister(mem); std::free(mem); }
+  else cudaFreeHost(mem);
 }
 
 // A registered output buffer, empty, with GZ_PINNED_SLOT_BYTES of capacity; or null
@@ -19680,8 +19898,11 @@ static std::unique_ptr<VerifyPool> build_pass_verify_pool(PassOpt pass)
   // Queue depth is sized to available RAM so it can buffer the GPU's bursty
   // delivery instead of back-pressuring the writer; shallow on limited-RAM
   // boxes, deep on big ones.
-  size_t frame_est = std::max<size_t>(pass_opt.chunk_mib, 1) * ONE_MIB;   // worst-case frame
-  if (!pass_opt.cpu_only) frame_est = std::min(frame_est, GPU_SUBCHUNK_MAX);  // GPU frames ≤ 16 MiB
+  size_t frame_mib = std::max<size_t>(pass_opt.chunk_mib, 1);
+  if (!pass_opt.chunk_user_set)
+    frame_mib = std::max(frame_mib, ultra_min_chunk_mib(pass_opt.level, pass_opt.ultra));
+  size_t frame_est = frame_mib * ONE_MIB;   // worst-case frame, including the automatic window
+  if (!pass_opt.cpu_only) frame_est = std::min(frame_est, gz_gpu_frame_cap(pass_opt));  // the GPU frame
   return std::make_unique<VerifyPool>(vmax, compute_verify_queue_depth(frame_est, pass_opt));
 }
 
@@ -23576,7 +23797,7 @@ static void gz_note_single_frame_stream(const Options & opt, uint64_t decomp)
     vlog(V_DEFAULT, opt, (decomp > 0
          ? std::string("warning: first frame decompresses to ") + sz
            + " (GPU max: 16 MiB).\n"
-           "  This file was likely compressed with --sliding-window or zstd.\n"
+           "  This file was likely compressed with --ultra, --sliding-window or zstd.\n"
            "  Decompressing on CPU (a single frame can't use the GPU).\n"
          : std::string("warning: first frame has no content-size header "
            "(a piped zstd / tar --zstd stream).\n"
@@ -24230,6 +24451,11 @@ static CompressPassStats gz_dpass_take() {
  CPU workers use non-blocking try_pop_batch to avoid competing with GPU
  for the queue's condition variable wakeups.
 ======================================================================*/
+// Set once a GPU INITIALIZATION call (gz_gpu_site_is_init) has been given up on:
+// a --gpu-only run then has no GPU for what is left, and must not finish on the
+// CPU instead (gz_gpu_init_fail_msg); a hybrid's CPU gate opens (HybridSched::tick).
+static std::atomic<bool> g_gpu_init_abandoned{false};
+
 class HybridSched {
 public:
   HybridSched(double override_share, int cpu_threads, int gpu_devices,
@@ -24306,6 +24532,111 @@ public:
   // Set the task queue pointer so gpu_got_data() can wake CPU workers.
   // Must be called before GPU workers start.
   void set_queue(TaskQueue * tq) { queue_ = tq; }
+
+  // A CPU FRAME AT -16 AND UP OUTLIVES THE CARDS' WORK (v0.19.4).  From -16 the
+  // GPUs parse at the level named (gzlv.cu), about 0.5 GB/s a card, while one core
+  // takes 2 s for a 16 MiB frame at -16, 6.3 at -19 and 9.4 at -22 (MEASURED, zstd
+  // -T1, one core of the 128-core host).  The CPU pool took every frame while the
+  // cards came up ("before any GPU is ready: CPU runs wild"), the bringup sample
+  // then saw an empty queue and kept the GPUs off, and --hybrid -19 of a 768 MiB
+  // file ran 8.5 s against --gpu-only's 3.2.  So a CPU worker takes a frame only
+  // while the cards would still be busy when it finished: the time until they are
+  // up, plus the frames left at their rate, at least LV_TAIL_MARGIN CPU frames.
+  // Their rate is measured once the pool has two samples, scaled from the devices
+  // seen to every device (they come up one after another), and a prior before that.
+  // The gate holds only while bringup or a GPU worker can still feed the queue. Each
+  // owns a reference to lv_gpu_arrivals_; the last retirement wakes the CPUs.
+  // While it holds the GPUs never yield to the CPU at the tail (should_gpu_take_at):
+  // the gate is the tail rule here, and a yield the CPU refuses strands the frames.
+  // And it opens for good when the cards do not come (tick): no GPU ready
+  // LV_GIVE_UP_S past the estimate, or the GPU initialization timer gave up on it
+  // first (g_gpu_init_abandoned) -- a driver stuck in cuInit or a context, which
+  // the CPU pool carried before the gate -- or frames waiting while the cards finish
+  // nothing for LV_STALL_TICKS ticks: idle ticks leave the GPU rate where it was, so
+  // the gate would go on trusting a card that has stopped.  The tick thread is what
+  // opens it then, so the gate is armed only when one runs.
+  void arm_lv_gate(double cpu_frame_s, double card_gbs, uint64_t frame_bytes,
+                   uint64_t total_frames, int devices, double ready_in_s, int cpu_workers,
+                   int level) {
+    lv_cpu_slots_ = std::max(0, std::min(cpu_workers, LV_CPU_SLOTS));
+    for (int i = 0; i < lv_cpu_slots_; ++i) lv_cpu_start_[i].store(0, std::memory_order_relaxed);
+    lv_cpu_frame_s_ = cpu_frame_s;
+    lv_card_gbs_ = card_gbs;
+    lv_frame_bytes_ = frame_bytes ? frame_bytes : 1;
+    lv_total_frames_ = total_frames;
+    lv_devices_.store(devices > 0 ? devices : 1, std::memory_order_relaxed);
+    lv_ready_at_ns_ = now_ns() + uint64_t(std::max(0.0, ready_in_s) * 1e9);
+    // The suite exercises the independent teardown and gate timeouts without
+    // making one win a race against the other or against healthy device setup.
+    if (const char * e = ::getenv("GZSTD_DEBUG_LV_GATE_GIVE_UP_SEC")) {
+      char * end = nullptr;
+      const long secs = std::strtol(e, &end, 10);
+      if (*end == '\0' && secs > 0 && secs <= std::numeric_limits<int>::max())
+        lv_give_up_s_ = static_cast<int>(secs);
+    }
+    lv_give_up_ns_ = lv_ready_at_ns_ + uint64_t(lv_give_up_s_) * 1000000000;
+    lv_level_ = level;
+    lv_gpu_arrivals_.store(1, std::memory_order_relaxed);  // the bringup's reference
+    lv_gate_.store(LvGate::holding, std::memory_order_release);
+  }
+  bool lv_gate_on() const { return lv_gate_.load(std::memory_order_acquire) == LvGate::holding; }
+  // A CPU frame's wall time while the gate holds.  The prior is one core alone; the
+  // gate takes the measured mean over it from the third frame on, and the oldest
+  // frame still under way over both (lv_cpu_begin), but never less than the prior:
+  // the first frames to finish are the fast ones.  And a frame must fit TWICE in
+  // what the cards have left (LV_TAIL_MARGIN): frames differ by content, and a
+  // frame the CPU takes wrongly can add all of itself to the run's tail, where one
+  // it declines wrongly costs the cards one frame's worth -- ~10 ms on three cards.
+  // MEASURED, -16 --hybrid of a cached 4 GiB tar on 96 workers, 3 cards: CPU frames
+  // 0.7-4.0 s, median 2.35, against 2.0 for one core alone; at 1.3 frames' margin
+  // and the measured mean alone the CPUs took 124-132 frames and the run took
+  // 6.2-6.9 s, against 5.6 for the cards alone.
+  // Sample the oldest ongoing frame on the tick, once for the whole pool.
+  bool lv_cpu_begin(int worker, std::chrono::steady_clock::time_point started) {
+    if (worker < 0 || worker >= lv_cpu_slots_ || !lv_gate_on()) return false;
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(started.time_since_epoch());
+    lv_cpu_start_[worker].store(uint64_t(ns.count()), std::memory_order_relaxed);
+    return true;
+  }
+  void lv_cpu_end(int worker) {
+    lv_cpu_start_[worker].store(0, std::memory_order_relaxed);
+  }
+  // CPU callers already serialize their per-frame stats with CpuAgg::m.
+  void lv_note_cpu_frame(double secs, size_t bytes) {
+    if (!lv_gate_on() || bytes == 0 || secs <= 0.0) return;
+    const double spb = secs / double(bytes);
+    const double prev = lv_cpu_spb_.load(std::memory_order_relaxed);
+    lv_cpu_spb_.store(prev == 0.0 ? spb : prev * 0.75 + spb * 0.25, std::memory_order_relaxed);
+    const int frames = lv_cpu_frames_.load(std::memory_order_relaxed);
+    if (frames < 3) lv_cpu_frames_.store(frames + 1, std::memory_order_relaxed);
+  }
+  // The bringup's own count, once it has selected the devices (arm_lv_gate's is a guess).
+  void lv_set_devices(int n) { if (lv_gate_on()) lv_devices_.store(n, std::memory_order_relaxed); }
+  void lv_worker_spawn() {
+    // lv_level_ is set before the bringup and workers can start.
+    if (lv_level_) lv_gpu_arrivals_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void lv_gpu_retire() {
+    if (lv_level_ && lv_gpu_arrivals_.fetch_sub(1, std::memory_order_relaxed) == 1)
+      lv_gate_off("no GPU worker remains");
+  }
+  // In a compression CPU queue predicate, with the queue already locked.
+  bool compress_cpu_may_take(const TaskQueue::QueueState & qs, int worker) const {
+    const LvGate gate = lv_gate_.load(std::memory_order_acquire);
+    if (gate == LvGate::holding) {
+      if (!lv_cpu_may_take(qs)) return false;
+    } else if (qs.done && !any_gpu_active()) {
+      return true;
+    }
+    // A stalled GPU can still own a stream and publish a floor. Once the high
+    // level gate gives up, the CPU pool must be able to drain that reservation.
+    if (gate != LvGate::released) {
+      if (!should_cpu_take() || bringup_holds(worker)) return false;
+      if (!fixed_mode_ && qs.depth <= cpu_queue_floor()) return false;
+    }
+    // A producer cap or EOF means the queue cannot grow to the user's threshold.
+    return qs.depth >= opt_.cpu_queue_min || qs.done || qs.at_capacity;
+  }
 
   // CPU checks this before taking from the queue.
   // If any GPU stream is waiting for data, CPU yields.
@@ -24546,6 +24877,8 @@ public:
         return true;
       return false;
     }
+    // The CPU gate at -16 and up is this level's tail rule (arm_lv_gate).
+    if (lv_gate_on()) return true;
     // Ranked-engine path (--adapt): the generalized inequality.  Engine E
     // takes work only while the work left exceeds what all strictly faster
     // engines will finish within E's own batch window (ranked_takes_).  The
@@ -24752,6 +25085,8 @@ public:
   void register_gpu_stream(int device = -1) {
     if (dev_valid_(device))
       dev_[device].streams.fetch_add(1, std::memory_order_relaxed);
+    if (device >= 0 && device < 64 && lv_gate_on())
+      lv_dev_mask_.fetch_or(1ull << device, std::memory_order_relaxed);
     int n = active_gpu_streams_.fetch_add(1, std::memory_order_relaxed) + 1;
     release_bringup_hold();
     update_queue_floor(n, gpu_batch_size_.load(std::memory_order_relaxed));
@@ -24934,6 +25269,7 @@ public:
     }
     if (ranked_active_()) rank_tick_(secs);
     refresh_queue_floor_();
+    if (lv_gate_on()) lv_tick(gpu_b);
     // EMA movement is the one yield-decision input with no queue event;
     // wake any GPU parked in wait_for_gpu_yield so it re-evaluates.
     if (queue_) queue_->notify_gpu_yield_waiters();
@@ -24973,6 +25309,86 @@ public:
   }
 
 private:
+  enum class LvGate { inactive, holding, released };
+
+  // Outside the queue lock. Only the winning transition reports and wakes.
+  void lv_gate_off(const char * why, double secs = 0.0) {
+    LvGate expected = LvGate::holding;
+    if (!lv_gate_.compare_exchange_strong(expected, LvGate::released, std::memory_order_acq_rel))
+      return;
+    if (queue_) queue_->notify_cpu_waiters_fenced();
+    if (opt_.verbosity >= V_VERBOSE) {
+      char elapsed[32] = {};
+      if (secs > 0.0) std::snprintf(elapsed, sizeof elapsed, " in %.0f s", secs);
+      char b[192];
+      std::snprintf(b, sizeof b, "[HYBRID] -%d: %s%s; the CPU workers can drain the queue\n",
+                    lv_level_, why, elapsed);
+      if (g_progress_active.load(std::memory_order_relaxed)) std::fputs("\r\033[K", stderr);
+      std::fputs(b, stderr);
+    }
+  }
+
+  bool lv_cpu_may_take(const TaskQueue::QueueState & qs) const {
+    // Count what is queued plus what has yet to be queued. The take counters
+    // reset every tick. At EOF the queue itself is the exact remaining work.
+    const uint64_t pushed = qs.done || !lv_total_frames_ ? lv_total_frames_ : queue_->total_tasks();
+    const double unread = lv_total_frames_ > pushed ? double(lv_total_frames_ - pushed) : 0.0;
+    const double left = double(qs.depth) + unread;
+    const double fb = double(lv_frame_bytes_);
+    const int devs = lv_devices_.load(std::memory_order_relaxed);
+    double gbs = double(devs) * lv_card_gbs_;
+    if (gpu_samples_.load(std::memory_order_relaxed) >= 2) {
+      const int seen = __builtin_popcountll(lv_dev_mask_.load(std::memory_order_relaxed));
+      const double ema = gpu_rate_ema_.load(std::memory_order_relaxed);
+      if (seen > 0 && ema > 0.0) gbs = ema * double(devs) / double(std::min(seen, devs));
+    }
+    const uint64_t oldest = lv_oldest_cpu_ns_.load(std::memory_order_relaxed);
+    const bool ready = gpu_ready_.load(std::memory_order_acquire);
+    const uint64_t now = !ready || oldest ? now_ns() : 0;
+    const double startup = ready ? 0.0 : std::max(0.25, now < lv_ready_at_ns_
+                                                ? double(lv_ready_at_ns_ - now) / 1e9 : 0.0);
+    double cpu_s = lv_cpu_frame_s_;
+    if (lv_cpu_frames_.load(std::memory_order_relaxed) >= 3)
+      cpu_s = std::max(cpu_s, lv_cpu_spb_.load(std::memory_order_relaxed) * fb);
+    if (oldest && now > oldest) cpu_s = std::max(cpu_s, double(now - oldest) / 1e9);
+    // The frame on offer is the front one, and the last frame of an input is
+    // shorter: a 1 MiB pipe at -19 is 0.16 s on one core, and it waited ~2 s for
+    // the cards when every frame was priced as a whole one (MEASURED, v0.19.4).
+    if (qs.front_len > 0 && double(qs.front_len) < fb) cpu_s *= double(qs.front_len) / fb;
+    return startup + (left - 1.0) * fb / (gbs * 1e9) >= LV_TAIL_MARGIN * cpu_s;
+  }
+
+  void lv_tick(uint64_t gpu_b) {
+    if (!any_gpu_active() && g_gpu_init_abandoned.load(std::memory_order_relaxed)) {
+      lv_gate_off("the GPUs' startup was given up on");
+      return;
+    }
+    if (!gpu_ready_.load(std::memory_order_acquire)) {
+      if (now_ns() > lv_give_up_ns_) {
+        lv_gate_off("no GPU was ready", lv_give_up_s_);
+        return;
+      }
+    } else if (gpu_b == 0 && queue_ && queue_->size() > 0) {
+      if (++lv_stall_ticks_ >= LV_STALL_TICKS) {
+        lv_gate_off("frames waited and the GPUs finished none", LV_STALL_TICKS * 0.5);
+        return;
+      }
+    } else {
+      lv_stall_ticks_ = 0;
+    }
+    uint64_t oldest = 0;
+    for (int i = 0; i < lv_cpu_slots_; ++i) {
+      const uint64_t start = lv_cpu_start_[i].load(std::memory_order_relaxed);
+      if (start && (!oldest || start < oldest)) oldest = start;
+    }
+    lv_oldest_cpu_ns_.store(oldest, std::memory_order_relaxed);
+    // CPU completions, device arrivals and rate updates can all change the
+    // answer with no push. Use worker 0, which is eligible during bringup.
+    if (queue_) queue_->notify_cpu_waiters_if([&](const TaskQueue::QueueState & qs) {
+      return compress_cpu_may_take(qs, 0);
+    });
+  }
+
   const Options & opt_;
   int gpu_device_count_ = 0;
   int cpu_thread_count_ = 1;
@@ -24981,6 +25397,26 @@ private:
   TaskQueue * queue_ = nullptr;  // for waking CPU workers from gpu_got_data()
 
   std::atomic<bool> gpu_ready_{false};
+  // The CPU gate at -16 and up (arm_lv_gate).
+  std::atomic<LvGate>   lv_gate_{LvGate::inactive};
+  std::atomic<int>      lv_gpu_arrivals_{0};
+  std::atomic<uint64_t> lv_dev_mask_{0};
+  std::atomic<double>   lv_cpu_spb_{0.0};   // seconds a byte, a CPU frame (lv_note_cpu_frame)
+  static constexpr int  LV_CPU_SLOTS = 512;
+  static constexpr double LV_TAIL_MARGIN = 2.0;   // CPU frames the cards must have left
+  static constexpr int    LV_GIVE_UP_S = 5;       // past the ready estimate, no GPU: open
+  static constexpr int    LV_STALL_TICKS = 10;    // 0.5 s ticks of frames waiting, none done
+  uint64_t lv_give_up_ns_ = 0;
+  int      lv_give_up_s_ = LV_GIVE_UP_S;
+  int      lv_stall_ticks_ = 0;                   // the tick thread's
+  int      lv_level_ = 0;
+  std::atomic<uint64_t> lv_cpu_start_[LV_CPU_SLOTS] = {};   // lv_cpu_begin, 0 when idle
+  std::atomic<uint64_t> lv_oldest_cpu_ns_{0};
+  int                   lv_cpu_slots_ = 0;
+  std::atomic<int>      lv_cpu_frames_{0};
+  double   lv_cpu_frame_s_ = 0.0, lv_card_gbs_ = 0.0;
+  uint64_t lv_frame_bytes_ = 1, lv_total_frames_ = 0, lv_ready_at_ns_ = 0;
+  std::atomic<int> lv_devices_{1};
   std::atomic<int> gpus_waiting_{0};
   std::atomic<bool> producer_done_{false};  // arms the tail-aware GPU intake check
   std::atomic<bool> tail_yield_{false};     // GPU declined the tail; floor released
@@ -25468,41 +25904,19 @@ static void cpu_worker(
       // release the permit and retry.  Workers only hold permits while
       // actively processing — never while sleeping on the CV.
       auto may_take = [&](const TaskQueue::QueueState & qs) -> bool {
-        // Drain-phase fast path: only when no GPU is left to do the work.
-        // While any GPU stream is still active, honor the floor regardless
-        // of phase — small files where mmap+page-cache finish the producer
-        // in ~1s otherwise let CPU flood the post-done queue, shrinking
-        // GPU batches and dragging hybrid below gpu-only.  When all GPU
-        // streams have unregistered (failure or normal exit), CPU drains.
-        if (qs.done && !sched->any_gpu_active()) return true;
-        if (!sched->should_cpu_take()) return false;
-        // A GPU bringup on a small budget keeps a CPU for itself (bringup_holds).
-        if (sched->bringup_holds(worker_id)) return false;
-        // Floor applies only in adaptive (non-fixed) mode.  Fixed-share
-        // mode is the user's explicit intent and would deadlock here:
-        // should_gpu_take requires cpu_share >= target - 2%, so locking
-        // CPU out via the floor stops GPU too (both predicates fail).
-        if (!sched->is_fixed_mode()) {
-          // Reserve enough tasks for GPUs to fill their next batch cycle.
-          // Without this, CPUs drain the queue during GPU processing and
-          // GPUs find it empty when they come back for more.
-          size_t floor = sched->cpu_queue_floor();
-          if (floor > 0 && qs.depth <= floor) return false;
-        }
-        // At EOF or a producer cap, waiting for more queued frames cannot
-        // succeed.  Fixed-share GPUs can also wait for the CPU's first take.
-        if (opt->cpu_queue_min > 0 && qs.depth < opt->cpu_queue_min
-            && !qs.done && !qs.at_capacity) return false;
-        return true;
+        return sched->compress_cpu_may_take(qs, worker_id);
+      };
+      auto may_wake = [&](const TaskQueue::QueueState & qs) {
+        return run_abandoned() || may_take(qs);
       };
       bool drained = false;
       while (true) {
         // Step 1: wait for predicate (no permit held → no hoarding)
-        if (!tq->wait_for_cpu(may_take)) { drained = true; break; }
+        if (!tq->wait_for_cpu(may_wake) || run_abandoned()) { drained = true; break; }
         // Step 2: acquire permit (may block, but no task held → writer can progress)
         if (bp) bp->acquire_or_overdraft(head_of_line);
         // Step 3: non-blocking pop (state may have changed since wait)
-        int rc = tq->try_pop_one_cpu(t, may_take);
+        int rc = run_abandoned() ? -1 : tq->try_pop_one_cpu(t, may_take);
         if (rc == 1) { got_task = true; break; }   // success: have task + permit
         if (bp) bp->release(1);                     // release unused permit
         if (rc == -1) { drained = true; break; }    // queue drained
@@ -25556,6 +25970,9 @@ static void cpu_worker(
     {
     const auto t0 = std::chrono::steady_clock::now();
     const uint64_t c0 = thread_cpu_ns();
+#ifdef GZSTD_GPU
+    const bool lv_tracked = sched && sched->lv_cpu_begin(worker_id, t0);
+#endif
     // Unreachable by design (see gpu_only_cpu_fallback), so if it happens it is a
     // bug and must say so.  t.len() is the frame length but t.ptr() is an empty
     // vector for a GDS Task: reading it is undefined behaviour that only failed
@@ -25609,6 +26026,9 @@ static void cpu_worker(
                                               cpuagg ? cpuagg->frame_workers : 0,
                                               cpuagg ? cpuagg->frame_job : 0);
     const auto t1 = std::chrono::steady_clock::now();
+#ifdef GZSTD_GPU
+    if (lv_tracked) sched->lv_cpu_end(worker_id);
+#endif
     ++cg_frames;
     if (cg_j >= 0) {
       const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - tc0).count();
@@ -25673,6 +26093,9 @@ static void cpu_worker(
 #endif
     {
       std::lock_guard<std::mutex> lk(cpuagg->m);
+#ifdef GZSTD_GPU
+      if (lv_tracked) sched->lv_note_cpu_frame(ms / 1000.0, in_size);
+#endif
       if (cpuagg->per_thread.size() <= (size_t)worker_id)
         cpuagg->per_thread.resize((size_t)worker_id + 1);
       auto & st = cpuagg->per_thread[(size_t)worker_id];
@@ -32394,10 +32817,7 @@ static auto gz_gpu_watched(GzGpuCallWatch * w, const char * what, const char * s
   return f();
 }
 
-// Set once a GPU INITIALIZATION call (gz_gpu_site_is_init) has been given up on:
-// a --gpu-only run then has no GPU for what is left, and must not finish on the
-// CPU instead (gz_gpu_init_fail_msg).
-static std::atomic<bool> g_gpu_init_abandoned{false};
+// (g_gpu_init_abandoned is declared before HybridSched, which reads it.)
 
 // The GPU-only runs' failure, from the timer or from teardown: exit 5, the
 // partial output removed (die).
@@ -45508,7 +45928,67 @@ struct StatsSink {
 // The workspace query.  The encoder answers zero for an empty batch or a chunk
 // above 16 MiB -- a refusal, not a VRAM shortage, which
 // allocate_stream_buffers keeps apart (StreamCtx::backend_refused).
-static inline size_t get_enc_temp_size(size_t chunks, size_t gpu_chunk)
+// THE LEVEL THE GPUS RUN AS gzlv.cu (v0.19.4): 0 = gzenc.cu's fixed policy.  Set by
+// compress_gpu before its workers start, from the level asked for: above
+// GZ_GPU_LEVEL_EQUIV, every level this build's libzstd can write from a parse (4 to
+// 22, libzstd 1.5.0 on).  The "workspace" is then the parse's: a context per
+// stream holding the frames' match lists and sequences, 1.16 GiB per 16 MiB frame
+// at 16-17, 1.28 at 18-22 and 0.2 at 4-15, plus 1.77 / 0.5 GiB of shared scratch
+// (MEASURED, gzlv_device_bytes).
+static std::atomic<int> g_lv_level{0};
+// What the GPU parse's writer did with this pass's frames (-v): written from the
+// cards' parse, or compressed on the CPU instead (a frame under 64 KiB, or a
+// parse the writer refused) -- the observable that the cards parsed at all.
+static std::atomic<uint64_t> g_lv_frames_parsed{0}, g_lv_frames_cpu{0};
+// The parse's batch ceiling: the frames of a batch are sorted and walked one after
+// another (each fills the card on its own), and only the segment parses run them
+// together.  MEASURED, one H100, 1 GiB of a tar of system files, parse seconds at
+// batch 1 / 2 / 4 / 8: -19 3.15 / 2.58 / 2.26 / 2.20 at 3.1 / 4.4 / 7.1 / 12.3 GiB of
+// VRAM a stream; -9 (4 KiB segments) 0.47 / 0.39 / 0.37 at batch 2 / 4 / 8.  Eight
+// buys 3% for 5 GiB more a stream at 16-22, and the mapping of that VRAM is what a
+// card's start-up waits on while the others are up: eight cards came up in 6.5 s at
+// 8, where contexts alone take ~1.2.  --gpu-batch is the user's.
+static constexpr size_t GZLV_BATCH_MAX = 4;
+
+// THE GPU PARSE IN TILES (v0.19.4, gzlv_create_tiled).  From -16 a frame's
+// candidate lists cost ~110 bytes a position: a 128 MiB --ultra -22 frame takes 14.8
+// GiB at batch 1 (2 more for each frame past it), which an 11 GiB card cannot hold.
+// A tiled parse sorts the whole frame once and builds the lists a tile at a time:
+// the same matches, the same bytes (byte-identical to the whole-frame parse at every
+// level and tile measured), in a third of the memory and ~1.4-1.7x the parse time.
+// MEASURED, one H100, 768 MiB of a tar of system files, batch 1: -22 at 128 MiB
+// whole 14.8 GiB 3.6 s, 32 MiB tiles 6.2 GiB 5.2 s, 16 MiB 5.2 GiB 6.1 s; -20 at 32
+// MiB whole 3.7 GiB 3.1 s, 16 MiB tiles 2.1 GiB 4.8 s.  So a stream takes the whole
+// frame where batch 1 of it fits and tiles only where it does not, the largest tile
+// first: half the frame, a quarter, an eighth (past an eighth the sort's keys are
+// the floor, and smaller tiles save nothing).  0 when there is no smaller tile.
+static size_t gz_lv_next_tile(size_t gpu_chunk, size_t tile)
+{
+  constexpr size_t REGION = size_t(256) << 10;   // gzlv's price regions: a tile is whole ones
+  for (size_t div = 2; div <= 8; div *= 2) {
+    const size_t t = gpu_chunk / div / REGION * REGION;
+    if (t < REGION) break;
+    if (tile == 0 || t < tile) return t;
+  }
+  return 0;
+}
+
+// GZSTD_DEBUG_GPU_FREE_MIB=<n>: the compress worker's VRAM queries see at most n MiB
+// free, as a card that small would (v0.19.4).  The suite holds the GPU parse's tile
+// choice and its retry (gz_lv_next_tile) to their contract on any card: a retry that
+// lost its tile went round for ever on an H100 with 9 GiB left.
+static cudaError_t gz_vram_info(size_t * free_b, size_t * total_b)
+{
+  const cudaError_t r = cudaMemGetInfo(free_b, total_b);
+  static const long long cap = [] {
+    const char * e = std::getenv("GZSTD_DEBUG_GPU_FREE_MIB");
+    return e && *e ? std::atoll(e) : -1LL;
+  }();
+  if (r == cudaSuccess && cap >= 0) *free_b = std::min<size_t>(*free_b, size_t(cap) * ONE_MIB);
+  return r;
+}
+
+static inline size_t get_enc_temp_size(size_t chunks, size_t gpu_chunk, size_t lv_tile = 0)
 {
   // GZSTD_DEBUG_GPU_REFUSE=1: answer as a backend with no code for the card does
   // (status 1000, as nvCOMP answered on a GTX 1080 Ti), so the suite can see the
@@ -45516,9 +45996,14 @@ static inline size_t get_enc_temp_size(size_t chunks, size_t gpu_chunk)
   static const bool refuse = std::getenv("GZSTD_DEBUG_GPU_REFUSE") != nullptr;
   if (refuse)
     throw std::runtime_error("the GPU encoder refused its workspace (status 1000)");
-  const size_t t = gzenc_temp_bytes(chunks, gpu_chunk);
+  const int lv = g_lv_level.load(std::memory_order_relaxed);
+  const size_t t = !lv ? gzenc_temp_bytes(chunks, gpu_chunk)
+                 : lv_tile ? gzlv_device_bytes_tiled(lv, chunks, gpu_chunk, lv_tile)
+                 : gzlv_device_bytes(lv, chunks, gpu_chunk);
   if (t == 0)
-    throw std::runtime_error("the GPU encoder refused a batch of " + std::to_string(chunks)
+    throw std::runtime_error(std::string(lv ? "the GPU parse (level " + std::to_string(lv) + ")"
+                                            : "the GPU encoder")
+                             + " refused a batch of " + std::to_string(chunks)
                              + " x " + std::to_string(gpu_chunk) + " bytes");
   return t;
 }
@@ -45687,6 +46172,22 @@ struct StreamCtx {
   void * d_in_base   = nullptr;   // input data (N * gpu_chunk bytes)
   void * d_out_base  = nullptr;   // compressed output (N * max_out_chunk bytes)
   void * d_temp      = nullptr;   // the encoder's workspace (gzenc_temp_bytes)
+  // A LEVEL ABOVE THE ENCODER'S (v0.19.4): the card parses and a pool writes the
+  // frames (gzlv.cu), in place of d_temp.  They go straight into the drain's
+  // buffers (lv_bufs, lv_host_ready), and to the card only for what reads them
+  // there -- --gds-only's pack and the GPU verify -- through lv_pinned.
+  // lv_src_host: the batch's input is still in h2d_pinned_base (not staged), so
+  // the writer reads it there rather than copying it back from the card.
+  gzlv_ctx *        lv = nullptr;
+  size_t            lv_tile = 0;      // the parse's tile, 0 the whole frame (gz_lv_next_tile)
+  char *            lv_pinned = nullptr;
+  std::vector<FrameBuf> lv_bufs;
+  bool              lv_host_ready = false;
+  bool              lv_src_host = false;
+  // The batch's write runs on the writer pool from its launch on (gzlv_finish_post),
+  // so a device's batches write at once; the drain waits here for its batch's.
+  struct LvSync { std::mutex m; std::condition_variable cv; bool busy = false; std::exception_ptr err; };
+  std::shared_ptr<LvSync> lv_sync;
 
   // Device arrays: pointers and sizes for the encoder's batched call
   void **         d_in_ptrs    = nullptr;
@@ -45726,6 +46227,7 @@ struct StreamCtx {
   // Bytes tracked separately so we can release back to the global budget.
   void * h2d_pinned_base = nullptr;
   size_t h2d_pinned_bytes = 0;
+  bool   h2d_pinned_reg = false;   // registered (gz_pin_alloc), not cudaHostAlloc'd
   size_t h_io_slot_bytes = 0;  // per-slot stride within h2d_pinned_base
   void * d2h_pinned_base = nullptr;
   size_t d2h_pinned_bytes = 0;
@@ -45830,11 +46332,8 @@ struct StreamCtx {
   std::vector<FrameBuf> drain_bufs;
   FrameBuf acquire_out_buf(size_t cap, FrameThrottle * bp) {
     (void)bp;
-    // GPU-fault abort: the writer stops draining, so pool slots may never
-    // free — hand back any slot (output is discarded) instead of wedging
-    // the drain thread and blocking the worker's teardown join.
-    if (g_gpu_aborted.load(std::memory_order_relaxed))
-      return out_pool.empty() ? std::make_shared<FrameVec>() : out_pool[0];
+    // Even during abort, only reuse buffers with no other owner. The ordered
+    // writer can still be using a published buffer.
     for (auto & b : out_pool)
       if (b.use_count() == 1) return b;
     if (out_pool.size() < cap) {
@@ -45879,11 +46378,11 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
   bool allocate_pack_alt = false;
   {
     size_t free_b = 0, total_b = 0;
-    cudaMemGetInfo(&free_b, &total_b);
+    gz_vram_info(&free_b, &total_b);
 
     // The encoder's workspace for this batch (it stops growing at 8 frames).
     try {
-      temp_bytes = get_enc_temp_size(per_stream_batch, gpu_chunk);
+      temp_bytes = get_enc_temp_size(per_stream_batch, gpu_chunk, C.lv_tile);
     } catch (const std::exception & e) {
       C.backend_refused = e.what();   // see StreamCtx::backend_refused
       return false;
@@ -45949,7 +46448,21 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
   // Allocate device buffers for input, output, and metadata
   if (cudaMalloc(&C.d_in_base,    C.per_stream_batch * gpu_chunk)     != cudaSuccess) return false;
   if (cudaMalloc(&C.d_out_base,   C.per_stream_batch * max_out_chunk) != cudaSuccess) return false;
-  if (temp_bytes > 0) {
+  if (const int lv = g_lv_level.load(std::memory_order_relaxed)) {
+    // The parse's context in place of the encoder's workspace (counted above as
+    // temp_bytes): gzlv_create allocates what gzlv_device_bytes counted.
+    C.lv_sync = std::make_shared<StreamCtx::LvSync>();
+    int lv_err = 0;
+    C.lv = C.lv_tile ? gzlv_create_tiled(lv, C.per_stream_batch, gpu_chunk, C.lv_tile, &lv_err)
+                     : gzlv_create(lv, C.per_stream_batch, gpu_chunk, &lv_err);
+    if (!C.lv) {
+      if (lv_err != (int)cudaErrorMemoryAllocation)
+        C.backend_refused = "the GPU parse (level " + std::to_string(lv) + ") could not start: "
+                          + cudaGetErrorString((cudaError_t)lv_err);
+      cudaGetLastError();
+      return false;
+    }
+  } else if (temp_bytes > 0) {
     if (cudaMalloc(&C.d_temp, temp_bytes) != cudaSuccess) return false;
   }
   if (cudaMalloc(&C.d_in_ptrs,    sizeof(void*)          * C.per_stream_batch) != cudaSuccess) return false;
@@ -46067,10 +46580,8 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
   C.h_io_slot_bytes = pin_slot_bytes;
   if (try_reserve_pinned(pin_h2d_bytes, opt)) {
     const uint64_t pin_t0 = now_ns();
-    if (cudaHostAlloc(&C.h2d_pinned_base, pin_h2d_bytes,
-                      cudaHostAllocDefault) != cudaSuccess) {
-      cudaGetLastError();   // handled by the pageable fallback
-      C.h2d_pinned_base = nullptr;
+    C.h2d_pinned_base = gz_pin_alloc(pin_h2d_bytes, C.h2d_pinned_reg);
+    if (!C.h2d_pinned_base) {
       release_pinned(pin_h2d_bytes, opt);
       if (opt.verbosity >= V_VERBOSE) {
         char sz[32]; human_bytes(double(pin_h2d_bytes), sz, sizeof(sz));
@@ -46391,6 +46902,24 @@ static void gds_cout_flush(StreamCtx & C, bool final_flush)
 
 static void free_stream_buffers_only(StreamCtx & C, const Options & opt)
 {
+  // FIRST: a gzlv batch's write may still be running on the pool (a failed run's
+  // teardown).  It reads C.lv and writes C's host slots, d_out_base and the size
+  // and status arrays on C.stream, so nothing of C goes before it ends.
+  if (C.lv_sync) {
+    std::unique_lock<std::mutex> lk(C.lv_sync->m);
+    C.lv_sync->cv.wait(lk, [&] { return !C.lv_sync->busy; });
+  }
+  // On abort the finish job may have enqueued only part of its upload or
+  // verify. Intake can also fail before it joins the checksum stream.
+  if (C.lv) {
+    if (C.filled) {
+      (void)cudaStreamSynchronize(C.stream);
+      if (C.ck_stream) (void)cudaStreamSynchronize(C.ck_stream);
+    }
+    // The pack owner's stream can still be copying from any of this device's
+    // output slabs. Teardown visits the owner before the other streams.
+    if (C.pack_stream) (void)cudaStreamSynchronize(C.pack_stream);
+  }
   // Deregister BEFORE the free: cuFile holds a BAR1 mapping of this exact
   // pointer, and freeing underneath it leaves the driver mapping dead memory.
   C.gds_in_reg.dereg();
@@ -46412,6 +46941,10 @@ static void free_stream_buffers_only(StreamCtx & C, const Options & opt)
   if (C.d_in_base) { cudaFree(C.d_in_base); }
   if (C.d_out_base) { cudaFree(C.d_out_base); }
   if (C.d_temp) { cudaFree(C.d_temp); }
+  if (C.lv) { gzlv_destroy(C.lv); C.lv = nullptr; }
+  if (C.lv_pinned) { cudaFreeHost(C.lv_pinned); C.lv_pinned = nullptr; }
+  C.lv_bufs.clear();
+  C.lv_host_ready = false;
   if (C.d_in_ptrs) { cudaFree(C.d_in_ptrs); }
   if (C.d_out_ptrs) { cudaFree(C.d_out_ptrs); }
   if (C.d_in_sizes) { cudaFree(C.d_in_sizes); }
@@ -46424,7 +46957,7 @@ static void free_stream_buffers_only(StreamCtx & C, const Options & opt)
   if (C.d_verify_stats)    { cudaFree(C.d_verify_stats);    C.d_verify_stats = nullptr; }
   if (C.d_verify_mismatch) { cudaFree(C.d_verify_mismatch); C.d_verify_mismatch = nullptr; }
   if (C.h2d_pinned_base) {
-    cudaFreeHost(C.h2d_pinned_base);
+    gz_pin_free(C.h2d_pinned_base, C.h2d_pinned_bytes, C.h2d_pinned_reg);
     release_pinned(C.h2d_pinned_bytes, opt);
     C.h2d_pinned_bytes = 0;
   }
@@ -46439,9 +46972,7 @@ static void free_stream_buffers_only(StreamCtx & C, const Options & opt)
   if (C.ev_d2h_end) { cudaEventDestroy(C.ev_d2h_end); }
   if (C.ev_done) { cudaEventDestroy(C.ev_done); }
   // Preserve what the CALLER still owns across the buffer reallocation:
-  // C = StreamCtx{} wipes every field, and SIX of them are read after this
-  // function returns.  (It said four until the two checksum handles below were
-  // added to the list -- a count in a comment is a claim like any other.)
+  // C = StreamCtx{} wipes every field, including the ones used on a retry.
   //
   //   stats/last_adjust  — accumulated per-stream JSON stats.
   //   stream             — this function frees BUFFERS, not the stream.  Every
@@ -46469,12 +47000,20 @@ static void free_stream_buffers_only(StreamCtx & C, const Options & opt)
   //                        the next attempt found ck_done null, and the first
   //                        batch's cudaEventRecord(C.ck_done) threw and took the
   //                        whole file through a CPU rebuild.
+  //   pack_owner         — stream 0 still owns the pack on the next attempt.
+  //   lv_tile            — the VRAM retry loop steps it down (gz_lv_next_tile) and
+  //                        re-tests it, as it halves per_stream_batch.  Zeroed, each
+  //                        attempt went back to the first tile: a stream that could
+  //                        not fit batch 1 at its smallest tile retried the largest
+  //                        for ever (v0.19.4, found with 9 GiB of an H100 left).
   auto save_adjust    = C.last_adjust;
   auto save_stats     = C.stats;
   auto save_stream    = C.stream;
   auto save_batch     = C.per_stream_batch;
   auto save_ck_stream = C.ck_stream;
   auto save_ck_done   = C.ck_done;
+  auto save_pack_owner = C.pack_owner;
+  auto save_lv_tile   = C.lv_tile;
   C = StreamCtx{};
   C.last_adjust      = save_adjust;
   C.stats            = save_stats;
@@ -46482,6 +47021,8 @@ static void free_stream_buffers_only(StreamCtx & C, const Options & opt)
   C.per_stream_batch = save_batch;
   C.ck_stream        = save_ck_stream;
   C.ck_done          = save_ck_done;
+  C.pack_owner       = save_pack_owner;
+  C.lv_tile          = save_lv_tile;
 }
 
 
@@ -47044,6 +47585,271 @@ static void gpu_stall_loop(std::atomic<bool> * done, int secs)
   }
 }
 
+// --verify (gpu-only): decompress the batch's frames straight back in VRAM (on
+// C.stream, ordered after them) and raw-byte-compare them against the still-resident
+// input.  No host traffic, no CPU.  The intake enqueues it after the encoder; a gzlv
+// batch's drain enqueues it once the written frames are back in VRAM.  Any decode
+// failure or byte mismatch throws at gpu_verify_check -> the gpu_worker catch aborts
+// and the driver rebuilds CPU-only (same response as a hard GPU fault).
+static void gpu_enqueue_verify(StreamCtx & C, const Options & opt)
+{
+  if (!opt.verify || !C.d_verify_base) return;
+  checkCuda(cudaMemsetAsync(C.d_verify_mismatch, 0, sizeof(int), C.stream),
+            "clear GPU verify mismatch");
+  // Test-only: corrupt the compressed output in VRAM once, so the verify
+  // below must catch it (flip a byte well past the frame header).
+  if (g_debug_gpu_corrupt.exchange(false))
+    cudaMemsetAsync(static_cast<char*>(C.d_out_base) + 64, 0xFF, 1, C.stream);
+  checkCuda(gz_dec_async(
+    (const void * const *)C.d_out_ptrs,   // compressed = the compress output
+    C.d_comp_sizes,                       // its compressed sizes (device)
+    C.d_in_sizes,                          // expected decompressed sizes = input sizes
+    C.d_verify_actual,
+    C.filled,
+    C.d_verify_temp,
+    C.verify_temp_bytes,
+    (void * const *)C.d_verify_ptrs,       // decompressed output
+    C.d_verify_stats,
+    C.stream), "GPU decoder (verify)");
+  gzv_launch_compare(C.d_verify_base, C.d_in_base, C.d_verify_actual, C.d_in_sizes,
+                     C.filled, C.gpu_chunk, C.d_verify_mismatch, C.stream);
+  checkCuda(cudaGetLastError(), "GPU verify compare launch");
+  cudaEventRecord(C.ev_d2h_end, C.stream);   // mark end of verify (for -v timing)
+}
+
+// THE FRAME WRITERS OF A gzlv LEVEL (v0.19.4).  The card's parse leaves each frame
+// as sequences; libzstd writes them into a frame (ZSTD_compressSequences at the
+// level asked for), ~2.5 core-seconds a GB -- about 40 ms a 16 MiB frame, against
+// the card's 6-35 ms of parse per frame.  So a device's drain cannot write its
+// batches alone: it hands the frames to this pool and writes alongside it.  One
+// pool for the process, every device's drain sharing it, started at the first
+// gzlv batch and sized to the CPUs the run may use; never torn down (its threads
+// sleep on a condition variable, and a process exit takes them).
+class GzlvWriters {
+public:
+  explicit GzlvWriters(int n) {
+    for (int i = 0; i < n; ++i) {
+      std::thread t;
+      if (!gz_try_thread(t, [this] { loop(); })) break;   // fewer threads: the callers write more
+      t.detach();
+      ++threads_;
+    }
+  }
+  // The caller claims its own indices, so a pool full of posted jobs can still
+  // run their frame writes. If a write throws, wait for the other writes before
+  // rethrowing: they can still be using the caller's buffers.
+  void run(size_t n, std::function<void(size_t)> fn) {
+    if (n == 0) return;
+    if (n == 1 || threads_ == 0) {
+      for (size_t i = 0; i < n; ++i) fn(i);
+      return;
+    }
+    auto job = enqueue(n, std::move(fn));
+    work(*job);
+    std::unique_lock<std::mutex> lk(job->m);
+    job->cv.wait(lk, [&] { return job->done == job->n; });
+    if (job->err) std::rethrow_exception(job->err);
+  }
+  // fn() once, on a pool thread, without waiting -- or here, with no pool thread
+  // to run it.  fn must not throw.
+  void post(std::function<void()> fn) {
+    if (threads_ == 0) { fn(); return; }
+    enqueue(1, [f = std::move(fn)](size_t) { f(); });
+  }
+private:
+  struct Job {
+    std::function<void(size_t)> fn;
+    size_t n = 0;
+    std::atomic<size_t> next{0};
+    std::mutex m;
+    std::condition_variable cv;
+    size_t done = 0;             // under m
+    std::exception_ptr err;      // under m
+  };
+  std::shared_ptr<Job> enqueue(size_t n, std::function<void(size_t)> fn) {
+    auto job = std::make_shared<Job>();
+    job->fn = std::move(fn); job->n = n;
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      q_.push_back(job);
+    }
+    cv_.notify_all();
+    return job;
+  }
+  static void work(Job & j) {
+    for (size_t i; (i = j.next.fetch_add(1)) < j.n;) {
+      std::exception_ptr err;
+      try { j.fn(i); }
+      catch (...) { err = std::current_exception(); }
+      std::lock_guard<std::mutex> lk(j.m);
+      if (err && !j.err) j.err = std::move(err);
+      if (++j.done == j.n) j.cv.notify_all();
+    }
+  }
+  void loop() {
+    for (;;) {
+      std::shared_ptr<Job> j;
+      {
+        std::unique_lock<std::mutex> lk(m_);
+        // the first job with an index left; jobs whose indices are all claimed
+        // leave the queue (their callers, or the threads on them, finish them)
+        cv_.wait(lk, [&] {
+          while (!q_.empty() && q_.front()->next.load() >= q_.front()->n) q_.pop_front();
+          return !q_.empty();
+        });
+        j = q_.front();
+      }
+      work(*j);
+    }
+  }
+  int threads_ = 0;
+  std::mutex m_;
+  std::condition_variable cv_;
+  std::deque<std::shared_ptr<Job>> q_;
+};
+static GzlvWriters & gzlv_writers(const Options & opt)
+{
+  static GzlvWriters * pool = nullptr;
+  static std::once_flag once;
+  std::call_once(once, [&] {
+    // The CPUs the run may use; -T N is the user's.  A posted batch holds a thread
+    // while its parse runs, and the writes take the rest.
+    const int n = opt.cpu_threads > 0 ? opt.cpu_threads
+                                      : std::max(1, (int)gz_cpu_allowance().allowed());
+    pool = new GzlvWriters(std::max(1, std::min(n, 256)));
+  });
+  return *pool;
+}
+
+// A gzlv batch's frames, written (a posted job on the writer pool, from the batch's
+// launch on: gzlv_finish_post): the sequences and the frames come back from the card
+// once its parse ends, the pool writes each frame into its host slot, and the
+// drain gets their sizes and statuses from the host. The frames go up into
+// d_out_base for the peer-to-peer pack or GPU verify. If the CPU fallback also
+// fails to write a frame, its nonzero status fails the batch in the drain.
+static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & writers, bool to_device)
+{
+  checkCuda(static_cast<cudaError_t>(C.lv_src_host
+                ? gzlv_fetch_host(C.lv, C.stream, C.h2d_pinned_base, C.h_io_slot_bytes)
+                : gzlv_fetch(C.lv, C.stream)),
+            "gzlv_fetch (the GPU parse's readback)");
+  const size_t slot = C.max_out_chunk;
+  // THE FRAMES STAY ON THE HOST unless something reads them on the card (v0.19.4):
+  // written there, sent up and read straight back down, they crossed the bus
+  // twice for nothing.
+  C.lv_host_ready = false;
+  if (!to_device) {
+    // Acquire serially before writing in parallel. The drain waits for this
+    // job and uses these buffers directly.
+    C.lv_bufs.resize(C.filled);
+    for (size_t i = 0; i < C.filled; ++i)
+      C.lv_bufs[i] = C.acquire_out_buf(std::max<size_t>(2, C.per_stream_batch) * 2, nullptr);
+    writers.run(C.filled, [&C, slot](size_t i) {
+      if (!tl_cctx_owner.p) tl_cctx_owner.p = ZSTD_createCCtx();
+      // Written into a scratch and copied to a buffer of its own size: a buffer of
+      // the frame bound would hold 16 MiB for every 5 MiB frame in flight.
+      static thread_local FrameVec scratch;
+      if (scratch.size() < slot) scratch.resize(slot);
+      int how = 2;
+      const size_t r = tl_cctx_owner.p
+          ? gzlv_write_frame(C.lv, i, scratch.data(), slot, tl_cctx_owner.p, 0, &how) : 0;
+      if (r) (how == 0 ? g_lv_frames_parsed : g_lv_frames_cpu).fetch_add(1, std::memory_order_relaxed);
+      if (r) {
+        FrameVec & b = *C.lv_bufs[i];
+        // The drain's sizing: frame + checksum trailer, a pooled buffer grows by an eighth.
+        if (b.capacity() < r + 4) b.reserve(std::min(slot + 4, (r + 4) + (r + 4) / 8));
+        b.resize(r + 4);
+        std::memcpy(b.data(), scratch.data(), r);
+      }
+      C.h_comp_sizes[i] = r;
+      C.h_stats[i] = r ? 0 : 1;
+    });
+    C.lv_host_ready = true;
+    return;
+  }
+  // To the card, from pinned memory: a pageable source makes each copy a
+  // synchronous bounce through the driver's buffer.
+  char * host = C.lv_pinned;
+  if (!host) {
+    checkCuda(cudaHostAlloc(reinterpret_cast<void **>(&C.lv_pinned), C.per_stream_batch * slot,
+                            cudaHostAllocPortable),
+              "cudaHostAlloc(gzlv frames)");
+    host = C.lv_pinned;
+  }
+  writers.run(C.filled, [&C, host, slot](size_t i) {
+    if (!tl_cctx_owner.p) tl_cctx_owner.p = ZSTD_createCCtx();
+    int how = 2;
+    const size_t r = tl_cctx_owner.p
+        ? gzlv_write_frame(C.lv, i, host + i * slot, slot, tl_cctx_owner.p, 0, &how) : 0;
+    if (r) (how == 0 ? g_lv_frames_parsed : g_lv_frames_cpu).fetch_add(1, std::memory_order_relaxed);
+    C.h_comp_sizes[i] = r;
+    C.h_stats[i] = r ? 0 : 1;
+  });
+  for (size_t i = 0; i < C.filled; ++i)
+    if (C.h_comp_sizes[i])
+      checkCuda(cudaMemcpyAsync(static_cast<char*>(C.d_out_base) + i * C.max_out_chunk, host + i * slot,
+                                C.h_comp_sizes[i], cudaMemcpyHostToDevice, C.stream), "cudaMemcpyAsync(H2D gzlv frame)");
+  if (opt.verify && C.d_verify_base) {
+    checkCuda(cudaMemcpyAsync(C.d_comp_sizes, C.h_comp_sizes.data(), sizeof(size_t) * C.filled,
+                              cudaMemcpyHostToDevice, C.stream), "cudaMemcpyAsync(H2D gzlv sizes)");
+    gpu_enqueue_verify(C, opt);
+  }
+}
+
+// Post a launched gzlv batch's write to the pool: it waits for the parse, so every
+// batch in flight on a device writes at once, where the device's one drain thread
+// wrote them one batch at a time (MEASURED: a card that parses 4 GB/s at -6 drained
+// 0.64).  The drain waits for it (gzlv_finish_wait); the stream's teardown too.
+static void gzlv_finish_post(StreamCtx & C, int device_id, const Options & opt)
+{
+  GzlvWriters & writers = gzlv_writers(opt);
+  const bool to_device = g_gds_cout_active.load(std::memory_order_relaxed)
+                         || (opt.verify && C.d_verify_base);
+  const auto sync = C.lv_sync;
+  {
+    std::lock_guard<std::mutex> lk(sync->m);
+    sync->busy = true;
+    sync->err = nullptr;
+  }
+  auto complete = [sync](std::exception_ptr err) noexcept {
+    {
+      std::lock_guard<std::mutex> lk(sync->m);
+      sync->err = std::move(err);
+      sync->busy = false;
+    }
+    sync->cv.notify_all();
+  };
+  try {
+    writers.post([&C, device_id, &opt, &writers, to_device, complete]() noexcept {
+      std::exception_ptr err;
+      try {
+        checkCuda(cudaSetDevice(device_id), "cudaSetDevice(gzlv write)");
+        gzlv_finish_batch(C, opt, writers, to_device);
+      } catch (...) {
+        err = std::current_exception();
+      }
+      complete(std::move(err));
+    });
+  } catch (...) {
+    // A failed queue allocation leaves no job to clear busy.
+    complete(std::current_exception());
+    throw;
+  }
+}
+static void gzlv_finish_wait(StreamCtx & C)
+{
+  std::unique_lock<std::mutex> lk(C.lv_sync->m);
+  C.lv_sync->cv.wait(lk, [&] { return !C.lv_sync->busy; });
+  if (C.lv_sync->err) {
+    try { std::rethrow_exception(C.lv_sync->err); }
+    catch (const std::exception & e) {
+      throw std::runtime_error(std::string("the GPU parse's frame writer: ") + e.what());
+    } catch (...) {
+      throw std::runtime_error("the GPU parse's frame writer: unknown error");
+    }
+  }
+}
+
 // Drain one completed batch (runs on the per-device DRAIN thread): read back
 // statuses and compressed sizes, run the verify check, copy each frame D2H,
 // stitch on the content checksum, deliver to the ResultStore, and record all
@@ -47077,9 +47883,16 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
   // H2D, kernel and D2H measured as three SERIAL stages summing to 98 ms/batch
   // instead of overlapping, and why --gpu-streams=2 bought nothing: a second
   // context cannot overlap anything through a device-wide barrier.
-  checkCuda(cudaMemcpyAsync(C.h_stats.data(), C.d_stats, sizeof(int)*C.filled, cudaMemcpyDeviceToHost, C.stream), "cudaMemcpyAsync(D2H statuses)");
-  checkCuda(cudaMemcpyAsync(C.h_comp_sizes.data(), C.d_comp_sizes, sizeof(size_t)*C.filled, cudaMemcpyDeviceToHost, C.stream), "cudaMemcpyAsync(D2H comp_sizes)");
-  checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(D2H meta)");
+  // The gzlv writers already supplied sizes and statuses on the host. A GDS
+  // pack with no GPU verify still needs to wait for the frame uploads.
+  const bool lv_host = C.lv && C.lv_host_ready;
+  if (!C.lv) {
+    checkCuda(cudaMemcpyAsync(C.h_stats.data(), C.d_stats, sizeof(int)*C.filled, cudaMemcpyDeviceToHost, C.stream), "cudaMemcpyAsync(D2H statuses)");
+    checkCuda(cudaMemcpyAsync(C.h_comp_sizes.data(), C.d_comp_sizes, sizeof(size_t)*C.filled, cudaMemcpyDeviceToHost, C.stream), "cudaMemcpyAsync(D2H comp_sizes)");
+    checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(D2H meta)");
+  } else if (!lv_host && (!opt.verify || !C.d_verify_base)) {
+    checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(gzlv frame uploads)");
+  }
   gpu_verify_check(C, opt);
   if (tr) ns_meta = now_ns() - t_a;
   // Measure per-phase timing from CUDA events
@@ -47162,8 +47975,7 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
       if (P.d_pack_used + need > P.d_pack_cap)
         die("--gds-only: frame " + std::to_string(need)
             + " B exceeds the device pack buffer " + std::to_string(P.d_pack_cap));
-      // C.stream finished this batch (the metadata readback above synchronised
-      // it), so the pack stream may read its output without waiting on it.
+      // The batch was synchronized above, so the pack stream can read its output.
       checkCuda(cudaMemcpyAsync(static_cast<char*>(P.d_pack_base) + P.d_pack_used,
                                 static_cast<char*>(C.d_out_base) + i * C.max_out_chunk,
                                 csz, cudaMemcpyDeviceToDevice, P.pack_stream),
@@ -47231,6 +48043,10 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
   try {
     for (size_t i=0;i<C.filled;++i) {
       const size_t csz = C.h_comp_sizes[i]; out_sum += csz; in_sum += C.h_in_sizes[i];
+      if (lv_host) {                       // written in place, sized frame + trailer
+        C.drain_bufs[i] = std::move(C.lv_bufs[i]);
+        continue;
+      }
       if (tr) t_a = now_ns();
       auto h_out = C.acquire_out_buf(std::max<size_t>(2, C.per_stream_batch) * 2, bp);
       if (tr) ns_acq += now_ns() - t_a;
@@ -47272,7 +48088,8 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
       C.drain_bufs[i] = std::move(h_out);
     }
     if (tr) t_a = now_ns();
-    checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(D2H frames)");
+    if (!lv_host)
+      checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(D2H frames)");
     if (tr) ns_copy += now_ns() - t_a;
   } catch (...) {
     // Close the window before unwinding, whatever went wrong: no transfer may
@@ -47441,6 +48258,13 @@ static void gpu_worker(
     GzGpuCallWatch * w;
     ~WatchFinish() { if (w) w->finish(); }
   } watch_finish{watch.get()};
+  // Retire before the final driver calls. An abandoned call parks forever and
+  // never runs the destructor, but the worker has already stopped taking work.
+  struct LvAlive {
+    HybridSched * s;
+    void retire() { if (s) { s->lv_gpu_retire(); s = nullptr; } }
+    ~LvAlive() { retire(); }
+  } lv_alive{sched};
   (void)m; std::shared_ptr<std::vector<StreamCtx>> ctxs_ptr;
   void * vram_reserve = nullptr;
   size_t vram_reserve_bytes = 0;
@@ -47491,7 +48315,7 @@ static void gpu_worker(
     const uint64_t phase_t0 = now_ns();
     uint64_t probe_ns = 0, malloc_ns = 0;  // accumulated across streams
     const size_t host_chunk_bytes = std::max<size_t>(1, opt.chunk_mib) * ONE_MIB;
-    const size_t gpu_chunk = std::min(host_chunk_bytes, GPU_SUBCHUNK_MAX);
+    const size_t gpu_chunk = std::min(host_chunk_bytes, gz_gpu_frame_cap(opt));
     size_t max_out_chunk = 0;   // the encoder's bound on one frame, set below
     {
       // One device at a time — see g_gpu_ctx_init_m.  The lock covers ONLY
@@ -47528,6 +48352,10 @@ static void gpu_worker(
     gz_gpu_watch_enter(watch.get(), "setting up its buffers and streams", "setup");
     if (watch) gz_gpu_hang_hook(*watch, "setup");
     max_out_chunk = gzenc_max_output_bytes(gpu_chunk);   // without the 4-byte trailer
+    // gzlv's frames are libzstd's: ZSTD_compressBound, should it be the larger.
+    const int lv_level = g_lv_level.load(std::memory_order_relaxed);
+    if (lv_level)
+      max_out_chunk = std::max(max_out_chunk, gzlv_frame_bound(gpu_chunk));
     if (max_out_chunk == 0)
       throw std::runtime_error("the GPU encoder has no output bound for a "
                                + std::to_string(gpu_chunk) + "-byte chunk");
@@ -47542,11 +48370,13 @@ static void gpu_worker(
     // WIDE_EXTRA_STREAM_MIN_BATCH frames: input, output and the encoder's workspace,
     // and --verify's slab.  The guard in the loop below stays as the backstop
     // for what this does not model (the peer-to-peer pack).
-    if (opt.gpu_streams_wide && !opt.gpu_streams_user_set && !opt.gpu_batch_user_set
-        && stream_count > DEFAULT_GPU_STREAMS) {
+    // Levels 4-15 use extra streams for concurrent host writes of small batches.
+    const bool require_wide_batch = opt.gpu_streams_wide && !opt.gpu_streams_user_set
+                                 && !opt.gpu_batch_user_set && !(lv_level > 0 && lv_level < 16);
+    if (require_wide_batch && stream_count > DEFAULT_GPU_STREAMS) {
       size_t free_b = 0, total_b = 0;
       bool fits = false;
-      const cudaError_t mem_status = cudaMemGetInfo(&free_b, &total_b);
+      const cudaError_t mem_status = gz_vram_info(&free_b, &total_b);
       if (mem_status != cudaSuccess) cudaGetLastError();   // handled by staying at two streams
       if (mem_status == cudaSuccess && free_b > 0) {
         try {
@@ -47622,6 +48452,8 @@ static void gpu_worker(
     // FLOOR, not a cap: more frames only raise that kernel's throughput.
     if (opt.gds_only && !opt.gpu_batch_user_set)
       per_stream_cap = std::min<size_t>(per_stream_cap, 64);
+    if (lv_level && !opt.gpu_batch_user_set)
+      per_stream_cap = std::min(per_stream_cap, GZLV_BATCH_MAX);   // see GZLV_BATCH_MAX
     gz_gpu_watch_leave(watch.get());   // the tuner is the run's: step out of the setup
     per_stream_cap = device_tune_limit_alloc(tune, per_stream_cap, opt, device_id);
     gz_gpu_watch_enter(watch.get(), "setting up its buffers and streams", "setup");
@@ -47652,7 +48484,7 @@ static void gpu_worker(
       // encoder's stops at 8 frames' worth, but the search is the same.
       const uint64_t probe_t0 = now_ns();
       size_t free_b = 0, total_b = 0;
-      if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b == 0) {
+      if (gz_vram_info(&free_b, &total_b) != cudaSuccess || free_b == 0) {
         cudaGetLastError();   // handled by trying one frame
         C.per_stream_batch = 1;
       } else {
@@ -47664,11 +48496,15 @@ static void gpu_worker(
         bool vram_rejected = false;
         bool verify_refused = false;
         std::string refused;            // ...and what it said when it did not
+        // The whole frame first; from -16, where batch 1 of it does not fit, the
+        // largest tile whose batch 1 does (gz_lv_next_tile), else the smallest.
+        size_t lv_tile = 0;
+        for (;;) {
         while (lo <= hi) {
           size_t mid = lo + (hi - lo) / 2;
           // Estimate total VRAM for this batch size
           size_t temp_est = 0;
-          try { temp_est = get_enc_temp_size(mid, gpu_chunk); }
+          try { temp_est = get_enc_temp_size(mid, gpu_chunk, lv_tile); }
           catch (const std::exception & e) { refused = e.what(); hi = mid - 1; continue; }
           sized_any = true;
           size_t est = mid * (gpu_chunk + max_out_chunk)
@@ -47729,7 +48565,30 @@ static void gpu_worker(
             hi = mid - 1;
           }
         }
+          if (fit_any || !sized_any || lv_level < 16) break;
+          const size_t next = gz_lv_next_tile(gpu_chunk, lv_tile);
+          if (!next) break;
+          const size_t prev = lv_tile;
+          lv_tile = next;
+          lo = 1; hi = std::min(per_stream_cap, HARD_BATCH_CAP); best = 1;
+          sized_any = false;
+          refused.clear();
+          bool tiled_sized = false;
+          {
+            // A tiled shape the parse will not size keeps the last one it did.
+            try { (void)get_enc_temp_size(1, gpu_chunk, lv_tile); tiled_sized = true; }
+            catch (const std::exception &) {}
+          }
+          if (!tiled_sized) { lv_tile = prev; sized_any = true; break; }
+        }
         C.per_stream_batch = best;
+        C.lv_tile = lv_tile;
+        if (lv_tile && opt.verbosity >= V_VERBOSE)
+          vlog(V_VERBOSE, opt, "[GPU" + std::to_string(device_id) + "/S" + std::to_string(s)
+               + "] the GPU parse takes each " + std::to_string(gpu_chunk / ONE_MIB)
+               + " MiB frame in " + std::to_string(lv_tile / ONE_MIB) + " MiB tiles: "
+               + (fit_any ? "the whole frame's lists do not fit" : "nothing fits; trying the smallest")
+               + " (free=" + std::to_string(free_b / ONE_MIB) + " MiB)\n");
         if (!sized_any && !refused.empty()) {
           // Not a fit at all: batch=1 below is the search's starting value, not
           // a size anything confirmed.  The allocation reports the refusal.
@@ -47797,6 +48656,17 @@ static void gpu_worker(
           if (C.ck_stream) { cudaStreamDestroy(C.ck_stream); C.ck_stream = nullptr; }
           if (C.stream)    { cudaStreamDestroy(C.stream);    C.stream = nullptr; }
           break;
+        }
+        if (C.per_stream_batch <= 1 && backend_refused.empty() && lv_level >= 16) {
+          // From -16 a smaller tile before a lost stream (gz_lv_next_tile).
+          if (const size_t next = gz_lv_next_tile(gpu_chunk, C.lv_tile)) {
+            C.lv_tile = next;
+            vlog(opt.gpu_batch_user_set ? V_NORMAL : V_VERBOSE, opt,
+                 "[GPU" + std::to_string(device_id) + "/S" + std::to_string(s)
+                 + "] VRAM insufficient at batch=1; the GPU parse takes each frame in "
+                 + std::to_string(next / ONE_MIB) + " MiB tiles\n");
+            continue;
+          }
         }
         if (C.per_stream_batch <= 1 || ++vram_retries > 10) {
           // Can't fit even batch=1 on this stream.  If we already initialized
@@ -47880,8 +48750,9 @@ static void gpu_worker(
       }
       // A staged compress's streams past the second are kept only while each
       // fits a useful batch (see DEFAULT_GPU_WIDE_STREAMS).
-      if (s >= 2 && opt.gpu_streams_wide && !opt.gpu_streams_user_set
-          && !opt.gpu_batch_user_set && C.per_stream_batch < WIDE_EXTRA_STREAM_MIN_BATCH) {
+      // (Not at 4-15: a GPU parse's batch is 4 frames at most, GZLV_BATCH_MAX, and
+      // its extra streams are what keep the host's frame writes in flight.)
+      if (s >= 2 && require_wide_batch && C.per_stream_batch < WIDE_EXTRA_STREAM_MIN_BATCH) {
         free_stream_buffers_only(C, opt);
         if (C.ck_done)   { cudaEventDestroy(C.ck_done);    C.ck_done = nullptr; }
         if (C.ck_stream) { cudaStreamDestroy(C.ck_stream); C.ck_stream = nullptr; }
@@ -47900,6 +48771,7 @@ static void gpu_worker(
         os << "[GPU" << device_id << "/S" << s
            << "] subchunk=" << (gpu_chunk / ONE_MIB)
            << "MiB batch=" << C.per_stream_batch;
+        if (C.lv_tile) os << " tile=" << (C.lv_tile / ONE_MIB) << "MiB";
         vlog(V_DEBUG, opt, os.str() + "\n");
       }
     }
@@ -48027,6 +48899,7 @@ static void gpu_worker(
           cudaError_t st = cudaEventSynchronize(C->ev_done);
           wd_sync(slot_index, (int)C->stats.stream_index, (int)st);
           checkCuda(st, "cudaEventSynchronize(batch done)");
+          if (C->lv) gzlv_finish_wait(*C);   // a gzlv level: its frames, written
           gpu_drain_batch(*C, device_id, slot_index, opt, results, devstats,
                           sched, tune, bp);
           wd_idle(slot_index, (int)C->stats.stream_index);
@@ -48405,6 +49278,9 @@ static void gpu_worker(
         // hand the drive a queue depth of one.  The fan-out is the same shape,
         // and for the same reason, as the checksum pool it replaces: the thread
         // is parked inside a DMA either way, so the work is free.
+        // gzlv reads this batch's input from the host slots below where it is copied
+        // through them (gzlv_finish_batch); a staged batch went to the card directly.
+        C.lv_src_host = C.lv && !opt.region_staged() && C.h2d_pinned_base != nullptr;
         if (opt.region_staged()) {
           for (size_t i = 0; i < C.filled; ++i) {
             const Task & t = C.batch[i];
@@ -48806,6 +49682,11 @@ static void gpu_worker(
         // launch just overwrites d_out_base.  So surrender the reserve and go
         // again before letting the throw abort the output and rebuild on CPU.
         auto launch_compress = [&]() -> cudaError_t {
+          // A gzlv level: the card parses the batch here, and the drain writes its
+          // frames into d_out_base (gzlv_finish_batch) before the readback.
+          if (C.lv)
+            return static_cast<cudaError_t>(gzlv_parse_async(
+              C.lv, C.d_in_base, C.gpu_chunk, C.h_in_sizes.data(), C.filled, C.stream));
           return static_cast<cudaError_t>(gzenc_compress_async(
             (const void * const *)C.d_in_ptrs,
             (const size_t *)C.d_in_sizes,
@@ -48824,9 +49705,14 @@ static void gpu_worker(
             && gz_debug_compress_launch_miss())
           cst = cudaErrorMemoryAllocation;     // test-only, see the global
         if (cst != cudaSuccess
-            && surrender_vram_reserve("to retry the compress launch"))
+            && surrender_vram_reserve("to retry the compress launch")) {
+          // The fault hook can report a miss after gzlv submitted the whole
+          // batch, including a DMA from its pinned length array.
+          if (C.lv) checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(gzlv retry)");
           cst = launch_compress();             // (the encoder takes its launch error off the thread)
-        checkCuda(cst, "gzenc_compress_async (the GPU encoder's launch)");
+        }
+        checkCuda(cst, C.lv ? "gzlv_parse_async (the GPU parse's launch)"
+                            : "gzenc_compress_async (the GPU encoder's launch)");
         // --gds-only: the checksum kernel has been running on ck_stream since
         // the input was staged.  Join it now that the compressor is enqueued:
         // both read d_in_base and neither writes it, so they overlap, and the
@@ -48842,34 +49728,14 @@ static void gpu_worker(
         // The GPU is disk-bound here, so this rides its idle compute.  Any decode
         // failure or byte mismatch throws → the gpu_worker catch aborts and the
         // driver rebuilds CPU-only (same response as a hard GPU fault).
-        if (opt.verify && C.d_verify_base) {
-          checkCuda(cudaMemsetAsync(C.d_verify_mismatch, 0, sizeof(int), C.stream),
-                    "clear GPU verify mismatch");
-          // Test-only: corrupt the compressed output in VRAM once, so the verify
-          // below must catch it (flip a byte well past the frame header).
-          if (g_debug_gpu_corrupt.exchange(false))
-            cudaMemsetAsync(static_cast<char*>(C.d_out_base) + 64, 0xFF, 1, C.stream);
-          checkCuda(gz_dec_async(
-            (const void * const *)C.d_out_ptrs,   // compressed = the compress output
-            C.d_comp_sizes,                       // its compressed sizes (device)
-            C.d_in_sizes,                          // expected decompressed sizes = input sizes
-            C.d_verify_actual,
-            C.filled,
-            C.d_verify_temp,
-            C.verify_temp_bytes,
-            (void * const *)C.d_verify_ptrs,       // decompressed output
-            C.d_verify_stats,
-            C.stream), "GPU decoder (verify)");
-          gzv_launch_compare(C.d_verify_base, C.d_in_base, C.d_verify_actual, C.d_in_sizes,
-                             C.filled, C.gpu_chunk, C.d_verify_mismatch, C.stream);
-          checkCuda(cudaGetLastError(), "GPU verify compare launch");
-          cudaEventRecord(C.ev_d2h_end, C.stream);   // mark end of verify (for -v timing)
-        }
+        // A gzlv batch has no frames yet: its drain enqueues this once they exist.
+        if (!C.lv) gpu_enqueue_verify(C, opt);
         // ---- 5) Hand the batch to the drain thread ----
         // ev_done is ordered after everything this batch enqueued (H2D,
         // kernel, verify chain); the drain thread parks on it and takes
         // over readback + delivery from here.
         checkCuda(cudaEventRecord(C.ev_done, C.stream), "cudaEventRecord(done)");
+        if (C.lv) gzlv_finish_post(C, device_id, opt);   // its write starts with the parse
         wd_phase(slot_index, WatchPhase::Submit);
         wd_submit(slot_index, (int)C.stats.stream_index,
                   C.batch.front().seq, C.batch.back().seq, C.filled);
@@ -48994,6 +49860,7 @@ static void gpu_worker(
     // delivered and nothing below touches the run, so a driver that never returns
     // from these calls costs teardown at most its wait for this thread
     // (GzGpuCallWatch).
+    lv_alive.retire();
     gz_gpu_watched(watch.get(), "freeing its buffers", "release", [&] {
       if (vram_reserve) { cudaFree(vram_reserve); vram_reserve = nullptr; }
       for (auto & C : ctxs) {
@@ -49058,6 +49925,7 @@ static void gpu_worker(
       }
       // The buffers LAST (v0.18.64), touching nothing of the run: a card that
       // failed its bringup is the likeliest to stop answering (GzGpuCallWatch).
+      lv_alive.retire();
       try {
         gz_gpu_watched(watch.get(), "freeing its buffers after a failed bringup", "release", [&] {
           if (vram_reserve) { cudaFree(vram_reserve); vram_reserve = nullptr; }
@@ -49149,6 +50017,7 @@ static void gpu_worker(
     // The buffers LAST (v0.18.64), after everything above has been woken and
     // touching nothing of the run: a device that just faulted is the likeliest
     // to stop answering, and the abort must not wait on it (GzGpuCallWatch).
+    lv_alive.retire();
     try {
       gz_gpu_watched(watch.get(), "freeing its buffers after a fault", "release", [&] {
         if (vram_reserve) { cudaFree(vram_reserve); vram_reserve = nullptr; }
@@ -49832,8 +50701,15 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
     // !backend_user_set mirrors apply_backend_defaults: the size gate only ever
     // moves a DEFAULT.  An explicit --hybrid (or --cpu-share/--gpu-batch/
     // --gpu-streams, which imply one) must not be silently downgraded here.
-    if (bound && pre_layout.total_size < bound && !opt.backend_user_set) {
-      if (opt.verbosity >= V_VERBOSE) {
+    // From -16, the gate's own question (gz_lv_size_call).
+    const GzLvSizeCall lv_size = bound && !opt.backend_user_set
+                               ? gz_lv_size_call(opt, pre_layout.total_size) : GzLvSizeCall{};
+    if (bound && !opt.backend_user_set && lv_size.gated)
+      vlog(V_VERBOSE, opt, "[GPU] archive " + gz_lv_size_note(opt, lv_size)
+           + (lv_size.cpu ? "; compressing it on the CPU\n" : "; hybrid\n"));
+    if (bound && !opt.backend_user_set
+        && (lv_size.gated ? lv_size.cpu : pre_layout.total_size < bound)) {
+      if (opt.verbosity >= V_VERBOSE && !lv_size.gated) {
         char b[192];
         std::snprintf(b, sizeof(b),
           "[GPU] archive %.1f MiB < one GPU batch (%.0f MiB); overriding the "
@@ -49853,8 +50729,12 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
     struct stat ist{};
     const int ifd = in ? ::fileno(in) : -1;
     const bool sized = !opt.tar_mode && ifd >= 0 && ::fstat(ifd, &ist) == 0 && S_ISREG(ist.st_mode);
-    if (sized && gz_input_below_gpu_batch(opt, (uint64_t)ist.st_size)) {
-      if (opt.verbosity >= V_VERBOSE) {
+    GzLvSizeCall lv_size;
+    if (sized && gz_input_below_gpu_batch(opt, (uint64_t)ist.st_size, &lv_size)) {
+      if (lv_size.gated)
+        vlog(V_VERBOSE, opt, "[GPU] this input " + gz_lv_size_note(opt, lv_size)
+             + "; compressing it on the CPU\n");
+      else if (opt.verbosity >= V_VERBOSE) {
         char b[176];
         std::snprintf(b, sizeof(b),
           "[GPU] this input %.1f MiB < one GPU batch (%.0f MiB); compressing it on "
@@ -49957,25 +50837,57 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
     device_count = opt.gpu_devices;
   }
 
-  if (opt.verbosity >= V_VERBOSE && (opt.level_user_set || opt.fast_flag || opt.best_flag))
-    vlog(V_VERBOSE, opt,
-         "note: the GPUs compress at a fixed level 3; CPU frames honor level "
-         + std::to_string(opt.level) + "\n");
+  // THE GPUS COMPRESS AT THE LEVEL ASKED FOR (v0.19.4).  Above the encoder's own
+  // (-3), the cards parse each frame and libzstd writes it at that level (gzlv.cu):
+  // a ratio at or above the CPU's at 4-18 and within 0.3% at 19-22 (measured,
+  // 16 MiB frames).  At -3 and below, and with a libzstd older than 1.5.0 (no
+  // ZSTD_compressSequences), the encoder's own policy, about -3's ratio.
+  // Set before any worker starts: every stream sizes and builds its context from it.
+  g_lv_level.store(opt.level > GZ_GPU_LEVEL_EQUIV && gzlv_level_supported(opt.level) ? opt.level : 0,
+                   std::memory_order_relaxed);
+  g_lv_frames_parsed.store(0, std::memory_order_relaxed);
+  g_lv_frames_cpu.store(0, std::memory_order_relaxed);
+  if (opt.verbosity >= V_VERBOSE && (opt.level_user_set || opt.fast_flag || opt.best_flag)) {
+    if (g_lv_level.load(std::memory_order_relaxed))
+      vlog(V_VERBOSE, opt, "[GPU] the GPUs compress at level " + std::to_string(opt.level)
+           + ": the cards parse each frame, libzstd writes it\n");
+    else if (opt.level > GZ_GPU_LEVEL_EQUIV)
+      vlog(V_VERBOSE, opt, "note: this libzstd is older than 1.5.0, so the GPUs compress at "
+           "a fixed level 3; CPU frames honor level " + std::to_string(opt.level) + "\n");
+    else if (opt.level < GZ_GPU_LEVEL_EQUIV)
+      vlog(V_VERBOSE, opt, "note: the GPUs compress at about level 3 (their encoder's one "
+           "policy); CPU frames honor level " + std::to_string(opt.level) + "\n");
+  }
 
   // ---- Determine chunk size ----
   // 16 MiB default: matches GPU_SUBCHUNK_MAX, no splitting needed.
   size_t chosen_mib = opt.chunk_user_set ? opt.chunk_mib : 16;
 
-  // Ultra levels need chunk >= window size for CPU workers in hybrid mode.
-  // GPU workers use gzstd's encoder (a fixed level 3), CPU rescue/hybrid workers zstd.
+  // --ultra'S WINDOW IS THE FRAME, ON THE GPUS AS ON THE CPUS (v0.19.4).  Until
+  // v0.19.4 a GPU frame was 16 MiB at most (GPU_SUBCHUNK_MAX, nvCOMP's cap): a hybrid
+  // run raised its chunk to the window for its CPU workers' sake, and the GPU clamp
+  // below lowered it again, warning about a chunk nobody had asked for.  Now the GPU
+  // parse takes -20..-22 in the level's own window (gz_gpu_frame_cap; in tiles on a
+  // card that cannot hold a whole one, gz_lv_next_tile), so the chunk becomes the
+  // window on every GPU path, as on --cpu-only.  Where it cannot (a libzstd the parse
+  // does not serve) each frame is its own window, and only a --chunk-size below the
+  // window is worth a warning.  MEASURED, one H100, 768 MiB of a tar of system files
+  // at -22: 128 MiB frames 264,677,484 bytes in 4.0 s, 16 MiB frames 276,968,974 in
+  // 3.3, --cpu-only (128 cores) 263,521,852 in 65.
+  const size_t gpu_cap_mib = gz_gpu_frame_cap(opt) / ONE_MIB;
   {
     size_t ultra_min = ultra_min_chunk_mib(opt.level, opt.ultra);
-    if (ultra_min > 0 && chosen_mib < ultra_min && !opt.gpu_only) {
+    if (ultra_min > 0 && chosen_mib < ultra_min && !opt.chunk_user_set && gpu_cap_mib >= ultra_min) {
+      vlog(V_VERBOSE, opt, "[ULTRA] -" + std::to_string(opt.level) + ": " + std::to_string(ultra_min)
+           + " MiB frames, the level's window, on the GPUs and the CPUs\n");
+      chosen_mib = ultra_min;
+    } else if (ultra_min > 0 && chosen_mib < ultra_min && !opt.gpu_only) {
       if (!opt.chunk_user_set) {
-        vlog(V_VERBOSE, opt, "[ULTRA] auto-increasing chunk size from "
-             + std::to_string(chosen_mib) + " to " + std::to_string(ultra_min)
-             + " MiB (must be >= window size for CPU workers)\n");
-        chosen_mib = ultra_min;
+        vlog(V_VERBOSE, opt, "[ULTRA] -" + std::to_string(opt.level) + "'s window ("
+             + std::to_string(ultra_min) + " MiB) is larger than the GPUs' frames ("
+             + std::to_string(gpu_cap_mib) + " MiB at most): each frame "
+             "is its own window, as --cpu-only --chunk-size="
+             + std::to_string(chosen_mib) + " makes it\n");
       } else {
         vlog(V_ERROR, opt, "warning: --chunk-size=" + std::to_string(chosen_mib)
              + " MiB is smaller than the ultra window ("
@@ -49984,15 +50896,15 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
     }
   }
 
-  // GPU slots are sized to gpu_chunk = min(host_chunk, GPU_SUBCHUNK_MAX) and the
+  // GPU slots are sized to gpu_chunk = min(host_chunk, gz_gpu_frame_cap) and the
   // GPU worker does NOT split a Task into subchunks, so a host chunk larger than
-  // GPU_SUBCHUNK_MAX would overflow the device input slot on the H2D copy — a
+  // that cap would overflow the device input slot on the H2D copy — a
   // device out-of-bounds write, i.e. an illegal memory access that wedges the
   // GPU.  Any GPU-capable run reaches this function (cpu-only never does), so
-  // clamp here.  This overrides the ultra auto-bump above for hybrid: a >16 MiB
-  // ultra window for the CPU rescue workers is not worth a GPU OOB.
+  // clamp here.  This overrides the ultra auto-bump above where the GPU frame is
+  // smaller than the window: a larger window for the CPU workers is not worth a GPU
+  // out-of-bounds write.
   {
-    const size_t gpu_cap_mib = GPU_SUBCHUNK_MAX / ONE_MIB;
     if (chosen_mib > gpu_cap_mib) {
       vlog(V_DEFAULT, opt, "warning: clamping chunk size "
            + std::to_string(chosen_mib) + " -> " + std::to_string(gpu_cap_mib)
@@ -50035,7 +50947,7 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
   }
 #endif
   // The GPU frame is the subchunk: what a --adapt batch prior is keyed by.
-  const size_t tune_frame_bytes = std::min(host_chunk, GPU_SUBCHUNK_MAX);
+  const size_t tune_frame_bytes = std::min(host_chunk, gz_gpu_frame_cap(opt));
 
   // The CPU pool counted as the memory will hold it (the pool itself is fit
   // below): the floor of a RAM-bound throttle is that pool plus one, and 96 + 1
@@ -50430,7 +51342,7 @@ gds_cout_declined:
     if (!opt.tar_mode || !sched || opt.direct_stage || opt.gds_only || queue_bytes == 0)
       return;
     sched->set_queue_depth_cap(std::max<size_t>(1, queue_bytes
-                                                   / std::min(host_chunk, GPU_SUBCHUNK_MAX)));
+                                                   / std::min(host_chunk, gz_gpu_frame_cap(opt))));
   };
   if (!gpu_joins_later && opt.throttle_frames != 0)
     tar_declare_ceiling(comp_queue_bytes(comp_parallelism));
@@ -50512,6 +51424,7 @@ gds_cout_declined:
   // still doing CUDA context init and memory allocation.
   std::vector<std::thread> cpu_pool;
   int cpu_threads = 0;
+  int lv_price_devices = 1;
   if (sched) {
     cpu_threads = resolve_cpu_threads(opt.cpu_threads);
     // No more CPU workers than the input has frames (v0.18.25, as compress_cpu_mt
@@ -50541,6 +51454,29 @@ gds_cout_declined:
       vlog(V_VERBOSE, opt, os.str() + "\n");
     }
     cpu_pool.reserve((size_t)cpu_threads);
+    // -16 and up: the CPU gate (HybridSched::arm_lv_gate).  Its priors: one core's
+    // rate at each level (MEASURED, zstd -T1, a 16 MiB frame of a /usr tar: MiB/s),
+    // a card's rate at the level (gz_lv_card_gbs), and the cards up after cuInit's
+    // ~0.9 s + ~0.3 s a device and a first context.  Only the adaptive hybrid that
+    // brings its GPUs up behind the CPU pool: a fixed share is the user's split.
+    const int lv = g_lv_level.load(std::memory_order_relaxed);
+    if (defer_detect && lv >= 16 && lv <= 22 && tick_thr.joinable()) {
+      const double cpu_frame_s = double(host_chunk) / (gz_lv_core_mibs(lv) * 1048576.0);
+      const bool device_limit = opt.gpu_devices > 0 || ::getenv("CUDA_VISIBLE_DEVICES");
+      // With no selection, device_count is the throttle's eight-card allowance.
+      lv_price_devices = std::max(1, device_limit ? device_count : gz_precuda_gpu_count());
+      const uint64_t frames = total_in / host_chunk + (total_in % host_chunk != 0);
+      sched->arm_lv_gate(cpu_frame_s, gz_lv_card_gbs(lv), host_chunk, frames,
+                         lv_price_devices, 1.5 + 0.3 * lv_price_devices, cpu_threads, lv);
+      if (opt.verbosity >= V_DEBUG) {
+        char b[256];
+        std::snprintf(b, sizeof b, "[HYBRID] -%d: a CPU worker takes a frame only while the GPUs "
+                      "would still be busy when it finished (a CPU frame ~%.1f s, %d GPU%s)\n",
+                      lv, cpu_frame_s, lv_price_devices, lv_price_devices == 1 ? "" : "s");
+        vlog(V_DEBUG, opt, b);
+      }
+    }
+
     const int cpu_started = gz_try_pool(cpu_pool, cpu_threads, [&](int i) {
       cpu_pool.emplace_back(cpu_worker, i, &queue, &results, &opt, m, (void*)sched, &cpuagg, &throttle);
     });
@@ -50626,6 +51562,9 @@ gds_cout_declined:
   // stall being removed.
   std::mutex bringup_mx;
   std::condition_variable bringup_cv;
+  const bool lv_pipe_wait = defer_detect && total_in == 0 && sched && sched->lv_gate_on()
+                         && gpu_min_useful_bytes(opt) > 0;
+  bool lv_pipe_has_more = false;   // guarded by results.m
   // The bringup's calls into the driver are watched on its own thread, and read a
   // copy of the options: see decompress_gpu and GzGpuCallWatch.
   // Inline (GPU-only, the fixed share) too: a GPU-only run's are timed, and the
@@ -50634,6 +51573,13 @@ gds_cout_declined:
   GzGpuCallWatch * const bw = bringup_watch.get();
   const std::shared_ptr<const Options> bopt = std::make_shared<const Options>(opt);
   auto gpu_bringup = [&]() {
+    // The CPU gate at -16 and up holds while this decides (HybridSched::arm_lv_gate):
+    // on every way out it says so, after the workers it spawned are counted.
+    struct LvBringupDone {
+      HybridSched * s;
+      ~LvBringupDone() { if (s) s->lv_gpu_retire(); }
+    } lv_bringup_done{sched};
+    const bool lv_gated = sched && sched->lv_gate_on();
     // Released when this thread ends unless a GPU worker started: then the first
     // stream to register releases it, or it lapses (HybridSched::bringup_holds).
     struct BringupHold {
@@ -50724,7 +51670,8 @@ gds_cout_declined:
 #ifndef _WIN32
       if (opt.no_profile) hp_skip = "--no-profile";
       else if (!opt.tar_mode && opt.inputs.size() > 1) hp_skip = "several inputs share one bringup";
-      else if (!::getenv("GZSTD_DEBUG_GPU_GUARD_SEC") && !hprice_child().mode && comp_progress() >= 0.0)
+      else if (!lv_gated && !::getenv("GZSTD_DEBUG_GPU_GUARD_SEC")
+               && !hprice_child().mode && comp_progress() >= 0.0)
         (void)hprice_load(hp_recs, hp_none);
 #else
       hp_skip = "no profile on this platform";
@@ -50764,7 +51711,53 @@ gds_cout_declined:
         as_measured = null_sink;
         return null_sink ? r.price : std::max(r.price, GPU_INIT_GUARD_SEC);
       };
-      if (!gpu_bringup_worth_it(opt, comp_progress, bringup_mx, bringup_cv,
+      // A PIPE BEHIND THE CPU GATE WAITS FOR ITS FIRST FRAME (v0.19.4).  The gate
+      // starts the cards at once, so a pipe that ends inside a frame paid their start
+      // however small: 1 MiB at -19 took 2.16 s against 0.16 on one core, any `echo
+      // hi | gzstd -19` 1.64 s (MEASURED, 8-H100 server), where -3's sampler sees the
+      // pool keep up and starts none (0.03 s).  So until a frame and more has been
+      // read, or a pipe slow enough that the wait would cost the cards' start
+      // (LV_PIPE_WAIT_S), the bringup waits; an input that ends sooner takes the size
+      // rule of a named one (gz_lv_size_call) at one core a frame -- this pool's, which
+      // runs no zstd workers inside a frame -- and the cards start only if they win.
+      // The gate holds no frame from the CPUs for the wait: the CPU frame at the end
+      // is priced at its own length (lv_cpu_may_take).  The suite's hook (a batch of
+      // 0) starts them at once, as before.
+      if (lv_gated && lv_pipe_wait) {
+        constexpr int LV_PIPE_WAIT_S = 1;
+        std::unique_lock<std::mutex> lk(results.m);
+        results.cv.wait_for(lk, std::chrono::seconds(LV_PIPE_WAIT_S), [&] {
+          return lv_pipe_has_more || results.producer_done;
+        });
+        const bool ended = results.producer_done;
+        const bool more = lv_pipe_has_more;
+        lk.unlock();
+        if (ended && !more) {
+          const uint64_t rd = queue.pushed_comp_bytes();
+          const GzLvSizeCall c = gz_lv_size_call(opt, rd, false, lv_price_devices);
+          const bool taken = !c.cpu && queue.drained();
+          if (taken)
+            vlog(V_VERBOSE, opt, "[GPU] pipe: the CPU workers already took the input; no GPUs\n");
+          else if (opt.verbosity >= V_VERBOSE)
+            vlog(V_VERBOSE, opt, "[GPU] pipe " + gz_lv_size_note(opt, c)
+                 + (c.cpu ? "; no GPUs\n" : "; start the GPUs\n"));
+          if (c.cpu || taken) {
+            g_adapt_gpu_declined.store(true, std::memory_order_relaxed);
+            return;
+          }
+        } else {
+          // The third outcome says so too: the decision is what -v reports and the
+          // suite asserts, and this one was silent (the sampler below, whose line
+          // the -19 pipe cells read until v0.19.4, does not run behind the gate).
+          vlog(V_VERBOSE, opt, more ? "[GPU] pipe: a frame and more read -> start the GPUs"
+                                      " (the CPU gate decides each frame)\n"
+                                    : "[GPU] pipe: still sending at 1 s -> start the GPUs"
+                                      " (the CPU gate decides each frame)\n");
+        }
+      }
+      // Not behind the CPU gate: it holds the frames for the cards, so the sample
+      // would read a pool that took nothing as no progress, after its budget.
+      if (!lv_gated && !gpu_bringup_worth_it(opt, comp_progress, bringup_mx, bringup_cv,
                                 [&] { return comp_progress() >= 0.98; },
                                 [&]() -> double {
                                   return m ? double(m->read_bytes.load(std::memory_order_relaxed)) : 0.0;
@@ -50980,9 +51973,11 @@ gds_cout_declined:
     }
 
     int gpu_threads_ok = 0;
+    if (sched) sched->lv_set_devices(gpu_count);
     for (int i = 0; i < gpu_count; ++i) {
       std::thread t;
       GzGpuCallWatchP wch = gz_gpu_watch_new(opt, gpu_ids[i]);   // GPU-only: timed
+      if (sched) sched->lv_worker_spawn();    // gpu_worker's retirement counts it back
       if (gz_try_thread(t, gpu_worker, gpu_ids[i], i, opt_for_workers,
                         &queue, &results,
                         &per_dev[size_t(i)], json_sink.get(), m, sched,
@@ -50997,6 +51992,7 @@ gds_cout_declined:
         bringup_hold.keep = true;   // its stream registering releases the hold
         continue;
       }
+      if (sched) sched->lv_gpu_retire();
       // NO THREAD FOR THIS DEVICE: what gpu_worker does when its bringup fails
       // before a batch -- say why, count it for the bringup barrier, wake the
       // waiters -- so the other workers, or the CPU pool, carry the run.
@@ -51052,6 +52048,7 @@ gds_cout_declined:
       if (cpu_pool.empty())   // --gpu-only: nothing else would do the work
         die("cannot start the GPU bringup thread: the system refused a thread "
             "(Resource temporarily unavailable -- a PID or task limit?)");
+      if (sched) sched->lv_gpu_retire();   // no GPU is coming: the CPU gate opens
       vlog(V_VERBOSE, opt, "[GPU] thread allowance: no thread for the deferred bringup; CPU only\n");
     }
   } else if (opt.gpu_only) {
@@ -51119,7 +52116,7 @@ gds_cout_declined:
 
   // ---- Producer: read input, split into GPU-sized subchunks, enqueue ----
   try_boost_io_priority(!opt.gpu_only);
-  const size_t gpu_chunk = std::min(host_chunk, GPU_SUBCHUNK_MAX);
+  const size_t gpu_chunk = std::min(host_chunk, gz_gpu_frame_cap(opt));
   std::exception_ptr stage_setup_failure;
   bool stage_setup_usage = false;
   int stage_setup_exit = EXIT_IO;
@@ -51761,6 +52758,11 @@ gds_cout_declined:
     g_hprice_reader.store("pipe", std::memory_order_relaxed);   // final: no calibration class
     size_t n_host = 0;
     while (auto blk = reader.next(n_host)) {
+      if (lv_pipe_wait && seq_counter.load(std::memory_order_relaxed) == 1) {
+        // The second block has arrived. Wake bringup before a full queue can block push().
+        { std::lock_guard<std::mutex> lk(results.m); lv_pipe_has_more = true; }
+        results.cv.notify_all();
+      }
       size_t off = 0;
       while (off < n_host) {
         size_t sub_n = std::min(gpu_chunk, n_host - off);
@@ -51798,8 +52800,7 @@ gds_cout_declined:
   //
   // Do not stop a known-size sample just because the reader is done: with mmap
   // that happens almost immediately while the CPU workers still have work.
-  // For an unknown-size input, producer_done ends the gate wait on its next
-  // timed wake; if a batch arrived first, bringup may already be running.
+  // EOF also wakes a high-level pipe's bringup through results.cv.
   //
   // It can also sit in a call the driver never returns from (GzGpuCallWatch).
   // Left behind, it started no worker, and the CPU pool has done the work: a
@@ -52185,6 +53186,16 @@ gds_cout_declined:
       }
       g_compress_pass_stats.devices.push_back(std::move(d));
     }
+  }
+
+  if (g_lv_level.load(std::memory_order_relaxed) && opt.verbosity >= V_VERBOSE) {
+    const uint64_t parsed = g_lv_frames_parsed.load(std::memory_order_relaxed);
+    const uint64_t cpu = g_lv_frames_cpu.load(std::memory_order_relaxed);
+    if (parsed + cpu)
+      vlog(V_VERBOSE, opt, "[GPU] level " + std::to_string(opt.level) + ": "
+           + std::to_string(parsed) + " of " + std::to_string(parsed + cpu)
+           + " GPU frames written from the cards' parse, " + std::to_string(cpu)
+           + " compressed on the CPU instead (under 64 KiB, or a parse the writer refused)\n");
   }
 
   perf_mark(PerfCounters::HM_END);
@@ -56631,13 +57642,17 @@ static void decompress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m
   int64_t first_frame_decomp = peek_first_frame_decomp_size(in);
   if (first_frame_decomp > (int64_t)GPU_SUBCHUNK_MAX && device_count > 0) {
     char sz[32]; human_bytes(double(first_frame_decomp), sz, sizeof(sz));
-    vlog(V_NORMAL, opt,
-         std::string("warning: first frame decompresses to ") + sz
+    // A warning where --gpu-only was asked for; a routing note (-v) otherwise.  It
+    // was V_NORMAL, shown under -q too, and every --ultra file has such frames: a
+    // plain `gzstd -q -d` of one printed three lines (v0.19.4, its suite cell).
+    const int note_v = opt.gpu_only ? V_DEFAULT : V_VERBOSE;
+    vlog(note_v, opt,
+         std::string(opt.gpu_only ? "warning: " : "") + "first frame decompresses to " + sz
          + " (GPU max: 16 MiB).\n"
-         "  This file was likely compressed with --sliding-window or zstd.\n"
+         "  This file was likely compressed with --ultra, --sliding-window or zstd.\n"
          "  Falling back to CPU-only decompression.\n");
     if (opt.gpu_only)
-      vlog(V_NORMAL, opt, "  (--gpu-only ignored for this file)\n");
+      vlog(note_v, opt, "  (--gpu-only ignored for this file)\n");
     // For hybrid the real device_count isn't known yet (deferred to the
     // bringup thread); record the decision as a flag the bringup thread
     // honors.  For non-hybrid, disable GPU directly.
@@ -59369,10 +60384,6 @@ static bool place_gpu_mask_guess(const Options & opt)
 #endif
 
 static void apply_backend_defaults(Options & opt);
-// The zstd level the GPU encoder's fixed-level frames compare with (gzenc.cu:
-// within 1.6% and 0.2% of zstd -3's ratio, v0.18.74; nvCOMP's sat between -1
-// and -3); a level named above it keeps the default off the GPUs.
-static constexpr int GZ_GPU_LEVEL_EQUIV = 3;
 static std::string derive_output(const std::string & input, Mode mode);
 static void gz_make_parent_dirs(const std::string & path);   // --output-dir-mirror (v0.18.8)
 
@@ -64044,12 +65055,14 @@ static int gzstd_main(int argc, char ** argv)
     if (opt.cpu_only) {
       os << "compression level: " << opt.level
          << (opt.ultra && opt.level >= 20 ? " (ultra)" : "");
-    } else if (opt.gpu_only) {
-      os << "compression: GPU (gzstd's encoder, fixed level 3)";
     } else {
+      // The GPUs' level: the one named from -4 (gzlv), about -3 below it (gzenc).
+      const bool lv = opt.level > GZ_GPU_LEVEL_EQUIV && gzlv_level_supported(opt.level);
       os << "compression level: " << opt.level
          << (opt.ultra && opt.level >= 20 ? " (ultra)" : "")
-         << " (CPU frames); the GPUs compress at a fixed level 3";
+         << (lv ? (opt.gpu_only ? " (the GPUs parse, libzstd writes)" : " (CPU and GPU frames)")
+                : opt.gpu_only ? " (the GPUs' encoder, about level 3)"
+                               : " (CPU frames); the GPUs compress at about level 3");
     }
 #else
     os << "compression level: " << opt.level
@@ -65544,6 +66557,7 @@ int main(int argc, char ** argv)
     ~GzGpuMonitorGuard() { g_gpu_monitor.stop(); }
   } gpu_monitor_guard;
 #endif
+  int rc = EXIT_ERROR;
   try {
     // Hidden hook: push_to_slot wakes the writer for its next frame (both builds).
     if (::getenv("GZSTD_DEBUG_SLOT_NOTIFY_SELFTEST")) return gz_slot_notify_selftest();
@@ -65605,33 +66619,27 @@ int main(int argc, char ** argv)
       return 0;
     }
 #endif
-    {
-      const int rc = gzstd_main(argc, argv);
-#ifdef GZSTD_GPU
-      // A reclaimed GPU left a thread parked inside CUDA (see GzDecompInflight).
-      // Output, --rm and the profile are all complete by here; an ordinary return
-      // would run cuFile/CUDA teardown that the wedged call can block, so flush
-      // what we own and leave.
-      if (g_decomp_abandoned.load(std::memory_order_relaxed)
-          || g_gpu_thread_parked.load(std::memory_order_relaxed)
-          || g_cufile_exit_unsafe.load(std::memory_order_relaxed)) {
-        cleanup_tmp_file();
-#ifndef _WIN32
-        gz_cufile_log_finish();   // _Exit skips atexit; the run itself completed
-#endif
-        std::fflush(nullptr);
-        std::_Exit(rc);
-      }
-#endif
-      return rc;
-    }
+    rc = gzstd_main(argc, argv);
   } catch (const std::exception & e) {
     std::cerr << "gzstd: fatal: " << e.what() << "\n";
-    return EXIT_ERROR;
   } catch (...) {
     std::cerr << "gzstd: fatal: unknown exception\n";
-    return EXIT_ERROR;
   }
+#ifdef GZSTD_GPU
+  // A detached GPU worker can still be in CUDA even if the CPU rebuild threw.
+  // Bypass driver teardown on either exit path while such a call is outstanding.
+  if (g_decomp_abandoned.load(std::memory_order_relaxed)
+      || g_gpu_thread_parked.load(std::memory_order_relaxed)
+      || g_cufile_exit_unsafe.load(std::memory_order_relaxed)) {
+    cleanup_tmp_file();
+#ifndef _WIN32
+    gz_cufile_log_finish();
+#endif
+    std::fflush(nullptr);
+    std::_Exit(rc);
+  }
+#endif
+  return rc;
 }
 
 // Derive the output filename for a given input file and mode.
@@ -66050,8 +67058,8 @@ static bool adapt_output_is_regular(const Options & opt)
  --gpu-only, -D, --long, ...), no GPU/hybrid tuning flag,
  compression of named regular files each of AUTO_STAGE_MIN_BYTES or more
  (or a --tar whose sources reach it: gz_auto_stage_tar_reaches; v0.18.34),
- the default level and none of zstd's own compressor knobs (the GPU encoder
- compresses at one fixed level), no --verify/--keep-going/--no-check/
+ the default level and none of zstd's own compressor knobs (a named level
+ keeps the default, hybrid and unstaged), no --verify/--keep-going/--no-check/
  --chunk-size/--mmap=on/--no-direct-read/--calibrate, a GPU in /proc that is
  new enough, PCIe Gen4 or newer (on a Gen3 host the staged path was measured
  at 1.04 GiB/s, before compress had its second stream: a few CPUs beat that), an input
@@ -66213,8 +67221,8 @@ static const char * gz_auto_stage_decline(const Options & opt, unsigned * cpus_o
   if ((opt.level_user_set || opt.fast_flag || opt.best_flag || opt.ultra
           || opt.zstd_literal_mode != GZ_ZSTD_AUTO || opt.zstd_row_match != GZ_ZSTD_AUTO
           || opt.zstd_target_cblock_seen || opt.zstd_src_hint_seen))
-    return "a compression level or zstd parameter was given, and the GPU compresses "
-           "at one fixed level";
+    return "a compression level or zstd parameter was given (staging is measured at "
+           "the default level)";
   if (opt.verify || opt.verify_decode || opt.keep_going || opt.keep_going_requested)
     return "--verify and --keep-going keep the default";
   if (opt.no_check) return "--no-check keeps the default";
@@ -66551,13 +67559,28 @@ static void apply_backend_defaults(Options & opt)
     vlog(V_VERBOSE, opt, "[ASYMMETRIC] --cpu-share 1 puts every frame on the CPU: "
                          "no GPU is started (as --cpu-only)\n");
   }
-  // A NAMED LEVEL ABOVE THE GPUS' OWN COMPRESSES ON THE CPUS (v0.18.72, ROADMAP
-  // 50(a)).  The GPUs compress at one fixed level, which landed between zstd's
-  // -1 and -3 in ratio with nvCOMP (near -3 with gzenc.cu since v0.18.74), so a
-  // hybrid run gives a level above 3 neither its ratio nor
-  // the GPUs' speed: its GPU frames are -3's or worse, and its wall clock is the
-  // CPU's own frames at the level asked for, which outlive the cards.  MEASURED,
-  // -19 of an 8 GiB tar of /usr on a 128-core host with 8 H100s, arms rotated:
+  // A LIBZSTD OLDER THAN 1.5.0 COMPRESSES A NAMED LEVEL ABOVE 3 ON THE CPUS (ROADMAP
+  // 50(a)).  v0.18.72-v0.19.3 did so for every named level above 3: the GPUs then
+  // compressed at one fixed level, near -3, so a hybrid run gave a level above 3
+  // neither its ratio nor the GPUs' speed -- its GPU frames were -3's, and its wall
+  // clock the CPU's own frames at the level asked for.  Since v0.19.4 the GPUs
+  // compress at the level named (gzlv.cu), and the owner chose (2026-12-17) the
+  // default -3 has, hybrid, which starts the GPUs only where they pay
+  // (gz_lv_size_call from -16): for -4 to -19 first, and the same day for --ultra
+  // -20 to -22, once the GPU parse took the level's own window as its frame
+  // (v0.19.4 first kept --ultra here: its window outgrew a 16 MiB GPU frame, and
+  // hybrid gave every frame to the cards, 5% larger).  MEASURED v0.19.4, 8-H100
+  // server, --cpu-only against --hybrid, wall s: a 4 GiB tar, 128 cores, -6 1.3-1.4 /
+  // 1.1-1.3 (stayed on the CPUs), -12 3.0-3.5 / 2.9-3.0 (stayed), -16 7.8-8.1 / 5.2,
+  // -19 15.2-15.9 / 6.1-6.3, --ultra -22 77.9 / 6.6 at four cards (1,429,942,942 /
+  // 1,434,141,260 bytes); 768 MiB at 8 CPUs, -16 17.7 / 2.65, -19 33.4 / 3.04; at 32
+  // CPUs, -16 5.1 / 2.74, -19 9.7 / 2.98; --ultra -22 on 128 cores 65 / 4.0
+  // (263,521,852 / 264,677,484); one 16 MiB frame at -19 6.18 / 1.46.  Not on every
+  // input: on highly regular data (seq's output) the cards' parse is 2-3x the CPUs'
+  // size at -19 to -22 (ROADMAP 52).  It stays on the CPUs only with a libzstd
+  // older than 1.5.0, where the GPUs write -3's frames.  The v0.18.72 record,
+  // MEASURED, -19 of an 8 GiB tar of /usr on a 128-core host with 8 H100s, arms
+  // rotated:
   //   hybrid (96 CPU workers)    11.7-14.3 s   4.36-4.38 GB   GPUs 74-77% of frames
   //   hybrid -T254               15.7-17.1 s   4.24 GB        48% (more workers take
   //                                                           more slow frames)
@@ -66565,21 +67588,23 @@ static void apply_backend_defaults(Options & opt)
   //   --cpu-only -3               2.7 s        4.22 GB
   // The cards finish by ~5 s; the CPU's level-19 frames then run 1-9 s each, and it
   // had taken 132 of them before the first GPU batch, so no yield could recover
-  // that.  A level above 3 given with no backend is --cpu-only, as if given (and
-  // --adapt still grows its pool); --hybrid, --gpu-only and a GPU tuning flag use
-  // the GPUs anyway.  -3 and below keep the default: the GPU's frames are about that.
+  // that.  (v0.19.4's gate, HybridSched::arm_lv_gate, is what keeps them off now.)
+  // Such a level given with no backend is --cpu-only, as if given (and --adapt
+  // still grows its pool); --hybrid, --gpu-only and a GPU tuning flag use the GPUs
+  // anyway.
   // Not under --calibrate, which prices the GPUs at the level it is given: its
   // hybrid passes are skipped on a --cpu-only run (Codex review).  The run is
   // marked, so --adapt does not file its rate as a cpu-only verdict (below).
   if (opt.mode == Mode::COMPRESS && !opt.calibrate && !opt.backend_user_set
-      && !opt.gpu_hybrid_tuning_seen && opt.level_user_set && opt.level > GZ_GPU_LEVEL_EQUIV) {
+      && !opt.gpu_hybrid_tuning_seen && opt.level_user_set && opt.level > GZ_GPU_LEVEL_EQUIV
+      && !gzlv_level_supported(opt.level)) {
     opt.cpu_only = true;
     opt.hybrid = false;
     opt.backend_user_set = true;
     opt.level_cpu_only = true;
-    vlog(V_VERBOSE, opt, "[BACKEND] -" + std::to_string(opt.level) + " is above the level the "
-         "GPUs compress at (about -" + std::to_string(GZ_GPU_LEVEL_EQUIV) + "): the CPUs "
-         "compress it (--hybrid or --gpu-only uses the GPUs anyway)\n");
+    vlog(V_VERBOSE, opt, "[BACKEND] -" + std::to_string(opt.level)
+         + ": this libzstd is older than 1.5.0, so the GPUs would write -3's frames"
+           "; the CPUs compress it by default (--hybrid or --gpu-only runs the GPUs)\n");
   }
 #endif
 #if defined(GZSTD_GPU) && !defined(_WIN32)
@@ -66969,6 +67994,29 @@ static void apply_backend_defaults(Options & opt)
     // default (a small CPU budget) is out above (!opt.direct_stage).
     const bool hybrid_file_compress = (known || tar_hybrid_compress) && !opt.gpu_only
         && !opt.list_mode && opt.mode == Mode::COMPRESS;
+    // For levels 4-22 (gzlv.cu), one H100 parses ~2 GB/s at 4-15 and
+    // 0.22-0.5 GB/s at 16-22. At -3 the reader, copies and writer set the
+    // rate behind the usual two-card ceiling. For a known-size high-level
+    // compress, including hybrid, count from the level's parse rate instead.
+    // MEASURED, 8-H100 server, cached 4 GiB tar, -19 --gpu-only: one card 11.3 s.
+    //
+    // ...AND EACH CARD COSTS ~0.8 s BEFORE IT PARSES A BYTE (v0.19.4): cuInit's ~0.3 s
+    // for every card left visible, and contexts the driver makes one after another,
+    // so the eighth card comes up ~2.5 s after the first.  One card per 512 MiB put
+    // all eight on 4 GiB at -16, and the last four came up after the work was done.
+    // Startup grows with the count and the parse shrinks with it, so the count that
+    // finishes soonest is the square root of the input over a card's rate times its
+    // cost.  MEASURED, the same tar, --gpu-only, wall s, cards 1 / 2 / 3 / 4 / 5 / 6 / 8:
+    //   -6     5.48  3.63   --    4.74   --    --   7.30      (the rule: 2; two streams)
+    //   -12    5.30  3.76   --    4.76   --    --   7.25      (2; two streams)
+    //   -16     --   6.01  5.64  5.81-6.02 --  --   7.24      (3; it was 8)
+    //   -19     --   7.35   --   6.27-6.69 6.63 6.80 7.76     (4; it was 8)
+    //   -22     --    --    --   7.01    --   7.48  8.09      (5; it was 8)
+    // A card's rate is gz_lv_card_gbs (4-15 refit on six streams there).
+    const bool lv_compress = opt.mode == Mode::COMPRESS && opt.level > GZ_GPU_LEVEL_EQUIV
+                             && gzlv_level_supported(opt.level);
+    const double lv_card_gbs = lv_compress ? gz_lv_card_gbs(opt.level) : 0.0;
+    constexpr double LV_CARD_START_S = 0.8;
     const int devices = (streams || (known && opt.gpu_only) || hybrid_file_decode
                          || hybrid_file_compress)
                         ? gz_precuda_gpu_count() : 0;
@@ -67019,7 +68067,7 @@ static void apply_backend_defaults(Options & opt)
       why = "a regular-file hybrid decode (the reader's surplus over the CPU pool is what "
             "the cards share: two carry it, and each costs ~0.5 s to start; "
             "--gpu-devices sets the count)";
-    } else if (hybrid_file_compress && devices > 2 && mask_is_free) {
+    } else if (hybrid_file_compress && devices > 2 && mask_is_free && !lv_compress) {
       // A HYBRID COMPRESS OF A NAMED FILE TAKES TWO AT MOST (v0.18.48, ROADMAP 42b) --
       // the last hybrid run without the rule: a pipe's compress already took two
       // (v0.18.40), a named file's -d and -t two (v0.18.46), and the same file
@@ -67044,7 +68092,7 @@ static void apply_backend_defaults(Options & opt)
       why = std::string(opt.tar_mode ? "a --tar" : "a regular-file")
           + " hybrid compress (the automatic two-card ceiling: each "
             "costs ~0.5 s to start; --gpu-devices sets the count)";
-    } else if (known && opt.gpu_only && devices > 1) {
+    } else if (known && (opt.gpu_only || (lv_compress && hybrid_file_compress)) && devices > 1) {
       // GZSTD_DEBUG_GPU_BYTES_PER_DEVICE=N plans N bytes per device, so the suite
       // reaches the cold cap (more than two devices) with small files.  Set, it
       // also keeps the profile out: the cell is testing the rule.
@@ -67064,7 +68112,8 @@ static void apply_backend_defaults(Options & opt)
       // the model once.  The profile is read, never written; --no-profile keeps
       // it out.  The cold cap below still applies: a measured rate is a cached one.
       GpucChoice model;
-      if (!opt.no_profile && !pd_hook) {
+      // (Not at a gzlv level: the model measured -3's rates.)
+      if (!opt.no_profile && !pd_hook && !lv_compress) {
         const AdaptPriors pr = adapt_load_priors();
         model = gpuc_default_choice(devices, double(total) / double(uint64_t(1) << 30),
                                     pr.dir[opt.mode == Mode::COMPRESS ? 0 : 1]);
@@ -67072,11 +68121,15 @@ static void apply_backend_defaults(Options & opt)
       opt.gpu_devices_measured = model.n > 0;   // the extract pool keeps a measured count
       n = model.n > 0
           ? model.n
+          : (lv_compress && !pd_hook)
+          ? (int)std::min<double>(double(devices), std::max(1.0, std::round(std::sqrt(
+                double(total) / 1e9 / (lv_card_gbs * LV_CARD_START_S)))))
           : (int)std::min<uint64_t>((uint64_t)devices,
-                                    std::max<uint64_t>(1, (total + PER_DEVICE - 1) / PER_DEVICE));
+                                    std::max<uint64_t>(1, total / PER_DEVICE + (total % PER_DEVICE != 0)));
       bool cold = false;
 #ifndef _WIN32
-      if (n > 2) {
+      // (Not at 16-22: two cards parse ~1 GB/s there, under any drive's rate.)
+      if (n > 2 && !(lv_compress && opt.level >= 16)) {
         if (opt.cold_read) {
           cold = true;
         } else {
@@ -67113,20 +68166,30 @@ static void apply_backend_defaults(Options & opt)
       // A measured model (--calibrate, --adapt) is this host's own and is not capped;
       // a cold input was already held to two above, with its own reason.
       bool ceiling = false;
-      if (model.n <= 0 && n > 2) { n = 2; ceiling = true; }
+      if (model.n <= 0 && n > 2 && !lv_compress) { n = 2; ceiling = true; }
       char tb[32]; human_bytes(double(total), tb, sizeof(tb));
       const char * cold_why = cold ? "; two at most from a cold input, whose drive sets the rate" : "";
       if (model.n > 0)
         why = std::string(tb) + " of input (this machine's measured "
             + (opt.mode == Mode::COMPRESS ? "compress" : "decompress") + " model: " + model.why
             + cold_why + "; --gpu-devices sets the count)";
+      else if (lv_compress && !pd_hook) {
+        char rb[96];
+        std::snprintf(rb, sizeof rb, "a card parses ~%.2g GB/s here and takes ~%.1f s to start",
+                      lv_card_gbs, LV_CARD_START_S);
+        why = std::string(tb) + " of input at level " + std::to_string(opt.level) + " (" + rb
+            + ", so about the square root of input/(rate x start) cards finish soonest" + cold_why
+            + "; --gpu-devices sets the count)";
+      } else if (lv_compress)
+        why = std::string(tb) + " of input at level " + std::to_string(opt.level) + " (one per "
+            + std::to_string(PER_DEVICE) + " bytes" + cold_why + "; --gpu-devices sets the count)";
       else
         why = std::string(tb) + " of input (one per 8 GiB" + (ceiling ? ", two at most" : "")
             + ": each costs ~0.5 s to start" + (ceiling ? ", and past two each costs more than it adds" : "")
             + cold_why
             + "; --gpu-devices sets the count)";
       // The model can choose every card, which the rule never reports: say it.
-      if (model.n > 0 && n == devices)
+      if ((model.n > 0 || lv_compress) && n == devices)
         vlog(V_VERBOSE, opt, "[GPU] devices: " + std::to_string(n) + " of " + std::to_string(devices)
              + " for " + why + "\n");
     }
@@ -67199,6 +68262,23 @@ static void apply_backend_defaults(Options & opt)
       }
     }
   }
+  // LEVELS 4-15 ON THE GPUS TAKE SIX STREAMS (v0.19.4): the cards parse them at
+  // 2-3 GB/s, and each frame takes the host ~40 ms to write (gzlv.cu), so a card
+  // needs ~10 frames writing at once to keep up -- and a stream holds a batch of 4
+  // (GZLV_BATCH_MAX).  At ~1.2 GiB of VRAM a stream.  MEASURED, 8-H100 server, a
+  // cached 4 GiB tar, --gpu-only, three rotated rounds, mean wall s, 4 / 6 streams:
+  // -6 one card 3.80 / 3.17, two 3.48 / 3.21; -9 one 3.83 / 3.33, two 3.35 / 3.46;
+  // -12 one 3.89 / 4.03 (one round 4.62), two 3.59 / 3.36.  Two streams, one card:
+  // -6 5.35.  (At 16-22 the parse is the cards' limit and two streams are as fast
+  // as four or faster: -16 on three cards 5.74 / 6.06, -19 on four 6.13 / 7.01.)
+  // Set here, with the count every consumer sizes from (the watchdog's per-stream
+  // slots, the throttle): a worker that took more than this wrote past the
+  // watchdog's.  The one-GPU wide streams keep them all (gpu_worker's cut is for
+  // batches the encoder would fill).  --gpu-streams is the user's.
+  if (opt.mode == Mode::COMPRESS && !opt.cpu_only && !opt.gpu_streams_user_set
+      && opt.level > GZ_GPU_LEVEL_EQUIV && opt.level < 16 && gzlv_level_supported(opt.level)
+      && opt.gpu_streams < DEFAULT_GPU_WIDE_STREAMS)
+    opt.gpu_streams = DEFAULT_GPU_WIDE_STREAMS;
   // An explicit count can still name the FULL fleet.  In that case there is
   // nothing to hide or rank by default: leave CUDA_VISIBLE_DEVICES unset so
   // CUDA retains its own order.  Keep the old branch when /proc cannot tell us
@@ -67504,6 +68584,7 @@ static void apply_backend_defaults(Options & opt)
   // verdict — is the lever a future --adapt mode would steer this with.)
   opt.gpu_verify = false;
   std::string verify_auto_why = " [auto: PCIe Gen" + std::to_string(gen) + "]";
+  bool verify_demoted = false;   // GPU verify asked (or chosen), the frames too large for it
   if (opt.verify && opt.gpu_only && opt.mode == Mode::COMPRESS) {
     if      (opt.verify_engine == VERIFY_ENGINE_GPU) opt.gpu_verify = true;
     else if (opt.verify_engine == VERIFY_ENGINE_CPU) opt.gpu_verify = false;
@@ -67521,6 +68602,20 @@ static void apply_backend_defaults(Options & opt)
         verify_auto_why = " [auto: profile regime " + prior_dir.regime + "]";
       }
 #endif
+    }
+    // gzdec cannot verify a frame beyond its 16 MiB slot. Resolve that
+    // before probing a CUDA kernel the verify pool will never use.
+    const size_t frame = opt.chunk_user_set
+        ? std::min(opt.chunk_mib * ONE_MIB, gz_gpu_frame_cap(opt)) : gz_gpu_frame_cap(opt);
+    if (frame > GPU_SUBCHUNK_MAX && opt.verify_engine != VERIFY_ENGINE_CPU) {
+      opt.gpu_verify = false;
+      verify_demoted = true;
+      verify_auto_why = " [the GPU decoder takes 16 MiB frames at most; these are "
+                        + std::to_string(frame / ONE_MIB) + " MiB]";
+      if (opt.verify_engine == VERIFY_ENGINE_GPU)
+        vlog(V_ERROR, opt, "warning: --verify-engine=gpu: the GPU decoder takes 16 MiB frames at most, and -"
+             + std::to_string(opt.level) + "'s are " + std::to_string(frame / ONE_MIB)
+             + " MiB; using CPU verify\n");
     }
     // The byte-compare kernel (gpuverify.cu) only carries images for the
     // architectures this binary was built for, plus a JIT-able PTX fallback.
@@ -67556,7 +68651,7 @@ static void apply_backend_defaults(Options & opt)
       vlog(V_VERBOSE, opt, std::string("[VERIFY] engine: ")
            + (opt.gpu_verify ? "GPU (decompress + byte-compare in VRAM)"
                              : "CPU (background decompress-verify pool)")
-           + (opt.verify_engine == VERIFY_ENGINE_AUTO
+           + (opt.verify_engine == VERIFY_ENGINE_AUTO || verify_demoted
                 ? verify_auto_why : " [forced]") + "\n");
   } else if (opt.verify && opt.verify_engine == VERIFY_ENGINE_GPU
              && opt.mode == Mode::COMPRESS) {
@@ -68050,11 +69145,17 @@ static void apply_backend_defaults(Options & opt)
   }
   if (!opt.cpu_only) {
     const uint64_t one_batch = gpu_min_useful_bytes(opt);
-    if (one_batch && all_known && known_work < one_batch) {
+    // From -16, the gate's own question of the whole run (gz_lv_size_call).
+    const GzLvSizeCall lv_size = one_batch && all_known ? gz_lv_size_call(opt, known_work)
+                                                        : GzLvSizeCall{};
+    if (lv_size.gated)
+      vlog(V_VERBOSE, opt, "[GPU] input " + gz_lv_size_note(opt, lv_size)
+           + (lv_size.cpu ? "; cpu-only\n" : "; hybrid\n"));
+    if (one_batch && all_known && (lv_size.gated ? lv_size.cpu : known_work < one_batch)) {
       opt.cpu_only = true;
       opt.hybrid = false;
       opt.gpu_only = false;
-      if (opt.verbosity >= V_VERBOSE) {
+      if (opt.verbosity >= V_VERBOSE && !lv_size.gated) {
         char b[176];
         std::snprintf(b, sizeof(b),
           "[GPU] input %.1f MiB < one GPU batch (%.0f MiB); cpu-only "
