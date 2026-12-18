@@ -1,12 +1,29 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.6
+**Covers:** v0.9.50 → v0.19.7
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
 - **Workstation 2 (from v0.18.36):** 61 GiB RAM, 16-core / 32-thread CPU, 1× NVIDIA RTX 5090 (32 GiB VRAM, PCIe Gen5), Gen4 NVMe ~5.9 GiB/s O_DIRECT read
 
 ---
+
+## v0.19.7 — Repeated GNU sparse PAX records
+
+`-d --tar` and `-t --tar` again accept a repeated GNU sparse 0.0 block count
+or 0.1 map when the numbers agree, including with leading zeroes. v0.19.6
+rejected even identical copies. Conflicting or malformed records still give
+exit 4 before extraction replaces the file.
+
+One new regression cell uses GNU tar archives in both formats. The seek-table
+checksum cell checks each extraction route and requires the forced decode
+pool to have dispatched frames.
+
+Release build: the portable build's check for Pascal (sm_61) code piped
+cuobjdump through tee into grep -q.  Under pipefail, grep leaving at the first
+match killed the writers with SIGPIPE once the listing grew, and failed a
+binary that carried sm_61: the v0.19.6 tag produced no release.  The listing
+now goes to a file before the check.
 
 ## v0.19.6
 

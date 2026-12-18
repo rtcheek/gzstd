@@ -201,7 +201,11 @@ docker run --rm \
       echo "ERROR: the binary does not report the GPU backend"; exit 1; }
     # The binary itself must carry sm_61 machine code, not just the configure log.
     CUOBJDUMP=$(command -v cuobjdump || echo /usr/local/cuda/bin/cuobjdump)
-    "$CUOBJDUMP" --list-elf "$BUILD_DIR/gzstd" | tee /tmp/gzstd-elf.txt | grep -q "sm_61" || {
+    # To a file first: under pipefail, grep -q exiting at the first match
+    # killed tee and cuobjdump with SIGPIPE and failed a binary that had it.
+    "$CUOBJDUMP" --list-elf "$BUILD_DIR/gzstd" > /tmp/gzstd-elf.txt || {
+      echo "ERROR: cuobjdump could not list the device code in the binary"; exit 1; }
+    grep -q "sm_61" /tmp/gzstd-elf.txt || {
       echo "ERROR: the binary carries no sm_61 (Pascal) code:"; cat /tmp/gzstd-elf.txt; exit 1; }
     echo "GPU code: $(grep -o "sm_[0-9]*" /tmp/gzstd-elf.txt | sort -uV | tr "\n" " ")"
   '

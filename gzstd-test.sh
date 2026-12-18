@@ -681,8 +681,9 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=671
-$EXTENSIVE && EXPECTED_TESTS=1042
+EXPECTED_TESTS=672
+$EXTENSIVE && EXPECTED_TESTS=1043
+# v0.19.7: +1 in both modes for repeated GNU sparse PAX records.
 # v0.19.6: +8 in both modes, independent of GPU and GDS availability.
 # Three seek checksum cells, four hardlink cells and one OLDGNU name cell.
 # v0.19.5: seven GPU fast cells, plus hybrid and both staged paths with -e.
@@ -16117,18 +16118,44 @@ PYEOF_SEEK_CK
   sc_why=""
   for sc_mode in full pool first; do
     sc_opts=()
-    [[ $sc_mode == first ]] && sc_opts=(first)
-    sc_cmd=("$GZSTD" -q -T2 -d --cpu-only --tar -C "$sc/out")
-    [[ $sc_mode == pool ]] && sc_cmd=(env GZSTD_FORCE_POOL=1 "${sc_cmd[@]}")
+    sc_cmd=("$GZSTD" -vv -T2 -d --cpu-only --tar -C "$sc/out")
+    case $sc_mode in
+      full)  sc_route='[TAR] decode: inline' ;;
+      pool)  sc_route='[TAR] decode pool: forced on'
+             sc_cmd=(env GZSTD_FORCE_POOL=1 "${sc_cmd[@]}") ;;
+      first) sc_route='[TAR] seek-extract: 1 of 2 entries, 2 of 3 frames'
+             sc_opts=(first) ;;
+    esac
     rm -rf "$sc/out"; mkdir "$sc/out"
-    "${sc_cmd[@]}" "$sc/tar.zst" "${sc_opts[@]}" 2>/dev/null && cmp -s "$sc/out/first" "$sc/want" \
+    "${sc_cmd[@]}" "$sc/tar.zst" "${sc_opts[@]}" 2>"$sc/good.log" && cmp -s "$sc/out/first" "$sc/want" \
       || sc_why+=" $sc_mode:valid"
+    if [[ $sc_mode == first ]]; then
+      [[ ! -e "$sc/out/second" ]] || sc_why+=" first:unexpected-second"
+    else
+      cmp -s "$sc/out/second" "$sc/want" || sc_why+=" $sc_mode:second"
+    fi
     rm -rf "$sc/out"; mkdir "$sc/out"
-    run_test "${sc_cmd[@]}" "$sc/tar.bad.zst" "${sc_opts[@]}" 2>/dev/null
-    [[ $LAST_RC -eq 4 ]] || sc_why+=" $sc_mode:bad=$LAST_RC"
+    run_test "${sc_cmd[@]}" "$sc/tar.bad.zst" "${sc_opts[@]}" 2>"$sc/bad.log"
+    [[ $LAST_RC -eq 4 ]] && grepq -aF 'seek-table checksum mismatch' "$sc/bad.log" \
+      || sc_why+=" $sc_mode:bad=$LAST_RC"
+    for sc_log in good bad; do
+      grepq -aF "$sc_route" "$sc/$sc_log.log" || sc_why+=" $sc_mode:$sc_log:wrong-route"
+      if [[ $sc_mode != first ]]; then
+        grepq -aF '[TAR] parallel-extract: 2 partitions' "$sc/$sc_log.log" \
+          || sc_why+=" $sc_mode:$sc_log:no-partitions"
+      fi
+    done
+    if [[ $sc_mode == pool ]]; then
+      # "forced on" precedes thread creation. Inline fallback gives the same
+      # bytes and exit codes. Only the sound run reaches the final -vv report.
+      grepq -aE 'a partition held at most [1-9][0-9]* frame\(s\) dispatched' "$sc/good.log" \
+        || sc_why+=" pool:no-dispatch"
+      grepq -aF 'using inline decode' "$sc/bad.log" && sc_why+=" pool:bad:inline-fallback"
+    fi
   done
   rm -rf "$sc/out"; mkdir "$sc/out"
-  "$GZSTD" -q -T2 -d --cpu-only --tar -C "$sc/out" "$sc/tar.bad.zst" second 2>/dev/null \
+  "$GZSTD" -vv -T2 -d --cpu-only --tar -C "$sc/out" "$sc/tar.bad.zst" second 2>"$sc/second.log" \
+    && grepq -aF '[TAR] seek-extract: 1 of 2 entries, 1 of 3 frames' "$sc/second.log" \
     && cmp -s "$sc/out/second" "$sc/want" && [[ ! -e "$sc/out/first" ]] || sc_why+=" unrelated-member"
   [[ -z "$sc_why" ]] && pass "full and selective tar extraction verify the frames they read" \
     || fail "full and selective tar extraction verify the frames they read" "$sc_why"
@@ -16203,6 +16230,9 @@ pax('count00', dict(v00, numblocks='2'))
 pax('map', dict(v01, numblocks='2', map='2,4,x,3'))
 pax('odd', dict(v01, map='2,4,8'))
 pax('count01', dict(v01, numblocks='2'))
+# Even identical extents cannot mix the two encodings, in either order.
+pax('mixed00', dict(v00, map='2,4'))
+pax('mixed01', dict(v01, offset='2', numbytes='4'))
 pax('overflow', dict(v01, numblocks=str(2**64 + 1)))
 pax('badnum', v10, b'1\n1x2\n4\n')
 pax('size', dict(v10, realsize='16x'), b'1\n2\n4\n')
@@ -16210,7 +16240,7 @@ pax('offrange', dict(v10, realsize=str(2**63)), b'1\n2\n4\n')
 PYEOF_SM
   sm_why=""
   for n in outside overrun overlap short valid valid00 valid01 offset length orphan count00 \
-           map odd count01 overflow badnum size offrange; do
+           map odd count01 mixed00 mixed01 overflow badnum size offrange; do
     "$GZSTD" --cpu-only -q -f "$sm/$n.tar" -o "$sm/$n.tar.zst" 2>/dev/null
     mkdir -p "$sm/x.$n"
     printf KEEP > "$sm/x.$n/sp.bin"
@@ -16243,6 +16273,91 @@ PYEOF_SM
   rm -rf "$sm"
 else
   skip_host "a sparse map that would lose or steal data is refused" "no python3 to build the archives"
+fi
+
+# v0.19.7: GNU tar accepts a repeated count (0.0) or map (0.1). Keep
+# the records in one extended header, including the repeated 0.0 pairs.
+sp_title="GNU sparse PAX counts and maps may repeat only when they agree"
+if command -v python3 >/dev/null && command -v zstd >/dev/null \
+   && tar --help 2>/dev/null | grepq -- '--sparse-version'; then
+  sp_dir="$TMPDIR/sparse-repeat"; rm -rf "$sp_dir"; mkdir -p "$sp_dir"
+  if python3 - "$sp_dir" <<'PYEOF_SPARSE_REPEAT'
+import pathlib, subprocess, sys
+d = pathlib.Path(sys.argv[1])
+with (d / 'sp.bin').open('wb') as f:
+    f.seek(1 << 20)
+    f.write(b'SPARSE')
+    f.truncate(2 << 20)
+st = (d / 'sp.bin').stat()
+if st.st_blocks * 512 >= st.st_size:
+    sys.exit(77)  # GNU tar would store an ordinary file on this filesystem.
+(d / 'next').write_bytes(b'NEXT')
+
+def record(key, value):
+    body = b' ' + key + b'=' + value + b'\n'
+    size = len(body) + 1
+    while len(body) + len(str(size)) != size:
+        size = len(body) + len(str(size))
+    return str(size).encode() + body
+
+for version, key in [('0.0', b'GNU.sparse.numblocks'), ('0.1', b'GNU.sparse.map')]:
+    tar = subprocess.check_output(['tar', '--format=pax', '--sparse', '--sparse-version=' + version,
+                                   '-cf', '-', 'sp.bin', 'next'], cwd=d)
+    h = bytearray(tar[:512])
+    if h[156:157] != b'x':
+        raise ValueError('missing PAX header')
+    size = int(h[124:136].rstrip(b'\0 '), 8)
+    data = tar[512:512 + size]
+    rest = tar[512 + size + (-size % 512):]
+    line, = [r for r in data.splitlines(True) if b' ' + key + b'=' in r]
+    value = line.split(b'=', 1)[1].rstrip(b'\n')
+    padded = b'0' + value.replace(b',', b',0')
+    # The changed map alone still fits. Only comparing both maps can reject it.
+    if version == '0.1':
+        off, tail = value.split(b',', 1)
+        different = str(int(off) - 1).encode() + b',' + tail
+    else:
+        different = str(int(value) + 1).encode()
+    conflict = record(key, different)
+    for case, pair in [('same', line * 2), ('padded', line + record(key, padded)),
+                       ('before', conflict + line), ('after', line + conflict),
+                       ('junk', line + record(key, value + b'x'))]:
+        new = data.replace(line, pair, 1)
+        h[124:136] = b'%011o\0' % len(new)
+        h[148:156] = b'        '
+        h[148:156] = b'%06o\0 ' % sum(h)
+        (d / (version + '-' + case + '.tar')).write_bytes(h + new + bytes(-len(new) % 512) + rest)
+PYEOF_SPARSE_REPEAT
+  then
+    sp_why=""
+    for sp_ver in 0.0 0.1; do
+      for sp_case in same padded before after junk; do
+        sp_id=$sp_ver-$sp_case
+        sp_tar="$sp_dir/$sp_id.tar"
+        sp_out="$sp_dir/$sp_id"; mkdir "$sp_out"; printf KEEP > "$sp_out/sp.bin"
+        zstd -q "$sp_tar" || { sp_why+=" $sp_id:compress"; continue; }
+        sp_rc=0; sp_test=0
+        "$GZSTD" -q --cpu-only -t --tar "$sp_tar.zst" 2>/dev/null || sp_test=$?
+        "$GZSTD" -q --cpu-only -d --tar -C "$sp_out" "$sp_tar.zst" 2>/dev/null || sp_rc=$?
+        if [[ $sp_case == same || $sp_case == padded ]]; then
+          [[ $sp_test == 0 && $sp_rc == 0 ]] && cmp -s "$sp_dir/sp.bin" "$sp_out/sp.bin" \
+            || sp_why+=" $sp_id:test=$sp_test,extract=$sp_rc,expected original"
+        else
+          [[ $sp_test == 4 && $sp_rc == 4 ]] && printf KEEP | cmp -s - "$sp_out/sp.bin" \
+            || sp_why+=" $sp_id:test=$sp_test,extract=$sp_rc,expected KEEP"
+        fi
+        cmp -s "$sp_dir/next" "$sp_out/next" || sp_why+=" $sp_id:lost next member"
+      done
+    done
+    [[ -z "$sp_why" ]] && pass "$sp_title" || fail "$sp_title" "$sp_why"
+  elif [[ $? == 77 ]]; then
+    skip_host "$sp_title" "scratch filesystem did not preserve the holes"
+  else
+    fail "$sp_title" "could not build repeated PAX records"
+  fi
+  rm -rf "$sp_dir"
+else
+  skip_host "$sp_title" "needs GNU tar --sparse-version, python3 and zstd"
 fi
 
 # ────────────────────────────────────────────────────────────

@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.6";
+static constexpr const char * GZSTD_VERSION = "0.19.7";
 //
 // Architecture overview:
 //
@@ -42006,8 +42006,10 @@ private:
       return r.ec == std::errc{} && r.ptr == end;
     }
     bool read_map(const std::string & s) {
-      if (have_map || have_offset || !extents.empty()) return false;
-      have_map = true;
+      // A map can repeat, but cannot mix with 0.0 offset/numbytes pairs.
+      // Compare parsed extents so leading zeroes do not change the result.
+      if (have_offset || (!have_map && !extents.empty())) return false;
+      decltype(extents) parsed;
       const char * p = s.data(), * end = p + s.size();
       for (;;) {
         uint64_t off, len;
@@ -42015,11 +42017,15 @@ private:
         if (a.ec != std::errc{} || a.ptr == end || *a.ptr != ',') return false;
         auto b = std::from_chars(a.ptr + 1, end, len);
         if (b.ec != std::errc{}) return false;
-        extents.emplace_back(off, len);
-        if (b.ptr == end) return true;
+        parsed.emplace_back(off, len);
+        if (b.ptr == end) break;
         if (*b.ptr != ',') return false;
         p = b.ptr + 1;
       }
+      if (have_map) return parsed == extents;
+      extents = std::move(parsed);
+      have_map = true;
+      return true;
     }
     void record(const std::string & key, const std::string & val) {
       seen = true;
@@ -42030,8 +42036,9 @@ private:
         have_size = true;
         bad |= !number(val, size);
       } else if (key == "GNU.sparse.numblocks") {
-        bad |= have_count || !number(val, count);
-        have_count = true;
+        uint64_t n;
+        if (!number(val, n) || (have_count && n != count)) bad = true;
+        else { count = n; have_count = true; }
       } else if (key == "GNU.sparse.map") {
         bad |= !read_map(val);
       } else if (key == "GNU.sparse.offset") {
