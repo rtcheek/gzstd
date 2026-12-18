@@ -16,7 +16,8 @@ size_t gzenc_temp_bytes(size_t batch, size_t max_chunk_bytes);
 size_t gzenc_max_output_bytes(size_t max_chunk_bytes);
 
 #if defined(__CUDACC__) || !defined(GZENC_HOST_REFERENCE)
-// All arrays (including the pointer arrays), payloads and scratch are on the
+// h_in_sizes is the host mirror of d_in_sizes, consumed during submission.
+// Levels ZSTD_minCLevel()..-1 and 1..3. All other arrays and scratch are on the
 // current device. Scratch must be at least four-byte aligned. Keep them live
 // until stream completion. Writable regions must be disjoint from each other
 // and from inputs, including across overlapping submissions.
@@ -28,14 +29,15 @@ int gzenc_compress_async(const void *const *d_in_ptrs, const size_t *d_in_sizes,
                          size_t max_chunk_bytes, size_t batch,
                          void *d_temp, size_t temp_bytes,
                          void *const *d_out_ptrs, size_t *d_out_sizes,
-                         int *d_statuses, cudaStream_t stream);
+                         int *d_statuses, cudaStream_t stream,
+                         int level, const size_t *h_in_sizes);
 #endif
 
 #ifdef GZENC_HOST_REFERENCE
 // Test-only, one frame in host memory. Use the same bounds with batch = 1.
 // Returns the encoded length or zero on invalid arguments.
 size_t gzenc_compress_reference(const void *input, size_t bytes, void *output,
-                                void *temp, size_t temp_bytes);
+                                void *temp, size_t temp_bytes, int level);
 #endif
 
 #ifdef __cplusplus

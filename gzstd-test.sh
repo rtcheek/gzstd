@@ -681,8 +681,11 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=650
-$EXTENSIVE && EXPECTED_TESTS=1014
+EXPECTED_TESTS=663
+$EXTENSIVE && EXPECTED_TESTS=1034
+# v0.19.5: seven GPU fast cells, plus hybrid and both staged paths with -e.
+# Two CPU --fast frame checks, four more with -e (order, bounds,
+# backend selection and calibration). Both builds, no GPU needed.
 # The embedded-kernel stack cell adds one in both modes. It needs cuobjdump
 # and cubins, independent of whether CUDA devices are visible at runtime.
 # v0.19.4 (the GPUs compress at the level named): +3 GPU cells (every frame from the cards'
@@ -1180,8 +1183,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=217   # + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=305   # + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=228   # + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=319   # + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -1200,7 +1203,7 @@ $EXTENSIVE && EXPECTED_NOGPU_DELTA=305   # + five v0.19.4; + two v0.19.3, two v0
 # v0.17.83 made it mode-DEPENDENT by one: its nvidia-fs staleness cell is a GDS
 # cell that exists only under --extensive.
 EXPECTED_NOGDS_DELTA=19   # + two v0.18.64; 11 MEASURED 2026-09-21 + 2 v0.17.76 cells + 1 v0.17.82 + 2 v0.17.87 + 1 v0.17.89 + 1 v0.18.31, derived; the v0.17.82 cell moved to -e in v0.18.7, two seek-table-section cells in v0.18.32; + two v0.18.34
-$EXTENSIVE && EXPECTED_NOGDS_DELTA=23   # + the v0.17.83 --extensive cell; + two v0.18.64
+$EXTENSIVE && EXPECTED_NOGDS_DELTA=24   # + one v0.19.5; + the v0.17.83 --extensive cell; + two v0.18.64
 
 # ============================================================
 # Banner & system info
@@ -1505,18 +1508,57 @@ else
 fi
 rm -f "$compressed" "$recovered"
 
-for alias_flag in "--fast" "--best"; do
-  compressed="$TMPDIR/medium-${alias_flag#--}.zst"; recovered="$TMPDIR/medium-${alias_flag#--}.recovered"
-  run_test "$GZSTD" $alias_flag -k -f --cpu-only "$TMPDIR/medium.txt" -o "$compressed" 2>/dev/null
+for level_flag in "--fast" "--best"; do
+  compressed="$TMPDIR/medium-${level_flag#--}.zst"; recovered="$TMPDIR/medium-${level_flag#--}.recovered"
+  run_test "$GZSTD" "$level_flag" -k -f --cpu-only "$TMPDIR/medium.txt" -o "$compressed" 2>/dev/null
   run_test "$GZSTD" -d -k -f --cpu-only "$compressed" -o "$recovered" 2>/dev/null
   if files_match "$TMPDIR/medium.txt" "$recovered"; then
     ratio=$(awk "BEGIN { printf \"%.1f\", ($(stat -c%s "$compressed") * 100.0) / $(stat -c%s "$TMPDIR/medium.txt") }")
-    pass "$alias_flag alias" "(ratio: ${ratio}%)"
+    pass "$level_flag round trip" "(ratio: ${ratio}%)"
   else
-    fail "$alias_flag alias" "mismatch"
+    fail "$level_flag round trip" "mismatch"
   fi
   rm -f "$compressed" "$recovered"
 done
+
+# v0.19.5. One block so the CLI and gzstd see the same input at once.
+# Mutants: the old level 1 clamp, a constant -1, or a CDict built at +7.
+fl_plain="--fast and --fast=7 write zstd's CPU frames, including -D and --sliding-window"
+fl_tar="--fast=7 --tar --verify writes zstd's frame and checks it"
+if same_zstd_lib; then
+  fl="$TMPDIR/fast"
+  mkdir -p "$fl"
+  awk 'BEGIN { for (i=0;i<2000;i++) printf "record %d event %d slot %d region %d\n",i,i%11,i%37,i%61 }' > "$fl/src"
+  head -c 4096 "$fl/src" > "$fl/dict"
+  fl_why=""
+  fl_frame() {
+    local mode=$1; shift
+    zstd -q --single-thread "$@" -c "$fl/src" > "$fl/ref" 2>/dev/null &&
+      "$GZSTD" --cpu-only --single-thread "$mode" "$@" -c "$fl/src" > "$fl/got" 2>/dev/null &&
+      cmp -s "$fl/ref" "$fl/got" || fl_why+=" [$mode $*]"
+  }
+  fl_frame --no-index --fast
+  fl_frame --no-index --fast=7
+  fl_frame --no-index --fast=7 -D "$fl/dict"
+  fl_frame --sliding-window --fast=7
+  [[ -z $fl_why ]] && pass "$fl_plain" || fail "$fl_plain" "$fl_why"
+
+  # Mutant: the worker pool uses +1 even though the serial path uses -7.
+  # Recompress the actual tar bytes, comparing only the data before the index.
+  if "$GZSTD" --cpu-only --fast=7 --tar -T2 --verify -v -C "$fl" src -c > "$fl/a.zst" 2>"$fl/log" &&
+     grep -q 'COMPRESS (cpu-only)' "$fl/log" && grep -q '\[VERIFY\].*1 frames .*checked' "$fl/log" &&
+     zstd -qdc "$fl/a.zst" > "$fl/a.tar" && tar -xOf "$fl/a.tar" src | cmp -s - "$fl/src" &&
+     zstd -q --single-thread --fast=7 -c "$fl/a.tar" > "$fl/ref" &&
+     cmp -sn "$(stat -c%s "$fl/ref")" "$fl/ref" "$fl/a.zst"; then
+    pass "$fl_tar"
+  else
+    fail "$fl_tar" "$(head -c 300 "$fl/log")"
+  fi
+  rm -rf "$fl"
+else
+  skip "$fl_plain" "$ZSTD_LIB_PAIR"
+  skip "$fl_tar" "$ZSTD_LIB_PAIR"
+fi
 
 # ============================================================
 # 4. Integrity test mode (-t)
@@ -12256,13 +12298,16 @@ PYEOF2
     }
     t0=$(now_ms); rc=0
     env XDG_CACHE_HOME="$GCC/xf" CUDA_VISIBLE_DEVICES="$gcal_devs" $ACB GZSTD_DEBUG_CALIBRATE_GPUC=1 \
-      timeout --foreground -k 10 300 "$GZSTD" --calibrate "$TMPDIR/large.bin" 2>"$GCC/f.err" || rc=$?
+      GZSTD_DEBUG_CALIBRATE_CHILD_LOG="$GCC" timeout --foreground -k 10 300 \
+      "$GZSTD" --calibrate --fast=7 "$TMPDIR/large.bin" 2>"$GCC/f.err" || rc=$?
     LAST_TEST_MS=$(( $(now_ms) - t0 ))
     # Since v0.18.43 the decompress pass runs too: without an ARCHIVE, on the
     # corpus's own archive, for the overhead alone.
     got=$(gpuc_keys "$GCC/xf/gzstd/profile.json" 2>/dev/null)
     dgot=$(gpuc_keys "$GCC/xf/gzstd/profile.json" decompress 2>/dev/null)
-    if [[ $rc -eq 0 && "$got" == "2 2" && "$dgot" == "2 0" ]] && grep -q 'gpu devices: best' "$GCC/f.err"; then
+    # Mutant: the count children drop the level or spell --fast=7 as --7.
+    if [[ $rc -eq 0 && "$got" == "2 2" && "$dgot" == "2 0" ]] && grep -q 'gpu devices: best' "$GCC/f.err" &&
+       grep -q 'GPUs compress at level -7:' "$GCC/c-1.log" && grep -q 'GPUs compress at level -7:' "$GCC/c-2.log"; then
       pass "--calibrate FILE records every device count (overhead and rate)"
     else
       fail "--calibrate FILE records every device count (overhead and rate)" \
@@ -14543,6 +14588,299 @@ else
 fi
 
 # ────────────────────────────────────────────────────────────
+section "GPU fast levels (v0.19.5)"
+
+# A 192 KiB tail in a batch of 1 MiB frames makes -2 use both fast and
+# dfast (libzstd 1.6.0). The last window must follow the tail. Mutants:
+# dispatch every level as 3, ignore the acceleration, plan for max_chunk,
+# or accept a CPU rebuild as evidence that a GPU encoded the frames.
+gf_dir="$TMPDIR/fast-gpu"
+gf_modes=(gpu-only rerun rescue)
+$EXTENSIVE && gf_modes+=(hybrid direct-stage gds-only)
+for gf_mode in "${gf_modes[@]}"; do
+  gf_name="GPU fast levels: --$gf_mode, stock zstd decode including --tar"
+  case $gf_mode in
+    rerun) gf_name="GPU fast levels: same bytes across stream counts and batches" ;;
+    rescue) gf_name="GPU fast levels: CPU rebuild keeps the signed level" ;;
+  esac
+  if ! has_gpu; then skip "$gf_name" "no GPU"; continue; fi
+  if [[ $gf_mode == gds-only ]] && ! gds_testable; then
+    skip "$gf_name" "GDS unavailable ($(gds_host_status))"; continue
+  fi
+  if ! command -v zstd >/dev/null || ! command -v python3 >/dev/null; then
+    skip_host "$gf_name" "needs zstd and python3"; continue
+  fi
+  mkdir -p "$gf_dir"
+  if python3 -E - "$GZSTD" "$gf_dir" "$gf_mode" 2>"$gf_dir/why" <<'PYFAST'
+import errno, json, mmap, os, pathlib, struct, subprocess, sys
+exe, wd, mode = sys.argv[1:]
+os.chdir(wd)
+src = pathlib.Path('fixture')
+if not src.exists():
+    with open(exe, 'rb') as f:
+        data = f.read((5 << 20) + (192 << 10))
+    size = (5 << 20) + (192 << 10)
+    src.write_bytes((data * ((size + len(data) - 1) // len(data)))[:size])
+
+if mode == 'direct-stage':
+    # The plain-file mode requires O_DIRECT. Try an aligned read on
+    # this fixture before treating an unsupported filesystem as a failure.
+    try:
+        fd = os.open(src, os.O_RDONLY | os.O_DIRECT)
+        try:
+            with mmap.mmap(-1, 1 << 20) as buffer:
+                assert os.preadv(fd, [buffer], 0) == len(buffer)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        if e.errno not in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise
+        sys.exit(77)
+
+def gpu_frames(stream, level):
+    # The gzenc header is ten bytes, plus the checksum after the blocks.
+    # Walk just the six data frames, leaving any index to zstd -dc.
+    p = 0
+    for k in range(6):
+        start = p
+        assert stream[p:p+5] == bytes.fromhex('28b52ffd84'), (level, k, stream[p:p+10])
+        wlog = 18 if k == 5 else 20 if level == 2 else 19
+        assert stream[p+5] == (wlog - 10) << 3, (level, k, stream[p:p+10])
+        p += 10
+        while True:
+            assert p + 3 <= len(stream), (level, k, 'missing block header')
+            header = int.from_bytes(stream[p:p+3], 'little')
+            kind = (header >> 1) & 3
+            p += 3
+            if kind == 2 and level < 0:
+                assert stream[p] & 3 == 0, (level, k, 'compressed literals')
+            p += 1 if kind == 1 else header >> 3
+            if header & 1:
+                break
+        p += 4
+        yield stream[start:p]
+
+def check_seek_frames(archive, decoded_size, tar, checksum):
+    count, descriptor, magic = struct.unpack_from('<IBI', archive, len(archive) - 9)
+    assert descriptor == 0 and magic == 0x8f92eab1
+    table = len(archive) - 17 - 8 * count
+    assert struct.unpack_from('<II', archive, table) == (0x184d2a5e, 8 * count + 9)
+    offset = 0
+    for i in range(count):
+        csize, dsize = struct.unpack_from('<II', archive, table + 8 + 8 * i)
+        assert csize and offset + csize <= table
+        if tar and i == count - 1:
+            assert dsize == 0 and archive[offset:offset+4] == bytes.fromhex('502a4d18')
+            assert archive[offset+csize-8:offset+csize] == b'GZIDX002'
+        else:
+            assert archive[offset:offset+4] == bytes.fromhex('28b52ffd')
+            assert bool(archive[offset+4] & 4) == checksum, (i, checksum)
+            assert dsize == min(1 << 20, decoded_size) and dsize
+            decoded_size -= dsize
+        offset += csize
+    assert offset == table and decoded_size == 0
+
+common = [exe, '-vfk', '--no-profile', '--chunk-size=1', '--gpu-devices=1']
+out = pathlib.Path('out.zst')
+seen = set()
+# Mutants: shared table state across submissions, or a launch which
+# uses the first frame's policy for every entry in a mixed batch.
+opts = ['--gpu-only' if mode in ('rerun', 'rescue') else '--' + mode]
+if mode == 'rerun':
+    opts += ['--gpu-streams=2', '--gpu-batch=3', '--verify', '--verify-engine=gpu']
+else:
+    opts += ['--gpu-streams=1', '--gpu-batch=1']
+if mode == 'hybrid':
+    opts += ['--cpu-share=0.5', '--cpu-batch=1', '-T2']
+for level in [1, 2, -1, -2, -7, -32, -131072]:
+    flag = '-%d' % level if level > 0 else '--fast' if level == -1 else '--fast=%d' % -level
+    if mode == 'rescue' and level not in (1, 2, -7):
+        continue
+    for tar in ([False] if mode in ('rerun', 'rescue') else [False, True]):
+        name = (flag, tar)
+        args = [flag, '-o', str(out), '--stats-json', 'stats']
+        args += ['--tar', '-C', '.', str(src)] if tar else [str(src)]
+        env = os.environ.copy()
+        if mode == 'rescue':
+            env['GZSTD_DEBUG_FAIL_GPU_AFTER'] = '0'
+        run = subprocess.run(common + opts + args, stderr=subprocess.PIPE, env=env, timeout=180)
+        assert run.returncode == 0, (name, run.returncode, run.stderr[-500:])
+        raw = subprocess.check_output(['zstd', '-qdc', str(out)])
+        data = subprocess.check_output(['tar', '-xOf', '-', str(src)], input=raw) if tar else raw
+        assert data == src.read_bytes(), name
+        if mode == 'rescue':
+            # Mutant: a GPU failure resets pass_opt.level to the default.
+            assert b'rebuilding CPU-only' in run.stderr, (name, run.stderr[-500:])
+            subprocess.run([exe, '-qkf', '--cpu-only', '--chunk-size=1', flag, '-o', 'cpu.zst', str(src)], check=True)
+            assert pathlib.Path('cpu.zst').read_bytes() == out.read_bytes(), (name, 'different CPU rebuild')
+            continue
+        j = json.loads(pathlib.Path('stats').read_text())
+        gpu = sum(d['input_bytes'] for d in j.get('gpu', {}).get('devices', []))
+        # The policy line can precede a declined bringup. Require the
+        # worker and actual GPU bytes as well, in every mode and tar arm.
+        policy = '[GPU] the GPUs compress at level %d: the cards write the whole frame' % level
+        assert policy.encode() in run.stderr and b'[GPU] 1 device worker online' in run.stderr, name
+        assert j['level'] == level and gpu > 0, (name, j)
+        frame = out.read_bytes()
+        ref = pathlib.Path('ref-%d-%d' % (level, tar))
+        if mode == 'hybrid':
+            # Mutants: run a single engine, or give hybrid's GPU the wrong level.
+            assert gpu < len(raw), (name, j)
+            assert any(f in frame for f in gpu_frames(ref.read_bytes(), level)), name
+            check_seek_frames(frame, len(raw), tar, True)
+            continue
+        assert gpu == len(raw), (name, j)
+        # Mutant: bypass the staged producer, still writing valid GPU bytes.
+        if mode == 'direct-stage':
+            assert (b'[DSTAGE] --tar:' if tar else b'staged O_DIRECT') in run.stderr, name
+        if mode == 'gds-only':
+            assert (b'[GDS] --tar staging:' if tar else b'registered with cuFile;') in run.stderr, name
+        if mode == 'gpu-only':
+            assert sum(map(len, gpu_frames(frame, level))) == len(frame) - j['skippable_bytes'], name
+            if not tar:
+                assert frame not in seen, (name, 'duplicate level')
+                seen.add(frame)
+            ref.write_bytes(frame)
+        else:
+            assert frame == ref.read_bytes(), (name, 'differs from one-stream --gpu-only')
+
+# --no-check must reach the host drain and GDS output pack. Also check the
+# compressed offsets, which used to assume a four-byte trailer even there.
+if mode in ('gpu-only', 'hybrid', 'direct-stage', 'gds-only'):
+    for tar in ((False,) if mode == 'gpu-only' else (False, True)):
+        args = ['--tar', '-C', '.', str(src)] if tar else [str(src)]
+        cmd = common + opts + ['--fast=7', '--no-check', '-o', str(out), '--stats-json', 'stats'] + args
+        run = subprocess.run(cmd, stderr=subprocess.PIPE, timeout=180)
+        assert run.returncode == 0, (mode, tar, 'no-check', run.stderr[-500:])
+        raw = subprocess.check_output(['zstd', '-qdc', str(out)])
+        data = subprocess.check_output(['tar', '-xOf', '-', str(src)], input=raw) if tar else raw
+        assert data == src.read_bytes(), (mode, tar, 'no-check')
+        j = json.loads(pathlib.Path('stats').read_text())
+        gpu = sum(d['input_bytes'] for d in j.get('gpu', {}).get('devices', []))
+        assert j['level'] == -7 and (0 < gpu < len(raw) if mode == 'hybrid' else gpu == len(raw)), (mode, tar, j)
+        check_seek_frames(out.read_bytes(), len(raw), tar, False)
+PYFAST
+  then pass "$gf_name"
+  else
+    if [[ $? == 77 && $gf_mode == direct-stage ]]; then
+      skip_host "$gf_name" "fixture filesystem refuses O_DIRECT"
+    else
+      fail "$gf_name" "$(tail -c 600 "$gf_dir/why")"
+    fi
+  fi
+done
+
+# No backend or GPU tuning flags. Mutants: skip the one-batch check at
+# a low level, force CPU-only, or start CUDA before the startup decision.
+# Hide the devices so the accepted arm can test discovery even when the
+# CPU finishes a tiny input before a card would receive its first frame.
+gf_name="Default fast levels: size and startup decisions, file and --tar"
+if ! has_gpu; then
+  skip "$gf_name" "no GPU"
+elif ! command -v python3 >/dev/null; then
+  skip_host "$gf_name" "needs python3"
+else
+  mkdir -p "$gf_dir"
+  if python3 -E - "$GZSTD" "$gf_dir" 2>"$gf_dir/why" <<'PYGATES'
+import os, pathlib, subprocess, sys
+exe, wd = sys.argv[1:]
+os.chdir(wd)
+# One MiB chunks, default eight-frame batch. A directory gets its
+# size check from the tar layout, after the backend announcement.
+for folder, mib in [('below', 1), ('above', 9)]:
+    pathlib.Path(folder).mkdir(exist_ok=True)
+    pathlib.Path(folder, 'member').write_bytes(b'abcd' * (mib << 18))
+for flag in ['-1', '-2', '--fast', '--fast=2', '--fast=7']:
+    for tar in [False, True]:
+        for folder, guard in [('below', '0'), ('above', '60'), ('above', '0')]:
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES='', GZSTD_DEBUG_GPU_GUARD_SEC=guard)
+            env.pop('GZSTD_DEBUG_GPU_MIN_BYTES', None)
+            args = ['--tar', folder] if tar else [folder + '/member']
+            run = subprocess.run([exe, '-vvfk', '--no-profile', '-T1', '--chunk-size=1',
+                                  flag, *args, '-o', os.devnull], env=env, timeout=60,
+                                 check=True, stderr=subprocess.PIPE)
+            log = run.stderr
+            why = (flag, args, guard, log[-800:])
+            discovery = b'[GPU] no devices found; hybrid running CPU-only' in log
+            if folder == 'below':
+                assert (b'[GPU] archive ' if tar else b'[GPU] input ') in log, why
+                assert b'< one GPU batch' in log and b'[HYBRID] starting CPU pool' not in log, why
+            else:
+                assert b'COMPRESS (hybrid' in log and b'[HYBRID] starting CPU pool' in log, why
+            if guard != '0':
+                assert b'skipping GPU bringup' in log, why
+            assert discovery == (folder == 'above' and guard == '0'), why
+PYGATES
+  then pass "$gf_name"
+  else fail "$gf_name" "$(tail -c 600 "$gf_dir/why")"; fi
+fi
+
+# Mutants: drop the previous window, omit the carry, trust a prefix tag
+# without checking the bytes, reset the row offset at every segment, or
+# allow only a single changing column. The sparse size band also kills
+# a dense row walk at --fast=32.
+for gf_shape in gap rows pairs; do
+  gf_name="GPU fast levels: $gf_shape, size and stock zstd round trip"
+  if ! has_gpu; then skip "$gf_name" "no GPU"; continue; fi
+  if ! command -v zstd >/dev/null || ! command -v python3 >/dev/null; then
+    skip_host "$gf_name" "needs zstd and python3"; continue
+  fi
+  mkdir -p "$gf_dir"
+  if python3 -E - "$GZSTD" "$gf_dir" "$gf_shape" 2>"$gf_dir/why" <<'PYROWS'
+import json, os, pathlib, random, subprocess, sys
+exe, wd, shape = sys.argv[1:]
+os.chdir(wd)
+src, dst = pathlib.Path('records'), pathlib.Path('records.zst')
+if shape == 'gap':
+    # A copy exactly one window back needs the previous prefix row
+    # (-1/-2) or a carry through empty regions. Exercise one seed per
+    # pair, both seeds in a tile, and a region wider than the tile.
+    rng = random.Random(51)
+    blob = bytes(rng.randrange(256) for i in range(4096))
+    flags = ['-1', '-2', '--fast', '--fast=2', '--fast=7', '--fast=32']
+else:
+    args = ['1', '8000000'] if shape == 'rows' else ['0', '7', '33856928']
+    with src.open('wb') as f:
+        subprocess.run(['seq', *args], stdout=f, env=dict(os.environ, LC_ALL='C'), check=True)
+    flags = ['-1', '-2', '-3', '--fast', '--fast=2']
+    if shape == 'rows':
+        flags.append('--fast=32')
+for flag in flags:
+    if shape == 'gap':
+        window = 1 << (20 if flag == '-2' else 19)
+        src.write_bytes(blob + bytes(window - len(blob)) + blob)
+    size = src.stat().st_size
+    subprocess.run([exe, '--gpu-only', '--gpu-devices=1', '--chunk-size=16',
+                    '--no-profile', '--stats-json', 'stats', '-qfk', flag, str(src),
+                    '-o', str(dst)], check=True, timeout=180)
+    stats = json.loads(pathlib.Path('stats').read_text())
+    assert sum(d['input_bytes'] for d in stats['gpu']['devices']) == size, flag
+    n = stats['output_bytes'] - stats['skippable_bytes']
+    if shape == 'gap':
+        assert 4096 <= n < 6144, (flag, n)
+    elif flag == '--fast=32':
+        assert size // 2 < n < size * 3 // 4, (flag, n)
+    # Reject both the cold search (too large on pairs) and using
+    # the dense alternating parse verbatim (too small at these steps).
+    elif shape == 'pairs' and flag == '--fast':
+        assert size // 6 < n < 2 * size // 9, (flag, n)
+    elif shape == 'pairs' and flag == '--fast=2':
+        assert 2 * size // 9 < n < size // 4, (flag, n)
+    elif flag == '--fast':
+        assert size // 10 < n < size // 7, (flag, n)
+    elif flag == '--fast=2':
+        assert size // 5 < n < size // 3, (flag, n)
+    else:
+        assert n * (20 if shape == 'pairs' else 24) < size, (flag, n)
+    with subprocess.Popen(['zstd', '-qdc', str(dst)], stdout=subprocess.PIPE) as dec:
+        subprocess.run(['cmp', '-s', '-', str(src)], stdin=dec.stdout, check=True)
+        assert dec.wait() == 0, flag
+PYROWS
+  then pass "$gf_name"
+  else fail "$gf_name" "$(tail -c 600 "$gf_dir/why")"; fi
+done
+rm -rf "$gf_dir"
+
 section "GPU compression at the level named (v0.19.4)"
 
 # From -4 the cards find the matches and parse each frame, and libzstd writes the
@@ -14579,6 +14917,51 @@ if has_gpu 2>/dev/null; then
   done
   [[ -z "$gl_why" ]] && pass "GPU compress at -4, -9, -16, -19: every frame from the cards' parse, decoded by zstd and gzstd" \
     || fail "GPU compress at -4, -9, -16, -19: every frame from the cards' parse, decoded by zstd and gzstd" "$gl_why"
+
+  # The ordinary parse and the single-column matcher both miss this
+  # alternating pair. The old best was 3.56 MB. Allow for writer version
+  # and framing overhead above the new 0.80-0.83 MB on 40 MiB.
+  gl_reg="$TMPDIR/gl-regular"
+  LC_ALL=C seq 0 7 33856928 > "$gl_reg"
+  # Four nine-byte fields. A near copy is one whole row back (36),
+  # independent of the field width. Before the sequence-guided probe
+  # even the smallest frame set was 3.91 MB. Keep the same four cells.
+  gl_fields="$TMPDIR/gl-fields"
+  LC_ALL=C awk 'BEGIN {
+    for (i=0; i*36 < 40*1048576; ++i) printf "%08d,%08d,%08d,%08d\n", i, 3*i, 7*i, 13*i
+  }' > "$gl_fields"
+  truncate -s $((40*1048576)) "$gl_fields"
+  for gl_l in 9 16 19 22; do
+    gl_name="GPU -$gl_l regular rows and fields, at least 32:1 and 12:1 with byte-exact round trips"
+    if ! gz_lib_at_least 1.5.4; then
+      skip_host "$gl_name" "record runs require libzstd 1.5.4"
+      continue
+    fi
+    gl_frames=3
+    if (( gl_l == 22 )); then gl_frames=1; fi
+    gl_why=""
+    for gl_case in rows fields; do
+      if [[ $gl_case == rows ]]; then
+        gl_fixture="$gl_reg"; gl_ratio=32
+      else
+        gl_fixture="$gl_fields"; gl_ratio=12
+      fi
+      rc=0
+      timeout --foreground -k 10 180 "$GZSTD" --gpu-only --gpu-devices=1 --ultra -$gl_l \
+        -v -f "$gl_fixture" -o "$gl_zst" > "$gl_log" 2>&1 || rc=$?
+      if (( rc )); then gl_why+=" [$gl_case exit $rc]"; continue; fi
+      grep -aq "\[GPU\] level $gl_l: $gl_frames of $gl_frames GPU frames written from the cards' parse, 0 compressed" "$gl_log" \
+        || gl_why+=" [$gl_case expected $gl_frames parsed frames and zero fallback]"
+      gl_g=$(stat -c %s "$gl_zst")
+      (( gl_g > 0 && gl_g * gl_ratio <= 40 * 1048576 )) || gl_why+=" [$gl_case $gl_g bytes]"
+      "$GZSTD" -q -d --cpu-only -c "$gl_zst" 2>/dev/null | cmp -s - "$gl_fixture" || gl_why+=" [$gl_case gzstd -d differs]"
+      if command -v zstd >/dev/null 2>&1; then
+        zstd -qdc "$gl_zst" 2>/dev/null | cmp -s - "$gl_fixture" || gl_why+=" [$gl_case zstd -d differs]"
+      fi
+    done
+    [[ -z "$gl_why" ]] && pass "$gl_name" || fail "$gl_name" "$gl_why"
+  done
+  rm -f "$gl_reg" "$gl_fields"
 
   gl_why=""
   gl_ver="$TMPDIR/gl-ver.zst"
@@ -14677,6 +15060,9 @@ if has_gpu 2>/dev/null; then
     "$gl_fifo" "$gl_pipe_src"
 else
   skip "GPU compress at -4, -9, -16, -19: every frame from the cards' parse, decoded by zstd and gzstd" "no GPU"
+  for gl_l in 9 16 19 22; do
+    skip "GPU -$gl_l regular rows and fields, at least 32:1 and 12:1 with byte-exact round trips" "no GPU"
+  done
   skip "GPU compress at -9: the verified path writes the default's bytes; --tar round trip" "no GPU"
   skip "--hybrid -19 with no card coming: the CPU gate opens, at once or on its timer" "no GPU"
 fi
@@ -18122,6 +18508,9 @@ if has_gpu_build; then
   la_run "$la_level_backend" -19 -19 -c
   la_run "$la_level_backend" --best --best -c
   la_run "$la_level_backend" -4 -4 -c
+  for la_level in -1 -2 --fast --fast=7; do
+    la_run hybrid "$la_level" "$la_level" -c
+  done
   la_run hybrid -3 -3 -c
   la_run hybrid default -c
   la_run "$la_level_backend" "-22 (no --ultra: -19)" -22 -c
@@ -20955,6 +21344,67 @@ if $EXTENSIVE; then
 # ============================================================
 section "zstd-compat flag layer"
 
+# --fast (v0.19.5). Mutants: a sticky --fast bit overrides a later -#,
+# or an earlier -# keeps a later --fast from setting a signed level.
+fl="$TMPDIR/fast-cli"
+mkdir -p "$fl"
+fl_level() {
+  local want=$1; shift
+  "$GZSTD" -v -T1 -c --stats-json "$fl/stats" "$@" "$TMPDIR/small.txt" > "$fl/out" 2>"$fl/log" &&
+    grep -q "\"level\": $want," "$fl/stats" &&
+    { (( want > 0 )) || grep -Eq "compression level: $want( |$)" "$fl/log"; } &&
+    ! grep -q 'accepted for zstd compatibility but ignored' "$fl/log" || fl_why+=" [$*: wanted $want]"
+}
+fl_why=""
+fl_level -1 -3 --fast
+fl_level -7 --fast --best --fast=7
+fl_level 1 --fast=7 -1
+fl_level 3 --fast -0
+fl_level 19 --fast --best
+fl_level 2 --hybrid --fast=7 -2
+[[ -z $fl_why ]] && pass "--fast and -# take the last level, signed in -v and stats" \
+  || fail "--fast and -# ordering" "$fl_why"
+
+# Mutants: negate in int before clamping, accept zero as the default, or
+# confuse --fast= with bare --fast. The stock limit is one 128 KiB block.
+fl_why=""
+fl_level -1024 --fast=1K
+fl_level -3 --fast=3x
+fl_level -1024 --fast=1KiBx
+fl_level -131072 --fast=131072
+fl_level -131072 --fast=2147483648
+fl_level -131072 --fast=4294967295
+for fl_n in '' 0 -1 +2 abc 0x3 4294967296 4294967296x; do
+  rc=0; "$GZSTD" "--fast=$fl_n" -c "$TMPDIR/small.txt" > "$fl/out" 2>"$fl/log" || rc=$?
+  [[ $rc == 2 && ! -s "$fl/out" ]] && grep -q -- '--fast' "$fl/log" || fl_why+=" [$fl_n: exit $rc]"
+done
+[[ -z $fl_why ]] && pass "--fast=N checks unsigned input and caps at zstd's minimum level" \
+  || fail "--fast=N bounds" "$fl_why"
+
+# Mutants: the temporary CPU-only gate survives, or selecting a GPU
+# backend changes a negative level. No physical device required.
+fl_why=""
+fl_level -7 --fast=7 --gpu-batch=1
+if has_gpu_build; then
+  grep -q 'COMPRESS (hybrid' "$fl/log" || fl_why+=" [not hybrid]"
+fi
+"$GZSTD" -d --hybrid --fast -c "$fl/out" 2>/dev/null | cmp -s - "$TMPDIR/small.txt" || fl_why+=" [-d]"
+fl_level -7 --hybrid --fast=7
+fl_level -7 --cpu-only --fast=7
+[[ -z $fl_why ]] && pass "--fast keeps the signed level with an implied or explicit backend" \
+  || fail "--fast backend" "$fl_why"
+
+# Mutant: the ordinary dispatcher accepts --fast but calibration still
+# refuses it or skips its independent GPU compression passes.
+if GZSTD_DEBUG_CALIBRATE_BYTES=1048576 "$GZSTD" --calibrate -d --fast=7 --hybrid -v --no-profile -T2 2>"$fl/log" &&
+   grep -q 'cpu compress .*GiB/s' "$fl/log" &&
+   { ! has_gpu || grep -q 'gpu compress .*GiB/s' "$fl/log"; }; then
+  pass "--fast calibration accepts hybrid and measures the requested level"
+else
+  fail "--fast calibration" "$(tail -c 250 "$fl/log")"
+fi
+rm -rf "$fl"
+
 # Long-form aliases for short flags gzstd already supports
 dd if=/dev/urandom bs=1M count=1 2>/dev/null > "$TMPDIR/zc.bin"
 
@@ -21470,12 +21920,22 @@ head -c 200K /dev/urandom | base64 > "$TMPDIR/nc.txt"
 "$GZSTD" -q -f --cpu-only "$TMPDIR/nc.txt" -o "$TMPDIR/nc-c.zst" 2>/dev/null
 nc_n=$(od -An -tu1 -j4 -N1 "$TMPDIR/nc-n.zst" 2>/dev/null | tr -d ' ')
 nc_c=$(od -An -tu1 -j4 -N1 "$TMPDIR/nc-c.zst" 2>/dev/null | tr -d ' ')
+# An empty input uses the driver's fallback frame, after the workers exit.
+: > "$TMPDIR/nc-empty"
+"$GZSTD" -q --cpu-only --no-check --fast=7 -c "$TMPDIR/nc-empty" > "$TMPDIR/nc-empty-n.zst"
+"$GZSTD" -q --cpu-only --fast=7 -c "$TMPDIR/nc-empty" > "$TMPDIR/nc-empty-c.zst"
+nc_en=$(od -An -tu1 -j4 -N1 "$TMPDIR/nc-empty-n.zst" 2>/dev/null | tr -d ' ')
+nc_ec=$(od -An -tu1 -j4 -N1 "$TMPDIR/nc-empty-c.zst" 2>/dev/null | tr -d ' ')
 if [[ -n "$nc_n" && -n "$nc_c" && $(( nc_n & 4 )) -eq 0 && $(( nc_c & 4 )) -eq 4 ]] \
+   && [[ -n "$nc_en" && -n "$nc_ec" && $(( nc_en & 4 )) -eq 0 && $(( nc_ec & 4 )) -eq 4 ]] \
+   && "$GZSTD" -q --cpu-only -t "$TMPDIR/nc-empty-n.zst" "$TMPDIR/nc-empty-c.zst" \
    && "$GZSTD" -q -d -c "$TMPDIR/nc-n.zst" 2>/dev/null | cmp -s - "$TMPDIR/nc.txt"; then
   pass "--no-check writes frames without a checksum (the default keeps it)"
 else
-  fail "--no-check writes frames without a checksum (the default keeps it)" "descriptors $nc_n / $nc_c"
+  fail "--no-check writes frames without a checksum (the default keeps it)" \
+       "descriptors $nc_n / $nc_c, empty $nc_en / $nc_ec"
 fi
+rm -f "$TMPDIR/nc-empty" "$TMPDIR/nc-empty-n.zst" "$TMPDIR/nc-empty-c.zst"
 if command -v zstd >/dev/null 2>&1 && ! same_zstd_lib_mt; then
   skip "--sliding-window --no-check: same bytes as zstd --no-check" "$ZSTD_LIB_PAIR, threads on both sides"
 elif command -v zstd >/dev/null 2>&1; then
@@ -21524,8 +21984,11 @@ else
   skip "--gpu-only -d --no-check skips the device checksum (exit 0); without it exit 4" "no GPU"
 fi
 rc=0; "$GZSTD" -q --verify --no-check -f "$TMPDIR/nc.txt" -o /dev/null >/dev/null 2>&1 || rc=$?
-[[ $rc -eq 2 ]] && pass "--verify with --no-check is refused (exit 2)" \
-                || fail "--verify with --no-check is refused (exit 2)" "rc=$rc"
+rc_engine=0
+nc_msg=$("$GZSTD" -q --verify-engine=gpu --no-check -f "$TMPDIR/nc.txt" -o /dev/null 2>&1) || rc_engine=$?
+[[ $rc -eq 2 && $rc_engine -eq 2 && $nc_msg == *"--verify cannot be combined with --no-check"* ]] \
+  && pass "--verify with --no-check is refused (exit 2)" \
+  || fail "--verify with --no-check is refused (exit 2)" "verify=$rc, verify-engine=gpu=$rc_engine: $nc_msg"
 # --rsyncable (v0.18.8) is real under --sliding-window: zstd's own, in its worker
 # threads.  (Frame mode still warns; it is in the warn-no-op loop above.)
 if command -v zstd >/dev/null 2>&1 && ! same_zstd_lib_mt; then
@@ -24418,9 +24881,51 @@ PYEOF
            "$SX/bout/bind-a" "$SX/bout/bind-b"
   cpar=$("$GZSTD" -d --cpu-only -v --tar "$SX/coll.tar.zst" -C "$SX/cout" 2>&1 | grep -c 'parallel-extract' || true)
   ctype=$(stat -c %F "$SX/cout/x" 2>/dev/null)
-  if [[ "$cpar" == "0" && "$ctype" == "regular file" && ! -e "$SX/cout/x/y" ]]; then
+  # The same collision, deterministic (v0.19.5).  The serial parser's parent
+  # walk made 'x' a directory while the writer for the FILE 'x' was still
+  # queued, about one run in seven: the file then failed (EEXIST) and 'x/y' was
+  # extracted.  Park that writer and require the parse thread to reach the
+  # drain's wait while it is live.  Mutants: no ancestor barrier (the handshake
+  # times out, x is a directory, x/y exists); a barrier on every seen ancestor
+  # (the directory tree below waits).
+  python3 - "$SX/cg.tar" "$SX/cd.tar" <<'PYEOF'
+import tarfile, io, sys
+def build(path, entries):
+    buf=io.BytesIO(); tf=tarfile.open(fileobj=buf,mode='w',format=tarfile.GNU_FORMAT)
+    for name,kind in entries:
+        ti=tarfile.TarInfo(name)
+        if kind=='d': ti.type=tarfile.DIRTYPE; ti.mode=0o755; tf.addfile(ti)
+        else:
+            data=b"content:"+name.encode()+b"\n"; ti.size=len(data); ti.mode=0o644
+            tf.addfile(ti, io.BytesIO(data))
+    tf.close(); open(path,'wb').write(buf.getvalue())
+build(sys.argv[1], [("x","f"),("x/y","f")])
+build(sys.argv[2], [("d","d"),("d/a","f"),("d/e","d"),("d/e/f","f")])
+PYEOF
+  "$GZSTD" --cpu-only -q -f "$SX/cg.tar" -o "$SX/cg.tar.zst"
+  "$GZSTD" --cpu-only -q -f "$SX/cd.tar" -o "$SX/cd.tar.zst"
+  rm -rf "$SX/cgout" "$SX/cdout" "$SX/cgw" "$SX/cgb"; mkdir -p "$SX/cgout" "$SX/cdout"
+  mkfifo "$SX/cgw" "$SX/cgb"
+  GZSTD_DEBUG_EXTRACT_WRITER_GATE="$SX/cgw" GZSTD_DEBUG_EXTRACT_BARRIER_GATE="$SX/cgb" \
+    timeout --foreground -k 5 30 "$GZSTD" -d --cpu-only -vv --tar --write-threads 2 \
+      "$SX/cg.tar.zst" -C "$SX/cgout" > "$SX/cg.log" 2>&1 &
+  cg_pid=$!
+  cg_gated=0
+  timeout 15 sh -c 'exec 7>"$1/cgb" || exit 1; printf barrier >&7
+                    exec 8>"$1/cgw" || exit 1; printf writer >&8' sh "$SX" && cg_gated=1
+  wait "$cg_pid"
+  "$GZSTD" -d --cpu-only -vv --tar --write-threads 2 "$SX/cd.tar.zst" -C "$SX/cdout" \
+    > "$SX/cd.log" 2>&1
+  cg_why=""
+  [[ $cg_gated == 1 ]] || cg_why+=" [no drain while the writer for x was parked]"
+  [[ -f "$SX/cgout/x" && ! -e "$SX/cgout/x/y" ]] \
+    || cg_why+=" [gated x: $(stat -c %F "$SX/cgout/x" 2>/dev/null)]"
+  grep -aq "lies below the earlier member 'x'" "$SX/cg.log" || cg_why+=" [no drain line]"
+  grep -aq 'lies below the earlier member' "$SX/cd.log" && cg_why+=" [a directory parent waited]"
+  [[ -f "$SX/cdout/d/e/f" ]] || cg_why+=" [directory tree incomplete]"
+  if [[ "$cpar" == "0" && "$ctype" == "regular file" && ! -e "$SX/cout/x/y" && -z $cg_why ]]; then
     pass "parallel-extract: leaf/dir collision falls back to serial (deterministic)"
-  else fail "parallel-extract collision" "engaged=$cpar x-type=$ctype"; fi
+  else fail "parallel-extract collision" "engaged=$cpar x-type=$ctype$cg_why"; fi
   lpar=$("$GZSTD" -d --cpu-only -v --tar "$SX/legit.tar.zst" -C "$SX/lout" 2>&1 | grep -c 'parallel-extract' || true)
   tar -xf "$SX/legit.tar" -C "$SX/lref" 2>/dev/null
   if [[ "$lpar" == "1" ]] && diff -r "$SX/lout" "$SX/lref" >/dev/null 2>&1; then

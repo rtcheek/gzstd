@@ -1417,8 +1417,9 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     time, the three radix sorts most of the match finding's 38%); (iii) ~~--ultra in its own 32-128 MiB
     frames~~ DONE v0.19.4 (52(a)): -22 4 GiB on four cards 6.3 s at +0.29% against 78 on 128 cores; (iv) CUDA's start-up, ~0.9 s of cuInit (two driver ioctls, measured) plus ~0.15-0.3 s a card,
     serialized in the driver -- the planner starts only the cards an input repays, and --hybrid hides it
-    behind the CPUs; (v) **NEXT, the owner's directive (2026-12-17): the rest of the range, on the cards and
-    in hybrid, in every mode** -- -1 and -2 at their own levels (zstd's fast and dfast strategies), and the
+    behind the CPUs; (v) ~~**the owner's directive (2026-12-17): the rest of the range, on the cards and
+    in hybrid, in every mode**~~ **DONE v0.19.5** (gzenc, Codex Astra: every level within 3% of --cpu-only on
+    both 4 GiB tars, each no slower on the card than -3; the CPUs write zstd's negative levels) -- -1 and -2 at their own levels (zstd's fast and dfast strategies), and the
     negative levels, --fast=N (fast with zstd's acceleration), each at its own level's ratio, through
     --gpu-only, --hybrid, --gds-only, --direct-stage and --tar.  Not to be argued away by this server's
     numbers: here a GPU run at -1 to -3 is bound by the host (gzenc -3, one card 7.4 GB/s, eight 9.5), so
@@ -1489,8 +1490,12 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     (f) **Decode takes frames of 16 MiB or less to the GPUs (5 sites)**: nvCOMP's decode cap; gzdec's own
     limit is not measured.  Every --ultra file now has larger frames (the cards' and the CPUs'), so its decode
     and the GPU verify are the CPUs'.
-    (g) **Highly regular data from -16 (found 2026-12-17; the owner wants the WHY found, 2026-12-17 -- next,
-    with 51(v)).**  The GPU parse's match walk stops at 256
+    (g) ~~**Highly regular data from -16 (found 2026-12-17; the owner wants the WHY found)**~~ **FIXED
+    v0.19.5**: the parse lost its repeat offsets at every 4 KiB segment, and a local price cannot prefer a
+    long run of small repeated matches; the record warps now recover alternating pairs and repeated field
+    layouts per segment and the writer joins them across segments.  Nine regular inputs now come out under
+    libzstd at -9 to -22 (CHANGELOG v0.19.5).  Still open: the same before libzstd 1.5.4, below.  The
+    original finding: the GPU parse's match walk stops at 256
     candidates, and its local price cannot see a block's literals collapsing to one symbol, so on regular data
     the cards wrote 2-3 times the CPUs' size (seq's output at -19, 40 MiB: 1,223,837 bytes against 566,074).
     v0.19.4 added a record matcher (fixed-width records of 4-8 bytes, one changing column; Codex Astra) that

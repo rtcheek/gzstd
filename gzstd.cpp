@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.4";
+static constexpr const char * GZSTD_VERSION = "0.19.5";
 //
 // Architecture overview:
 //
@@ -2766,12 +2766,9 @@ static const size_t SINGLE_FRAME_STREAM_MIN = size_t(256) * ONE_MIB;
 // references it from CPU-visible code (dead branch when cpu_only, but it must
 // compile), and v0.14.81 broke USE_NVCOMP=OFF builds by guarding it.
 static const size_t GPU_SUBCHUNK_MAX = size_t(16) * ONE_MIB;
-// The zstd level gzenc.cu's fixed-policy frames compare with (within 1.6% and 0.2%
-// of zstd -3's ratio, v0.18.74; nvCOMP's sat between -1 and -3).  A level above it
-// runs on the GPUs as gzlv.cu (v0.19.4), and a level named above it keeps the
-// default hybrid -- off the GPUs only with a libzstd older than 1.5.0 (ROADMAP
-// 50(a), apply_backend_defaults).
-static constexpr int GZ_GPU_LEVEL_EQUIV = 3;
+// gzenc encodes through level 3, including --fast. Above it gzlv parses
+// for ZSTD_compressSequences (libzstd 1.5.0 on, apply_backend_defaults).
+static constexpr int GZENC_MAX_LEVEL = 3;
 #ifdef GZSTD_GPU
 // What one card parses at a level above 3 (gzlv.cu), GB/s.  MEASURED, one H100,
 // --gpu-only on a cached 768 MiB file, startup taken out: 0.5 at 16, 0.27 at 19; 17,
@@ -2968,13 +2965,11 @@ public:
 struct Options {
   Mode mode = Mode::COMPRESS;
   bool list_mode = false;    // -l/--list: list .zst frame info, or `-l --tar` archive contents
-  int level = 3;             // CPU Zstd level
+  int level = 3;             // signed zstd level: -1 selects 1, --fast selects -1
   bool level_user_set = false;
-  bool level_cpu_only = false;   // the level rule (apply_backend_defaults) chose --cpu-only: not a speed verdict
+  bool level_cpu_only = false;   // the level requires the CPUs: no backend speed verdict
   std::string wlog_from;   // the option that last set zparams[0], zstd's windowLog: --long=N, --max, --zstd=windowLog=N
   bool max_flag = false;   // --max (v0.18.72): zstd's every-search-parameter-at-its-limit
-  bool fast_flag = false;
-  bool best_flag = false;
   bool ultra = false;
   bool keep = true;          // --rm clears this: delete input after success
   bool rm_requested = false; // --rm / --remove-files was typed (keep is re-forced by several modes)
@@ -4796,14 +4791,14 @@ static void print_help()
 "Compression level:\n"
 "  -1 .. -19           zstd level (default: 3)\n"
 "  -20 .. -22          ultra levels (require --ultra)\n"
-"  --fast / --best     aliases for -1 / -19\n"
+"  --fast[=N]          zstd level -N (default N = 1)\n"
+"  --best              alias for -19\n"
 "  --ultra             enable ultra levels (large window, more memory)\n"
 "  --max               zstd's maximum: every parameter at its limit, one\n"
 "                      frame (--sliding-window, CPU only); slow, 8+ GiB\n"
 "\n"
 "Backend (auto is RUNTIME-DEPENDENT: small inputs and warm regular-file\n"
-"decompress go cpu-only; otherwise hybrid, at the level named, --ultra\n"
-"too.\n"
+"decompress go cpu-only, otherwise hybrid, --fast and --ultra too.\n"
 "--adapt may override from the measured per-machine profile):\n"
 "  --cpu-only          CPU multithreaded, no GPU\n"
 "  --gpu-only          GPU only; CPU still rescues/rebuilds on failure\n"
@@ -5837,8 +5832,11 @@ static void print_help_long()
 "     Ultra-high-ratio levels.  Require --ultra (guards against\n"
 "     accidental 32-128 MiB window allocations per thread).\n"
 "\n"
-"  --fast\n"
-"     Alias for -1.\n"
+"  --fast[=N]\n"
+"     Select negative level -N. Bare --fast means --fast=1, while -1\n"
+"     selects positive level 1. N must be positive and is capped at\n"
+"     the linked zstd's limit. The last of --fast, -# and --best wins.\n"
+"     The GPUs encode these levels too, including under --tar.\n"
 "\n"
 "  --best\n"
 "     Alias for -19.\n"
@@ -5871,11 +5869,10 @@ static void print_help_long()
 "  * compress, decompress and -t, GPU present: --hybrid (CPU + GPU)\n"
 "  * inputs too small to fill one GPU batch:  --cpu-only\n"
 "\n"
-"-4 TO -22 ARE HYBRID BY DEFAULT, AS -3 IS (v0.19.4; v0.18.72-v0.19.3\n"
-"ran them on the CPUs).  The GPUs compress at the level named, -4 to\n"
-"-22: the cards find the matches and parse each frame, and libzstd\n"
-"writes the frame at that level, so any zstd decodes it (-1 to -3:\n"
-"gzstd's own GPU encoder, about -3's ratio).  Hybrid starts them only\n"
+"ALL LEVELS ARE HYBRID BY DEFAULT.  At --fast, --fast=N and -1 to -3\n"
+"the cards encode each frame, including the entropy coding.  At -4 to\n"
+"-22 the cards parse it and libzstd (1.5.0 on) writes it at that level.\n"
+"Any zstd decodes the frames.  Hybrid starts the cards only\n"
 "where they pay; from -16, an input the CPUs would finish first (a few\n"
 "frames on many cores: -v gives both estimates) stays on the CPUs.\n"
 "Measured on 128 cores and 8 H100s, a 4 GiB tar, --cpu-only /\n"
@@ -6611,6 +6608,7 @@ static void print_help_long()
 "                    is not colour and stays.\n"
 "  --stats-json FILE Write a machine-readable run summary to FILE.  With\n"
 "                    several inputs it is the run's: files, bytes summed.\n"
+"                    On compression, level is the signed zstd level.\n"
 "                    input_bytes and output_bytes count all of an archive;\n"
 "                    skippable_bytes says how much of it is skippable\n"
 "                    frames (the seek table; --tar's member index).\n"
@@ -6809,7 +6807,7 @@ static void print_help_long()
 "\n"
 "  ZSTD_NBTHREADS (v0.18.12), the environment variable: the compression\n"
 "     thread count when no -T is given (see -T).  ZSTD_CLEVEL is not read:\n"
-"     the level is 3 unless -# is given.\n"
+"     the level is 3 unless -#, --fast or --best is given.\n"
 "\n"
 "  PARTIALLY MAPPED:\n"
 "     --rsyncable  real with --sliding-window (byte-identical to zstd's,\n"
@@ -6817,7 +6815,6 @@ static void print_help_long()
 "                  about and ignored: gzstd's independent frames start at\n"
 "                  fixed offsets, so one inserted byte moves every later one.\n"
 "                  Refused with --single-thread, as zstd refuses it.\n"
-"     --fast=N     selects level 1; N is ignored (N>1 warns).\n"
 "     --adapt=min,max  enables gzstd's pipeline governor; the level bounds\n"
 "                  are ignored (gzstd's --adapt is not zstd's --adapt).\n"
 "     --format=zstd is a no-op (gzstd always emits zstd).\n"
@@ -7134,10 +7131,11 @@ static bool zstd_read_u32(const char *& p, unsigned & out)
   out = (unsigned)v;
   return true;
 }
-// A whole option value as zstd's NEXT_UINT32 reads it: a number with the
-// optional suffix above, and nothing after it.  One too large for 32 bits says
-// so, as zstd 1.6.0 does ("numeric value overflows 32-bit unsigned int").
-static unsigned zstd_u32_value(const std::string & flag, const std::string & v)
+// NEXT_UINT32 normally requires the whole value. --fast= uses the same
+// numeric reader but ignores anything after the number and optional suffix.
+// Overflow still fails ("numeric value overflows 32-bit unsigned int" in zstd).
+static unsigned zstd_u32_value(const std::string & flag, const std::string & v,
+                               bool require_end = true)
 {
   const char * p = v.c_str();
   unsigned out = 0;
@@ -7146,7 +7144,7 @@ static unsigned zstd_u32_value(const std::string & flag, const std::string & v)
       die_usage(flag + ": '" + v + "' overflows a 32-bit unsigned number");
     die_usage(flag + ": '" + v + "' is not a number (" + GZ_ZSTD_SUFFIXES + ")");
   }
-  if (*p != '\0')
+  if (require_end && *p != '\0')
     die_usage(flag + ": '" + v + "' is not a number (" + GZ_ZSTD_SUFFIXES + ")");
   return out;
 }
@@ -40147,6 +40145,10 @@ private:
   // spelling.  A repeat means the writer pool may still be working on the
   // earlier one (see the barrier at its use).
   std::unordered_set<std::string> seen_paths_;
+  // The subset of seen_paths_ whose latest claim was a directory.  A seen path
+  // NOT in it is a file, link or device some writer may still be creating, so
+  // a later member BELOW it must wait before its parents are walked.
+  std::unordered_set<std::string> dir_claims_;
 
   // Key on the FILESYSTEM SPELLING, not the archive's: "a//b", "a/./b" and "a/b"
   // are one entry to open_parent, and a duplicate-name archive is exactly where
@@ -40383,8 +40385,37 @@ private:
   // `f` could still be restored first and then overwritten at exit 0.
   void claim_path(const std::string & rel, int root,
                   bool include_leaf_dir = false) {
+    // A member below an earlier NON-directory member ('x', then 'x/y'): the
+    // earlier member's writer may still be queued or in flight, and
+    // ordering_keys() creates missing parents.  Let it land first, so this
+    // member meets the file and fails (ENOTDIR) as a serial tar does, instead
+    // of making 'x' a directory ahead of it -- after which the file 'x' failed
+    // (EEXIST) and 'x/y' was extracted, in about one run in seven.  Lexical
+    // keys only: a regular archive never has a file above a later member, so
+    // this costs a hash lookup per ancestor and never a wait.
+    {
+      const std::string orel = order_rel(rel);
+      size_t s = orel.find('/');
+      if (s != std::string::npos) {
+        std::string base = deferred_key(std::string(), root);
+        base.push_back('/');
+        for (; s != std::string::npos; s = orel.find('/', s + 1)) {
+          const std::string akey = base + orel.substr(0, s);
+          if (seen_paths_.count(akey) && !dir_claims_.count(akey)) {
+            drain_inflight_writes();
+            vlog(V_DEBUG, opt_, "[EXTRACT] '" + rel + "' lies below the earlier member '"
+                 + orel.substr(0, s) + "'; its writes landed before the parent walk\n");
+            break;
+          }
+        }
+      }
+    }
     const std::vector<std::string> keys =
         ordering_keys(rel, root, include_leaf_dir);
+    {
+      const std::string own = deferred_key(rel, root);
+      if (include_leaf_dir) dir_claims_.insert(own); else dir_claims_.erase(own);
+    }
     supersede_deferred(keys);
     bool repeated = false;
     for (const std::string & key : keys)
@@ -45928,9 +45959,9 @@ struct StatsSink {
 // The workspace query.  The encoder answers zero for an empty batch or a chunk
 // above 16 MiB -- a refusal, not a VRAM shortage, which
 // allocate_stream_buffers keeps apart (StreamCtx::backend_refused).
-// THE LEVEL THE GPUS RUN AS gzlv.cu (v0.19.4): 0 = gzenc.cu's fixed policy.  Set by
+// THE LEVEL THE GPUS RUN AS gzlv.cu (v0.19.4): 0 = gzenc.cu.  Set by
 // compress_gpu before its workers start, from the level asked for: above
-// GZ_GPU_LEVEL_EQUIV, every level this build's libzstd can write from a parse (4 to
+// GZENC_MAX_LEVEL, every level this build's libzstd can write from a parse (4 to
 // 22, libzstd 1.5.0 on).  The "workspace" is then the parse's: a context per
 // stream holding the frames' match lists and sequences, 1.16 GiB per 16 MiB frame
 // at 16-17, 1.28 at 18-22 and 0.2 at 4-15, plus 1.77 / 0.5 GiB of shared scratch
@@ -46370,6 +46401,7 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
   C.per_stream_batch = per_stream_batch;
   C.gpu_chunk = gpu_chunk;
   C.max_out_chunk = max_out_chunk;
+  const bool staged_checksum = opt.region_staged() && !g_no_check;
 
   // Pre-check: estimate total VRAM needed and compare to free memory.
   // cudaMalloc can hang on some drivers if the request exceeds VRAM,
@@ -46418,9 +46450,10 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
       allocate_pack_alt = gds_cout_write_behind_on();
       est_needed += pack_bytes * (allocate_pack_alt ? 2 : 1);
       est_needed += 8192;
-      est_needed += per_stream_batch * (sizeof(unsigned long long) * 2 + sizeof(unsigned int));
+      if (!g_no_check)
+        est_needed += per_stream_batch * (sizeof(unsigned long long) * 2 + sizeof(unsigned int));
     }
-    if (opt.region_staged())
+    if (staged_checksum)
       est_needed += sizeof(unsigned int) * per_stream_batch;
     if (allocate_pack_alt && est_needed > free_b * 0.90) {
       // The search can bottom out at batch=1 where only the original pack fits.
@@ -46485,9 +46518,11 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
     C.d_pack_cap = (C.d_pack_cap + 4095) & ~size_t(4095);
     if (cudaMalloc(&C.d_pack_base, C.d_pack_cap) != cudaSuccess) return false;
     if (cudaMalloc(&C.d_pack_scratch, 8192) != cudaSuccess) return false;
-    if (cudaMalloc(&C.d_pack_off, sizeof(unsigned long long) * C.per_stream_batch) != cudaSuccess) return false;
-    if (cudaMalloc(&C.d_pack_csz, sizeof(unsigned long long) * C.per_stream_batch) != cudaSuccess) return false;
-    if (cudaMalloc(&C.d_pack_ck,  sizeof(unsigned int)       * C.per_stream_batch) != cudaSuccess) return false;
+    if (!g_no_check) {
+      if (cudaMalloc(&C.d_pack_off, sizeof(unsigned long long) * C.per_stream_batch) != cudaSuccess) return false;
+      if (cudaMalloc(&C.d_pack_csz, sizeof(unsigned long long) * C.per_stream_batch) != cudaSuccess) return false;
+      if (cudaMalloc(&C.d_pack_ck,  sizeof(unsigned int)       * C.per_stream_batch) != cudaSuccess) return false;
+    }
     // cudaMalloc guarantees only 256-byte alignment; peer-to-peer needs 4 KiB on
     // the DEVICE offset too, and every write starts at the base, so verify it
     // rather than discover a silent bounce later.
@@ -46526,7 +46561,7 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
       }
     }
   }
-  if (opt.region_staged()) {
+  if (staged_checksum) {
     if (cudaMalloc(&C.d_checksums, sizeof(unsigned int) * C.per_stream_batch) != cudaSuccess)
       return false;
     // (endian-lint exemption: cudaHostAlloc is an allocator out-param, listed in
@@ -46658,7 +46693,7 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
   // Allocate host-side vectors for sizes and statuses
   C.h_in_sizes.resize(C.per_stream_batch);
   C.h_comp_sizes.resize(C.per_stream_batch);
-  C.h_checksums.resize(C.per_stream_batch);
+  if (!g_no_check && !staged_checksum) C.h_checksums.resize(C.per_stream_batch);
   C.h_stats.resize(C.per_stream_batch);
   C.batch.reserve(C.per_stream_batch);
 
@@ -47734,6 +47769,7 @@ static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & 
                 : gzlv_fetch(C.lv, C.stream)),
             "gzlv_fetch (the GPU parse's readback)");
   const size_t slot = C.max_out_chunk;
+  const size_t trailer = g_no_check ? 0 : 4;
   // THE FRAMES STAY ON THE HOST unless something reads them on the card (v0.19.4):
   // written there, sent up and read straight back down, they crossed the bus
   // twice for nothing.
@@ -47744,7 +47780,7 @@ static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & 
     C.lv_bufs.resize(C.filled);
     for (size_t i = 0; i < C.filled; ++i)
       C.lv_bufs[i] = C.acquire_out_buf(std::max<size_t>(2, C.per_stream_batch) * 2, nullptr);
-    writers.run(C.filled, [&C, slot](size_t i) {
+    writers.run(C.filled, [&C, slot, trailer](size_t i) {
       if (!tl_cctx_owner.p) tl_cctx_owner.p = ZSTD_createCCtx();
       // Written into a scratch and copied to a buffer of its own size: a buffer of
       // the frame bound would hold 16 MiB for every 5 MiB frame in flight.
@@ -47757,8 +47793,9 @@ static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & 
       if (r) {
         FrameVec & b = *C.lv_bufs[i];
         // The drain's sizing: frame + checksum trailer, a pooled buffer grows by an eighth.
-        if (b.capacity() < r + 4) b.reserve(std::min(slot + 4, (r + 4) + (r + 4) / 8));
-        b.resize(r + 4);
+        const size_t size = r + trailer;
+        if (b.capacity() < size) b.reserve(std::min(slot + trailer, size + size / 8));
+        b.resize(size);
         std::memcpy(b.data(), scratch.data(), r);
       }
       C.h_comp_sizes[i] = r;
@@ -47908,6 +47945,17 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
   }
 
   uint64_t in_sum = 0, out_sum = 0;
+  const size_t trailer = g_no_check ? 0 : 4;
+  auto account_stream = [&](uint64_t frame_bytes, double d2h_ms) {
+    C.stats.h2d_ms   += h2d_ms;
+    C.stats.comp_ms  += comp_ms;
+    C.stats.d2h_ms   += d2h_ms;
+    C.stats.total_ms += double(h2d_ms) + double(comp_ms) + d2h_ms;
+    C.stats.in_bytes += in_sum;
+    C.stats.out_bytes += frame_bytes;
+    ++C.stats.batches;
+    C.stats.chunks   += C.filled;
+  };
   // Statuses are already on the host, so check them ALL before issuing a copy.
   // Throwing from inside the readback window below would unwind with a transfer
   // still in flight into a frame buffer the unwind is about to release.
@@ -47944,7 +47992,9 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
     // pending run immediately BEFORE any flush, and again at the end.
     std::vector<unsigned long long> h_off, h_csz;
     std::vector<unsigned int>       h_ck;
-    h_off.reserve(C.filled); h_csz.reserve(C.filled); h_ck.reserve(C.filled);
+    if (trailer) {
+      h_off.reserve(C.filled); h_csz.reserve(C.filled); h_ck.reserve(C.filled);
+    }
     auto finalize_pending = [&]() {
       if (h_off.empty()) return;
       const int n = (int)h_off.size();
@@ -47966,7 +48016,7 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
     };
     for (size_t i = 0; i < C.filled; ++i) {
       const size_t csz  = C.h_comp_sizes[i];
-      const size_t need = csz + 4;                    // frame + checksum trailer
+      const size_t need = csz + trailer;
       out_sum += need; in_sum += C.h_in_sizes[i];
       if (P.d_pack_used + need > P.d_pack_cap) {
         finalize_pending();                 // stamp before the bytes go out
@@ -47980,9 +48030,11 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
                                 static_cast<char*>(C.d_out_base) + i * C.max_out_chunk,
                                 csz, cudaMemcpyDeviceToDevice, P.pack_stream),
                 "cudaMemcpyAsync(frame -> device pack)");
-      h_off.push_back(P.d_pack_used);
-      h_csz.push_back(csz);
-      h_ck.push_back(C.h_ck_pinned ? C.h_ck_pinned[i] : C.h_checksums[i]);
+      if (trailer) {
+        h_off.push_back(P.d_pack_used);
+        h_csz.push_back(csz);
+        h_ck.push_back(C.h_ck_pinned ? C.h_ck_pinned[i] : C.h_checksums[i]);
+      }
       P.d_pack_used += need;
       // The owner's per-frame arrays hold its own batch; another stream's batch
       // can be larger, so stamp in chunks that fit them.
@@ -48008,11 +48060,11 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
       g_gds_cout_next_seq = C.batch[C.filled - 1].seq + 1;
       g_adapt_gpu_engaged.store(true, std::memory_order_relaxed);
       C.delivered = C.filled;
+      account_stream(out_sum - trailer * C.filled, 0);
     }
     if (Meter * pm = g_gds_cout_meter) {
       pm->tasks_done.fetch_add(C.filled, std::memory_order_relaxed);
-      // Match writer_thread's accounting: both counters include the four-byte
-      // checksum trailer that is part of every on-disk FrameBuf.
+      // Match writer_thread's accounting, including any checksum trailer.
       pm->total_out.fetch_add(out_sum, std::memory_order_relaxed);
       pm->wrote_bytes.fetch_add(out_sum, std::memory_order_relaxed);
     }
@@ -48063,9 +48115,10 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
       // 16 MiB input frames, which then took them (1.85-1.89M faults against 1.47-
       // 1.52M), where 14 MiB ones reuse the inputs' blocks instead.
       if (tr) t_a = now_ns();
-      if (h_out->capacity() < csz + 4)
-        h_out->reserve(std::min(C.max_out_chunk + 4, (csz + 4) + (csz + 4) / 8));
-      h_out->resize(csz + 4);
+      const size_t size = csz + trailer;
+      if (h_out->capacity() < size)
+        h_out->reserve(std::min(C.max_out_chunk + trailer, size + size / 8));
+      h_out->resize(size);
       if (tr) { ns_size += now_ns() - t_a; t_a = now_ns(); }
       if (C.h2d_pinned_base) {
         // Reuse the H2D pinned slot for D2H — input was already
@@ -48104,8 +48157,9 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
   for (size_t i=0;i<C.filled;++i) {
     const size_t csz = C.h_comp_sizes[i];
     if (tr) t_a = now_ns();
-    gpu_frame_set_checksum(*C.drain_bufs[i], csz,
-                           C.h_ck_pinned ? C.h_ck_pinned[i] : C.h_checksums[i]);
+    if (trailer)
+      gpu_frame_set_checksum(*C.drain_bufs[i], csz,
+                             C.h_ck_pinned ? C.h_ck_pinned[i] : C.h_checksums[i]);
     if (tr) { ns_ck += now_ns() - t_a; t_a = now_ns(); }
     results->push_to_slot(slot_index, C.batch[i].seq, std::move(C.drain_bufs[i]));
     if (tr) ns_push += now_ns() - t_a;
@@ -48170,15 +48224,7 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
   #ifdef GZSTD_GPU
   if (sched) sched->add_gpu_bytes(in_sum, device_id);
   #endif
-  // Accumulate into per-stream stats
-  C.stats.h2d_ms   += h2d_ms;
-  C.stats.comp_ms  += comp_ms;
-  C.stats.d2h_ms   += d2h_ms;
-  C.stats.total_ms += tot_ms;
-  C.stats.in_bytes += in_sum;
-  C.stats.out_bytes += out_sum;
-  C.stats.batches  += 1;
-  C.stats.chunks   += C.filled;
+  account_stream(out_sum, d2h_ms);
 
   if (g_gpuc_devices.load(std::memory_order_relaxed) > 0) gpuc_mark_done(now_ns(), in_sum);
   if (g_hprice_counting)   // a calibration child's check only (no shared update otherwise)
@@ -48252,6 +48298,7 @@ static void gpu_worker(
   // freeing its buffers (GzGpuCallWatch).  Teardown may give up on either.
   GzGpuCallWatchP watch)
 {
+  const bool staged_checksum = opt.region_staged() && !g_no_check;
   // Marked finished on EVERY way out, after every other local is gone: teardown
   // joins a worker only once it is.  Declared first, so destroyed last.
   struct WatchFinish {
@@ -48385,7 +48432,7 @@ static void gpu_worker(
           double need = double(n) * double(gpu_chunk + max_out_chunk)
                       + double(get_enc_temp_size(n, gpu_chunk))
                       + double(n) * (sizeof(void*) * 2 + sizeof(size_t) * 2 + sizeof(int));
-          if (opt.region_staged()) need += double(n) * sizeof(unsigned int);
+          if (staged_checksum) need += double(n) * sizeof(unsigned int);
           if (opt.gpu_verify) {
             // --verify's slab and its own decompression workspace, as the search counts them.
             const size_t vtb = gz_dec_temp_bytes(n, gpu_chunk, n * gpu_chunk);
@@ -48474,7 +48521,7 @@ static void gpu_worker(
       StreamCtx & C = ctxs[s];
       C.pack_owner = (s == 0);        // one peer-to-peer pack per device
       checkCuda(cudaStreamCreate(&C.stream), "cudaStreamCreate");
-      if (opt.region_staged()) {
+      if (staged_checksum) {
         checkCuda(cudaStreamCreate(&C.ck_stream), "cudaStreamCreate(checksum)");
         checkCuda(cudaEventCreateWithFlags(&C.ck_done, cudaEventDisableTiming),
                   "cudaEventCreate(checksum)");
@@ -48531,7 +48578,8 @@ static void gpu_worker(
             est += (((mid * max_out_chunk + 8u * ONE_MIB) + 4095u) & ~size_t(4095))
                  * (gds_cout_write_behind_on() ? 2 : 1);   // and write-behind's standby
             est += 8192;
-            est += mid * (sizeof(unsigned long long) * 2 + sizeof(unsigned int));
+            if (!g_no_check)
+              est += mid * (sizeof(unsigned long long) * 2 + sizeof(unsigned int));
           }
           if (opt.gpu_verify) {
             // The verify path decompresses each frame back into VRAM and hashes
@@ -48555,7 +48603,7 @@ static void gpu_worker(
             est += vtb;
             est += mid * (sizeof(void*) + sizeof(size_t) + sizeof(int)) + sizeof(int);
           }
-          if (opt.region_staged()) est += sizeof(unsigned int) * mid;  // d_checksums
+          if (staged_checksum) est += sizeof(unsigned int) * mid;  // d_checksums
           if (est <= static_cast<size_t>(free_b * per_stream_frac)) {
             fit_any = true;
             best = mid;
@@ -49543,7 +49591,7 @@ static void gpu_worker(
               if (C.batch[i].src_off >= 0)
                 m->read_bytes.fetch_add(C.batch[i].len(), std::memory_order_relaxed);
         } else {
-          const size_t ck_threads = std::min<size_t>(C.filled, 8);
+          const size_t ck_threads = g_no_check ? 0 : std::min<size_t>(C.filled, 8);
           std::vector<std::thread> ck_workers;
           // JOIN ON ANY EXIT, including an exception out of the copy loop below.
           // checkCuda() throws on a CUDA error and gpu_worker's catch turns that
@@ -49600,7 +49648,7 @@ static void gpu_worker(
             if (h_tr) { h_ns_copy += now_ns() - h_t; h_t = now_ns(); }
             C.h_in_sizes[i] = t.len();
             // Single-chunk batch: not worth a thread, hash inline.
-            if (ck_threads <= 1)
+            if (ck_threads == 1)
               C.h_checksums[i] = (uint32_t)xxh::hash(t.ptr(), t.len(), 0);
             if (h_tr) h_ns_ck += now_ns() - h_t;
           }
@@ -49623,7 +49671,7 @@ static void gpu_worker(
         // those sizes — and both are on C.stream, which is what orders them.
         // The readback lands in the same h_checksums the drain already stamps
         // from, so nothing downstream changes.
-        if (opt.region_staged()) {
+        if (staged_checksum) {
           // OVERLAPPED, NOT SEQUENCED.  On C.stream this kernel sat between the
           // staging and the compressor, and it is not cheap: its wall time is set
           // by the chunk size alone, so at the ~5-frame batches a disk-bound
@@ -49697,7 +49745,9 @@ static void gpu_worker(
             (void * const *)C.d_out_ptrs,
             C.d_comp_sizes,
             C.d_stats,
-            C.stream));
+            C.stream,
+            std::min(opt.level, GZENC_MAX_LEVEL),
+            C.h_in_sizes.data()));
         };
         cudaError_t cst = launch_compress();
         if ((g_debug_fail_compress_launch.load(std::memory_order_relaxed) != 0
@@ -49717,7 +49767,7 @@ static void gpu_worker(
         // the input was staged.  Join it now that the compressor is enqueued:
         // both read d_in_base and neither writes it, so they overlap, and the
         // drain that stamps h_checksums is ordered after both.
-        if (opt.region_staged())
+        if (staged_checksum)
           checkCuda(cudaStreamWaitEvent(C.stream, C.ck_done, 0),
                     "cudaStreamWaitEvent(compress <- checksum)");
         cudaEventRecord(C.ev_comp_end, C.stream);
@@ -50840,23 +50890,23 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
   // THE GPUS COMPRESS AT THE LEVEL ASKED FOR (v0.19.4).  Above the encoder's own
   // (-3), the cards parse each frame and libzstd writes it at that level (gzlv.cu):
   // a ratio at or above the CPU's at 4-18 and within 0.3% at 19-22 (measured,
-  // 16 MiB frames).  At -3 and below, and with a libzstd older than 1.5.0 (no
-  // ZSTD_compressSequences), the encoder's own policy, about -3's ratio.
+  // 16 MiB frames). At -3 and below gzenc takes the signed level directly.
+  // Only a higher level with an old libzstd falls back to gzenc level 3.
   // Set before any worker starts: every stream sizes and builds its context from it.
-  g_lv_level.store(opt.level > GZ_GPU_LEVEL_EQUIV && gzlv_level_supported(opt.level) ? opt.level : 0,
+  g_lv_level.store(opt.level > GZENC_MAX_LEVEL && gzlv_level_supported(opt.level) ? opt.level : 0,
                    std::memory_order_relaxed);
   g_lv_frames_parsed.store(0, std::memory_order_relaxed);
   g_lv_frames_cpu.store(0, std::memory_order_relaxed);
-  if (opt.verbosity >= V_VERBOSE && (opt.level_user_set || opt.fast_flag || opt.best_flag)) {
+  if (opt.verbosity >= V_VERBOSE && opt.level_user_set) {
     if (g_lv_level.load(std::memory_order_relaxed))
       vlog(V_VERBOSE, opt, "[GPU] the GPUs compress at level " + std::to_string(opt.level)
            + ": the cards parse each frame, libzstd writes it\n");
-    else if (opt.level > GZ_GPU_LEVEL_EQUIV)
+    else if (opt.level > GZENC_MAX_LEVEL)
       vlog(V_VERBOSE, opt, "note: this libzstd is older than 1.5.0, so the GPUs compress at "
            "a fixed level 3; CPU frames honor level " + std::to_string(opt.level) + "\n");
-    else if (opt.level < GZ_GPU_LEVEL_EQUIV)
-      vlog(V_VERBOSE, opt, "note: the GPUs compress at about level 3 (their encoder's one "
-           "policy); CPU frames honor level " + std::to_string(opt.level) + "\n");
+    else
+      vlog(V_VERBOSE, opt, "[GPU] the GPUs compress at level " + std::to_string(opt.level)
+           + ": the cards write the whole frame\n");
   }
 
   // ---- Determine chunk size ----
@@ -60037,8 +60087,9 @@ static int write_stats_json(const std::string & path, const Options & opt, const
 
   js << "{\n"
      << "  \"version\": \"" << GZSTD_VERSION << "\",\n"
-     << "  \"mode\": \"" << mode_str << "\",\n"
-     << "  \"files\": " << run.files << ",\n"
+     << "  \"mode\": \"" << mode_str << "\",\n";
+  if (compress) js << "  \"level\": " << opt.level << ",\n";
+  js << "  \"files\": " << run.files << ",\n"
      << "  \"elapsed_sec\": " << std::fixed << std::setprecision(6) << run_elapsed << ",\n"
      << "  \"input_bytes\": " << run.in_bytes << ",\n"
      << "  \"output_bytes\": " << run.out_bytes << ",\n"
@@ -61934,6 +61985,12 @@ static void gz_calibrate_child_dies_with(pid_t parent)
 #endif
 }
 
+// Both sets of calibration children reparse the CLI. "-1" is positive one.
+static std::string calibration_level_arg(int level)
+{
+  return level < 0 ? "--fast=" + std::to_string(-level) : "-" + std::to_string(level);
+}
+
 // --calibrate FILE's HYBRID PRICE pass (v0.18.57, ROADMAP 42a; the model and the
 // measurements are at HPRICE_MIN_R).  For each reader class -- FILE as named
 // (mmap when cached), --no-mmap, --tar -- child processes of this binary compress
@@ -61992,7 +62049,7 @@ static void calibrate_hprice(const Options & opt, const std::string & file, CalS
   if (opt.gpu_devices > 0) common.push_back("--gpu-devices=" + std::to_string(opt.gpu_devices));
   if (!decode) {   // an archive's frames and level are its own
     if (opt.ultra) common.push_back("--ultra");
-    common.push_back("-" + std::to_string(opt.level));
+    common.push_back(calibration_level_arg(opt.level));
     if (opt.chunk_user_set) { common.push_back("--chunk-size"); common.push_back(std::to_string(opt.chunk_mib)); }
   }
   if (opt.read_threads > 0) { common.push_back("--read-threads"); common.push_back(std::to_string(opt.read_threads)); }
@@ -62728,7 +62785,12 @@ static int run_calibrate(Options opt)
             ? ::open((log_base + ".log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
         std::vector<const char *> cargv = { "gzstd", "--adapt", "--no-profile", "--gpu-only",
                                             log_dir ? "-vv" : "-q" };
+        const std::string level_arg = calibration_level_arg(opt.level);
         if (decomp) cargv.push_back("-d");
+        else {
+          if (opt.ultra) cargv.push_back("--ultra");
+          cargv.push_back(level_arg.c_str());
+        }
         for (const char * a : { "-k", "-f",
                                 opt.gpu_order_ranked ? "--gpu-order=ranked" : "--gpu-order=cuda",
                                 devs.c_str(), in_path.c_str(), "-o", "/dev/null" })
@@ -65049,26 +65111,23 @@ static int gzstd_main(int argc, char ** argv)
     adapt = std::make_unique<AdaptGovernor>(opt, &meter);
     adapt->start();
   }
-  if (opt.verbosity >= V_DEBUG && opt.mode == Mode::COMPRESS) {
+  const int level_verbosity = opt.level < 0 ? V_VERBOSE : V_DEBUG;
+  if (opt.verbosity >= level_verbosity && opt.mode == Mode::COMPRESS) {
     std::ostringstream os;
-#ifdef GZSTD_GPU
-    if (opt.cpu_only) {
-      os << "compression level: " << opt.level
-         << (opt.ultra && opt.level >= 20 ? " (ultra)" : "");
-    } else {
-      // The GPUs' level: the one named from -4 (gzlv), about -3 below it (gzenc).
-      const bool lv = opt.level > GZ_GPU_LEVEL_EQUIV && gzlv_level_supported(opt.level);
-      os << "compression level: " << opt.level
-         << (opt.ultra && opt.level >= 20 ? " (ultra)" : "")
-         << (lv ? (opt.gpu_only ? " (the GPUs parse, libzstd writes)" : " (CPU and GPU frames)")
-                : opt.gpu_only ? " (the GPUs' encoder, about level 3)"
-                               : " (CPU frames); the GPUs compress at about level 3");
-    }
-#else
     os << "compression level: " << opt.level
        << (opt.ultra && opt.level >= 20 ? " (ultra)" : "");
+#ifdef GZSTD_GPU
+    if (!opt.cpu_only) {
+      const bool lv = opt.level > GZENC_MAX_LEVEL && gzlv_level_supported(opt.level);
+      if (opt.level > GZENC_MAX_LEVEL && !lv)
+        os << " (GPU frames use level 3 with this libzstd)";
+      else if (opt.gpu_only)
+        os << (lv ? " (the GPUs parse, libzstd writes)" : " (the GPUs write the whole frame)");
+      else
+        os << " (CPU and GPU frames)";
+    }
 #endif
-    vlog(V_DEBUG, opt, os.str() + "\n");
+    vlog(level_verbosity, opt, os.str() + "\n");
   }
 
   // Progress bar for decompress/test modes
@@ -65180,7 +65239,7 @@ static int gzstd_main(int argc, char ** argv)
         ZSTD_CCtx * ec = ZSTD_createCCtx();
         if (!ec) die("failed to create ZSTD_CCtx for the empty-input frame");
         ZSTD_CCtx_setParameter(ec, ZSTD_c_compressionLevel, po.level);
-        ZSTD_CCtx_setParameter(ec, ZSTD_c_checksumFlag, 1);
+        ZSTD_CCtx_setParameter(ec, ZSTD_c_checksumFlag, g_no_check ? 0 : 1);
         // zstd -D writes the dictionary ID even into an empty file's frame
         // (measured), so a -D run's empty output must carry it too.
         apply_compress_dict(ec, po.level);
@@ -67218,7 +67277,7 @@ static const char * gz_auto_stage_decline(const Options & opt, unsigned * cpus_o
   if (opt.list_mode) return "-l does not stage";
   if ((opt.mmap_user_set && opt.use_mmap) || (opt.direct_read_user_set && !opt.direct_read))
     return "an input reader choice was given";
-  if ((opt.level_user_set || opt.fast_flag || opt.best_flag || opt.ultra
+  if ((opt.level_user_set || opt.ultra
           || opt.zstd_literal_mode != GZ_ZSTD_AUTO || opt.zstd_row_match != GZ_ZSTD_AUTO
           || opt.zstd_target_cblock_seen || opt.zstd_src_hint_seen))
     return "a compression level or zstd parameter was given (staging is measured at "
@@ -67596,7 +67655,7 @@ static void apply_backend_defaults(Options & opt)
   // hybrid passes are skipped on a --cpu-only run (Codex review).  The run is
   // marked, so --adapt does not file its rate as a cpu-only verdict (below).
   if (opt.mode == Mode::COMPRESS && !opt.calibrate && !opt.backend_user_set
-      && !opt.gpu_hybrid_tuning_seen && opt.level_user_set && opt.level > GZ_GPU_LEVEL_EQUIV
+      && !opt.gpu_hybrid_tuning_seen && opt.level_user_set && opt.level > GZENC_MAX_LEVEL
       && !gzlv_level_supported(opt.level)) {
     opt.cpu_only = true;
     opt.hybrid = false;
@@ -68013,7 +68072,7 @@ static void apply_backend_defaults(Options & opt)
     //   -19     --   7.35   --   6.27-6.69 6.63 6.80 7.76     (4; it was 8)
     //   -22     --    --    --   7.01    --   7.48  8.09      (5; it was 8)
     // A card's rate is gz_lv_card_gbs (4-15 refit on six streams there).
-    const bool lv_compress = opt.mode == Mode::COMPRESS && opt.level > GZ_GPU_LEVEL_EQUIV
+    const bool lv_compress = opt.mode == Mode::COMPRESS && opt.level > GZENC_MAX_LEVEL
                              && gzlv_level_supported(opt.level);
     const double lv_card_gbs = lv_compress ? gz_lv_card_gbs(opt.level) : 0.0;
     constexpr double LV_CARD_START_S = 0.8;
@@ -68276,7 +68335,7 @@ static void apply_backend_defaults(Options & opt)
   // watchdog's.  The one-GPU wide streams keep them all (gpu_worker's cut is for
   // batches the encoder would fill).  --gpu-streams is the user's.
   if (opt.mode == Mode::COMPRESS && !opt.cpu_only && !opt.gpu_streams_user_set
-      && opt.level > GZ_GPU_LEVEL_EQUIV && opt.level < 16 && gzlv_level_supported(opt.level)
+      && opt.level > GZENC_MAX_LEVEL && opt.level < 16 && gzlv_level_supported(opt.level)
       && opt.gpu_streams < DEFAULT_GPU_WIDE_STREAMS)
     opt.gpu_streams = DEFAULT_GPU_WIDE_STREAMS;
   // An explicit count can still name the FULL fleet.  In that case there is
@@ -70568,17 +70627,16 @@ static Options parse_args(int argc, char ** argv)
       if (lvl > 22) die_usage("invalid compression level (max 22)");
       opt.level = lvl; opt.level_user_set = true; continue;
     }
-    else if (a == "--fast") { opt.fast_flag = true; opt.level = 1; opt.level_user_set = true; }
-    else if (a.rfind("--fast=", 0) == 0) {
-      // zstd-compat: --fast=# uses negative-ish fast levels.  Our backend
-      // accepts 1..22, so clamp "--fast=N" to level 1 (fastest) and warn if N>1.
-      std::string v = a.substr(7);
-      int n = v.empty() ? 1 : parse_int_value("--fast", v);
-      if (n < 1) n = 1;
-      if (n > 1) warn_ignored_zstd_opt("--fast=" + v, "gzstd minimum level is 1");
-      opt.fast_flag = true; opt.level = 1; opt.level_user_set = true;
+    else if (a == "--fast" || a.rfind("--fast=", 0) == 0) {
+      // Like -#, set the level here so the last one wins. zstd accepts
+      // all positive uint32_t values: widen BEFORE negating and clamping.
+      // Its --fast= parser accepts the numeric prefix, including a size suffix.
+      const unsigned n = a == "--fast" ? 1 : zstd_u32_value("--fast", a.substr(7), false);
+      if (!n) die_usage("--fast=N needs a positive N");
+      opt.level = (int)std::max<int64_t>(ZSTD_minCLevel(), -int64_t(n));
+      opt.level_user_set = true;
     }
-    else if (a == "--best") { opt.best_flag = true; opt.level = 19; opt.level_user_set = true; }
+    else if (a == "--best") { opt.level = 19; opt.level_user_set = true; }
     else if (a == "--ultra") { opt.ultra = true; }
     // --max (zstd 1.5.7, v0.18.72; refused as unknown until now): zstd's
     // setMaxCompression -- every search parameter at its limit, --ultra and --long

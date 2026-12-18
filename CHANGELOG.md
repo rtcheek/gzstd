@@ -1,12 +1,237 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.4  
+**Covers:** v0.9.50 → v0.19.5
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
 - **Workstation 2 (from v0.18.36):** 61 GiB RAM, 16-core / 32-thread CPU, 1× NVIDIA RTX 5090 (32 GiB VRAM, PCIe Gen5), Gen4 NVMe ~5.9 GiB/s O_DIRECT read
 
 ---
+
+
+## v0.19.5 — -1, -2 and --fast=N on the GPUs and in hybrid, negative levels on the CPUs, regular data on the GPUs at every level
+
+ROADMAP 51(v).  A bare --fast wrote level 1 without a word.  --fast=7 warned and
+wrote the same.  The CPUs now write level -1 and level -7 respectively.  The GPUs
+had one policy below -4, about -3's ratio.  They now take the level named, in
+--gpu-only, --hybrid, --gds-only, --direct-stage and each under --tar.  Hybrid is
+the default at these levels too, with the usual size and startup decisions.
+ROADMAP 52(g): regular data (counters, numeric columns, timestamps, records
+with a changing id) no longer compresses worse on the cards at the higher
+levels; the parse kept losing its repeat offsets at every 4 KiB segment.  And
+--no-check now reaches the GPU frames, which wrote a checksum regardless.
+
+- **The last level wins.**  `-1 --fast` selects negative one, `--fast -1` positive one,
+  `--fast -0` the default.  N must be positive.  Cap it at the linked library's
+  ZSTD_minCLevel after widening, so even 4294967295 selects the fastest level.
+  As zstd does, read N as a number with an optional KiB or MiB and ignore
+  what follows: `--fast=3x` is -3 and `--fast=1KiBx` -1024 (both used to exit 2).
+  -v gives the negative level and --stats-json reports the signed level on compression.
+  Both sets of --calibrate children pass a negative level as --fast=N.
+- **The whole frame on the card** (gzenc.cu).  Look up ZSTD_getCParams for each
+  frame, down to the short last one.  At -2 with libzstd 1.6.0 that means fast at
+  16 MiB and double-fast at 192 KiB.  Single or double hash, the level's window,
+  probe pairs at --fast's stride and raw literals at negative levels.  No
+  extra frame copy or ZSTD_compressSequences dependency.  -3 keeps its
+  sampled search outside blocks of regular records.
+- **Size target**, within 3% either way of --cpu-only's data frames at each level
+  with the same frame cuts.  Before the parallel search and record changes
+  below, control on the 128-core server, the first 4 GiB of
+  a binary-heavy system tar, libzstd 1.6.0, one idle H100 at -3: 2,634,370,387 B
+  against the CPUs' 2,626,355,865 (+0.31%).  MEASURED on two idle H100s, the
+  same binary-heavy 4 GiB and a text-heavy 4 GiB tar (ratio 2.4 at -3), card
+  against --cpu-only: binary -1 +0.44%, -2 +0.45%, --fast +0.55%, --fast=2 +0.12%,
+  --fast=7 -0.31%, --fast=32 -0.71%; text -1 +2.07%, -2 +1.13%, --fast +1.95%,
+  --fast=2 +1.46%, --fast=7 +0.24%, --fast=32 -1.27%.  Every level's frames the
+  same bytes on both cards at different streams and batches, equal to the scalar
+  reference, and decoded by stock zstd.  On `seq 1 8000000` it misses both ways
+  (-1 15% smaller, --fast and --fast=32 28-30% larger, the unchanged -3 twice the
+  CPUs'), the regular-data question below.  Before the split, one card at -1 and -2
+  took 3.4 s on the binary tar and 3.8-4.2 s on the text one, against its -3's
+  2.5 and 2.1 (the CPUs, 128 cores, 0.5-0.7 s).
+- **Split the fast search from the parse** (gzenc.cu).  A thread had to read
+  and update a hash table in input order for a whole region, up to 128 KiB.
+  Publish the last sample per slot and region, carrying through gaps.  Warps
+  now look up adjacent positions together, forward the preceding local sample
+  in lane order and check the bytes.  One thread walks the resulting hints
+  per 4 KiB, as at -3.  The tables borrow the space the parse uses next.
+  Where no probe can fit -- a step over 131,064 bytes (a block less the
+  eight a probe reads), or a frame no longer than the step plus eight --
+  skip every search pass, card and scalar reference alike, and go straight
+  to raw or whole-block RLE (the same bytes as before).  MEASURED, one idle H100, the two 4 GiB tars, the
+  card's -1 / -2 / -3 against the earlier 3.4 / 3.4 / 2.5 s (binary) and 3.8 /
+  4.2 / 2.1 (text): binary 2.65 / 2.95 / 2.64 s, text 2.27 / 2.26 / 2.14; every
+  level within the 3% band on both (worst: text -2 +2.29%).  On the card's own
+  clock (CUDA events, three 128 MiB waves) -1 and -2 still took 1.29-1.43 times
+  -3's time, most of it the hint pass (27-29 ms per 384 MiB against 16) -- the
+  rest of the run hides it here; a host whose cards are the limit would not.
+- **A sampled prefix index for -1 and -2** (gzenc.cu).  The times above
+  precede this change.  In the single-hash strategy a warp now keeps the
+  same size local table as -3.  Index one prefix hash in four at -1 and one
+  in two at -2, keeping all positions eligible locally.  Four samples per
+  row, one per quarter window.  Reading this window and the previous one
+  crosses gaps without a carry pass.  The parser checks the bytes of the
+  hints it reaches.  A double-fast tail in the same batch still gets its
+  own two tables.  On the card's clock both levels now beat -3 on both
+  tars, down to 0.84-0.98 of its time (measurements below).
+- **Regular rows at the fast levels and -3.**  Carrying repeat distances in
+  the scalar search alone helped --fast but left -3 at 5.02 MB on
+  `seq 1 8000000` (was 5.20 MB).  Recover a cycling column independently in
+  each segment.  At large strides keep only a pair of rows per stride rounded
+  up to whole rows.  Positive levels can also alternate distances as below,
+  leaving a failed pair literal.  Check every copy and start each segment
+  with explicit offsets.  Use the runs only where a majority of the block's
+  segments agree, so isolated runs do not inflate the block's entropy cost.
+  Scalar reference, 16 MiB frames, the same seq at -3 now 1,364,908 bytes,
+  46% smaller than --cpu-only.  -1 and -2 also miss the 3% band on the
+  small side.  --fast, --fast=2, 7, 32 and 131072 fall within it on this
+  input.  MEASURED on the cards, the same bytes as the scalar reference on two
+  of them: seq -1 / -2 / -3 63%, 57% and 46% smaller than --cpu-only; every 7th
+  integer 55-65% smaller, but --fast and --fast=2 15% and 6% larger there.
+- **Alternating offsets at --fast and --fast=2.**  Taking the whole run
+  would undo the acceleration.  Where a probe pair and the step fit a
+  four-byte copy, use the two distances to start the search.  Keep the
+  ordinary walk and check each match.  Start the wire repeat history empty
+  as before, since the decoder has never seen the proposed offsets.
+  Both steps now within 3% on both sequences.
+- **MEASURED after the sampled prefix index and alternating offsets**, one
+  idle H100, 128 cores, libzstd 1.6.0, two 4 GiB tars, binary-heavy and
+  text-heavy (the latter 2.4:1 at -3).  Median of three rotated rounds.
+  Device ms by CUDA events on three 128 MiB waves per tar, relative to
+  that card's -3 in parentheses.  Wall seconds for the whole tar to
+  /dev/null, --cpu-only / --gpu-only.  These runs precede the change
+  to the negative levels' index below.
+
+  | flag | binary ms (time/-3) | text ms (time/-3) | binary wall s | text wall s |
+  |---|---|---|---|---|
+  | -1 | 41.213 (0.866) | 40.167 (0.836) | 0.629 / 2.572 | 0.559 / 2.268 |
+  | -2 | 46.090 (0.968) | 47.273 (0.984) | 0.655 / 2.549 | 0.546 / 2.218 |
+  | -3 | 47.598 (1.000) | 48.020 (1.000) | 0.719 / 2.608 | 0.662 / 2.134 |
+  | --fast | 63.877 (1.342) | 61.866 (1.288) | 0.638 / 2.642 | 0.569 / 2.480 |
+  | --fast=2 | 60.073 (1.262) | 57.080 (1.189) | 0.628 / 2.613 | 0.617 / 2.458 |
+  | --fast=7 | 50.123 (1.053) | 48.604 (1.012) | 0.589 / 2.669 | 0.576 / 2.514 |
+  | --fast=32 | 36.461 (0.766) | 38.190 (0.795) | 0.652 / 2.687 | 0.626 / 2.565 |
+  | --fast=131072 | 2.733 (0.057) | 2.303 (0.048) | 0.599 / 2.433 | 0.671 / 2.544 |
+
+  Data frame bytes against --cpu-only, 16 MiB frames, positive means
+  larger.  Seq is `seq 1 8000000`, pairs `seq 0 7 33856928`.  Bold outside
+  the 3% band.  The only miss on either tar is -1 on text, 1,955,875,188 B
+  against 2,029,024,814, 3.605% smaller.  Kept that search since it took
+  only 0.836 of -3's device time.
+  All 32 fixture checks passed on two idle H100s, identical bytes across
+  cards, streams and batches, equal to the scalar reference and decoded
+  by stock zstd.
+
+  | flag | binary | text | seq | pairs |
+  |---|---|---|---|---|
+  | -1 | -0.436% | **-3.605%** | **-63.449%** | **-65.441%** |
+  | -2 | -0.036% | -2.054% | **-57.317%** | **-57.955%** |
+  | -3 | +0.305% | -0.783% | **-46.210%** | **-55.431%** |
+  | --fast | +0.455% | +1.455% | -2.047% | +0.308% |
+  | --fast=2 | +0.002% | +0.897% | +1.540% | -0.597% |
+  | --fast=7 | +0.190% | +0.031% | +2.532% | **-4.245%** |
+  | --fast=32 | -0.465% | -0.618% | -1.124% | **-39.775%** |
+  | --fast=131072 | +0.005% | +0.002% | 0.000% | 0.000% |
+
+  Most of the excess time at the negative levels was in hints.  From
+  the same CUDA events, ms per 384 MiB, binary / text in each column.
+
+  | flag | index | carry | hints | parse |
+  |---|---|---|---|---|
+  | -1 | 3.209 / 3.121 | 0.004 / 0.004 | 9.088 / 9.405 | 16.521 / 15.925 |
+  | -2 | 5.566 / 5.383 | 0.004 / 0.004 | 11.588 / 13.578 | 16.345 / 15.823 |
+  | -3 | 3.428 / 2.587 | 0.004 / 0.004 | 15.729 / 17.343 | 16.080 / 15.510 |
+  | --fast | 6.115 / 5.252 | 2.966 / 2.961 | 28.321 / 28.837 | 15.451 / 14.381 |
+  | --fast=2 | 4.823 / 3.977 | 1.499 / 1.495 | 28.405 / 28.481 | 14.675 / 13.341 |
+  | --fast=7 | 2.531 / 2.092 | 0.755 / 0.753 | 25.340 / 25.271 | 13.654 / 12.341 |
+  | --fast=32 | 1.922 / 1.890 | 0.186 / 0.186 | 14.010 / 13.303 | 11.678 / 13.963 |
+  | --fast=131072 | 0.005 / 0.005 | 0.005 / 0.005 | 0.005 / 0.005 | 0.004 / 0.004 |
+
+- **One global history lookup for --fast where a region fits one warp's
+  tile** (gzenc.cu).  The warp already walks the whole region.
+  Use its local table there, read the carried slot for earlier regions
+  and check the bytes only when the parser reaches a hint.  Keep both
+  probes locally.  Index the later one where the pair would sample more
+  than half the input, leaving both at --fast=7.  At --fast that doubles
+  the region on a full frame and halves the number of tables to carry.
+  Pack the tables together so the clear skips the gaps.  Wider regions
+  still need both lookups.  MEASURED, one idle H100, CUDA events over three
+  128 MiB waves, time against -3 on the binary-heavy / text-heavy tar: --fast
+  1.34 / 1.29 -> 0.94 / 0.90, --fast=2 1.26 / 1.19 -> 0.87 / 0.84, --fast=7
+  1.05 / 1.01 -> 0.77 / 0.76 (the hint pass 28 ms per 384 MiB -> 12-13); every
+  level from --fast=32 to -2 now under -3's time on the card.  Sizes: both tars
+  within the band at every level (text -1 3.6% under it), every frame the same
+  bytes on two cards and the scalar reference, decoded by stock zstd.
+- **The GPU parse keeps regular data's repeat offsets across its segments (ROADMAP
+  52(g)).**  Why every 7th integer, one per line, came out 2-4 times libzstd's
+  size from -9 (Codex Astra's analysis): each 4 KiB segment of the parse started
+  without the history the CPU carries, so the alternating pair of distances a
+  row of a counter copies from was lost at every boundary -- at -22 libzstd took
+  9.28 million such matches, the cards 8,673.  A deeper search was not it (it
+  made -19 and -22 larger).  The record warp now finds the pair in each segment
+  on its own (a column cycle, row phases tried in a fixed order: for nine-byte
+  rows, copies of 4, 4, 4 and 6 bytes cover two rows on one repeat code), the
+  writer joins what the segments propose and checks every copy, and on frames
+  the records do not cover it tries extra block boundaries before long runs of
+  equal codes, kept only where the frame comes out smaller (547,380 bytes at -19
+  by itself).  libzstd 1.5.4 and later, as the record runs.  MEASURED, one H100,
+  40 MiB, three alternating rounds: every 7th integer -9 4,915,330 -> 825,174
+  bytes, -16 4,456,106 -> 819,239, -19 3,730,591 -> 814,454, -22 3,566,764 ->
+  797,818 (libzstd -22: 1,059,051); consecutive integers -9 to -19 halved
+  (258,658 -> 132,042 at -9); a /usr tar and a log CSV byte-identical at every
+  level, at the same speed.  The cost is the host's second entropy pass on such
+  frames: 0.1-0.26 s on the 40 MiB.  The same bytes on a second card and at
+  other stream and batch counts.  Then the cause, not the one shape (Astra's
+  second pass): nine regular inputs against libzstd, and three still lost at
+  every level -- a numeric CSV of four changing columns, a log of incrementing
+  timestamps, JSON records with a changing id.  The end and repcode history
+  alone reverse every loss at -9; at -19 even a sequential parse with full state
+  stays above libzstd, since a local price cannot prefer a long series of small
+  repeated matches.  The record warp now learns repeated field layouts, not only
+  a counter's rows, and the writer proves from a lower bound on a block's
+  entropy that a candidate cannot win before it encodes it (one encode on 121
+  of 130 frames where two were made).  MEASURED, one H100, 40 MiB, before ->
+  now (libzstd): numeric CSV -9 4,763,544 -> 2,577,956 (3,860,546), -22
+  3,987,485 -> 2,303,354 (2,754,671); timestamps -22 446,918 -> 155,558
+  (345,705); JSON -22 555,367 -> 151,019 (343,910); every 7th integer -22
+  797,818 -> 782,603; stride-13 decimals, zero-padded counters and int32/int64
+  arrays at +1 and +13 already under libzstd, unchanged or smaller.  A /usr tar
+  and a log CSV byte-identical at every level; walls the same or less, but the
+  numeric CSV at -22 0.13 s more on 40 MiB (twice the sequences to encode).
+- **--no-check reaches the GPU frames.**  The CPUs left the checksum out, but
+  the GPU drain set the flag and appended four bytes anyway, as did the
+  --gds-only peer-to-peer pack: a --gpu-only run wrote XXH64 on every frame, a
+  hybrid one on every GPU frame.  Both now follow the CPUs' setting, size
+  frames and seek entries by the trailer actually written, and skip the hash
+  when there is none, and a staged run no longer allocates (or can fail
+  allocating) the pinned and device checksum buffers it will not use.  An
+  empty input's frame, written by the driver after the workers, follows the
+  setting too: nine bytes, as zstd writes them, not thirteen.  Found by review,
+  at every level; the default output is byte-identical.
+- **Plain --gds-only peer-to-peer output reports its GPU bytes.**  The pack
+  branch returned before updating the per-stream counters, so --stats-json gave
+  the cards 0 bytes in and out of a 32 MiB run they compressed whole.
+- **A file, then a member below it, extracts as tar does.**  For an archive
+  holding a file `x` and then `x/y`, the serial extract's parent walk for `x/y`
+  could create the directory `x` while the writer for the file `x` was still
+  queued: the file then failed (EEXIST) and `x/y` was extracted, in 14-22 runs
+  of 100 (v0.19.4 too), where tar keeps the file and refuses `x/y` (Not a
+  directory).  A member below an earlier non-directory member now lets that
+  member's writes land first; a directory parent never waits.  Found by the
+  CPU-only suite under load; the collision cell now parks the writer so it
+  fails every time without the barrier, not one run in seven.
+- **Tests.**  CPU frames against stock zstd, including -D, --sliding-window and a
+  verified tar.  GPU frames decoded by stock zstd, mixed frame sizes, identical
+  bytes across batches and streams, and an injected GPU fault rebuilt at the
+  requested level.  -e adds the fixed split and staged paths, option order,
+  bounds, backend selection and calibration.  And regular rows at -9, -16, -19
+  and -22 from the cards' parse, at least 32:1 (the old frames were 8-12:1) and
+  decoded byte-exact by gzstd and zstd.  Three more cells cover a gap in
+  the fast history, consecutive and every seventh integer at the low levels.
+  Check the signed GPU policy, worker and delivered bytes in each mode.
+  A further cell covers the default's batch and startup decisions on a
+  file and a directory archived with --tar.  Expected counts 650 -> 663,
+  -e 1014 -> 1034.
 
 
 ## v0.19.4 — the GPUs compress at the level named, -4 to -22, in every GPU mode and under --tar: smaller than the CPUs' output to -16, 1.5-2.5 times as fast from -16, and --ultra in its own window, 128 MiB frames at -22, 12 times as fast as the CPUs at 0.3% larger; every level is hybrid by default; --gpu-only starts only the cards an input repays; a --hybrid run from -16 keeps its CPUs off the frames the cards would finish first
