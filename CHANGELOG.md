@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.5
+**Covers:** v0.9.50 → v0.19.6
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,17 @@
 
 ---
 
+## v0.19.6
+
+Tar hardlinks follow the correct version of their target without waiting on
+unrelated writes. Replacement works under restrictive umasks. Reject malformed
+GNU sparse maps and sizes outside the file offset range before replacing files.
+Read GNU incremental names correctly and reject clipped trailers in `-l --tar`.
+
+Verify seek-table checksums during indexed tar extraction, across empty and
+skippable frames, and at each archive's own offsets in multi-input runs.
+Streaming `--keep-going` retains decoded bytes on a table mismatch and returns 6.
+Eight new regression cells.
 
 ## v0.19.5 — -1, -2 and --fast=N on the GPUs and in hybrid, negative levels on the CPUs, regular data on the GPUs at every level
 

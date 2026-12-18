@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.5";
+static constexpr const char * GZSTD_VERSION = "0.19.6";
 //
 // Architecture overview:
 //
@@ -61,6 +61,7 @@ static constexpr const char * GZSTD_VERSION = "0.19.5";
 #endif
 #include <cstring>
 #include <cstdint>
+#include <charconv>
 #include <climits>    // INT_MAX — used in RAM-frame caps; once pulled in only by nvCOMP's headers
 #include <limits>
 #include <string>
@@ -2333,10 +2334,29 @@ struct QuarantineDir {
         fd = ::openat(parent_fd, name.c_str(),
                       O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         struct stat qs;
-        if (fd < 0 || ::fstat(fd, &qs) != 0
-            || qs.st_uid != ::geteuid() || (qs.st_mode & 0777) != 0700) {
+        bool ok = fd >= 0 && ::fstat(fd, &qs) == 0;
+        // A restrictive umask can remove even owner search permission.
+        // Restore only missing owner bits on a private directory we own.
+        // O_PATH pins it across renames and works even under umask 0777.
+        if (ok && qs.st_uid == ::geteuid() && !(qs.st_mode & 0077)
+            && (qs.st_mode & 0700) != 0700) {
+          const mode_t mode = (qs.st_mode & S_ISGID) | 0700;
+          int rc = -1;
+#if defined(SYS_fchmodat2) && defined(AT_EMPTY_PATH)
+          rc = (int)::syscall(SYS_fchmodat2, fd, "", mode, AT_EMPTY_PATH);
+#endif
+          if (rc != 0) {
+            char held[64];
+            std::snprintf(held, sizeof held, "/proc/self/fd/%d", fd);
+            rc = ::chmod(held, mode);
+          }
+          ok = rc == 0 && ::fstat(fd, &qs) == 0;
+        }
+        if (!ok || qs.st_uid != ::geteuid() || (qs.st_mode & 0777) != 0700) {
+          const int err = ok ? EACCES : errno;
           if (fd >= 0) { ::close(fd); fd = -1; }
           ::unlinkat(parent_fd, name.c_str(), AT_REMOVEDIR);
+          errno = err;
           return false;
         }
         return true;
@@ -18009,8 +18029,8 @@ static int report_keep_going_damage_tar(const Options & opt) {
 // This distinction decides whether trailing garbage is fatal.  A skippable frame
 // carries NO user data, so a clipped one at EOF cannot hide missing content — and
 // gzstd's own trailer (the seek table / --tar member index) is exactly that.
-// Losing it costs an optimization, not data, and `-l --tar` deliberately falls
-// back to the decompress walk when it is damaged.
+// Losing it costs extraction an optimization. A listing can fall back to
+// the walk for an unusable index but must still reject physical truncation.
 //
 // A truncated DATA frame is the opposite: bytes are missing from the stream.  That
 // is the case that used to pass as "OK" (appending the 4-byte magic 28 b5 2f fd
@@ -18039,17 +18059,15 @@ static bool trailing_is_truncated_skippable(const unsigned char * p, size_t n)
 //     bytes of garbage, because zero frames plus a non-empty leftover fell
 //     between the "no frames" and "trailing bytes" checks at every reader.
 //
-//   * NEVER for `-t`.  Testing is integrity validation, not payload salvage:
-//     the question `-t` answers is "is this file intact", and a physically
-//     truncated file is not, however much of it happens to be recoverable.
-//     `-d` and `-l` still recover the data frames and warn.  This keeps `-t`
-//     byte-for-byte in agreement with stock zstd on every malformed shape.
+//   * Only extraction can salvage a damaged trailer. Both -t --tar and
+//     -l --tar feed their sinks in DECOMPRESS mode.
 static bool trailing_skippable_tolerated(const Options & opt, uint64_t frames,
                                          const unsigned char * p, size_t n)
 {
   return frames > 0
       && opt.mode != Mode::TEST
       && !opt.tar_test
+      && !opt.list_mode
       && trailing_is_truncated_skippable(p, n);
 }
 
@@ -22961,13 +22979,11 @@ static uint32_t gz_content_ck32(const void * p, size_t n)
 // byte: `-d` decoded to wrong bytes at EXIT 0 on cpu-only, gpu-only and
 // gds-only alike, and `-t` reported the archive clean on all three.
 //
-// KEYED BY DECOMPRESSED OFFSET, NOT SEQUENCE NUMBER.  Three producers build
-// these tasks and each is free to number frames as it likes; the decompressed
-// offset is the frame's identity in the output, and it is exactly what the
-// table's u_off prefix sums already name.  A frame whose offset is not in the
-// table goes UNVERIFIED rather than being checked against its neighbour's hash
-// -- a wrong hash would report corruption on a sound archive, which is worse
-// than the gap it would be closing.
+// Check the data-frame ordinal against the decompressed offset. Empty
+// frames can share an offset with each other and the next nonempty frame.
+// Keep the final prefix sum to identify a trailing empty frame as well.
+// A nonempty interval is unique at its offset, even if a producer renumbers
+// its tasks. Never compare an ambiguous frame with its neighbour's hash.
 //
 // PER INPUT: loaded at the top of each decompress and cleared when it ends.  A
 // table left from the previous file would verify this one against wrong hashes.
@@ -22981,8 +22997,8 @@ static std::vector<uint32_t> g_tbl_ck_val;
 // THIS WAS ALMOST WRITTEN AS A BUG FIX AND IS NOT ONE.  A review reported that an
 // archive of only empty DATA frames publishes a maximum of exactly 0 and was
 // therefore being sized from the CLI chunk, at a cost of 8144 MiB of slabs.  The
-// case does not exist: `parse_foreign_seek_table` rejects a zero-length DATA
-// entry and requires at least one DATA interval, so a table that parses always
+// case does not exist: `parse_foreign_seek_table` withholds geometry for a
+// zero-length DATA entry, so a table used for sizing always
 // reports a maximum above zero -- and the suite's three-empty-frame fixture is
 // three concatenated archives with no describing table at all, so it leaves the
 // geometry unknown by the other route.  The flag is kept because it states the
@@ -23119,12 +23135,20 @@ static inline size_t decomp_comp_slot(const Options & opt, bool staged)
 }
 #endif  // GZSTD_GPU
 
-static bool table_checksum_for(uint64_t uoff, uint32_t * ck)
+static bool table_checksum_for(uint64_t uoff, size_t seq, bool empty, uint32_t * ck)
 {
-  if (g_tbl_ck_off.empty()) return false;
-  const auto it = std::lower_bound(g_tbl_ck_off.begin(), g_tbl_ck_off.end(), uoff);
-  if (it == g_tbl_ck_off.end() || *it != uoff) return false;
-  if (ck) *ck = g_tbl_ck_val[(size_t)(it - g_tbl_ck_off.begin())];
+  if (g_tbl_ck_val.empty()) return false;
+  // The ordinal distinguishes consecutive empty frames and usually saves
+  // a binary search. Only a nonempty frame can fall back to offset alone.
+  if (seq >= g_tbl_ck_val.size() || g_tbl_ck_off[seq] != uoff) {
+    if (empty) return false;
+    const auto begin = g_tbl_ck_off.begin(), end = g_tbl_ck_off.end() - 1;
+    auto it = std::upper_bound(begin, end, uoff);
+    if (it == begin || *--it != uoff) return false;
+    seq = (size_t)(it - begin);
+  }
+  if ((g_tbl_ck_off[seq + 1] == uoff) != empty) return false;
+  *ck = g_tbl_ck_val[seq];
   return true;
 }
 // Defined further down, next to the code each depends on: the hash lives with
@@ -23180,7 +23204,6 @@ struct GzLateCk {
   // Empty DATA frames do not advance the output offset.  Include their size
   // in the key so a following nonempty frame cannot replace their digest.
   std::map<std::pair<uint64_t, uint64_t>, uint32_t> hashes; // (offset, size) -> XXH64 low 32
-  uint64_t handoff_off = 0;                // the splitter's output offset at a stream handoff
   bool reported = false;
 };
 static GzLateCk g_late;
@@ -23198,7 +23221,6 @@ static void gz_late_reset(bool observing)
   g_late.frames_at_table = 0;
   g_late.oversized_table = false;
   g_late.hashes.clear();
-  g_late.handoff_off = 0;
   g_late.reported = false;
   g_late_armed.store(false, std::memory_order_relaxed);
 }
@@ -23269,16 +23291,6 @@ static void gz_late_hash(uint64_t off, const void * data, size_t len)
 {
   if (!g_late_armed.load(std::memory_order_relaxed)) return;
   gz_late_record(off, len, gz_content_ck32(data, len));
-}
-static void gz_late_set_handoff(uint64_t off)
-{
-  std::lock_guard<std::mutex> lk(g_late.m);
-  g_late.handoff_off = off;
-}
-static uint64_t gz_late_handoff_or(uint64_t fallback)
-{
-  std::lock_guard<std::mutex> lk(g_late.m);
-  return g_late.observing ? g_late.handoff_off : fallback;
 }
 // At the end of an input, once everything is written.  Says or checks once.
 static void gz_late_finish(const Options & opt)
@@ -23404,9 +23416,12 @@ struct StreamFrameCk {
   uint64_t   frame_off_ = 0;    // output offset where the current frame starts
   uint64_t   out_total_ = 0;    // bytes emitted so far across the stream
   bool       own_ck_    = false;
+  bool       data_      = false;
+  size_t     data_seq_  = 0;        // excludes skippable frames, includes empty DATA
   bool       active_    = true; // false when the caller cannot place its frames
 
   void head(const unsigned char * h, size_t n) {
+    data_ = n >= 4 && rd_le32(h) == 0xFD2FB528u;
     own_ck_ = (n >= 5) && ((h[4] & 0x04) != 0);
   }
   // HASH ONLY WHAT WILL BE COMPARED (v0.17.91).  Every output byte used to go
@@ -23421,29 +23436,38 @@ struct StreamFrameCk {
   bool       tbl_     = false;   // a seek-table entry to compare with now
   bool       late_    = false;   // ...or a hash for a pipe's table at the end (GzLateCk)
   uint32_t   want_    = 0;
-  void decide_() {
+  void decide_(bool empty) {
     decided_ = true;
-    tbl_  = active_ && !own_ck_ && table_checksum_for(frame_off_, &want_);
-    late_ = !own_ck_ && !tbl_ && g_late_armed.load(std::memory_order_relaxed);
+    tbl_  = data_ && active_ && !own_ck_ && table_checksum_for(frame_off_, data_seq_, empty, &want_);
+    late_ = data_ && !own_ck_ && !tbl_ && g_late_armed.load(std::memory_order_relaxed);
     need_ = tbl_ || late_;
   }
   void bytes(const void * p, size_t n) {
-    if (n && !decided_) decide_();
+    if (n && !decided_) decide_(false);
     if (need_ && n) h_.update(p, n);
     out_total_ += n;
   }
   bool mismatch() {
-    if (!decided_) decide_();
+    if (!decided_) decide_(true);
     return tbl_ && (uint32_t)h_.digest() != want_;
   }
-  void frame_end(uint64_t seq) {
-    if (mismatch())
-      die_data("content-checksum mismatch at frame " + std::to_string(seq)
-               + ": the seek table says this frame hashes to "
-               + std::to_string(want_)
-               + " but the decoded bytes do not -- the archive is corrupt");
+  void frame_end(const Options & opt) {
+    if (mismatch()) {
+      if (!opt.keep_going)
+        die_data("content-checksum mismatch at frame " + std::to_string(data_seq_)
+                 + ": the seek table says this frame hashes to "
+                 + std::to_string(want_)
+                 + " but the decoded bytes do not -- the archive is corrupt");
+      // The decoder completed the frame. Its boundary and every byte are
+      // available, so preserve the bytes and continue with the next frame.
+      const uint64_t size = out_total_ - frame_off_;
+      g_damage.record(frame_off_, size, size);
+      vlog(V_ERROR, opt, "WARNING: --keep-going: frame " + std::to_string(data_seq_)
+           + ": seek-table checksum mismatch — content recovered but UNVERIFIED\n");
+    }
     if (late_) gz_late_record(frame_off_, out_total_ - frame_off_, (uint32_t)h_.digest());
     h_.reset(0);
+    if (data_) ++data_seq_;
     frame_off_ = out_total_;
     own_ck_    = false;
     decided_   = false;
@@ -23453,16 +23477,16 @@ struct StreamFrameCk {
   }
 };
 
-// `base_off` is where this buffer's first frame begins in the DECOMPRESSED
-// output.  It is not always zero: this decoder is also the tail route for an
-// archive whose leading frames the parallel reader already wrote, and the
-// seek-table checksum map is keyed by output offset.  Callers pass the bytes
-// written so far; a base that is wrong simply misses the map and leaves those
-// frames unverified, which is the behaviour before any of this existed -- it
-// cannot turn into a false mismatch on a sound archive.
+// The splitter knows both coordinates in THIS input. A meter can span
+// several archives and may point at a different frame with a valid checksum.
+struct FramePosition {
+  uint64_t offset = 0;
+  size_t data_frames = 0;  // empty DATA counts, skippable frames do not
+};
+
 static void decompress_from_buffer(const std::vector<char> & input,
                                    FILE * out, const Options & opt, Meter * m,
-                                   uint64_t base_off = 0)
+                                   FramePosition start)
 {
   if (m) m->note_cpu_decode_threads(1);   // this thread decodes it all
   const size_t chunk_bytes = 4 * ONE_MIB;
@@ -23478,9 +23502,8 @@ static void decompress_from_buffer(const std::vector<char> & input,
   // Frames here are the ones the splitter could not size, so their checksums --
   // when the table carries any -- are the only evidence they have.
   StreamFrameCk sck;
-  sck.frame_off_ = base_off;
-  sck.out_total_ = base_off;
-  uint64_t fb_frames = 0;
+  sck.data_seq_ = start.data_frames;
+  sck.frame_off_ = sck.out_total_ = start.offset;
   uint64_t data_frames = 0;   // trailer recovery requires a completed DATA frame
   {
     const unsigned char * ip = (const unsigned char *)input.data();
@@ -23527,7 +23550,7 @@ static void decompress_from_buffer(const std::vector<char> & input,
         m->read_bytes.fetch_sub(skipped, std::memory_order_relaxed);
         m->skipped_input_bytes.fetch_add(skipped, std::memory_order_relaxed);
       }
-      sck.frame_end(fb_frames++);
+      sck.frame_end(opt);
       frame_at = zin.pos;   // one call never crosses a frame boundary
       if (zin.pos < zin.size)
         sck.head((const unsigned char *)input.data() + zin.pos, input.size() - zin.pos);
@@ -23832,14 +23855,14 @@ static void gz_require_usable_gpu(const Options & opt, const char * who);
 // before it can see that the first frame is huge or sizeless, and on a pipe it
 // cannot give them back.  They are decoded first, exactly as if read here.
 //
-// `out_base` (v0.17.92): the decompressed offset this stream starts at -- not 0
+// `start` holds the per-input offset and DATA ordinal. Both can be nonzero
 // when it is the tail of an input whose earlier frames the parallel route has
 // already written.  The seek-table checksum map is keyed by that offset.
 static void decompress_stream_from_file(FILE * in, FILE * out,
                                         const Options & opt, Meter * m,
                                         const std::vector<char> * prefix = nullptr,
                                         bool table_scope_active = false,
-                                        uint64_t out_base = 0)
+                                        FramePosition start = {})
 {
 #ifdef GZSTD_GPU
   // Decodes on the CPU whatever the hardware; --gpu-only still needs a GPU.
@@ -23879,7 +23902,8 @@ static void decompress_stream_from_file(FILE * in, FILE * out,
   std::unique_ptr<TableCkScope> tck_scope;
   if (!table_scope_active) tck_scope = std::make_unique<TableCkScope>(in, &opt);
   StreamFrameCk sck;
-  sck.frame_off_ = sck.out_total_ = out_base;
+  sck.data_seq_ = start.data_frames;
+  sck.frame_off_ = sck.out_total_ = start.offset;
   // WRITE ON ANOTHER THREAD (v0.17.91).  This decoder read, decoded and wrote
   // on one thread, so a slow destination -- a pipe above all -- stalled the
   // decoding: MEASURED, an 8 GiB single-frame archive piped through `-d -c` took
@@ -24063,8 +24087,8 @@ static void decompress_stream_from_file(FILE * in, FILE * out,
         }
         // frame_end may exit on a seek-table checksum mismatch.  The old
         // synchronous writer had already emitted this frame at that point.
-        if (aio && sck.mismatch()) drain();
-        sck.frame_end(data_frames);   // hashes are complete for this frame now
+        if (aio && !opt.keep_going && sck.mismatch()) drain();
+        sck.frame_end(opt);   // hashes are complete for this frame now
         head_n = 0; cur_len = 0;
       }
     }
@@ -24211,8 +24235,8 @@ static void decompress_stream_from_file(FILE * in, FILE * out,
          + " bytes with O_DIRECT\n");
   if (ret > 0 && !decode_broke) {
     // A truncated trailing SKIPPABLE frame is gzstd's own damaged index/seek
-    // table and is recoverable for -d/-l (see trailing_skippable_tolerated —
-    // which also rejects it for -t, and rejects it outright when no data frame
+    // table and is recoverable for -d (see trailing_skippable_tolerated —
+    // which rejects it for -t/-l, and rejects it outright when no data frame
     // was recovered).  Anything else here is a truncated DATA frame: fatal.
     if (trailing_skippable_tolerated(opt, data_frames, head,
                                      (size_t)std::min<uint64_t>(cur_len, SIZE_MAX))) {
@@ -24287,20 +24311,19 @@ static void gz_stream_rest(FILE * in, FILE * out, const Options & opt, Meter * m
 }
 
 // The tail half (v0.17.92): stream_frames_to_queue stood down at frame
-// `frames_before`, a huge or sizeless one, after queueing the frames before it;
+// `start.data_frames`, a huge or sizeless one, after queueing the earlier frames;
 // those are all written now (the caller joined its writer).  Decode the rest --
 // `prefix`, then whatever `in` still holds -- on one CPU thread in bounded
 // memory, at the output offset the parallel part reached.
 static void gz_stream_tail(FILE * in, FILE * out, const Options & opt, Meter * m,
-                           const std::vector<char> & prefix, size_t frames_before)
+                           const std::vector<char> & prefix, FramePosition start)
 {
   vlog(V_DEFAULT, opt,
-       "warning: frame " + std::to_string(frames_before) + " onward is too large to "
+       "warning: frame " + std::to_string(start.data_frames) + " onward is too large to "
        "split or declares no size; the rest is streamed on the CPU (one thread).\n");
   const uint64_t wrote_before = m ? m->wrote_bytes.load(std::memory_order_relaxed) : 0;
   if (m) m->total_out_final.store(false, std::memory_order_release);
-  decompress_stream_from_file(in, out, opt, m, &prefix, true,
-      gz_late_handoff_or(wrote_before));
+  decompress_stream_from_file(in, out, opt, m, &prefix, true, start);
   if (m) {
     m->total_out.fetch_add(m->wrote_bytes.load(std::memory_order_relaxed) - wrote_before,
                            std::memory_order_relaxed);
@@ -26558,7 +26581,7 @@ static void cpu_decomp_worker(
       if (!ZSTD_isError(rc) && !own_ck_k) {
         gz_late_hash(t.out_off, out_buf->data(), (size_t)t.decomp_size);   // GzLateCk
         uint32_t want_k = 0;
-        if (table_checksum_for(t.out_off, &want_k)
+        if (table_checksum_for(t.out_off, t.seq, t.decomp_size == 0, &want_k)
             && gz_content_ck32(out_buf->data(), (size_t)t.decomp_size) != want_k) {
           g_damage.record(t.out_off, (uint64_t)t.decomp_size, t.decomp_size);
           vlog(V_ERROR, *opt, "WARNING: --keep-going: frame " + std::to_string(t.seq)
@@ -26600,9 +26623,10 @@ static void cpu_decomp_worker(
       // frame that lands here -- 64 MiB to 256 MiB, or any size on the fallback
       // -- decoded corrupt payload to exit 0 while the table's checksum sat
       // unused, exactly as the one-shot branch above used to.
-      const unsigned char * sfh = (const unsigned char *)t.ptr();
-      const bool stream_own_ck = sfh && t.len() >= 9 && (sfh[4] & 0x04);
-      xxh::State stream_h;
+      StreamFrameCk sck;
+      sck.data_seq_ = t.seq;
+      sck.frame_off_ = sck.out_total_ = t.out_off;
+      sck.head((const unsigned char *)t.ptr(), t.len());
       for (;;) {
         // Reuse the same pool — streaming chunks are bounded by CHUNK,
         // which fits comfortably within the per-frame max we'd otherwise
@@ -26623,7 +26647,7 @@ static void cpu_decomp_worker(
         }
         if (zout.pos > 0) {
           chunk->resize(zout.pos);
-          if (!stream_own_ck) stream_h.update(chunk->data(), chunk->size());
+          sck.bytes(chunk->data(), chunk->size());
           // Each streamed chunk becomes an in-flight result frame, and the
           // writer releases one throttle permit per frame it writes.  We
           // entered holding exactly one permit (the pre-pop acquire): charge it
@@ -26637,14 +26661,7 @@ static void cpu_decomp_worker(
           ++chunk_seq;
         }
         if (ret == 0) {
-          if (!stream_own_ck) gz_late_record(t.out_off, actual, (uint32_t)stream_h.digest());   // GzLateCk
-          uint32_t want_s = 0;
-          if (!stream_own_ck && table_checksum_for(t.out_off, &want_s)
-              && (uint32_t)stream_h.digest() != want_s)
-            die_data("content-checksum mismatch at frame " + std::to_string(t.seq)
-                     + ": the seek table says this frame hashes to "
-                     + std::to_string(want_s)
-                     + " but the decoded bytes do not -- the archive is corrupt");
+          sck.frame_end(*opt);
           break;
         }
         if (zin.pos == zin_before && zout.pos == 0)
@@ -26691,7 +26708,7 @@ static void cpu_decomp_worker(
       if (!own_ck) {
         gz_late_hash(t.out_off, out_buf->data(), out_buf->size());   // a pipe's table, at the end
         uint32_t want_ck = 0;
-        if (table_checksum_for(t.out_off, &want_ck)
+        if (table_checksum_for(t.out_off, t.seq, actual == 0, &want_ck)
             && gz_content_ck32(out_buf->data(), out_buf->size()) != want_ck)
           die_data("content-checksum mismatch at frame " + std::to_string(t.seq)
                    + ": the seek table says this frame hashes to "
@@ -27180,7 +27197,7 @@ static size_t stream_frames_to_queue_mt(
     TaskQueue & queue, Meter * m, const Options & opt,
     size_t * max_frame_decomp_out, const std::atomic<bool> * abort,
     bool * fallback_out, std::vector<char> * raw_data_out,
-    uint64_t first_frame_decomp, int buffered_reader_cap)
+    uint64_t first_frame_decomp, int buffered_reader_cap, FramePosition & tail_start)
 {
   if (fd < 0) return MT_READER_BAIL;
   gz_fifo_gate("GZSTD_DEBUG_MT_READER_GATE");
@@ -28064,6 +28081,7 @@ static size_t stream_frames_to_queue_mt(
       }
       raw_data_out->resize(got);
     }
+    tail_start = {out_off_acc, seq};
     if (fallback_out) *fallback_out = true;
     // The caller emits the single user-facing warning (shared with the
     // single-threaded reader's fallback) once the parsed frames are written.
@@ -28247,7 +28265,7 @@ static size_t stream_frames_to_queue(
     Meter * m,
     const Options & opt,
     bool * fallback,
-    std::vector<char> * raw_data,
+    std::vector<char> * raw_data, FramePosition & tail_start,
     size_t * max_frame_decomp_out = nullptr,
     const std::atomic<bool> * abort = nullptr,
     bool * stream_rest = nullptr)
@@ -28455,7 +28473,7 @@ static size_t stream_frames_to_queue(
         size_t r = stream_frames_to_queue_mt(pfd, dfd, mt_size, n_readers,
                                              queue, m, opt, max_frame_decomp_out, abort,
                                              fallback, raw_data, (uint64_t)first_decomp,
-                                             buffered_reader_cap);
+                                             buffered_reader_cap, tail_start);
         if (dfd >= 0) ::close(dfd);
         if (r != MT_READER_BAIL) return r;
         if (m) m->reader_threads.store(1, std::memory_order_relaxed);
@@ -28575,6 +28593,7 @@ static size_t stream_frames_to_queue(
   size_t seq = 0;             // DATA frames handed to the workers
   size_t total_frames = 0;    // every complete frame, skippable included
   uint64_t out_off_acc = 0;   // --keep-going: running decompressed-output offset
+  const bool late_obs = gz_late_observing();  // fixed for this input; avoid a lock per file frame
   bool eof = false;
 
   // --direct-read: O_DIRECT input for decompress, mirroring the compress reader.
@@ -28714,7 +28733,7 @@ static size_t stream_frames_to_queue(
 #endif
     *fallback = true;
     *stream_rest = true;
-    gz_late_set_handoff(out_off_acc);    // where the stream's frames begin in the output
+    tail_start = {out_off_acc, seq};
     if (raw_data) raw_data->assign(bp + buf_off, bp + buf_len);
     if (max_frame_decomp_out)
       *max_frame_decomp_out = seq > 0 ? max_frame_decomp : (size_t)first_size;
@@ -28873,7 +28892,7 @@ static size_t stream_frames_to_queue(
           skip_size = rd_le32(ptr + 4);
           size_t total_skip = 8 + (size_t)skip_size;
           if (total_skip > remaining) { stop_for(total_skip); break; }  // need more data
-          gz_late_note_skippable((const unsigned char *)ptr, total_skip);   // a pipe's seek table
+          if (late_obs) gz_late_note_skippable((const unsigned char *)ptr, total_skip);
           buf_off += total_skip;
           ++total_frames;            // a complete frame, just not a DATA one
           if (m) m->skipped_input_bytes.fetch_add(total_skip, std::memory_order_relaxed);
@@ -29033,6 +29052,7 @@ static size_t stream_frames_to_queue(
           frame_decomp == ZSTD_CONTENTSIZE_ERROR) {
         // Can\'t determine output size -- must fall back to streaming
         *fallback = true;
+        tail_start = {out_off_acc, seq};
         if (raw_data) {
           // Reconstruct: unconsumed portion + rest of input
           raw_data->assign(bp + buf_off, bp + buf_len);
@@ -29074,8 +29094,8 @@ static size_t stream_frames_to_queue(
       }
       t.decomp_size = (size_t)frame_decomp;
       t.out_off = out_off_acc;                 // --keep-going: offset of this frame in the output
-      gz_late_note_data(frame_comp, frame_decomp, out_off_acc,
-                        ((unsigned char)ptr[4] & 0x04) != 0);   // GzLateCk
+      if (late_obs)
+        gz_late_note_data(frame_comp, frame_decomp, out_off_acc, ((unsigned char)ptr[4] & 0x04) != 0);
       out_off_acc += (uint64_t)frame_decomp;
       if ((size_t)frame_decomp > max_frame_decomp) max_frame_decomp = (size_t)frame_decomp;
       // push() blocks on the bounded queue when consumers can't keep up — that
@@ -29461,9 +29481,10 @@ static void decompress_cpu_mt_impl(FILE * in, FILE * out, const Options & opt, M
     // Workers start decompressing as soon as the first frame is pushed.
     bool fallback = false;
     bool stream_rest = false;
+    FramePosition tail_start;
     size_t first_decomp = 0;
     std::vector<char> raw_data;
-    size_t n_frames = stream_frames_to_queue(in, queue, m, opt, &fallback, &raw_data,
+    size_t n_frames = stream_frames_to_queue(in, queue, m, opt, &fallback, &raw_data, tail_start,
                                              &first_decomp, nullptr, &stream_rest);
     // Not the frame that was counted: decode what was queued with the threads.
     if (run_inline && n_frames > 0
@@ -29508,8 +29529,7 @@ static void decompress_cpu_mt_impl(FILE * in, FILE * out, const Options & opt, M
       }
       vlog(V_VERBOSE, opt,
            "cannot determine frame sizes; using streaming CPU decompress\n");
-      decompress_from_buffer(raw_data, out, opt, m,
-                             m ? m->wrote_bytes.load(std::memory_order_relaxed) : 0);
+      decompress_from_buffer(raw_data, out, opt, m, tail_start);
       gz_late_finish(opt);
       return;
     }
@@ -29577,15 +29597,14 @@ static void decompress_cpu_mt_impl(FILE * in, FILE * out, const Options & opt, M
     // streaming decoder.  Before v0.13.54 this tail was silently dropped —
     // truncated output with exit 0.
     if (fallback && stream_rest) {
-      gz_stream_tail(in, out, opt, m, raw_data, n_frames);
+      gz_stream_tail(in, out, opt, m, raw_data, tail_start);
     } else if (fallback && !raw_data.empty()) {
       vlog(V_DEFAULT, opt,
            "warning: frame " + std::to_string(n_frames) + " onward has no "
            "content-size header (zstd streaming output); the parallel reader "
            "can't split it, so the remaining data is decompressed with the CPU "
            "streaming decoder (slower, but nothing is lost).\n");
-      decompress_from_buffer(raw_data, out, opt, m,
-                             m ? m->wrote_bytes.load(std::memory_order_relaxed) : 0);
+      decompress_from_buffer(raw_data, out, opt, m, tail_start);
     }
     gz_late_finish(opt);   // a pipe's trailing seek table (GzLateCk), now that all is written
 
@@ -36603,6 +36622,17 @@ static std::string get_str(const char * f, size_t n) {
   return std::string(f, len);
 }
 
+// OLDGNU uses the ustar prefix area for atime, ctime and other fields.
+// In particular, GNU tar -G fills in those timestamps for ordinary files.
+static std::string tar_header_name(const char * blk) {
+  std::string name = get_str(blk, 100);
+  if (std::memcmp(blk + 257, "ustar  ", 7) != 0) {
+    const std::string prefix = get_str(blk + 345, 155);
+    if (!prefix.empty()) name = prefix + "/" + name;
+  }
+  return name;
+}
+
 // Walk a PAX 'x' extended header's records — "<len> <key>=<value>\n", where
 // <len> counts its own digits — calling fn(key, value) for each well-formed
 // record.  fn returning false aborts the walk and this returns false (a
@@ -36917,10 +36947,12 @@ static void pread_seek_frame(int fd, const std::vector<uint64_t> & c_off,
 static void pread_seek_into(int fd, const std::vector<uint64_t> & c_off,
                             size_t k, char * dst, Meter * m, bool count_read);
 static FrameBuf decompress_seek_frame(const char * comp, size_t csz, size_t usz,
+                                      const std::vector<uint32_t> & checksums,
                                       size_t k, ZSTD_DCtx * dctx);
 static FrameBuf decode_seek_frame(int fd,
                                   const std::vector<uint64_t> & c_off,
                                   const std::vector<uint64_t> & u_off,
+                                  const std::vector<uint32_t> & checksums,
                                   size_t k, std::vector<char> & comp,
                                   ZSTD_DCtx * dctx, Meter * m, bool count_read = true);
 
@@ -37072,6 +37104,7 @@ struct PoolGpuDecoder {
   bool decode(const std::vector<const char *> & comps,
               const std::vector<size_t> & cszs,
               const std::vector<size_t> & uszs,
+              const std::vector<uint32_t> & table_ck,
               std::vector<FrameBuf> & out,
               std::vector<char> & rescue) {
     const size_t n = comps.size();
@@ -37091,14 +37124,18 @@ struct PoolGpuDecoder {
       stream_active = true;
       // Each frame's own content checksum, from its trailer: Frame_Header_Descriptor
       // bit 2 (Content_Checksum_flag) set, the frame's last four bytes are XXH64 of
-      // its content, low 32 bits, little-endian.  A frame without it is checked as
-      // the CPU path checks it: by the decoder's status and size alone.
+      // its content, low 32 bits, little-endian. Otherwise use the seek
+      // table's checksum when present, as on CPU (seek_checksum_ok).
       bool any_ck = false;
       for (size_t i = 0; i < n; ++i) {
         h_comp_sizes[i] = cszs[i]; h_decomp_sizes[i] = uszs[i];
         h_has_ck[i] = !g_no_check && cszs[i] >= 9
                       && (static_cast<unsigned char>(comps[i][4]) & 0x04);
         h_expect[i] = h_has_ck[i] ? rd_le32(comps[i] + cszs[i] - 4) : 0;
+        if (!g_no_check && !h_has_ck[i] && !table_ck.empty()) {
+          h_expect[i] = table_ck[i];
+          h_has_ck[i] = 1;
+        }
         any_ck = any_ck || h_has_ck[i];
       }
       // H2D straight from the reader's owned buffers -- they stay stable until the
@@ -37313,6 +37350,7 @@ public:
     int fd = -1;
     const std::vector<uint64_t> * c_off = nullptr;
     const std::vector<uint64_t> * u_off = nullptr;
+    const std::vector<uint32_t> * checksums = nullptr;
     const Options * dopt = nullptr;
     Meter * meter = nullptr;        // read bytes, the reader counters, CPU decode threads
     size_t n_dest = 1;
@@ -37766,7 +37804,7 @@ public:
       }
       const size_t usz = (size_t)(u_off[it.k + 1] - u_off[it.k]);
       const uint64_t c0 = thread_cpu_ns();
-      FrameBuf fb = decompress_seek_frame(it.comp.data(), it.comp.size(), usz, it.k, dctx);
+      FrameBuf fb = decompress_seek_frame(it.comp.data(), it.comp.size(), usz, *cfg.checksums, it.k, dctx);
       const uint64_t c1 = thread_cpu_ns();
       if (c0 && c1 >= c0) cpu_dec_cpu_ns.fetch_add(c1 - c0, std::memory_order_relaxed);
       cpu_dec_out.fetch_add(usz, std::memory_order_relaxed);
@@ -38435,6 +38473,7 @@ void TarDecodePool::gpu_worker(int dev, std::shared_ptr<GpuWatch> w, GzGpuCallWa
   std::vector<RItem> claimed;        // pre-read buffers from the decode queue
   std::vector<const char *> comps;   // eligible frames' host buffers
   std::vector<size_t> cszs, uszs;
+  std::vector<uint32_t> table_ck;
   std::vector<size_t> pos;           // claimed[j] -> index in comps, or npos
   std::vector<FrameBuf> out;
   std::vector<char> resc;
@@ -38470,7 +38509,7 @@ void TarDecodePool::gpu_worker(int dev, std::shared_ptr<GpuWatch> w, GzGpuCallWa
     }
     if (share_claim) ddcv.notify_all();   // the ratio moved: a CPU decoder may take now
     if (!claimed_any) { claimed_any = true; gf_release(); }
-    comps.clear(); cszs.clear(); uszs.clear();
+    comps.clear(); cszs.clear(); uszs.clear(); table_ck.clear();
     pos.assign(claimed.size(), npos);
     for (size_t j = 0; j < claimed.size(); ++j) {
       const size_t k = claimed[j].k;
@@ -38479,6 +38518,7 @@ void TarDecodePool::gpu_worker(int dev, std::shared_ptr<GpuWatch> w, GzGpuCallWa
         comps.push_back(claimed[j].comp.data());
         cszs.push_back(claimed[j].comp.size());
         uszs.push_back((size_t)(u_off[k + 1] - u_off[k]));
+        if (!cfg.checksums->empty()) table_ck.push_back((*cfg.checksums)[k]);
       }
     }
     // Published from here until the batch is delivered or handed back:
@@ -38487,7 +38527,7 @@ void TarDecodePool::gpu_worker(int dev, std::shared_ptr<GpuWatch> w, GzGpuCallWa
     enter(GpuWatch::Batch, &claimed);
     hook_wait(hb);
     const uint64_t b_t0 = now_ns();
-    const bool ok = gd->decode(comps, cszs, uszs, out, resc);
+    const bool ok = gd->decode(comps, cszs, uszs, table_ck, out, resc);
     const uint64_t b_ns = now_ns() - b_t0;
     if (!leave(GpuWatch::Idle, ok ? std::max<uint64_t>(1, b_ns) : 0)) w->park();
     if (!ok) {
@@ -38527,7 +38567,7 @@ void TarDecodePool::gpu_worker(int dev, std::shared_ptr<GpuWatch> w, GzGpuCallWa
         // the reader already did (and counted) the I/O.
         const size_t usz = (size_t)(u_off[k + 1] - u_off[k]);
         fb = decompress_seek_frame(claimed[j].comp.data(), claimed[j].comp.size(),
-                                   usz, k, rescue_ctx());
+                                   usz, *cfg.checksums, k, rescue_ctx());
         if (pos[j] != npos)
           gpu_resc_frames.fetch_add(1, std::memory_order_relaxed);
         // A routed mode counts the CPU threads that decoded (decoder_loop); this
@@ -38876,6 +38916,7 @@ public:
                     const std::vector<TarSplitCand> & splits,
                     const std::vector<uint64_t> & c_off,
                     const std::vector<uint64_t> & u_off,
+                    const std::vector<uint32_t> & checksums,
                     const Options & dopt, Meter * feed_meter,
                     const std::vector<std::string> & dirs = {},
                     const std::function<void(bool)> & note_gpu_route = {}) {
@@ -39296,6 +39337,7 @@ public:
     // partition, keyed by archive frame number.
     TarDecodePool::Cfg pcfg;
     pcfg.fd = fd; pcfg.c_off = &c_off; pcfg.u_off = &u_off; pcfg.dopt = &dopt;
+    pcfg.checksums = &checksums;
     pcfg.meter = feed_meter;
     pcfg.n_dest = parts.size();
     pcfg.n_dec_max = n_dec_max;
@@ -39751,7 +39793,7 @@ public:
           const bool count_read = !(k == g.f0 && g.start > u_off[g.f0]);
           FrameBuf fb;
           if (!use_pool) {                              // pure inline (no pool: see auto_pool)
-            fb = decode_seek_frame(fd, c_off, u_off, k, in_comp, in_dctx(), feed_meter, count_read);
+            fb = decode_seek_frame(fd, c_off, u_off, checksums, k, in_comp, in_dctx(), feed_meter, count_read);
             inline_decoded.store(true, std::memory_order_relaxed);
             next_dispatch = k + 1;
           } else {
@@ -39771,7 +39813,7 @@ public:
               if (debug_ahead) pool.note_ahead(next_dispatch - next_consume, share);
               fb = take_pool(k); pool.budget.release();
             } else {                                    // inline (writers not decode-starved)
-              fb = decode_seek_frame(fd, c_off, u_off, k, in_comp, in_dctx(), feed_meter, count_read);
+              fb = decode_seek_frame(fd, c_off, u_off, checksums, k, in_comp, in_dctx(), feed_meter, count_read);
               inline_decoded.store(true, std::memory_order_relaxed);
               next_dispatch = k + 1;
             }
@@ -40119,11 +40161,10 @@ private:
 
   // DEFERRED WORK MUST STILL OBEY tar's LAST-MEMBER-WINS RULE.
   //
-  // Hardlinks and directory metadata cannot be applied where they are parsed --
-  // a hardlink's target may not exist yet, and a directory's mtime would be
-  // bumped by writing its own children -- so both are replayed after the writer
-  // drains.  An archive may legally name the same path twice (`tar -rf` appends
-  // one every time it updates a file), and replay then runs the EARLIER entry
+  // Forward hardlinks and directory metadata have to wait until the target
+  // and the directory's children exist. An archive may legally name the same
+  // path twice (`tar -rf` appends one every time it updates a file), and
+  // replay then runs the EARLIER entry
   // after the LATER member has already been written:
   //
   //   f as a hardlink to t, then f as a regular file   -> f became the hardlink,
@@ -40144,7 +40185,11 @@ private:
   // Every path this archive has already created or replaced, in filesystem
   // spelling.  A repeat means the writer pool may still be working on the
   // earlier one (see the barrier at its use).
-  std::unordered_set<std::string> seen_paths_;
+  // The serial parser assigns one id per member version, shared by all
+  // spellings of the entry. A queued hardlink shares its target's id until
+  // the writer finishes the links. No writer accesses the path map.
+  uint64_t serial_claim_ = 0;
+  std::unordered_map<std::string, uint64_t> seen_paths_;
   // The subset of seen_paths_ whose latest claim was a directory.  A seen path
   // NOT in it is a file, link or device some writer may still be creating, so
   // a later member BELOW it must wait before its parents are walked.
@@ -40266,7 +40311,7 @@ private:
   // too.  A newly-created directory is already covered by parent+leaf; the
   // remember_deferred_dir() call after make_dir() adds its object key as well.
   std::vector<std::string> ordering_keys(const std::string & path, int root,
-                                         bool include_leaf_dir = false) {
+                                         bool include_leaf_dir = false, bool create = true) {
     std::vector<std::string> keys{deferred_key(path, root)};
 #ifndef _WIN32
     const std::string rel = order_rel(path);
@@ -40286,7 +40331,7 @@ private:
       std::string opened_leaf;
       if (pit == parent_order_ids_.end()
           || (include_leaf_dir && !dir_order_ids_.count(dir_cache_key))) {
-        pfd = open_parent(path, opened_leaf, /*create=*/true, root);
+        pfd = open_parent(path, opened_leaf, create, root);
       }
       if (pit == parent_order_ids_.end() && pfd >= 0) {
         struct stat st;
@@ -40383,8 +40428,8 @@ private:
   // branch first went uncovered: it returns before the typeflag switch, had the
   // supersede and not the barrier, so a queued ordinary `f` followed by a sparse
   // `f` could still be restored first and then overwritten at exit 0.
-  void claim_path(const std::string & rel, int root,
-                  bool include_leaf_dir = false) {
+  std::vector<std::string> claim_path(const std::string & rel, int root,
+                                      bool include_leaf_dir = false) {
     // A member below an earlier NON-directory member ('x', then 'x/y'): the
     // earlier member's writer may still be queued or in flight, and
     // ordering_keys() creates missing parents.  Let it land first, so this
@@ -40401,8 +40446,9 @@ private:
         base.push_back('/');
         for (; s != std::string::npos; s = orel.find('/', s + 1)) {
           const std::string akey = base + orel.substr(0, s);
-          if (seen_paths_.count(akey) && !dir_claims_.count(akey)) {
-            drain_inflight_writes();
+          auto ancestor = seen_paths_.find(akey);
+          if (ancestor != seen_paths_.end() && !dir_claims_.count(akey)) {
+            wait_for_claim(ancestor->second);
             vlog(V_DEBUG, opt_, "[EXTRACT] '" + rel + "' lies below the earlier member '"
                  + orel.substr(0, s) + "'; its writes landed before the parent walk\n");
             break;
@@ -40410,8 +40456,7 @@ private:
         }
       }
     }
-    const std::vector<std::string> keys =
-        ordering_keys(rel, root, include_leaf_dir);
+    auto keys = ordering_keys(rel, root, include_leaf_dir);
     {
       const std::string own = deferred_key(rel, root);
       if (include_leaf_dir) dir_claims_.insert(own); else dir_claims_.erase(own);
@@ -40420,7 +40465,6 @@ private:
     bool repeated = false;
     for (const std::string & key : keys)
       if (seen_paths_.find(key) != seen_paths_.end()) repeated = true;
-    for (const std::string & key : keys) seen_paths_.insert(key);
     if (repeated) {
       // Test-only second leg of the exact duplicate-member rendezvous.  It is
       // reached only when the destination key compared equal; the barrier gate
@@ -40436,15 +40480,21 @@ private:
       // build with a broken key still produced correct content in 26 of 30
       // runs.  This line is deliberately AFTER the wait: observing it means the
       // later member still has not been dispatched and the earlier writes have
-      // actually released every queue claim.
-      drain_inflight_writes();
+      // actually released the earlier claim, including dependent links.
+      for (const auto & key : keys) {
+        auto it = seen_paths_.find(key);
+        if (it != seen_paths_.end()) wait_for_claim(it->second);
+      }
       vlog(V_DEBUG, opt_, "[EXTRACT] duplicate path '" + rel
            + "'; earlier writes landed before dispatch\n");
     }
+    ++serial_claim_;
+    for (const auto & key : keys) seen_paths_[key] = serial_claim_;
+    return keys;
   }
-  void remember_deferred_hard(const std::string & path, int root) {
+  void remember_deferred_hard(std::vector<std::string> keys) {
     const size_t idx = hardlinks_.size() - 1;
-    hardlinks_[idx].order_keys = ordering_keys(path, root);
+    hardlinks_[idx].order_keys = std::move(keys);
     for (const std::string & key : hardlinks_[idx].order_keys)
       deferred_hard_tail_[key] = idx;
   }
@@ -41079,15 +41129,18 @@ private:
     std::shared_ptr<BigFile> big;   // non-null: a large-file part
     uint64_t off = 0;               // part: absolute file offset of segs[0]
     int root = 0;                   // roots_ index (member selection's -C)
+    uint64_t claim = 0;             // serial parser only, zero in parallel partitions
   };
   uint64_t large_window_ = TAR_PART_WINDOW;   // part-job size (start_pool: tar_part_window)
   std::mutex q_m_; std::condition_variable q_cv_prod_, q_cv_cons_;
-  // Jobs POPPED but not yet written.  "q_ is empty" is not "the writes landed":
-  // a writer pops under the lock and writes outside it, so a producer that waits
-  // only for an empty queue can still race a write that is in progress.  This is
-  // what makes drain_inflight_writes() a real barrier.
-  size_t q_active_ = 0;
-  std::condition_variable q_cv_idle_;
+  // Only live serial writes occupy this map. Keep a version registered
+  // across the pop, the write (all parts for a big file) and link creation.
+  struct PendingWrite {
+    size_t jobs = 0;
+    std::vector<Hard> links;
+  };
+  std::unordered_map<uint64_t, PendingWrite> pending_writes_;  // under q_m_
+  std::condition_variable q_cv_written_;
   std::deque<Job> q_; size_t q_bytes_ = 0; bool q_done_ = false;
   size_t q_max_bytes_ = 256 * 1024 * 1024;   // raised in start_pool for part jobs
   size_t mem_q_cap_ = SIZE_MAX;              // ...but never past this (start_pool: the memory)
@@ -41364,45 +41417,78 @@ private:
     for (auto & t : extra_writers_) t.join();   // retired + still-active extras
     writers_.clear(); extra_writers_.clear(); retire_flags_.clear();
   }
-  // Wait until every queued AND in-flight write has landed.  Used only when a
-  // later member targets a path an earlier member already touched, so it costs
-  // nothing on an archive with unique names.
-  void drain_inflight_writes() {
+  void wait_for_claim(uint64_t claim) {
     std::unique_lock<std::mutex> lk(q_m_);
-    // Test-only third leg, INSIDE THE FALSE PREDICATE rather than merely before
-    // wait(): the parked writer has already incremented q_active_, so reaching
-    // this FIFO proves the queue is empty but a claimed write is still live and
-    // this CV is about to sleep.  A queue-only predicate, a removed wait, or a
-    // hook placed before the predicate cannot pass the rendezvous vacuously.
-    // Gate only once in case of a spurious wake while that writer is still live.
+    // Signal the duplicate-member rendezvous only from a false predicate,
+    // including the case where the writer has already popped the last job.
     bool debug_gated = false;
-    q_cv_idle_.wait(lk, [&] {
-      const bool idle = q_.empty() && q_active_ == 0;
-      if (!idle && !debug_gated) {
+    q_cv_written_.wait(lk, [&] {
+      if (!pending_writes_.count(claim)) return true;
+      if (!debug_gated) {
         debug_gated = true;
         gz_fifo_gate("GZSTD_DEBUG_EXTRACT_BARRIER_GATE");
       }
-      return idle;
+      return false;
     });
+  }
+
+  // A backward link must use the target as it was at this header. If its
+  // writer is still busy, let that writer make the link. A chain (g -> f
+  // -> t) joins the same ordered list. A later claim of ANY of these names
+  // waits for that list, without stopping unrelated writers or the parser.
+  bool link_to_claim(Hard & h, const std::vector<std::string> & keys) {
+    auto targets = ordering_keys(h.target, h.root, false, /*create=*/false);
+    // Prefer the held-parent identity over a possibly stale alias spelling.
+    for (auto it = targets.rbegin(); it != targets.rend(); ++it) {
+      auto seen = seen_paths_.find(*it);
+      if (seen == seen_paths_.end()) continue;
+      if (deferred_hard_tail_.count(*it)) return false;
+      const uint64_t claim = seen->second;
+      {
+        std::lock_guard<std::mutex> lk(q_m_);
+        auto pending = pending_writes_.find(claim);
+        if (pending != pending_writes_.end()) {
+          pending->second.links.push_back(std::move(h));
+          for (const auto & key : keys) seen_paths_.at(key) = claim;
+          return true;
+        }
+      }
+      restore_hardlink(h);  // target already complete, including inline writes
+      return true;
+    }
+    return false;  // forward reference, resolve at EOF
+  }
+
+  void finish_write(uint64_t claim) {
+    std::unique_lock<std::mutex> lk(q_m_);
+    PendingWrite & w = pending_writes_.at(claim);
+    if (--w.jobs) return;
+    // References survive rehash. Keep the entry live while unlocked so a
+    // replacement waits and a link arriving during linkat joins the next batch.
+    // The parser has queued all parts before it can reach a dependent header.
+    while (!w.links.empty()) {
+      std::vector<Hard> links;
+      links.swap(w.links);
+      lk.unlock();
+      for (const auto & h : links) restore_hardlink(h);
+      lk.lock();
+    }
+    pending_writes_.erase(claim);
+    lk.unlock();
+    q_cv_written_.notify_one();  // only the serial parser can wait
   }
   void enqueue(Job && j) {
     if (inline_writes_) {
       // No writer thread (start_pool): the queueing thread writes the job, with
-      // a bounce buffer of its own for an O_DIRECT part, freed after it.  Counted
-      // in flight like a writer's claim, so drain_inflight_writes still waits.
+      // a bounce buffer of its own for an O_DIRECT part, freed after it.
+      // On the serial path it has finished before the next header is read.
       // The job is MOVED here, as push_back moves it to a writer: an rvalue
       // reference alone leaves the caller holding its frame views (and their
       // decoder permits) while it reads on, e.g. the block padding (review).
-      { std::lock_guard<std::mutex> lk(q_m_); ++q_active_; }
-      {
-        Job job = std::move(j);
-        void * bounce = nullptr;
-        if (job.big) write_part(job, bounce); else write_small(job);
-        if (bounce) ::free(bounce);
-      }
-      std::lock_guard<std::mutex> lk(q_m_);
-      if (q_active_) --q_active_;
-      if (q_.empty() && q_active_ == 0) q_cv_idle_.notify_all();
+      Job job = std::move(j);
+      void * bounce = nullptr;
+      if (job.big) write_part(job, bounce); else write_small(job);
+      if (bounce) ::free(bounce);
       return;
     }
     std::unique_lock<std::mutex> lk(q_m_);
@@ -41415,6 +41501,11 @@ private:
       ex_enq_ns_ += now_ns() - t0;
     } else {
       q_cv_prod_.wait(lk, [&] { return q_bytes_ < q_max_bytes_ || q_.empty(); });
+    }
+    if (!par_mode_) {
+      // One serial claim spans every part enqueued for this member.
+      j.claim = serial_claim_;
+      ++pending_writes_[j.claim].jobs;
     }
     q_bytes_ += j.size;
     q_.push_back(std::move(j));
@@ -41474,7 +41565,6 @@ private:
         if (q_.empty()) break;   // q_done_ and drained
         j = std::move(q_.front()); q_.pop_front();
         q_bytes_ -= j.size;
-        ++q_active_;                       // claimed; released after the write
         lk.unlock(); q_cv_prod_.notify_all();
       }
       if (measure) {
@@ -41488,11 +41578,7 @@ private:
       } else {
         if (j.big) write_part(j, bounce); else write_small(j);
       }
-      {   // release the claim; wake a producer waiting on the barrier
-        std::lock_guard<std::mutex> lk(q_m_);
-        if (q_active_) --q_active_;
-        if (q_.empty() && q_active_ == 0) q_cv_idle_.notify_all();
-      }
+      if (j.claim) finish_write(j.claim);
     }
     if (bounce) ::free(bounce);
     if (measure) {
@@ -41854,12 +41940,14 @@ private:
   }
 
   void write_small(const Job & j) {
-    // Test-only first leg: park the first claimed small-file job before it
-    // creates anything, making queued+active versus merely-empty observable.
+    // Park the first matching writer before creation. A named job lets
+    // the test prove that an unrelated hardlink can finish meanwhile.
     static const bool debug_gate = [] {
       const char * p = ::getenv("GZSTD_DEBUG_EXTRACT_WRITER_GATE"); return p && *p; }();
     static std::atomic<bool> debug_gated{false};
-    if (debug_gate && !debug_gated.exchange(true, std::memory_order_relaxed))
+    static const char * gate_member = ::getenv("GZSTD_DEBUG_EXTRACT_WRITER_MEMBER");
+    if (debug_gate && (!gate_member || j.rel == gate_member)
+        && !debug_gated.exchange(true, std::memory_order_relaxed))
       gz_fifo_gate("GZSTD_DEBUG_EXTRACT_WRITER_GATE");
     int fd = create_file(j.rel, j.mode, false, j.root);
     if (fd < 0) { fail_errno(j.rel, errno); return; }
@@ -41902,6 +41990,75 @@ private:
   // seek-extract planner).
   static std::string norm(const std::string & raw) { return norm_member_name(raw); }
 
+  // GNU sparse 0.0 repeats offset/numbytes records. 0.1 packs the same
+  // pairs into one comma-separated field. Preserve any error through the
+  // entire extended header: a valid prefix may already cover every byte.
+  struct PaxSparse {
+    bool seen = false, bad = false, have_size = false, have_count = false;
+    bool have_offset = false, have_map = false;
+    uint64_t major = 0, minor = 0, size = 0, count = 0, offset = 0;
+    std::string name;
+    std::vector<std::pair<uint64_t, uint64_t>> extents;
+
+    static bool number(const std::string & s, uint64_t & n) {
+      const char * end = s.data() + s.size();
+      auto r = std::from_chars(s.data(), end, n);
+      return r.ec == std::errc{} && r.ptr == end;
+    }
+    bool read_map(const std::string & s) {
+      if (have_map || have_offset || !extents.empty()) return false;
+      have_map = true;
+      const char * p = s.data(), * end = p + s.size();
+      for (;;) {
+        uint64_t off, len;
+        auto a = std::from_chars(p, end, off);
+        if (a.ec != std::errc{} || a.ptr == end || *a.ptr != ',') return false;
+        auto b = std::from_chars(a.ptr + 1, end, len);
+        if (b.ec != std::errc{}) return false;
+        extents.emplace_back(off, len);
+        if (b.ptr == end) return true;
+        if (*b.ptr != ',') return false;
+        p = b.ptr + 1;
+      }
+    }
+    void record(const std::string & key, const std::string & val) {
+      seen = true;
+      if (key == "GNU.sparse.name") name = val;
+      else if (key == "GNU.sparse.major") bad |= !number(val, major);
+      else if (key == "GNU.sparse.minor") bad |= !number(val, minor);
+      else if (key == "GNU.sparse.realsize" || key == "GNU.sparse.size") {
+        have_size = true;
+        bad |= !number(val, size);
+      } else if (key == "GNU.sparse.numblocks") {
+        bad |= have_count || !number(val, count);
+        have_count = true;
+      } else if (key == "GNU.sparse.map") {
+        bad |= !read_map(val);
+      } else if (key == "GNU.sparse.offset") {
+        bad |= have_map || have_offset || !number(val, offset);
+        have_offset = true;
+      } else if (key == "GNU.sparse.numbytes") {
+        uint64_t len;
+        if (!have_offset || !number(val, len)) bad = true;
+        else extents.emplace_back(offset, len);
+        have_offset = false;
+      }
+    }
+    bool apply(InEntry & e) {
+      if (!name.empty()) e.name = std::move(name);
+      e.is_sparse = true;
+      e.real_size = size;
+      if (bad || !have_size || have_offset) return false;
+      if (major == 1) {
+        e.sparse_map_in_data = true;
+        return minor == 0 && !have_count && !have_map && extents.empty();
+      }
+      if (major != 0 || !have_count || count != extents.size()) return false;
+      e.sparse_map = std::move(extents);
+      return true;
+    }
+  };
+
   void parse(StreamReader & r, ParCtx * par = nullptr) {
     char blk[TAR_BLK];
     std::string pend_name, pend_link;     // GNU 'L'/'K' overrides for the next header
@@ -41928,12 +42085,7 @@ private:
     // per-entry 'x' records overriding on key collision.
     ExtMeta gpax_ext;
 
-    bool pax_gnu_sparse = false;          // GNU.sparse.* records seen (PAX sparse format)
-    int  pax_sp_major = 0, pax_sp_minor = 0;
-    std::string pax_sp_name;
-    uint64_t pax_sp_realsize = 0; bool pax_has_sp_realsize = false;
-    std::vector<std::pair<uint64_t, uint64_t>> pax_sp_map;  // 0.0/0.1 segment map
-    uint64_t pax_sp_pending_off = 0; bool pax_sp_have_off = false;  // 0.0 pairing
+    PaxSparse sparse;
     ExtMeta pax_ext;                      // SCHILY.xattr.* / SCHILY.acl.* for next header
     int zero_run = 0;
     while (true) {
@@ -42006,32 +42158,7 @@ private:
           // it NUL-terminated, like libselinux's lsetfilecon writes it.
           else if (opt_.tar_selinux && key == "RHT.security.selinux")
             pax_ext.xattrs.emplace_back("security.selinux", val + '\0');
-          // PAX GNU sparse (0.0/0.1/1.0).  Capture the version, real size, real
-          // name, and the segment map (however this version encodes it).
-          else if (key.rfind("GNU.sparse.", 0) == 0) {
-            pax_gnu_sparse = true;
-            if      (key == "GNU.sparse.major") pax_sp_major = atoi(val.c_str());
-            else if (key == "GNU.sparse.minor") pax_sp_minor = atoi(val.c_str());
-            else if (key == "GNU.sparse.name")  pax_sp_name = val;
-            else if (key == "GNU.sparse.realsize" || key == "GNU.sparse.size") {
-              pax_sp_realsize = strtoull(val.c_str(), nullptr, 10); pax_has_sp_realsize = true;
-            }
-            else if (key == "GNU.sparse.map") {           // 0.1: "off,len,off,len,..."
-              pax_sp_map.clear(); const char * s = val.c_str(); char * end = nullptr;
-              while (*s) {
-                uint64_t o = strtoull(s, &end, 10); if (end == s || *end != ',') break; s = end + 1;
-                uint64_t l = strtoull(s, &end, 10); pax_sp_map.emplace_back(o, l);
-                if (*end == ',') s = end + 1; else s = end;
-              }
-            }
-            else if (key == "GNU.sparse.offset") {        // 0.0: paired with numbytes
-              pax_sp_pending_off = strtoull(val.c_str(), nullptr, 10); pax_sp_have_off = true;
-            }
-            else if (key == "GNU.sparse.numbytes" && pax_sp_have_off) {
-              pax_sp_map.emplace_back(pax_sp_pending_off, strtoull(val.c_str(), nullptr, 10));
-              pax_sp_have_off = false;
-            }
-          }
+          else if (key.rfind("GNU.sparse.", 0) == 0) sparse.record(key, val);
           return true;   // the extract parser consumes every record; it never bails
         });
         // Promote a GLOBAL header out of the per-entry pending state, so the next
@@ -42064,9 +42191,7 @@ private:
       }
 
       InEntry e;
-      std::string name = get_str(blk, 100);
-      std::string prefix = get_str(blk + 345, 155);
-      if (!prefix.empty()) name = prefix + "/" + name;
+      std::string name = tar_header_name(blk);
       if (!pend_name.empty()) { name = pend_name; pend_name.clear(); }
       if (!pax_path.empty())  { name = pax_path;  pax_path.clear(); }
       e.name = name;
@@ -42113,6 +42238,7 @@ private:
       // GNU OLDGNU sparse ('S'): the sparse map is in the header (4 entries at
       // offset 386) + optional extension blocks; realsize at 483.  e.size is the
       // stored (compacted) data length; e.real_size is the logical size.
+      bool sparse_bad = false;
       if (type == 'S') {
         auto add_seg = [&](const char * p) {
           uint64_t off = get_num(p, 12), len = get_num(p + 12, 12);
@@ -42129,29 +42255,10 @@ private:
         }
         if (!ok_ext) return;
         e.is_sparse = true;
-      } else if (pax_gnu_sparse) {
-        // PAX GNU sparse.  The real name lives in GNU.sparse.name (the header
-        // name is a placeholder); real size in GNU.sparse.realsize/size.  e.size
-        // (the pax 'size' record) is the stored byte count to consume.
-        if (!pax_sp_name.empty()) e.name = pax_sp_name;
-        if (pax_has_sp_realsize)  e.real_size = pax_sp_realsize;
-        if (pax_sp_major >= 1) {
-          // 1.0: the segment map is a text block at the start of the file data.
-          e.is_sparse = true; e.sparse_map_in_data = true;
-        } else if (!pax_sp_map.empty()) {
-          // 0.0 / 0.1: the map is fully described by the PAX records.
-          e.is_sparse = true; e.sparse_map = pax_sp_map;
-        } else {
-          fail(e.name, "unrecognized PAX GNU sparse variant — skipped");
-          uint64_t pad = (TAR_BLK - (e.size % TAR_BLK)) % TAR_BLK;
-          if (e.size) { r.skip(e.size); r.skip(pad); }
-          pax_gnu_sparse = false;
-          continue;
-        }
+      } else if (sparse.seen) {
+        sparse_bad = !sparse.apply(e);
       }
-      pax_gnu_sparse = false; pax_sp_major = pax_sp_minor = 0; pax_sp_name.clear();
-      pax_sp_realsize = 0; pax_has_sp_realsize = false; pax_sp_map.clear();
-      pax_sp_have_off = false;
+      if (sparse.seen) sparse = PaxSparse{};
 
       // Extract-as-root default (GNU tar parity): restore ownership by NAME
       // when the stored uname/gname exists locally, numeric ids otherwise;
@@ -42162,7 +42269,7 @@ private:
         e.gid = map_owner(true,  e.gname, e.gid);
       }
 
-      handle_entry(r, e, par);
+      handle_entry(r, e, par, sparse_bad);
       if (par && par->stop) return;   // a cut member's head: the slice ends in its data
     }
   }
@@ -42179,7 +42286,7 @@ private:
     return false;
   }
 
-  void handle_entry(StreamReader & r, const InEntry & e, ParCtx * par = nullptr) {
+  void handle_entry(StreamReader & r, InEntry & e, ParCtx * par, bool sparse_bad) {
     std::string rel = norm(e.name);
     // data byte count present in the stream (for regular files); always skip it
     // after handling so the parser stays aligned even when we reject the member.
@@ -42190,34 +42297,23 @@ private:
     int root = filter_entry(rel);
     if (root < 0) { if (e.size) { r.skip(e.size); r.skip(pad); } return; }
 
-    // Read-only walks (`-t --tar` validate, `-l --tar` list): the header
-    // checksum was already verified in parse(); count the member, list it if
-    // requested, and consume its data so the parser stays aligned.  A short read
-    // here (truncated archive) is caught by parse().
-    if (cat_stdout_) { cat_entry(r, rel, e, pad); return; }
-    if (read_only()) {
-      // ...except a sparse member's MAP, which -t must check as extraction does
-      // (see sparse_map_fits): an archive whose map would lose data on extract
-      // is not a valid archive.
-      if (e.is_sparse) {
-        uint64_t used = 0;
-        std::vector<std::pair<uint64_t,uint64_t>> data_map;
-        const std::vector<std::pair<uint64_t,uint64_t>> * mapp = &e.sparse_map;
-        if (e.sparse_map_in_data) {
-          if (!read_pax_sparse_map(r, data_map, used, e.size)) {
-            fail_data(rel, "bad PAX sparse map"); return;
-          }
-          mapp = &data_map;
-        }
-        if (!sparse_map_fits(*mapp, e.real_size, e.size - used))
-          fail_data(rel, "invalid sparse map (a segment lies outside the file or its stored data)");
-        else
-          list_count(e);
-        r.skip(e.size - used); r.skip(pad);
+    // Validate once for test, listing, stdout and file extraction, before
+    // claiming a path or emitting a byte. PAX 1.0 stores the map inside
+    // e.size. A rejected member must leave the next header aligned.
+    uint64_t map_bytes = 0;
+    if (e.is_sparse) {
+      if (sparse_bad || (e.sparse_map_in_data
+                         && !read_pax_sparse_map(r, e.sparse_map, map_bytes, e.size))
+          || !sparse_map_fits(e.sparse_map, e.real_size, e.size - map_bytes)) {
+        fail_data(rel, "invalid sparse map (check fields, count, order, bounds and stored size)");
+        r.skip(e.size - map_bytes); r.skip(pad);
         return;
       }
+    }
+    if (cat_stdout_) { cat_entry(r, rel, e, pad, map_bytes); return; }
+    if (read_only()) {
       list_count(e);
-      if (e.size) { r.skip(e.size); r.skip(pad); }
+      r.skip(e.size - map_bytes); r.skip(pad);
       return;
     }
 
@@ -42230,9 +42326,8 @@ private:
 
     // GNU sparse: place each stored segment at its logical offset, leaving holes.
     if (e.is_sparse) {
-      if (!par) claim_path(rel, root);   // same rule as the switch below
       NsAdd t(ex_inline_ns_, opt_.verbosity >= V_VERBOSE && !par_mode_);
-      extract_sparse(r, rel, e, pad, root);
+      extract_sparse(r, rel, e, pad, root, par != nullptr, map_bytes);
       return;
     }
 
@@ -42253,8 +42348,9 @@ private:
                            || e.typeflag == '2' || e.typeflag == '1'
                            || e.typeflag == '3' || e.typeflag == '4'
                            || e.typeflag == '6';
+    std::vector<std::string> keys;
     if (!par && mutates_path)
-      claim_path(rel, root, /*include_leaf_dir=*/e.typeflag == '5');
+      keys = claim_path(rel, root, /*include_leaf_dir=*/e.typeflag == '5');
 
     switch (e.typeflag) {
       case '0': case '\0': case '7': {            // regular file
@@ -42323,10 +42419,11 @@ private:
         apply_ext_path(rel, e.ext, root);   // xattrs/SELinux on the LINK itself
         break;
       }
-      case '1': {                                  // hardlink (deferred: target must exist)
-        (par ? par->hardlinks : hardlinks_).push_back(
-            {rel, norm(e.linkname), root, false, std::vector<std::string>{}});
-        if (!par) remember_deferred_hard(rel, root);
+      case '1': {
+        Hard h{rel, norm(e.linkname), root, false, {}};
+        if (!par && link_to_claim(h, keys)) break;
+        (par ? par->hardlinks : hardlinks_).push_back(std::move(h));
+        if (!par) remember_deferred_hard(std::move(keys));
         break;
       }
       case '3': case '4': case '6': {              // char/block device, fifo
@@ -42396,33 +42493,19 @@ private:
     }
     return true;
   }
-  void cat_entry(StreamReader & r, const std::string & rel, const InEntry & e, uint64_t pad) {
+  void cat_entry(StreamReader & r, const std::string & rel, const InEntry & e, uint64_t pad,
+                 uint64_t map_bytes) {
     if (e.is_sparse) {
       if (opt_.keep_going && e.size)
-        g_member_ranges.add(rel, r.consumed_total, e.size);
-      uint64_t used = 0;
-      std::vector<std::pair<uint64_t,uint64_t>> data_map;
-      const std::vector<std::pair<uint64_t,uint64_t>> * mapp = &e.sparse_map;
-      if (e.sparse_map_in_data) {
-        if (!read_pax_sparse_map(r, data_map, used, e.size)) { fail_data(rel, "bad PAX sparse map"); return; }
-        mapp = &data_map;
-      }
-      bool ok = sparse_map_fits(*mapp, e.real_size, e.size - used);
-      uint64_t pos = 0, consumed = used;
-      for (size_t i = 0; ok && i < mapp->size(); ++i) {
-        const uint64_t base = (*mapp)[i].first, len = (*mapp)[i].second;
-        if (base < pos) { ok = false; break; }          // overlapping / out of order: not streamable
-        cat_zeros(base - pos);
-        if (!cat_copy(r, len)) { fail_data(rel, "truncated sparse file data"); return; }
-        consumed += len; pos = base + len;
-      }
-      if (!ok) {
-        fail_data(rel, "invalid sparse map (a segment lies outside the file, or the map is not in order)");
-        r.skip(e.size - consumed); r.skip(pad);
-        return;
+        g_member_ranges.add(rel, r.consumed_total - map_bytes, e.size);
+      uint64_t pos = 0;
+      for (const auto & seg : e.sparse_map) {
+        cat_zeros(seg.first - pos);
+        if (!cat_copy(r, seg.second)) { fail_data(rel, "truncated sparse file data"); return; }
+        pos = seg.first + seg.second;
       }
       cat_zeros(e.real_size - pos);
-      r.skip(e.size - consumed); r.skip(pad);
+      r.skip(pad);
       ++vfiles_; vbytes_ += e.real_size;
       return;
     }
@@ -42453,13 +42536,19 @@ private:
   // data as this file's content.  Both are refused before any byte is written.
   static bool sparse_map_fits(const std::vector<std::pair<uint64_t,uint64_t>> & map,
                               uint64_t real_size, uint64_t stored) {
-    uint64_t total = 0;
+    // An overlap would overwrite earlier bytes, and an underfilled map
+    // would silently skip the tail of the payload. Padding is outside stored.
+    // The logical size goes to ftruncate. Bounding each end by this
+    // checked size also makes every pwrite offset representable in off_t.
+    if (real_size > (uint64_t)std::numeric_limits<off_t>::max()) return false;
+    uint64_t total = 0, end = 0;
     for (const auto & seg : map) {
-      if (seg.first > real_size || seg.second > real_size - seg.first) return false;
+      if (seg.first < end || seg.first > real_size || seg.second > real_size - seg.first) return false;
+      end = seg.first + seg.second;
       if (seg.second > stored - total) return false;
       total += seg.second;
     }
-    return true;
+    return total == stored;
   }
 
   // `limit` is the member's stored size: the map is part of it, so a map that
@@ -42467,52 +42556,54 @@ private:
   bool read_pax_sparse_map(StreamReader & r, std::vector<std::pair<uint64_t,uint64_t>> & map,
                            uint64_t & consumed, uint64_t limit) {
     map.clear(); consumed = 0;
-    char blk[TAR_BLK]; std::string num;
-    long long numblocks = -1; size_t need = 0, got = 0;
-    uint64_t pend = 0; bool have = false, done = false;
-    while (!done) {
-      if (consumed + TAR_BLK > limit) return false;
+    char blk[TAR_BLK];
+    uint64_t number = 0, remaining = 0, offset = 0;
+    bool digits = false, have_count = false, have_offset = false;
+    while (limit - consumed >= TAR_BLK) {
       if (!r.read_exact(blk, TAR_BLK)) return false;
       consumed += TAR_BLK;
-      for (size_t i = 0; i < TAR_BLK && !done; ++i) {
-        char c = blk[i];
-        if (c >= '0' && c <= '9') { num.push_back(c); continue; }
-        if (c != '\n' || num.empty()) continue;
-        uint64_t v = strtoull(num.c_str(), nullptr, 10); num.clear();
-        if (numblocks < 0) { numblocks = (long long)v; need = 1 + 2 * (size_t)numblocks; got = 1;
-                             if (numblocks == 0) done = true; }
-        else { ++got;
-               if (!have) { pend = v; have = true; }
-               else { map.emplace_back(pend, v); have = false; }
-               if (got >= need) done = true; }
+      for (char c : blk) {
+        // PAX 1.0 uses one unsigned decimal per line. Ignoring characters
+        // turns "-1" into 1 and "1x2" into 12, silently relocating data.
+        if (c >= '0' && c <= '9') {
+          unsigned digit = (unsigned)(c - '0');
+          if (number > (UINT64_MAX - digit) / 10) return false;
+          number = number * 10 + digit;
+          digits = true;
+          continue;
+        }
+        if (c != '\n' || !digits) return false;
+        if (!have_count) {
+          remaining = number;
+          have_count = true;
+        } else if (!have_offset) {
+          offset = number;
+          have_offset = true;
+        } else {
+          map.emplace_back(offset, number);
+          have_offset = false;
+          --remaining;
+        }
+        if (!remaining) return true;  // rest of this block is padding
+        number = 0;
+        digits = false;
       }
     }
-    return numblocks >= 0;
+    return false;
   }
 
   // Restore a GNU sparse file: write each stored segment at its logical offset
   // (leaving holes between them), then ftruncate to the real size.  Consumes
   // exactly e.size bytes of stored data + padding from the stream.
-  void extract_sparse(StreamReader & r, const std::string & rel, const InEntry & e, uint64_t pad, int root) {
+  void extract_sparse(StreamReader & r, const std::string & rel, const InEntry & e, uint64_t pad,
+                      int root, bool parallel, uint64_t consumed) {
+    char buf[1 << 20]; bool ok = true;
+    // create_file replaces an existing destination. Validate before even
+    // retiring an earlier deferred entry with the same name.
+    if (!parallel) claim_path(rel, root);
     int fd = create_file(rel, e.mode, false, root);
-    if (fd < 0) { fail_errno(rel, errno); if (e.size) { r.skip(e.size); r.skip(pad); } return; }
-    char buf[1 << 20]; bool ok = true; uint64_t consumed = 0;
-    std::vector<std::pair<uint64_t,uint64_t>> data_map;
-    const std::vector<std::pair<uint64_t,uint64_t>> * mapp = &e.sparse_map;
-    if (e.sparse_map_in_data) {  // PAX 1.0: map prefixes the data
-      uint64_t mc = 0;
-      if (!read_pax_sparse_map(r, data_map, mc, e.size)) {
-        fail_data(rel, "bad PAX sparse map"); ::close(fd); return;
-      }
-      consumed = mc; mapp = &data_map;
-    }
-    if (!sparse_map_fits(*mapp, e.real_size, e.size - consumed)) {
-      fail_data(rel, "invalid sparse map (a segment lies outside the file or its stored data)");
-      ::close(fd);
-      r.skip(e.size - consumed); r.skip(pad);   // stay aligned for the next member
-      return;
-    }
-    for (const auto & seg : *mapp) {
+    if (fd < 0) { fail_errno(rel, errno); r.skip(e.size - consumed); r.skip(pad); return; }
+    for (const auto & seg : e.sparse_map) {
       uint64_t base = seg.first, len = seg.second, w = 0;
       while (w < len && ok) {
         size_t want = (size_t)std::min<uint64_t>(len - w, sizeof buf);
@@ -42540,18 +42631,50 @@ private:
     g_adapt_extract_written.fetch_add(e.real_size, std::memory_order_relaxed);
   }
 
-  void finish_deferred() {
-    // Hardlinks: target file is now written.  Resolve both paths securely.
-    for (const auto & h : hardlinks_) {
-      if (h.superseded) continue;      // a later member took this path
-      std::string nleaf, tleaf;
-      int npfd = open_parent(h.name, nleaf, true, h.root);
-      int tpfd = (h.target.empty() ? -1 : open_parent(h.target, tleaf, false, h.root));
-      if (npfd < 0 || tpfd < 0) { if (npfd >= 0) ::close(npfd); if (tpfd >= 0) ::close(tpfd); fail(h.name, "cannot create hardlink"); continue; }
-      ::unlinkat(npfd, nleaf.c_str(), 0);
-      if (::linkat(tpfd, tleaf.c_str(), npfd, nleaf.c_str(), 0) != 0) fail(h.name, std::string("hardlink: ") + std::strerror(errno));
-      ::close(npfd); ::close(tpfd);
+  void restore_hardlink(const Hard & h) {
+    std::string nleaf, tleaf;
+    int npfd = open_parent(h.name, nleaf, true, h.root);
+    int tpfd = open_parent(h.target, tleaf, false, h.root);
+    if (npfd < 0 || tpfd < 0) {
+      fail(h.name, "cannot create hardlink");
+    } else if (::linkat(tpfd, tleaf.c_str(), npfd, nleaf.c_str(), 0) != 0) {
+      // Never unlink the destination to try a link. It may be the target
+      // itself (f followed by ./f), or the target may be missing entirely.
+      int err = errno;
+      if (err == EEXIST) {
+        struct stat src, dst;
+        if (::fstatat(tpfd, tleaf.c_str(), &src, AT_SYMLINK_NOFOLLOW) == 0
+            && ::fstatat(npfd, nleaf.c_str(), &dst, AT_SYMLINK_NOFOLLOW) == 0
+            && !S_ISDIR(src.st_mode) && src.st_dev == dst.st_dev && src.st_ino == dst.st_ino) {
+          err = 0;
+        } else {
+          // Prove the link can be made before replacing an existing name.
+          // The private directory keeps the staging name under our control.
+          QuarantineDir q;
+          if (!q.acquire(npfd)) err = errno ? errno : EIO;
+          else {
+            if (::linkat(tpfd, tleaf.c_str(), q.fd, "link", 0) != 0) err = errno;
+            else {
+              err = ::renameat(q.fd, "link", npfd, nleaf.c_str()) == 0 ? 0 : errno;
+              // rename can succeed without moving two names of one inode.
+              if (::unlinkat(q.fd, "link", 0) != 0 && errno != ENOENT) err = errno;
+            }
+            if (!q.release()) fail(h.name, "cannot remove staging directory " + q.name);
+          }
+        }
+      }
+      if (err) fail_errno(h.name, err);
     }
+    if (npfd >= 0) ::close(npfd);
+    if (tpfd >= 0) ::close(tpfd);
+    static const char * gate_member = ::getenv("GZSTD_DEBUG_EXTRACT_LINK_MEMBER");
+    if (gate_member && h.name == gate_member)
+      gz_fifo_gate("GZSTD_DEBUG_EXTRACT_LINK_GATE");
+  }
+
+  void finish_deferred() {
+    for (const auto & h : hardlinks_)
+      if (!h.superseded) restore_hardlink(h);
     // Directory metadata in reverse order, so a parent's mtime isn't bumped by
     // writing its children after it.
     for (auto it = dirmeta_.rbegin(); it != dirmeta_.rend(); ++it) {
@@ -42604,6 +42727,7 @@ static bool read_tar_index(FILE * in, std::vector<InEntry> & entries,
   bool ok = false;
   std::string comp, raw;
   std::vector<uint64_t> t_csz, t_dsz;   // seekable seek-table entries, if present
+  std::vector<uint32_t> t_ck;
   do {
     if (std::fseek(in, 0, SEEK_END) != 0) break;
     long endl = std::ftell(in);
@@ -42636,6 +42760,8 @@ static bool read_tar_index(FILE * in, std::vector<InEntry> & entries,
             for (uint64_t k = 0; k < nf; ++k, q += esz) {
               t_csz.push_back(rd_le32(q));
               t_dsz.push_back(rd_le32(q + 4));
+              if (st && esz == 12 && !(ft[4] & 0x7Cu) && t_dsz.back())
+                t_ck.push_back(rd_le32(q + 8));
             }
             idx_end = tstart;
           }
@@ -42736,6 +42862,7 @@ static bool read_tar_index(FILE * in, std::vector<InEntry> & entries,
         st->skippable_bytes = end - data_end;   // the index frame + the seek table
         st->c_off = std::move(co);
         st->u_off = std::move(uo);
+        st->checksums = std::move(t_ck);
       }
     }
   } while (false);
@@ -42759,6 +42886,7 @@ static bool read_tar_index(FILE * in, std::vector<InEntry> & entries,
  decompress walk; --keep-going also falls back, keeping its damage-recovery
  semantics.  */
 struct SeekPlan {
+  std::vector<uint32_t> checksums;  // indexed by archive frame, not selection ordinal
   uint64_t tar_size = 0;
   std::vector<uint64_t> c_off;                        // frame k: [c_off[k], c_off[k+1])
   std::vector<uint64_t> u_off;                        // frame k: tar bytes [u_off[k], u_off[k+1])
@@ -42823,6 +42951,7 @@ static bool build_seek_plan(FILE * in,
   plan.tar_size = st.tar_size;
   plan.skippable_bytes = st.skippable_bytes;
   plan.c_off = std::move(st.c_off); plan.u_off = std::move(st.u_off);
+  plan.checksums = std::move(st.checksums);
   plan.active = true;
   return true;
 }
@@ -42887,7 +43016,7 @@ static bool parse_foreign_seek_table(FILE * in, TarSeekTable & st,
     co.reserve((size_t)nf + 1); uo.reserve((size_t)nf + 1);
     if (has_ck) cks.reserve((size_t)nf);
     uint64_t c = 0, u = 0;
-    bool bad = false, skips = false;
+    bool bad = false, skips = false, checksum_only = false;
     const unsigned char * q = tb.data() + 8;
     for (uint64_t k = 0; k < nf && !bad; ++k, q += esz) {
       uint64_t cz = rd_le32(q), dz = rd_le32(q + 4);
@@ -42901,11 +43030,8 @@ static bool parse_foreign_seek_table(FILE * in, TarSeekTable & st,
         // `-t --gds-only`, whose whole job is to answer "is this archive
         // intact", that meant reporting OK without ever decoding it.
         //
-        // Check the frame's own magic, and require a real skippable to agree
-        // with the table about its physical extent.  Anything else -- including
-        // a legal zstd DATA frame that happens to decompress to zero bytes --
-        // demotes to the authoritative frame walk, which decodes every frame and
-        // reports the damage.
+        // Check the magic and extent. Empty DATA frames still require the
+        // frame walk, but that walk needs the table's checksums too.
         //
         // WHY DEMOTE an empty DATA frame rather than admit it to co/uo: doing so
         // would push a ZERO-WIDTH interval and a DUPLICATE u_off, and every
@@ -42928,13 +43054,19 @@ static bool parse_foreign_seek_table(FILE * in, TarSeekTable & st,
         const uint32_t zmagic = rd_le32(zh);
         const bool real_skippable = ((zmagic & 0xFFFFFFF0u) == 0x184D2A50u)
                                  && (uint64_t(rd_le32(zh + 4)) + 8u == cz);
-        if (!real_skippable) { bad = true; break; }
-        skips = true; c += cz; continue;
+        if (real_skippable) { skips = true; c += cz; continue; }
+        if (zmagic != 0xFD2FB528u || cz < 9) { bad = true; break; }
       }
-      // v1 restriction: data frames must be contiguous from offset 0 (true
-      // for t2sz output); mid-stream skippables would break csize slicing.
-      if (skips || cz < 10) { bad = true; break; }
-      c += cz; co.push_back(c);
+      // A seek plan needs contiguous, positive-width data intervals. Only
+      // table_checksums_load can use a table without a seek plan. Withhold
+      // c_off entirely in that case, so valid() stays false for all slicers.
+      if (skips || dz == 0) {
+        if (!preserve_checksums || !has_ck) { bad = true; break; }
+        checksum_only = true;
+      }
+      if (dz && cz < 10) { bad = true; break; }
+      c += cz;
+      if (!checksum_only) co.push_back(c);
       u += dz; uo.push_back(u);
       // THE TABLE'S CHECKSUM IS EVIDENCE, AND IT WAS BEING THROWN AWAY.  The
       // flag was read only to pick the entry stride; the checksum itself was
@@ -42948,6 +43080,13 @@ static bool parse_foreign_seek_table(FILE * in, TarSeekTable & st,
     // The data region must start at 0 and every byte before the seek table
     // must be accounted for; the first bytes must be a zstd data frame.
     if (bad || uo.size() < 2 || c != tstart) break;
+    if (checksum_only) {
+      st.c_off.clear();
+      st.u_off = std::move(uo);
+      st.checksums = std::move(cks);
+      ok = true;
+      break;
+    }
     unsigned char mg[4];
     if (std::fseek(in, 0, SEEK_SET) != 0 || std::fread(mg, 1, 4, in) != 4
         || rd_le32(mg) != 0xFD2FB528u) break;
@@ -42966,6 +43105,14 @@ static bool parse_foreign_seek_table(FILE * in, TarSeekTable & st,
            + "cannot allocate seek-table metadata");
   std::rewind(in);
   return false;
+}
+
+// Seek extraction bypasses the ordinary decoder and its TableCkScope.
+// Use the table only for frames libzstd could not check itself.
+static bool seek_checksum_ok(const std::vector<uint32_t> & checksums, size_t k,
+                             const char * comp, size_t csz, const void * data, size_t n) {
+  return checksums.empty() || g_no_check || (csz >= 9 && (comp[4] & 0x04))
+      || gz_content_ck32(data, n) == checksums[k];
 }
 
 // One member's stream geometry, as recovered by the foreign header-hop scan:
@@ -43034,7 +43181,8 @@ static bool foreign_scan_entries(FILE * in, const TarSeekTable & st,
     // accounting: the walk will credit these same frames if the hop bails.
     if (decoded_cpu) *decoded_cpu = true;
     size_t dz = ZSTD_decompressDCtx(dctx, fbuf.data(), usz, comp.data(), csz);
-    if (ZSTD_isError(dz) || dz != usz) return false;
+    if (ZSTD_isError(dz) || dz != usz
+        || !seek_checksum_ok(st.checksums, k, comp.data(), csz, fbuf.data(), dz)) return false;
     fcur = k;
     return true;
   };
@@ -43110,9 +43258,7 @@ static bool foreign_scan_entries(FILE * in, const TarSeekTable & st,
         continue;
       }
       if (type == 'g' || type == 'S') { ok = false; break; }  // not modeled: fall back
-      std::string name = get_str(blk, 100);
-      std::string prefix = get_str(blk + 345, 155);
-      if (!prefix.empty()) name = prefix + "/" + name;
+      std::string name = tar_header_name(blk);
       if (!pend_name.empty()) { name = pend_name; pend_name.clear(); }
       if (!pax_path.empty())  { name = pax_path;  pax_path.clear(); }
       std::string link = get_str(blk + 157, 100);
@@ -43228,6 +43374,7 @@ static bool build_foreign_seek_plan(FILE * in,
   plan.tar_size = st.tar_size;
   plan.skippable_bytes = st.skippable_bytes;
   plan.c_off = std::move(st.c_off); plan.u_off = std::move(st.u_off);
+  plan.checksums = std::move(st.checksums);
   plan.active = true;
   return true;
 }
@@ -43293,6 +43440,7 @@ static void pread_seek_into(int fd, const std::vector<uint64_t> & c_off,
 // decompress it into an owning FrameBuf.  `usz` is the expected size from the
 // member index; a decoder (CPU or the GPU rescue path) owns its own DCtx.
 static FrameBuf decompress_seek_frame(const char * comp, size_t csz, size_t usz,
+                                      const std::vector<uint32_t> & checksums,
                                       size_t k, ZSTD_DCtx * dctx) {
   // GPU-written frames may omit the content size; when present it must
   // corroborate the index geometry before we allocate.
@@ -43314,6 +43462,8 @@ static FrameBuf decompress_seek_frame(const char * comp, size_t csz, size_t usz,
     die_data("seek-extract: frame " + std::to_string(k) + ": "
              + (ZSTD_isError(dz) ? ZSTD_getErrorName(dz) + dict_error_hint(dz, comp, csz)
                                  : std::string("size mismatch vs member index")));
+  if (!seek_checksum_ok(checksums, k, comp, csz, fb->data(), dz))
+    die_data("seek-extract: frame " + std::to_string(k) + ": seek-table checksum mismatch");
   return fb;
 }
 
@@ -43321,11 +43471,12 @@ static FrameBuf decompress_seek_frame(const char * comp, size_t csz, size_t usz,
 static FrameBuf decode_seek_frame(int fd,
                                   const std::vector<uint64_t> & c_off,
                                   const std::vector<uint64_t> & u_off,
+                                  const std::vector<uint32_t> & checksums,
                                   size_t k, std::vector<char> & comp,
                                   ZSTD_DCtx * dctx, Meter * m, bool count_read) {
   pread_seek_frame(fd, c_off, k, comp, m, count_read);
   return decompress_seek_frame(comp.data(), comp.size(),
-                               (size_t)(u_off[k + 1] - u_off[k]), k, dctx);
+                               (size_t)(u_off[k + 1] - u_off[k]), checksums, k, dctx);
 }
 
 // Slice frame i of the plan (decoded as `fb`) into the sink: each selected
@@ -43369,6 +43520,7 @@ static bool seek_feed_pool(int fd, const SeekPlan & plan, FrameSink * sink,
   const int n_dec = std::max(1, (int)std::min<size_t>({ (size_t)std::max(1, want), nfr, ram_frames,
                                                         (size_t)16 }));
   TarDecodePool::Cfg c;
+  c.checksums = &plan.checksums;
   c.fd = fd; c.c_off = &plan.c_off; c.u_off = &plan.u_off; c.dopt = &opt; c.meter = m;
   c.n_dest = 1;
   c.n_dec_max = n_dec;
@@ -43477,7 +43629,7 @@ static void seek_feed(FILE * in, const SeekPlan & plan, FrameSink * sink,
           cv.wait(lk, [&] { return i < push_next + window; });
         }
         const size_t k = plan.frames[i];
-        FrameBuf fb = decode_seek_frame(fd, plan.c_off, plan.u_off, k, comp, dctx, m);
+        FrameBuf fb = decode_seek_frame(fd, plan.c_off, plan.u_off, plan.checksums, k, comp, dctx, m);
         {
           std::lock_guard<std::mutex> lk(mx);
           ready.emplace(i, std::move(fb));
@@ -43516,7 +43668,7 @@ static void seek_feed(FILE * in, const SeekPlan & plan, FrameSink * sink,
     for (size_t i = 0; i < nfr; ++i) {
       FrameBuf fb;
       if (inl) {
-        fb = decode_seek_frame(fd, plan.c_off, plan.u_off, plan.frames[i], inl_comp, inl.get(), m);
+        fb = decode_seek_frame(fd, plan.c_off, plan.u_off, plan.checksums, plan.frames[i], inl_comp, inl.get(), m);
       } else {
         std::unique_lock<std::mutex> lk(mx);
         cv.wait(lk, [&] { return ready.count(push_next) != 0; });
@@ -43713,12 +43865,12 @@ static void table_checksums_load(FILE * in, const Options * opt)
   // Not under --no-check: nothing would be compared at the end.
   if (std::ftell(in) < 0 && !g_no_check) gz_late_reset(true);
   tarx::TarSeekTable st;
-  if (!tarx::parse_foreign_seek_table(in, st, opt, true) || !st.valid()) return;
+  if (!tarx::parse_foreign_seek_table(in, st, opt, !g_no_check)) return;
   // Publish the real maximum frame size BEFORE the checksum early-outs: a table
   // without checksums still tells the batch sizer how big this archive's frames
   // actually are, which is a different question from whether they can be
   // verified.
-  {
+  if (st.valid()) {
     uint64_t mx = 0;
     for (size_t k = 0; k + 1 < st.u_off.size(); ++k) {
       const uint64_t dz = st.u_off[k + 1] - st.u_off[k];
@@ -43741,7 +43893,7 @@ static void table_checksums_load(FILE * in, const Options * opt)
   // they disagree the table is not the shape this map assumes, so take nothing
   // rather than pair offsets with the wrong hashes.
   if (st.checksums.size() + 1 != st.u_off.size()) return;
-  g_tbl_ck_off.assign(st.u_off.begin(), st.u_off.end() - 1);
+  g_tbl_ck_off = std::move(st.u_off);
   g_tbl_ck_val = std::move(st.checksums);
 }
 #endif  // !_WIN32
@@ -56380,7 +56532,8 @@ static void gpu_decomp_worker(
                 // in the file.  Without this the device verifier was handed
                 // has_ck = 0 and wrong bytes decoded to exit 0.
                 uint32_t tck = 0;
-                if (table_checksum_for((uint64_t)C.batch[i].out_off, &tck)) {
+                if (table_checksum_for(C.batch[i].out_off, C.batch[i].seq,
+                                       C.batch[i].decomp_size == 0, &tck)) {
                   C.h_has_ck[i]    = 1;
                   C.h_expect_ck[i] = (unsigned int)tck;
                 }
@@ -57686,6 +57839,7 @@ static void decompress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m
   // single-frame files (where frame 0 IS the whole file) without
   // touching the rest of the input.
   bool fallback = false;
+  FramePosition tail_start;
   bool stream_rest = false;           // a huge or sizeless first frame: see the reader
   bool gpu_disabled_by_peek = false;  // oversize first frame → no GPU for this file
   std::vector<char> raw_data;  // populated by stream_frames_to_queue if it falls back
@@ -59351,7 +59505,7 @@ gds_out_declined:
   }
   if (n_frames == GDS_VERIFY_DEMOTE)
     n_frames = stream_frames_to_queue(in, queue, m, opt, &fallback,
-                                      &raw_data, &max_frame_decomp,
+                                      &raw_data, tail_start, &max_frame_decomp,
                                       &gpu_only_no_device, &stream_rest);
   // The CPU pool (none under --gpu-only, whose rescue counts itself), once
   // frames reach it; a sizeless input streams on one thread instead.
@@ -59444,8 +59598,7 @@ gds_out_declined:
          "  A single frame of unknown size cannot be split across workers; "
          "the CPU decoder\n  guarantees a complete, correct output — this is "
          "for data safety, just slower.\n");
-    decompress_from_buffer(raw_data, out, opt, m,
-                           m ? m->wrote_bytes.load(std::memory_order_relaxed) : 0);
+    decompress_from_buffer(raw_data, out, opt, m, tail_start);
     gz_late_finish(opt);
     return;
   }
@@ -59737,15 +59890,14 @@ gds_out_declined:
   // raw_data.  All parsed frames are written (writer joined); append the
   // tail via the CPU streaming decoder.  Previously dropped silently.
   if (fallback && stream_rest) {
-    gz_stream_tail(in, out, opt, m, raw_data, n_frames);
+    gz_stream_tail(in, out, opt, m, raw_data, tail_start);
   } else if (fallback && !raw_data.empty()) {
     vlog(V_DEFAULT, opt,
          "warning: frame " + std::to_string(n_frames) + " onward has no "
          "content-size header (zstd streaming output); the parallel reader "
          "can't split it, so the remaining data is decompressed with the CPU "
          "streaming decoder (slower, but nothing is lost).\n");
-    decompress_from_buffer(raw_data, out, opt, m,
-                           m ? m->wrote_bytes.load(std::memory_order_relaxed) : 0);
+    decompress_from_buffer(raw_data, out, opt, m, tail_start);
   }
   gz_late_finish(opt);   // a pipe's trailing seek table (GzLateCk), now that all is written
 
@@ -60845,7 +60997,7 @@ static int extract_tar(const Options & opt, Meter * m, GzStatsTarget & stats_at)
 #endif
           tarx::Extractor ex(dest_fd, opt, /*meter=*/nullptr);
           ex.set_sink_meter(m);   // live writer-pool sink timing → --adapt (not bytes)
-          ex.run_parallel(in, pbounds, psplits, pst.c_off, pst.u_off, opt, m, pdirs,
+          ex.run_parallel(in, pbounds, psplits, pst.c_off, pst.u_off, pst.checksums, opt, m, pdirs,
                           [&](bool gpu_runs) { note_indexed_route(true, gpu_runs); });
           // The data frames were counted as they were read; the index and seek
           // table the plan was built from are the archive's skippable frames.
@@ -61314,7 +61466,7 @@ static bool seek_table_frame_summary(const unsigned char * base, size_t fsize,
                                      bool & has_check) {
   if (fsize < 9 + 8) return false;
   const unsigned char * ft = base + fsize - 9;              // Seek_Table_Footer
-  if (rd_le32(ft + 5) != 0x8F92EAB1u) return false;          // Seekable_Magic_Number
+  if (rd_le32(ft + 5) != 0x8F92EAB1u || (ft[4] & 0x7Cu)) return false;
   uint64_t nf = rd_le32(ft);
   const uint64_t esz = 8 + ((ft[4] & 0x80u) ? 4 : 0);       // +checksum per entry?
   uint64_t tpay = nf * esz + 9;
@@ -61329,7 +61481,13 @@ static bool seek_table_frame_summary(const unsigned char * base, size_t fsize,
     uint64_t foff = c_all, cz = rd_le32(q), dz = rd_le32(q + 4);
     if (cz < 8 || cz > fsize - c_all) return false;         // frame runs past EOF → forged
     c_all += cz;
-    if (dz == 0) ++skips;                                   // skippable (e.g. our GZIDX index)
+    if (dz == 0) {
+      // An empty DATA frame also has dz == 0. Let the walk count it
+      // and inspect its checksum flag, just as for an untabled archive.
+      if ((rd_le32(base + foff) & 0xFFFFFFF0u) != 0x184D2A50u
+          || uint64_t(rd_le32(base + foff + 4)) + 8 != cz) return false;
+      ++skips;
+    }
     else { u += dz; if (!found_data) { first_data_off = foff; found_data = true; } }
   }
   // Integrity gate: the entries must tile the file exactly up to the seek-table

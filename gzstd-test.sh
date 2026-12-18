@@ -681,8 +681,10 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=663
-$EXTENSIVE && EXPECTED_TESTS=1034
+EXPECTED_TESTS=671
+$EXTENSIVE && EXPECTED_TESTS=1042
+# v0.19.6: +8 in both modes, independent of GPU and GDS availability.
+# Three seek checksum cells, four hardlink cells and one OLDGNU name cell.
 # v0.19.5: seven GPU fast cells, plus hybrid and both staged paths with -e.
 # Two CPU --fast frame checks, four more with -e (order, bounds,
 # backend selection and calibration). Both builds, no GPU needed.
@@ -5591,18 +5593,20 @@ open(f'{d}/tc-bad.zst', 'wb').write(bytes(bad))
 TCPY
   if [[ -s "$TMPDIR/tc.zst" && -s "$TMPDIR/tc-bad.zst" ]]; then
     for tc_mode in --cpu-only --gpu-only --gds-only; do
+      [[ $tc_mode == --gpu-only ]] && ! has_gpu && continue
+      [[ $tc_mode == --gds-only ]] && ! gds_testable && continue
       # the sound archive must still decode byte-for-byte
+      rm -f "$TMPDIR/tc.out"
       run_test "$GZSTD" -q -f -d $tc_mode "$TMPDIR/tc.zst" -o "$TMPDIR/tc.out" 2>/dev/null
       if [[ $LAST_RC -ne 0 ]] || ! files_match "$TMPDIR/tc.want" "$TMPDIR/tc.out"; then
-        # a machine with no GPU legitimately cannot run the GPU arms
-        [[ $tc_mode == --cpu-only ]] && { tc_ok=0; tc_why="$tc_mode rejected a sound archive"; }
+        tc_ok=0; tc_why+=" [$tc_mode sound archive: exit $LAST_RC or wrong bytes]"
         continue
       fi
       # and the corrupt one must NOT be reported as success
       run_test "$GZSTD" -q -f -d $tc_mode "$TMPDIR/tc-bad.zst" -o "$TMPDIR/tc.out" 2>/dev/null
-      [[ $LAST_RC -eq 0 ]] && { tc_ok=0; tc_why="$tc_mode exited 0 on a corrupt payload"; }
+      [[ $LAST_RC -eq 4 ]] || { tc_ok=0; tc_why+=" [$tc_mode corrupt -d: exit $LAST_RC]"; }
       run_test "$GZSTD" -q -t $tc_mode "$TMPDIR/tc-bad.zst" 2>/dev/null
-      [[ $LAST_RC -eq 0 ]] && { tc_ok=0; tc_why="$tc_mode -t called a corrupt archive clean"; }
+      [[ $LAST_RC -eq 4 ]] || { tc_ok=0; tc_why+=" [$tc_mode corrupt -t: exit $LAST_RC]"; }
     done
     if [[ $tc_ok -eq 1 ]]; then
       pass "seek-table checksums verify frames that carry none of their own"
@@ -16033,6 +16037,108 @@ else
 fi
 rm -rf "$so"
 
+# v0.19.6: a checksum-only seek table still verifies frames when the data
+# intervals cannot be sliced, and also when tar extraction bypasses the walk.
+if command -v python3 >/dev/null 2>&1 && command -v zstd >/dev/null 2>&1; then
+  sc="$TMPDIR/seek-ck"; rm -rf "$sc"; mkdir -p "$sc"
+  python3 - "$sc" <<'PYEOF_SEEK_CK'
+import io, pathlib, struct, subprocess, sys, tarfile
+d = pathlib.Path(sys.argv[1])
+def frame(data, sized=True):
+    # One raw block. A changed payload byte must still decode successfully.
+    hdr = b'\x28\xb5\x2f\xfd' + (b'\xa0' + struct.pack('<I', len(data)) if sized else b'\0\x38')
+    raw = hdr + (8 * len(data) + 1).to_bytes(3, 'little') + data
+    ref = subprocess.check_output(['zstd', '-q', '-c'], input=data)
+    assert ref[4] & 4
+    return raw, len(data), ref[-4:]
+def archive(name, frames, index):
+    entries = b''.join(struct.pack('<II', len(f), n) + ck for f, n, ck in frames)
+    pay = entries + struct.pack('<IBI', len(frames), 128, 0x8f92eab1)
+    body = bytearray(b''.join(f for f, _, _ in frames) + struct.pack('<II', 0x184d2a5e, len(pay)) + pay)
+    (d / (name + '.zst')).write_bytes(body)
+    if index is None:  # corrupt only the second consecutive empty frame's checksum
+        body[-9 - 12 + 8] ^= 1
+    else:
+        body[sum(len(f) for f, _, _ in frames[:index+1]) - 1] ^= 1
+    (d / (name + '.bad.zst')).write_bytes(body)
+a = b'payload' * 512
+(d / 'want').write_bytes(a)
+empty = frame(b'')
+skip = (struct.pack('<II', 0x184d2a50, 0), 0, bytes(4))
+archive('empty', [empty, frame(a)], 1)
+archive('two-empty', [frame(a), empty, frame(b'', False)], None)
+archive('skip', [frame(a), skip, frame(a)], 2)
+archive('stream', [frame(a, False), frame(a)], 0)
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode='w', format=tarfile.USTAR_FORMAT) as t:
+    for name in ['first', 'second']:
+        info = tarfile.TarInfo(name)
+        info.size = len(a)
+        t.addfile(info, io.BytesIO(a))
+b = buf.getvalue()
+# Neither the first header nor the second touches the damaged data frame.
+archive('tar', [frame(b[:512]), frame(a), frame(b[512 + len(a):])], 1)
+archive('tartail', [frame(b[:512]), frame(a, False), frame(b[512 + len(a):])], 1)
+# Adding the preceding archive's length to 512 lands on the final frame.
+# Its checksum must never be compared with the sizeless frame's content.
+archive('soundempty', [frame(b[:512]), frame(b[512:] + bytes(512), False),
+                       frame(b''), frame(bytes(512))], 1)
+PYEOF_SEEK_CK
+  sc_why=""
+  for sc_kind in soundempty tartail tartail.bad; do
+    sc_rc=0
+    [[ $sc_kind == tartail.bad ]] && sc_rc=4
+    for sc_prefix in alone second; do
+      sc_args=()
+      [[ $sc_prefix == second ]] && sc_args=("$sc/tar.zst")
+      run_test "$GZSTD" -q --cpu-only -T2 -t --tar "${sc_args[@]}" "$sc/$sc_kind.zst" 2>/dev/null
+      [[ $LAST_RC -eq $sc_rc ]] || sc_why+=" $sc_kind/$sc_prefix=$LAST_RC"
+    done
+  done
+  [[ -z "$sc_why" ]] && pass "tar streaming tails use each archive's own checksum offsets" \
+    || fail "tar streaming tails use each archive's own checksum offsets" "$sc_why"
+
+  sc_why=""
+  for sc_kind in empty two-empty skip stream; do
+    "$GZSTD" -q --cpu-only -t "$sc/$sc_kind.zst" 2>/dev/null || sc_why+=" $sc_kind:valid"
+    for sc_flag in -t -dc; do
+      run_test "$GZSTD" -q --cpu-only "$sc_flag" "$sc/$sc_kind.bad.zst" >/dev/null 2>&1
+      [[ $LAST_RC -eq 4 ]] || sc_why+=" $sc_kind:$sc_flag=$LAST_RC"
+    done
+  done
+  "$GZSTD" -l "$sc/empty.zst" 2>/dev/null | awk 'NR==2 && $1==3 && $2==1 {ok=1} END {exit !ok}' \
+    || sc_why+=" empty:frame-count"
+  run_test "$GZSTD" -q --cpu-only -d --keep-going "$sc/stream.bad.zst" -o "$sc/recovered" 2>/dev/null
+  [[ $LAST_RC -eq 6 ]] && zstd -qdc "$sc/stream.bad.zst" | cmp -s - "$sc/recovered" \
+    || sc_why+=" stream:recovery=$LAST_RC"
+  [[ -z "$sc_why" ]] && pass "seek checksums survive empty, skippable and sizeless frames" \
+    || fail "seek checksums survive empty, skippable and sizeless frames" "$sc_why"
+
+  sc_why=""
+  for sc_mode in full pool first; do
+    sc_opts=()
+    [[ $sc_mode == first ]] && sc_opts=(first)
+    sc_cmd=("$GZSTD" -q -T2 -d --cpu-only --tar -C "$sc/out")
+    [[ $sc_mode == pool ]] && sc_cmd=(env GZSTD_FORCE_POOL=1 "${sc_cmd[@]}")
+    rm -rf "$sc/out"; mkdir "$sc/out"
+    "${sc_cmd[@]}" "$sc/tar.zst" "${sc_opts[@]}" 2>/dev/null && cmp -s "$sc/out/first" "$sc/want" \
+      || sc_why+=" $sc_mode:valid"
+    rm -rf "$sc/out"; mkdir "$sc/out"
+    run_test "${sc_cmd[@]}" "$sc/tar.bad.zst" "${sc_opts[@]}" 2>/dev/null
+    [[ $LAST_RC -eq 4 ]] || sc_why+=" $sc_mode:bad=$LAST_RC"
+  done
+  rm -rf "$sc/out"; mkdir "$sc/out"
+  "$GZSTD" -q -T2 -d --cpu-only --tar -C "$sc/out" "$sc/tar.bad.zst" second 2>/dev/null \
+    && cmp -s "$sc/out/second" "$sc/want" && [[ ! -e "$sc/out/first" ]] || sc_why+=" unrelated-member"
+  [[ -z "$sc_why" ]] && pass "full and selective tar extraction verify the frames they read" \
+    || fail "full and selective tar extraction verify the frames they read" "$sc_why"
+  rm -rf "$sc"
+else
+  skip "tar streaming tails use each archive's own checksum offsets" "needs python3 and zstd"
+  skip "seek checksums survive empty, skippable and sizeless frames" "needs python3 and zstd"
+  skip "full and selective tar extraction verify the frames they read" "needs python3 and zstd"
+fi
+
 # ────────────────────────────────────────────────────────────
 section "A sparse map is a claim (v0.17.87 review)"
 
@@ -16044,12 +16150,12 @@ section "A sparse map is a claim (v0.17.87 review)"
 #   * segment lengths adding up to MORE than the member stores made the
 #     extractor read the next member's header and data as this file's content,
 #     and that next member was never extracted.
-# Hand-built old-GNU sparse headers; GNU tar's real archives in all four sparse
-# formats are covered by the extraction section.
+# Exercise OLDGNU and PAX 0.0, 0.1 and 1.0. A good member after a bad
+# map checks that rejection still consumes the payload and its padding.
 if command -v python3 >/dev/null 2>&1; then
   sm="$TMPDIR/sparsemap"; rm -rf "$sm"; mkdir -p "$sm"
   python3 - "$sm" <<'PYEOF_SM'
-import sys
+import io, sys, tarfile
 d = sys.argv[1]
 def hdr(name, size, typeflag=b'0', extra=None, magic=b'ustar\x0000'):
     h = bytearray(512); h[0:len(name)] = name
@@ -16072,26 +16178,66 @@ open(d + '/outside.tar', 'wb').write(hdr(b'sp.bin', 1, b'S', sp([(1024, 1)], 1),
 open(d + '/overrun.tar', 'wb').write(hdr(b'sp.bin', 1, b'S', sp([(0, 600)], 600), G) + pad(b'X')
                                      + hdr(b'next.txt', 6) + pad(b'SECRET') + end)
 open(d + '/valid.tar', 'wb').write(hdr(b'sp.bin', 1, b'S', sp([(1024, 1)], 2048), G) + pad(b'X') + end)
+for name, segs in [('overlap', [(0, 2), (1, 2)]), ('short', [(0, 2)])]:
+    open(d + '/' + name + '.tar', 'wb').write(hdr(b'sp.bin', 4, b'S', sp(segs, 6), G) + pad(b'ABCD') + end)
+def pax(name, fields, prefix=b''):
+    with tarfile.open(d + '/' + name + '.tar', 'w', format=tarfile.PAX_FORMAT) as t:
+        info = tarfile.TarInfo('sp.bin')
+        info.pax_headers = {'GNU.sparse.' + k: v for k, v in fields.items()}
+        data = pad(prefix) + b'ABCD'
+        info.size = len(data)
+        t.addfile(info, io.BytesIO(data))
+        info = tarfile.TarInfo('next.txt')
+        info.size = 6
+        t.addfile(info, io.BytesIO(b'SECRET'))
+v00 = dict(size='16', numblocks='1', offset='2', numbytes='4')
+v01 = dict(size='16', numblocks='1', map='2,4')
+v10 = dict(major='1', minor='0', realsize='16')
+for name, fields in [('valid00', v00), ('valid01', v01)]:
+    pax(name, fields)
+open(d + '/want', 'wb').write(b'\0\0ABCD' + bytes(10))
+pax('offset', dict(v00, offset='1x2'))
+pax('length', dict(v00, numbytes='4x'))
+pax('orphan', dict(size='16', numblocks='1', numbytes='4', offset='2'))
+pax('count00', dict(v00, numblocks='2'))
+pax('map', dict(v01, numblocks='2', map='2,4,x,3'))
+pax('odd', dict(v01, map='2,4,8'))
+pax('count01', dict(v01, numblocks='2'))
+pax('overflow', dict(v01, numblocks=str(2**64 + 1)))
+pax('badnum', v10, b'1\n1x2\n4\n')
+pax('size', dict(v10, realsize='16x'), b'1\n2\n4\n')
+pax('offrange', dict(v10, realsize=str(2**63)), b'1\n2\n4\n')
 PYEOF_SM
   sm_why=""
-  for n in outside overrun valid; do
+  for n in outside overrun overlap short valid valid00 valid01 offset length orphan count00 \
+           map odd count01 overflow badnum size offrange; do
     "$GZSTD" --cpu-only -q -f "$sm/$n.tar" -o "$sm/$n.tar.zst" 2>/dev/null
     mkdir -p "$sm/x.$n"
+    printf KEEP > "$sm/x.$n/sp.bin"
     rc=0;  "$GZSTD" -d --tar -q "$sm/$n.tar.zst" -C "$sm/x.$n" 2>/dev/null || rc=$?
     rct=0; "$GZSTD" -t --tar -q "$sm/$n.tar.zst" 2>/dev/null || rct=$?
     if [[ $n == valid ]]; then
       [[ $rc -eq 0 && $rct -eq 0 && $(stat -c %s "$sm/x.$n/sp.bin" 2>/dev/null) -eq 2048 \
          && "$(tail -c +1025 "$sm/x.$n/sp.bin" | head -c 1)" == "X" ]] \
         || sm_why+=" [a VALID sparse member was refused or misplaced: -d $rc, -t $rct]"
+    elif [[ $n == valid00 || $n == valid01 ]]; then
+      [[ $rc -eq 0 && $rct -eq 0 ]] && cmp -s "$sm/want" "$sm/x.$n/sp.bin" \
+        || sm_why+=" [$n: valid PAX map rejected or misplaced]"
     else
       [[ $rc -eq 4 ]]  || sm_why+=" [$n: -d exit $rc, want 4]"
       [[ $rct -eq 4 ]] || sm_why+=" [$n: -t exit $rct, want 4]"
+      printf KEEP | cmp -s - "$sm/x.$n/sp.bin" || sm_why+=" [$n: existing destination lost]"
+      # Bound even a broken -O that tries to emit a 2^63-byte hole.
+      "$GZSTD" -d --tar -q -O "$sm/$n.tar.zst" 2>/dev/null | head -c 32 >"$sm/cat"
+      sm_cat_rc=${PIPESTATUS[0]}
+      [[ $sm_cat_rc -eq 4 ]] || sm_why+=" [$n: -O exit $sm_cat_rc, want 4]"
+    fi
+    if [[ $n != outside && $n != overlap && $n != short && $n != valid ]]; then
+      printf SECRET | cmp -s - "$sm/x.$n/next.txt" || sm_why+=" [$n: lost following member]"
     fi
   done
   grep -aq "next.txt" "$sm/x.overrun/sp.bin" 2>/dev/null \
     && sm_why+=" [overrun: the next member's header was written into the file]"
-  [[ "$(cat "$sm/x.overrun/next.txt" 2>/dev/null)" == "SECRET" ]] \
-    || sm_why+=" [overrun: the member after the bad one was not extracted]"
   [[ -z "$sm_why" ]] && pass "a sparse map that would lose or steal data is refused" \
     || fail "a sparse map that would lose or steal data is refused" "$sm_why"
   rm -rf "$sm"
@@ -23209,6 +23355,77 @@ else
     pass "a duplicate member's LAST entry wins over a deferred hardlink"
   fi
 
+  # v0.19.6: the target, not the hardlink, is replaced by tar -r.
+  HL="$DUP/links"; mkdir -p "$HL/src" "$HL/out" "$HL/self" "$HL/only"
+  if (cd "$HL/src" && printf OLD > t && ln t f && tar -cf ../links.tar t f \
+        && rm t && printf NEW > t && tar -rf ../links.tar t) 2>/dev/null \
+     && "$GZSTD" --cpu-only -q "$HL/links.tar" -o "$HL/links.zst" 2>/dev/null \
+     && "$GZSTD" --cpu-only -q -d --tar -C "$HL/out" "$HL/links.zst" 2>/dev/null \
+     && cmp -s "$HL/src/f" "$HL/out/f" && cmp -s "$HL/src/t" "$HL/out/t" \
+     && [[ ! "$HL/out/f" -ef "$HL/out/t" ]]; then
+    pass "a hardlink keeps the target's bytes at its position in the archive"
+  else fail "hardlink before target replacement" "expected separate OLD and NEW files"; fi
+
+  # Park an unrelated writer before creation. The parser must still cross
+  # the replacement of t and finish both links before we release that writer.
+  HP="$HL/progress"; mkdir -p "$HP/src" "$HP/out"
+  hp_gated=0; hp_rc=0
+  if (cd "$HP/src" && printf WAIT > hold && printf OLD > t && ln t f \
+        && tar -cf ../pairs.tar hold t f && rm t && printf NEW > t && ln t q \
+        && tar -rf ../pairs.tar t q) 2>/dev/null \
+     && "$GZSTD" --cpu-only -q "$HP/pairs.tar" -o "$HP/pairs.zst" 2>/dev/null \
+     && mkfifo "$HP/writer" "$HP/linked"; then
+    GZSTD_DEBUG_EXTRACT_WRITER_MEMBER=hold GZSTD_DEBUG_EXTRACT_WRITER_GATE="$HP/writer" \
+    GZSTD_DEBUG_EXTRACT_LINK_MEMBER=q GZSTD_DEBUG_EXTRACT_LINK_GATE="$HP/linked" \
+      timeout --foreground -k 5 30 "$GZSTD" -q --cpu-only --write-threads 3 -d --tar \
+        -C "$HP/out" "$HP/pairs.zst" >"$HP/log" 2>&1 &
+    hp_pid=$!
+    timeout 15 bash -c '
+      exec 8>"$1/writer" || exit 1
+      exec 9>"$1/linked" || exit 1
+      [[ ! -e "$1/out/hold" && "$1/out/t" -ef "$1/out/q" && ! "$1/out/t" -ef "$1/out/f" ]] \
+        && cmp -s "$1/src/t" "$1/out/t" && cmp -s "$1/src/f" "$1/out/f" || exit 1
+      printf L >&9 && printf W >&8
+    ' bash "$HP" && hp_gated=1
+    wait "$hp_pid" || hp_rc=$?
+  fi
+  if [[ $hp_gated == 1 && $hp_rc == 0 ]] && diff -r "$HP/src" "$HP/out" >/dev/null; then
+    pass "hardlink pairs and target replacement progress past an unrelated held writer"
+  else fail "hardlink progress" "gated=$hp_gated exit=$hp_rc or wrong bytes"; fi
+
+  HM="$HL/masked"; mkdir -p "$HM/src" "$HM/out"; printf OLD > "$HM/out/f"
+  if (cd "$HM/src" && printf targ > t && ln t f && tar -cf ../masked.tar t f) 2>/dev/null \
+     && "$GZSTD" -q --cpu-only "$HM/masked.tar" -o "$HM/masked.zst" 2>/dev/null \
+     && (umask 0177; "$GZSTD" -q --cpu-only -d --tar -C "$HM/out" "$HM/masked.zst") 2>/dev/null \
+     && [[ "$HM/out/t" -ef "$HM/out/f" ]] && cmp -s "$HM/src/t" "$HM/out/f" \
+     && ! compgen -G "$HM/out/.gzstd-q.*" >/dev/null; then
+    pass "hardlink replacement under umask 0177"
+  else fail "hardlink replacement under umask 0177" "wrong inode, bytes or staging cleanup"; fi
+
+  # With nlink > 1, gzstd itself emits ./f as a link to f. A missing
+  # target on selective extraction must also leave the old destination alone.
+  printf KEEP > "$HL/only/f"
+  run_test "$GZSTD" --cpu-only -q -d --tar -C "$HL/only" "$HL/links.zst" f 2>/dev/null
+  if [[ $LAST_RC -eq 1 && $(cat "$HL/only/f" 2>/dev/null) == KEEP ]] \
+     && ln "$HL/src/f" "$HL/src/other" \
+     && "$GZSTD" --cpu-only -q --tar -C "$HL/src" f ./f -o "$HL/self.zst" 2>/dev/null \
+     && "$GZSTD" --cpu-only -q -d --tar -C "$HL/self" "$HL/self.zst" 2>/dev/null \
+     && cmp -s "$HL/src/f" "$HL/self/f"; then
+    pass "self-links and missing targets preserve the destination"
+  else fail "hardlink replacement" "self-link lost data or missing target replaced f (exit $LAST_RC)"; fi
+
+  # GNU -G populates the timestamp at the offset used for the ustar prefix.
+  if tar --format=gnu --incremental -cf "$HL/inc.tar" -C "$HL/src" t 2>/dev/null; then
+    mkdir "$HL/inc"
+    if "$GZSTD" --cpu-only -q "$HL/inc.tar" -o "$HL/inc.zst" 2>/dev/null \
+       && "$GZSTD" --cpu-only -q -l --tar "$HL/inc.zst" t >"$HL/list" 2>/dev/null \
+       && grep -q ' t$' "$HL/list" \
+       && "$GZSTD" --cpu-only -q -d --tar -C "$HL/inc" "$HL/inc.zst" t 2>/dev/null \
+       && cmp -s "$HL/src/t" "$HL/inc/t"; then
+      pass "GNU incremental timestamps do not become path prefixes"
+    else fail "GNU incremental header" "wrong listing or extraction of t"; fi
+  else skip "GNU incremental header" "tar lacks --incremental"; fi
+
   rm -rf "$DUP/d" "$DUP/dref" "$DUP/dout"; mkdir -p "$DUP/d/sub"
   chmod 700 "$DUP/d/sub"; tar -cf "$DUP/dir.tar" -C "$DUP/d" sub 2>/dev/null
   chmod 755 "$DUP/d/sub"; tar -rf "$DUP/dir.tar" -C "$DUP/d" sub 2>/dev/null
@@ -23238,7 +23455,7 @@ else
   # rendezvous make that interleaving exact rather than hoping the scheduler hits
   # it: the first parks OLD after it is claimed; the second proves the parser saw
   # OLD outstanding when it reached NEW; the third sits in the CV predicate and
-  # proves it saw q_active_ nonzero (not merely an empty queue) immediately before
+  # proves it saw the earlier claim still pending even after the pop, just before
   # sleeping.  Only then is OLD released.  Removing or bypassing that wait makes
   # the third handshake time out, so final-byte luck cannot turn the regression
   # into a pass.
@@ -23354,7 +23571,7 @@ else
   # GNU sparse members are restored synchronously by the parser, not by the
   # writer pool, but create_file()/ftruncate() still mutate the same destination.
   # Park an older ordinary writer, then require the duplicate barrier to be
-  # reached with q_active_ nonzero before the newer sparse member can replace it.
+  # reached with the old claim still live before the sparse member can replace it.
   # The three FIFO handshakes make the ordering exact; final-byte parity is checked
   # against tar.
   DUPS="$DUP/sparse-race"; mkdir -p "$DUPS/src" "$DUPS/out" "$DUPS/ref"
@@ -24646,12 +24863,18 @@ else
     pass "member filter and Not-found work via index"
   else fail "index member filter" "differs or rc=$rc"; fi
 
-  # 4. A damaged trailer falls back to the decompress walk silently.
-  cp "$IX/wi.tar.zst" "$IX/tr.tar.zst"; truncate -s -10 "$IX/tr.tar.zst"
-  if diff <("$GZSTD" -l --cpu-only --tar "$IX/tr.tar.zst" 2>/dev/null) \
-          <("$GZSTD" -l --cpu-only --tar "$IX/wo.tar.zst" 2>/dev/null) >/dev/null 2>&1; then
-    pass "damaged trailer falls back to the walk"
-  else fail "index fallback" "listing differs"; fi
+  # 4. A complete trailer with unusable footer magic falls back to the walk.
+  # Physical truncation is fatal. diff on process substitutions hid both exits.
+  cp "$IX/wi.tar.zst" "$IX/tr.tar.zst"
+  printf '\0' | dd of="$IX/tr.tar.zst" bs=1 seek=$(( $(stat -c%s "$IX/tr.tar.zst") - 1 )) conv=notrunc 2>/dev/null
+  head -c -10 "$IX/wi.tar.zst" > "$IX/clipped.tar.zst"
+  run_test "$GZSTD" -l --cpu-only --tar "$IX/clipped.tar.zst" >/dev/null 2>&1
+  if [[ $LAST_RC -eq 4 ]] \
+     && "$GZSTD" -l --cpu-only --tar "$IX/tr.tar.zst" >"$IX/fallback" 2>/dev/null \
+     && "$GZSTD" -l --cpu-only --tar "$IX/wo.tar.zst" >"$IX/walk" 2>/dev/null \
+     && [[ -s "$IX/walk" ]] && cmp -s "$IX/fallback" "$IX/walk"; then
+    pass "listing walks an unusable index and rejects a clipped trailer"
+  else fail "index fallback" "listing differs or clipped exit $LAST_RC"; fi
 
   # 5. --no-index really omits it (zstd -l reports no skippable frame).
   sk=$(zstd -l "$IX/wo.tar.zst" 2>/dev/null | awk 'NR==2{print $2}')
@@ -25336,7 +25559,7 @@ else
   #     Two readers tolerated <=8 trailing bytes as "padding"; a third accepted an
   #     empty file outright.  Deterministic, and it needed fixes in all three.
   #     A truncated trailing SKIPPABLE frame is deliberately NOT covered here: it
-  #     carries no user data and must still fall back (see "damaged trailer").
+  #     is covered separately by the member index and trailer policy cells.
   "$GZSTD" -q -f -o "$TMPDIR/tf.zst" "$TMPDIR/medium.txt" 2>/dev/null
   cp "$TMPDIR/tf.zst" "$TMPDIR/tf_magic.zst"
   printf '\x28\xb5\x2f\xfd' >> "$TMPDIR/tf_magic.zst"
