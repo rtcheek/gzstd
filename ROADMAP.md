@@ -2114,6 +2114,9 @@ before any batch ran". That number was taken after every frame had been pushed, 
 queue while workers drain it, so batches ran during most of it. Split, on a 3072-frame archive verified 0% cached: the
 6,144 metadata preads take **0.29 s**, then 5.8–6.0 s is queue backpressure. Parallel or coalesced reads would save
 ~0.2 s on a 20–50 s run — not worth touching the table-validation path for. The report now prints both numbers.
+**Reversed on a hard drive (v0.19.8):** from a 5400 rpm laptop drive the same pass was 15,922 preads in 50.36 s, every
+one before the first frame was queued, with the meter at 0 B. The producer now reads frame 0 only, and each worker checks
+the headers of the frames it reads whole (`--keep-going` and `--gds-only` keep the pass). The 0.29 s above was on NVMe.
 
 **CLOSED (2026-09-16, server) — ordinary buffered decompress stalls on the Gen3 workstation: hardware.** They did not
 reproduce on the server: 40 cold interleaved runs on a 12 GiB entropy-coded archive, every one within 5% of its arm, 20 of

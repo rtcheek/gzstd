@@ -1,12 +1,65 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.7
+**Covers:** v0.9.50 → v0.19.8
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
 - **Workstation 2 (from v0.18.36):** 61 GiB RAM, 16-core / 32-thread CPU, 1× NVIDIA RTX 5090 (32 GiB VRAM, PCIe Gen5), Gen4 NVMe ~5.9 GiB/s O_DIRECT read
+- **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.8 — GPU waits sleep, a staged compress uses its cards, a staged decode reads a hard drive in order
+
+A thread waiting on a GPU spun a CPU core.  CUDA spin-waits by default whenever
+a process holds fewer contexts than the host has CPUs, which is every gzstd
+run.  Each context now sets blocking sync, so a waiting thread sleeps.  Four
+GTX 1080 Ti compressing 20 GiB at -19 spent 9 minutes of CPU in a 69 s run,
+now 1.5 minutes, in the same wall time.  One H100: -19 8.0 -> 4.9 s of CPU,
+--ultra 6.5 -> 2.6 s, -d 0.38 -> 0.19 s.  Output is byte-identical.
+
+- **A --direct-stage compress from -4 counts its cards** as --gpu-only does,
+  since the cards' parse sets its pace: four GTX 1080 Ti took 268 s for
+  20 GiB at -19 on the one card it used to start, and 70 s on four.  A --tar
+  compress takes two cards to -15 and every card from -16.  -d, -t and -3 and
+  below keep one card (two were slower at -3).  -v names the count;
+  --gpu-devices sets it.
+- **A staged decode from a spinning disk reads one frame at a time, in order.**
+  It had eight reads in flight at eight offsets.  With one, the read-ahead and
+  the worker still alternated: a worker reads the frames of its batch the
+  read-ahead has not reached, while the read-ahead goes on to the next batch's.
+  Now the read-ahead holds off while a worker places a batch.  On a 5400 rpm
+  laptop drive, 108 GiB: reads summed 2,150 s in a 1,147 s run before, 1,024 s
+  in 1,086 s after, the drive's own rate.  --read-threads 1 selects the same.
+  One read pins one staging lane of a frame's size, not eight: 98 MiB less
+  host memory for an archive of 14 MiB frames.
+- **No minute of frozen meters before that decode starts.**  The producer read
+  every frame's header and trailer before queuing any (15,922 reads, 50 s on
+  that drive), then the card waited for a whole first batch (156 frames,
+  2.4 GiB).  Now the producer reads frame 0 only and each worker checks the
+  headers of the frames it reads whole, before its batch decodes.  A lying
+  seek table still exits 4, at its frame, as the extent check already did.
+  --keep-going and --gds-only keep the pass up front.  With one read in flight
+  the first batches start at 4 frames and double.  On that drive the producer
+  now makes 2 reads, the seek table and frame 0, in 0.00 s, and the 108 GiB decode takes 1,031 s, the
+  drive reading for 1,020 of them.
+- **The CPU rescue checks a staged frame's header too**, since a frame a GPU
+  took and failed before placing now reaches it unchecked.  Without that, a
+  header declaring less than the table would decode short at exit 0 there.
+- **A batch read from a slow drive is no longer retired as wedged.**  A -d
+  batch has 60 s from being taken to its launch before the stuck-GPU reclaimer
+  takes it, and under --direct-stage that window holds the batch's reads:
+  156 frames of ~14 MiB are 2.2 GiB, over 60 s below 37 MiB/s (a USB 2 drive).
+  The window now runs from the last frame placed, by the slowest read thread
+  still placing, so a thread that hangs is still caught while its siblings
+  read on.
+- -v: `[GDS] verify reads` sums every read, the read-ahead's and the
+  workers'; it said "across 1 reader" over 2,150 s of reads in a 1,094 s run.
+  The reader verdict names compress or decompress workers by mode.
+
+Nine new regression cells, in the default run: the header checks in the
+workers and in the CPU rescue, one read in flight, a slow drive, and a stalled
+read thread.  Each was checked against a build without the check it holds.
 
 ## v0.19.7 — Repeated GNU sparse PAX records
 

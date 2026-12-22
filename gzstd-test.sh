@@ -681,8 +681,10 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=672
-$EXTENSIVE && EXPECTED_TESTS=1043
+EXPECTED_TESTS=681
+$EXTENSIVE && EXPECTED_TESTS=1052
+# v0.19.8: +9 GPU cells in both modes, in the default run: the staged decode's
+# headers in the workers, one read in flight and the per-lane prep deadline.
 # v0.19.7: +1 in both modes for repeated GNU sparse PAX records.
 # v0.19.6: +8 in both modes, independent of GPU and GDS availability.
 # Three seek checksum cells, four hardlink cells and one OLDGNU name cell.
@@ -1186,8 +1188,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=228   # + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=319   # + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=237   # + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=328   # + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -18740,6 +18742,255 @@ else
 fi
 
 fi  # $EXTENSIVE (decompress tail-aware GPU intake + --direct-stage decompress, compression and --tar: moved to -e in v0.18.7 -- stable, untouched, and slow)
+
+
+# ────────────────────────────────────────────────────────────
+section "--direct-stage decode: headers in the workers, one read in flight (v0.19.8)"
+
+# THE PRODUCER READS FRAME 0'S HEADER ONLY (v0.19.8).  It used to pread every
+# frame's header before queueing any: 15,922 preads in 50.36 s from a 5400 rpm
+# laptop drive, with the meter at 0 B the whole time.  Now each worker checks the
+# headers of the frames it reads whole, before its batch decodes -- a zstd frame
+# where the entry starts, -M's window, the declared size against the seek table,
+# and the checksum from the frame's trailer -- and the CPU rescue checks a frame
+# that no worker placed.  --keep-going and --gds-only still check everything up front.
+# A lying table must still exit 4 at its frame, so each lie below is in frame 1,
+# where only the workers and the rescue look.
+#
+# ONE READ IN FLIGHT (fan-out 1: a rotational archive, or --read-threads 1).  The
+# read-ahead stands aside while a batch is placed, so the worker's own reads run
+# in file order, and the first batches start at 4 frames and double.
+#
+# THE PREP DEADLINE runs from the last frame placed, kept per read lane.  A batch
+# read slowly keeps its card, and a lane that stalls is still reclaimed while its
+# sibling reads on.  The read-delay and stall hooks make both deterministic.
+#
+# The fixtures are base64 text, which the GPUs take (random bytes go to the
+# CPUs).  The zstd CLI writes the frames, since only it can write one without its
+# size, and the seek table is built here.  Each cell was checked against a build
+# without the check it holds.
+if has_gpu 2>/dev/null && command -v zstd >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  dsh="$TMPDIR/dstage-hdr"; rm -rf "$dsh"; mkdir -p "$dsh"
+  dsh_out="$dsh/out"; dsh_log="$dsh/log"
+  ( set +o pipefail
+    for p in a:65536 b:30001 c:5000 d:300000 big:4194304; do
+      head -c $(( ${p#*:} * 3 / 4 + 4096 )) /dev/urandom | base64 -w0 | head -c "${p#*:}" > "$dsh/${p%%:*}"
+    done )
+  for p in a b c d big; do zstd -q -f -c "$dsh/$p" > "$dsh/$p.f"; done
+  zstd -q -f --no-content-size -c < "$dsh/b" > "$dsh/b.nofcs"
+  # Frame 1's checksum (its last byte) with one bit flipped.
+  python3 -c "import sys; d = bytearray(open(sys.argv[1], 'rb').read()); d[-1] ^= 1; open(sys.argv[2], 'wb').write(d)" \
+    "$dsh/b.f" "$dsh/b.bad"
+  # dsh_mk OUT ENTRY...: the frames back to back, then a seek table of their entries.
+  # ENTRY is FRAMEFILE[:CLAIMED] (CLAIMED defaults to the size of FRAMEFILE less its
+  # extension), or skip:LEN:CLAIMED for a skippable frame where a frame should be.
+  # Run from $dsh, so no path holds a colon.
+  dsh_mk() {
+    ( cd "$dsh" && python3 - "$@" <<'DSHPY'
+import os, struct, sys
+out, body, ents = sys.argv[1], b'', []
+for spec in sys.argv[2:]:
+    f = spec.split(':')
+    if f[0] == 'skip':
+        n = int(f[1]); fr = struct.pack('<II', 0x184D2A50, n - 8) + bytes(n - 8); claimed = int(f[2])
+    else:
+        fr = open(f[0], 'rb').read()
+        claimed = int(f[1]) if len(f) > 1 else os.path.getsize(f[0].rsplit('.', 1)[0])
+    body += fr; ents.append((len(fr), claimed))
+pay = b''.join(struct.pack('<II', c, u) for c, u in ents) + struct.pack('<IBI', len(ents), 0, 0x8F92EAB1)
+open(out, 'wb').write(body + struct.pack('<II', 0x184D2A5E, len(pay)) + pay)
+DSHPY
+    )
+  }
+  dsh_mk honest.zst  a.f b.f c.f d.f
+  dsh_mk badck.zst   a.f b.bad c.f d.f
+  dsh_mk size.zst    a.f b.f:65536 c.f d.f
+  dsh_mk skip.zst    a.f skip:1040:30001 c.f d.f
+  dsh_mk nofcs.zst   a.f b.nofcs c.f d.f
+  dsh_mk nofcs0.zst  b.nofcs a.f c.f d.f
+  dsh_mk window.zst  a.f big.f
+  cat "$dsh/a" "$dsh/b" "$dsh/c" "$dsh/d" > "$dsh/want.abcd"
+  cat "$dsh/b" "$dsh/a" "$dsh/c" "$dsh/d" > "$dsh/want.bacd"
+  cat "$dsh/a" "$dsh/big" > "$dsh/want.window"
+  # dsh_run ARGS...: under a timeout, stderr to $dsh_log; the exit lands in dsh_rc.
+  dsh_run() { dsh_rc=0; timeout --foreground -k 10 120 "$@" 2>"$dsh_log" || dsh_rc=$?; }
+  # The meter shares lines with the log, so split on \r before matching.
+  dsh_has() { tr '\r' '\n' < "$dsh_log" | grepq -a -- "$1"; }
+  dsh_preads() {
+    tr '\r' '\n' < "$dsh_log" | grep -a -o '\[GDS\] producer: [0-9]* frames, [0-9]* metadata preads' \
+      | head -1 | awk '{print $5}'
+  }
+  dsh_size_why="claims frame 1 decodes to 65536 bytes but the frame itself declares 30001"
+
+  # 1. Up front, the producer reads the seek table and frame 0's header, nothing more.
+  why=""
+  dsh_run "$GZSTD" -d --direct-stage -v -f "$dsh/honest.zst" -o "$dsh_out"
+  dsh_n=$(dsh_preads)
+  [[ $dsh_rc -eq 0 ]] || why+=" [exit $dsh_rc]"
+  files_match "$dsh/want.abcd" "$dsh_out" || why+=" [output differs]"
+  [[ "$dsh_n" == 2 ]] || why+=" [producer preads '${dsh_n:-no line}', want 2: the seek table and frame 0]"
+  dsh_has "the workers check the other frames' headers" || why+=" [no hand-off to the workers announced]"
+  dsh_run "$GZSTD" -d --direct-stage --keep-going -v -f "$dsh/honest.zst" -o "$dsh_out"
+  dsh_n=$(dsh_preads)
+  [[ $dsh_rc -eq 0 ]] || why+=" [--keep-going: exit $dsh_rc]"
+  [[ -n "$dsh_n" ]] && (( dsh_n > 2 )) || why+=" [--keep-going: producer preads '${dsh_n:-no line}', want every frame's]"
+  ! dsh_has "the workers check the other frames' headers" || why+=" [--keep-going left headers to the workers]"
+  if [[ -z "$why" ]]; then
+    pass "--direct-stage reads only frame 0's header before its first batch; --keep-going reads them all"
+  else
+    fail "--direct-stage reads only frame 0's header before its first batch; --keep-going reads them all" "$why"
+  fi
+
+  # 2. A later frame that declares another size than its entry: exit 4, named.
+  why=""
+  dsh_run "$GZSTD" -d --direct-stage -f "$dsh/size.zst" -o "$dsh_out"
+  [[ $dsh_rc -eq 4 ]] || why+=" [exit $dsh_rc, want 4]"
+  dsh_has "$dsh_size_why" || why+=" [the size the table claims is not named]"
+  dsh_run "$GZSTD" -d --direct-stage --keep-going -f "$dsh/size.zst" -o "$dsh_out"
+  [[ $dsh_rc -eq 0 ]] || why+=" [--keep-going: exit $dsh_rc]"
+  files_match "$dsh/want.abcd" "$dsh_out" || why+=" [--keep-going: output differs]"
+  if [[ -z "$why" ]]; then
+    pass "--direct-stage: a later frame declaring another size than its seek-table entry exits 4"
+  else
+    fail "--direct-stage: a later frame declaring another size than its seek-table entry exits 4" "$why"
+  fi
+
+  # 3. An entry over a skippable frame, or a later frame that declares no size: exit 4.
+  # Frame 0 without a size stands the archive down to the ordinary reader instead.
+  why=""
+  dsh_run "$GZSTD" -d --direct-stage -f "$dsh/skip.zst" -o "$dsh_out"
+  [[ $dsh_rc -eq 4 ]] || why+=" [skippable: exit $dsh_rc, want 4]"
+  dsh_has "puts frame 1 at offset [0-9]*, where there is no zstd frame" || why+=" [skippable: not named]"
+  dsh_run "$GZSTD" -d --direct-stage -f "$dsh/nofcs.zst" -o "$dsh_out"
+  [[ $dsh_rc -eq 4 ]] || why+=" [no size: exit $dsh_rc, want 4]"
+  dsh_has "frame 1 of this archive does not declare its decoded size, though frame 0 does" \
+    || why+=" [no size: not named]"
+  dsh_run "$GZSTD" -d --direct-stage -f "$dsh/nofcs0.zst" -o "$dsh_out"
+  [[ $dsh_rc -eq 0 ]] || why+=" [frame 0 without a size: exit $dsh_rc]"
+  files_match "$dsh/want.bacd" "$dsh_out" || why+=" [frame 0 without a size: output differs]"
+  if [[ -z "$why" ]]; then
+    pass "--direct-stage: a skippable frame, or a later frame without its size, exits 4"
+  else
+    fail "--direct-stage: a skippable frame, or a later frame without its size, exits 4" "$why"
+  fi
+
+  # 4. The worker takes each later frame's checksum from its trailer: -t catches a bad one.
+  why=""
+  dsh_run "$GZSTD" -t --direct-stage "$dsh/badck.zst"
+  [[ $dsh_rc -eq 4 ]] || why+=" [bad checksum: exit $dsh_rc, want 4]"
+  dsh_run "$GZSTD" -t --direct-stage "$dsh/honest.zst"
+  [[ $dsh_rc -eq 0 ]] || why+=" [intact: exit $dsh_rc]"
+  if [[ -z "$why" ]]; then
+    pass "--direct-stage -t checks each later frame against its own checksum"
+  else
+    fail "--direct-stage -t checks each later frame against its own checksum" "$why"
+  fi
+
+  # 5. -M holds every frame's window, not only frame 0's.
+  why=""
+  dsh_run "$GZSTD" -d --direct-stage -M1MB -f "$dsh/window.zst" -o "$dsh_out"
+  [[ $dsh_rc -eq 1 ]] || why+=" [-M1MB: exit $dsh_rc, want 1]"
+  # The window is the zstd CLI's choice (2 MiB at its level 3 for 1.5 and 1.6), so no number.
+  dsh_has "frame requires too much memory for decoding: its window is [0-9]* bytes" || why+=" [-M1MB: not named]"
+  dsh_run "$GZSTD" -d --direct-stage -M8MB -f "$dsh/window.zst" -o "$dsh_out"
+  [[ $dsh_rc -eq 0 ]] || why+=" [-M8MB: exit $dsh_rc]"
+  files_match "$dsh/want.window" "$dsh_out" || why+=" [-M8MB: output differs]"
+  if [[ -z "$why" ]]; then
+    pass "--direct-stage holds a later frame's window to -M"
+  else
+    fail "--direct-stage holds a later frame's window to -M" "$why"
+  fi
+
+  # 6. A frame whose read fails before any worker places it reaches the CPU rescue
+  # unchecked: the rescue checks its header.  Read-ahead off, so the worker reads it.
+  why=""
+  dsh_run env GZSTD_DEBUG_DSTAGE_AHEAD=0 GZSTD_DEBUG_DSTAGE_FAIL_FRAME=1 \
+    "$GZSTD" -d --direct-stage -v -f "$dsh/size.zst" -o "$dsh_out"
+  [[ $dsh_rc -eq 4 ]] || why+=" [exit $dsh_rc, want 4]"
+  dsh_has "--direct-stage: pread" || why+=" [frame 1's read did not fail]"
+  dsh_has "$dsh_size_why" || why+=" [the size the table claims is not named]"
+  dsh_run env GZSTD_DEBUG_DSTAGE_AHEAD=0 GZSTD_DEBUG_DSTAGE_FAIL_FRAME=1 \
+    "$GZSTD" -d --direct-stage -v -f "$dsh/honest.zst" -o "$dsh_out"
+  [[ $dsh_rc -eq 0 ]] || why+=" [intact: exit $dsh_rc]"
+  files_match "$dsh/want.abcd" "$dsh_out" || why+=" [intact: output differs]"
+  if [[ -z "$why" ]]; then
+    pass "--direct-stage: the CPU rescue checks the header of a frame no worker placed"
+  else
+    fail "--direct-stage: the CPU rescue checks the header of a frame no worker placed" "$why"
+  fi
+
+  # 7-9 read 21 frames of 1 MiB (20 MiB + 12,345 bytes, so the last is short).
+  dsh_src="$dsh/src21"; dsh_zst="$dsh/src21.zst"
+  ( set +o pipefail
+    head -c $((16*1048576)) /dev/urandom | base64 -w0 | head -c $((20*1048576 + 12345)) > "$dsh_src" )
+  "$GZSTD" -q -f --cpu-only --chunk-size=1 "$dsh_src" -o "$dsh_zst" 2>/dev/null
+  dsh_staged() {
+    tr '\r' '\n' < "$dsh_log" | grep -a -o '\[DSTAGE\] [0-9]* frames, [0-9]* bytes' | head -1 | awk '{print $2}'
+  }
+
+  # 7. One read in flight: placement holds the read-ahead off, and the batches ramp.
+  why=""
+  dsh_run "$GZSTD" -d --direct-stage --read-threads 1 -v -f "$dsh_zst" -o "$dsh_out"
+  [[ $dsh_rc -eq 0 ]] || why+=" [exit $dsh_rc]"
+  files_match "$dsh_src" "$dsh_out" || why+=" [output differs]"
+  [[ "$(dsh_staged)" == 21 ]] || why+=" [staged '$(dsh_staged)' frames, want 21]"
+  dsh_has "one read in flight: the read-ahead held off while [1-9][0-9]* batch" \
+    || why+=" [the read-ahead was never held off]"
+  dsh_has "first batches double from 4 frames" || why+=" [no first-batch ramp]"
+  if [[ -z "$why" ]]; then
+    pass "--direct-stage with one read in flight holds the read-ahead while a batch is placed"
+  else
+    fail "--direct-stage with one read in flight holds the read-ahead while a batch is placed" "$why"
+  fi
+
+  # 8. A slow drive: 20 frames at 150 ms a read are 3 s of placement, past a 2 s
+  # deadline counted from the batch's start, but each frame placed restarts it.
+  why=""
+  dsh_run env GZSTD_DEBUG_DSTAGE_AHEAD=0 GZSTD_DEBUG_DSTAGE_READ_DELAY_MS=150 GZSTD_DEBUG_GPU_PREP_SEC=2 \
+    "$GZSTD" -d --direct-stage --read-threads 1 --gpu-batch 20 -v -f "$dsh_zst" -o "$dsh_out"
+  [[ $dsh_rc -eq 0 ]] || why+=" [exit $dsh_rc]"
+  files_match "$dsh_src" "$dsh_out" || why+=" [output differs]"
+  [[ "$(dsh_staged)" == 21 ]] || why+=" [staged '$(dsh_staged)' frames, want 21]"
+  ! dsh_has "batch wedged" || why+=" [reclaimed while reading: $(tr '\r' '\n' < "$dsh_log" | grep -a -o 'batch wedged.*limit [0-9.]* s' | head -1)]"
+  if [[ -z "$why" ]]; then
+    pass "--direct-stage: a batch read from a slow drive keeps its card"
+  else
+    fail "--direct-stage: a batch read from a slow drive keeps its card" "$why"
+  fi
+
+  # 9. Two read lanes; the first frame placed stalls its lane for 5 s while the other
+  # lane reads its half at 500 ms a frame.  A deadline from the latest frame placed
+  # by any lane waits on the healthy one and never fires; one from each lane's own
+  # latest frame takes the batch at about 2 s.  The CPUs finish it.
+  why=""
+  dsh_run env GZSTD_DEBUG_DSTAGE_AHEAD=0 GZSTD_DEBUG_DSTAGE_READ_DELAY_MS=500 GZSTD_DEBUG_GPU_PREP_SEC=2 \
+    GZSTD_DEBUG_DECOMP_STALL=-1:5:upload \
+    "$GZSTD" -d --direct-stage --read-threads 2 --gpu-batch 20 -v -f "$dsh_zst" -o "$dsh_out"
+  [[ $dsh_rc -eq 0 ]] || why+=" [exit $dsh_rc]"
+  files_match "$dsh_src" "$dsh_out" || why+=" [output differs]"
+  dsh_has "sleeping 5 s in its batch's upload" || why+=" [no lane stalled]"
+  dsh_has "batch wedged .* before its launch" || why+=" [the stalled lane's batch was not reclaimed]"
+  if [[ -z "$why" ]]; then
+    pass "--direct-stage: a read lane that stalls is reclaimed while its sibling still reads"
+  else
+    fail "--direct-stage: a read lane that stalls is reclaimed while its sibling still reads" "$why"
+  fi
+  rm -rf "$dsh"
+else
+  dsh_no="no GPU"
+  has_gpu 2>/dev/null && dsh_no="no zstd CLI or python3"
+  for c in "--direct-stage reads only frame 0's header before its first batch; --keep-going reads them all" \
+           "--direct-stage: a later frame declaring another size than its seek-table entry exits 4" \
+           "--direct-stage: a skippable frame, or a later frame without its size, exits 4" \
+           "--direct-stage -t checks each later frame against its own checksum" \
+           "--direct-stage holds a later frame's window to -M" \
+           "--direct-stage: the CPU rescue checks the header of a frame no worker placed" \
+           "--direct-stage with one read in flight holds the read-ahead while a batch is placed" \
+           "--direct-stage: a batch read from a slow drive keeps its card" \
+           "--direct-stage: a read lane that stalls is reclaimed while its sibling still reads"; do
+    skip "$c" "$dsh_no"
+  done
+fi
 
 
 section "Sliding-window compression"

@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.7";
+static constexpr const char * GZSTD_VERSION = "0.19.8";
 //
 // Architecture overview:
 //
@@ -1302,6 +1302,14 @@ static std::atomic<uint64_t> g_gdsd_writes{0};
 // they are 17 s of 26 s, and the same change is worth 15%.  A read-side idea
 // cannot be judged on a corpus where reads are 7% of the work.
 static const int GDS_READ_FANOUT = 8;
+// ...AND ONE ON A SPINNING DISK (v0.19.8), as the ordinary O_DIRECT reader already
+// takes there (gz_direct_read_streams): eight reads in flight at eight offsets
+// make the heads seek between them.  MEASURED, a 2.5" 5400 rpm laptop drive that
+// dd reads at 116 MB/s, -d --direct-stage of a 108 GiB archive of 14 MiB frames:
+// 97 MiB/s (101.9 MB/s) at eight -- 12% under the drive -- with each read taking
+// 2.15 s.  The staged decode's fan-out for the current archive, set where its
+// read-ahead starts; --read-threads sets it, as it sets the reader count elsewhere.
+static std::atomic<int> g_dstage_read_fan{GDS_READ_FANOUT};
 
 static const size_t GDS_VERIFY_REGISTER_BUDGET = 4096ull * 1024u * 1024u;
 
@@ -6085,7 +6093,12 @@ static void print_help_long()
 "     ordinary CPU reader would bypass the requested staging (CPU re-read\n"
 "     remains available only as fault recovery).  Needs a seekable regular\n"
 "     file (not a pipe) on a\n"
-"     filesystem that accepts O_DIRECT.  Defaults to one GPU.  Its GPU\n"
+"     filesystem that accepts O_DIRECT.  -d, -t and a compress at -3\n"
+"     and below default to one GPU.  From -4 a compress takes the cards\n"
+"     --gpu-only would for the input and level (a --tar compress: two to\n"
+"     -15, every card from -16), since the cards' parse sets its pace:\n"
+"     four GTX 1080 Ti took 268 s for 20 GiB at -19 on one card and 70 s\n"
+"     on four (-v names the count; --gpu-devices sets it).  Its GPU\n"
 "     batch starts and grows as the ordinary path's does; --gds-only\n"
 "     caps its own at 64 frames because its slab is cuFile-registered,\n"
 "     and this one registers nothing.  With that cap, 1 MiB frames were\n"
@@ -6144,6 +6157,14 @@ static void print_help_long()
 "     frames).  -t downloads nothing, so it gains nothing from this and\n"
 "     does not do it.\n"
 "\n"
+"     ON A SPINNING DISK (v0.19.8) a decode keeps one read in flight, in\n"
+"     file order: the read-ahead stands aside while a worker reads its\n"
+"     batch, and the first batches start at 4 frames and double, so the\n"
+"     card starts on the first frames read.  --read-threads 1 selects the\n"
+"     same on any drive.  MEASURED, 108 GiB from a 5400 rpm laptop drive:\n"
+"     1,031 s, the drive reading for 1,020 of them (1,147 s with eight\n"
+"     reads at eight offsets).\n"
+"\n"
 "     MEASURED on a PCIe Gen3 host, one 11 GiB card, 16 GiB of\n"
 "     entropy-coded data, cold, default settings, every range\n"
 "     non-overlapping:\n"
@@ -6164,6 +6185,10 @@ static void print_help_long()
 "     table exits 4 (data error); before\n"
 "     this, two identical frames merged into one entry decoded to one\n"
 "     copy at exit 0.  --keep-going ignores the table and decodes all.\n"
+"     Each frame's header is checked against its entry by the worker\n"
+"     that reads the frame (v0.19.8): before the first batch only frame\n"
+"     0's is read, where reading every header first took 50 s on a\n"
+"     laptop hard drive.\n"
 "     With no usable GPU the run refuses (exit 2) instead of waiting.\n"
 "\n"
 "     THE DEFAULT ON A SMALL CPU BUDGET (v0.18.33).  When this process may\n"
@@ -17217,6 +17242,11 @@ struct Task {
   // here.  That is metadata, not payload: the frame body never touches host.
   unsigned char stg_has_ck    = 0;
   unsigned int  stg_expect_ck = 0;
+  // --direct-stage (v0.19.8): the producer did NOT read this frame's header, so the
+  // worker checks it on the copy it reads whole (dstage_one_frame), and takes the
+  // expected checksum from the frame's own trailer when it has one.  stg_has_ck /
+  // stg_expect_ck then hold only the seek table's checksum, if any.
+  unsigned char stg_hdr_unchecked = 0;
 
   bool         is_staged() const { return src_off >= 0 || gds_stage >= 0; }
   const char * ptr() const { return view_ptr ? view_ptr : data.data(); }
@@ -22751,15 +22781,67 @@ static void gz_die_window_too_large(uint64_t window)
 }
 
 // `frame` points at a zstd frame's first bytes (the header is all that is read).
-static inline void gz_enforce_window_limit(const void * frame, size_t n)
+// The window it needs when that is over -M's limit, else 0 -- for a caller that may
+// not die where it stands (a --direct-stage read lane records it instead).
+static inline uint64_t gz_window_over_limit(const void * frame, size_t n)
 {
   const uint64_t lim = g_mem_limit_bytes.load(std::memory_order_relaxed);
-  if (lim == 0 || !frame || n < 5) return;
+  if (lim == 0 || !frame || n < 5) return 0;
   ZSTD_frameHeader zfh;
-  if (ZSTD_getFrameHeader(&zfh, frame, n) != 0) return;   // unparsable or short: the decoder reports it
-  if (zfh.frameType == ZSTD_skippableFrame) return;
-  if (zfh.windowSize > lim) gz_die_window_too_large(zfh.windowSize);
+  if (ZSTD_getFrameHeader(&zfh, frame, n) != 0) return 0;   // unparsable or short: the decoder reports it
+  if (zfh.frameType == ZSTD_skippableFrame) return 0;
+  return zfh.windowSize > lim ? zfh.windowSize : 0;
 }
+static inline void gz_enforce_window_limit(const void * frame, size_t n)
+{
+  if (const uint64_t w = gz_window_over_limit(frame, n)) gz_die_window_too_large(w);
+}
+
+#ifdef GZSTD_GPU   // staged frames exist only in the GPU build
+// WHAT A STAGED FRAME'S HEADER OWES ITS SEEK-TABLE ENTRY (v0.19.8).  A staged Task
+// takes its place and its decoded size from the table, and THE TABLE IS A CLAIM:
+// the header must show a zstd frame where the entry starts, declaring the size the
+// entry claims (else every frame after it is misplaced).  ONE definition for the
+// three places that hold a staged frame's header -- the producer's pass
+// (gds_staged_frames_to_queue), the --direct-stage worker's host copy
+// (dstage_one_frame) and the CPU rescue's -- with one wording for each defect.
+// `h` is at least the first 9 bytes of the frame; the caller has checked n >= 9.
+static inline bool gz_stg_is_frame(const unsigned char * h, size_t n)
+{
+  return h && n >= 9 && h[0] == 0x28 && h[1] == 0xB5 && h[2] == 0x2F && h[3] == 0xFD;
+}
+enum class GzStgSize { agrees, undeclared, differs };
+static inline GzStgSize gz_stg_size(const unsigned char * h, size_t n, uint64_t claimed,
+                                    unsigned long long * declared)
+{
+  const unsigned long long fcs = ZSTD_getFrameContentSize(h, n);
+  if (fcs == ZSTD_CONTENTSIZE_ERROR || fcs == ZSTD_CONTENTSIZE_UNKNOWN)
+    return GzStgSize::undeclared;
+  if (declared) *declared = fcs;
+  return fcs == claimed ? GzStgSize::agrees : GzStgSize::differs;
+}
+static std::string gz_stg_no_frame_why(uint64_t k, uint64_t off)
+{
+  return "this archive's seek table puts frame " + std::to_string(k) + " at offset "
+       + std::to_string(off) + ", where there is no zstd frame, so the table does not "
+         "describe this file";
+}
+static std::string gz_stg_size_why(uint64_t k, uint64_t claimed, unsigned long long declared)
+{
+  return "this archive's seek table claims frame " + std::to_string(k) + " decodes to "
+       + std::to_string(claimed) + " bytes but the frame itself declares "
+       + std::to_string(declared) + ", so the table would misplace every frame after it";
+}
+// Reached only past frame 0: an archive whose first frame declares no size never
+// takes the staged path (the producer stands down to the ordinary reader).
+static std::string gz_stg_undeclared_why(uint64_t k)
+{
+  return "frame " + std::to_string(k) + " of this archive does not declare its decoded "
+         "size, though frame 0 does, so the seek table's size for it cannot be checked.  "
+         "The archive may well be intact: decode it without --direct-stage, or with "
+         "--keep-going, which checks every frame before starting";
+}
+#endif  // GZSTD_GPU
 
 // A streaming decode refused a frame for its window: same message, same exit.
 // `frame`/`n`, when given, are the refused frame's first bytes, for its size.
@@ -26488,6 +26570,30 @@ static void cpu_decomp_worker(
         die(gz_stage_name(*opt)
             + ": short read re-reading frame " + std::to_string(t.seq)
             + " on the CPU rescue path", EXIT_IO);
+      // AND ITS HEADER, first (v0.19.8).  A --direct-stage producer leaves every
+      // header but frame 0's to the worker that reads the frame whole, and a GPU
+      // can fail after popping a frame but before placing it: then this copy is the
+      // first to see the header.  A frame declaring LESS than the table claims
+      // would decode short at the table's offset here -- one declaring more
+      // overflows its buffer, which libzstd refuses.  Every staged frame, checked
+      // already or not: a few bytes of a frame in memory.
+      {
+        const unsigned char * h = reinterpret_cast<const unsigned char *>(host.data());
+        unsigned long long declared = 0;
+        std::string why;
+        if (!gz_stg_is_frame(h, host.size())) {
+          why = gz_stg_no_frame_why(t.seq, (uint64_t)t.src_off);
+        } else {
+          gz_enforce_window_limit(h, host.size());
+          const GzStgSize sz = gz_stg_size(h, host.size(), t.decomp_size, &declared);
+          if (sz == GzStgSize::undeclared) die_data(gz_stg_undeclared_why(t.seq));
+          if (sz == GzStgSize::differs) why = gz_stg_size_why(t.seq, t.decomp_size, declared);
+        }
+        if (!why.empty()) {
+          gds_table_defect(*opt, why);
+          die(why, EXIT_DATA);
+        }
+      }
       // The GPU may fail before its extent walk.  Prove the same boundary on
       // the bytes rescue already read, before either CPU decoder can deliver
       // them.  Capacity is not an extent proof: a one-shot decode also accepts
@@ -34343,6 +34449,58 @@ static void gz_select_usable_gds_preflight_device(const Options & opt)
     die(std::string("--gds-only: cannot select a supported GPU for preflight: ")
         + cudaGetErrorString(st), EXIT_GPU_FAIL);
 }
+
+// EVERY WAIT ON A DEVICE PARKS THE THREAD (v0.19.8).  CUDA's default scheduling
+// (cudaDeviceScheduleAuto) SPIN-WAITS whenever the process has fewer contexts than
+// the host has logical CPUs -- which is every gzstd run -- so a
+// cudaStreamSynchronize, a synchronous cudaMemcpy or an event made without
+// cudaEventBlockingSync holds a CPU at 100% for as long as the card takes.
+// MEASURED (a ~2 s kernel, CUDA 12.8): the default wait spent 2.00 s of CPU; the
+// same wait spent 0.00 s with this flag, whether set before the context existed or
+// after cudaFree(0) had created it.
+//
+// THE COST WAS NOT HYPOTHETICAL.  Each gzlv batch's readback (gzlv_fetch, on the
+// writer pool) waits out the card's whole parse in cudaStreamSynchronize.  On a
+// 6-core/12-thread host with four GTX 1080 Ti cards, a 20 GiB -19 --gpu-only run
+// spent 541 CPU-s in 69 s, ~460 of them in eight spinning pool threads (top -H:
+// nine threads at 90-100%), against ~4 CPU-s a GiB of real frame writing; one card
+// under --direct-stage spent the same 539 CPU-s over 268 s.  Hybrid's CPU workers
+// got 70 of 1281 frames there, competing with the spinners for six cores.  The
+// same spin was met three times before and worked around each time with larger
+// batches (see GDS_VERIFY_REGISTER_BUDGET, the --gds-only -t batch pin, the
+// one-stream staged decompress) -- this removes it at its source.
+//
+// One call per device per process: the flag belongs to the device's primary
+// context and holds for every thread that uses it.  Called right after a context
+// is created at each place gzstd brings one up for work; a device another path
+// reached first still gets it here, since setting it after creation works.  A
+// failure (a driver that refuses) only leaves the old spin, so it is never fatal --
+// and its error is cleared, since CUB reads a stale last error as its own.
+// The caller has made device_id the thread's current device.
+static void gz_gpu_park_waits(int device_id)
+{
+  if (device_id < 0) return;
+  static std::mutex m;
+  static std::vector<char> done;   // by CUDA index
+  {
+    // A device can stop answering inside either CUDA call. Keep the registry
+    // available to other devices and keep this optional step safe on warmers.
+    std::lock_guard<std::mutex> lk(m);
+    try {
+      if ((size_t)device_id >= done.size()) done.resize((size_t)device_id + 1, 0);
+    } catch (const std::bad_alloc &) {
+      return;
+    }
+    if (done[(size_t)device_id]) return;
+    done[(size_t)device_id] = 1;     // tried once, whatever the driver says
+  }
+  unsigned int fl = 0;
+  if (cudaGetDeviceFlags(&fl) != cudaSuccess) { (void)cudaGetLastError(); return; }
+  if ((fl & cudaDeviceScheduleMask) == cudaDeviceScheduleBlockingSync) return;
+  if (cudaSetDeviceFlags((fl & ~(unsigned)cudaDeviceScheduleMask) | cudaDeviceScheduleBlockingSync)
+      != cudaSuccess)
+    (void)cudaGetLastError();
+}
 #endif
 
 static bool gz_stats_plain_stat(struct stat * st);   // GzStatsPlain (below)
@@ -37031,6 +37189,7 @@ struct PoolGpuDecoder {
     };
     if (!ok(cudaSetDevice(dev), "cudaSetDevice")) return false;
     if (!ok(cudaStreamCreate(&stream), "cudaStreamCreate")) return false;
+    gz_gpu_park_waits(dev);   // the stream made the context; its waits park
     if (!ok(cudaEventCreateWithFlags(&done_ev, cudaEventBlockingSync | cudaEventDisableTiming),
             "cudaEventCreate")) return false;
     size_t b = std::max<size_t>(1, batch);
@@ -48550,6 +48709,7 @@ static void gpu_worker(
           if (std::strcmp(fb, "all") == 0 || std::atoi(fb) == device_id)
             throw std::runtime_error("cudaSetDevice: out of memory (GZSTD_DEBUG_FAIL_GPU_BRINGUP)");
         checkCuda(cudaFree(0), "cudaFree(0) [force context]");
+        gz_gpu_park_waits(device_id);   // its waits park, not spin (see there)
       }, /*hook=*/false);   // the stall is taken inside, holding the turn
     }
     // THE SETUP, WATCHED (v0.18.64): see the decompress worker's.  Steps out for
@@ -50261,8 +50421,8 @@ static void warm_gpu_contexts(const std::vector<int> & ids)
   warm.reserve(ids.size());
   for (int id : ids) {
     auto one = [id]{
-      if (cudaSetDevice(id) == cudaSuccess)
-        cudaFree(nullptr);  // forces primary-context creation
+      if (cudaSetDevice(id) == cudaSuccess && cudaFree(nullptr) == cudaSuccess)  // forces primary-context creation
+        gz_gpu_park_waits(id);
     };
     std::thread t;
     if (gz_try_thread(t, one)) warm.push_back(std::move(t));
@@ -53470,8 +53630,14 @@ struct GzDecompInflight {
     // -- calls a driver that stops answering never returns from -- are reclaimable
     // too.  While `prep`, the deadline is gz_gpu_prep_limit_secs() from `prep_ns`;
     // at the launch it becomes the batch deadline from submit_ns, as before.
+    // Each staged frame placed moves `prep_ns` on (v0.19.8, gz_decomp_prep_progress):
+    // the deadline is for a call that never returns, and a batch read from a slow
+    // drive is making progress, however long it takes in all.
     bool                prep      = false;
     uint64_t            prep_ns   = 0;
+    // Each fan-out lane's last progress, 0 when it is not placing: the deadline runs
+    // from the OLDEST, so a lane that keeps placing cannot hide a sibling that hangs.
+    uint64_t            prep_lane_ns[GDS_READ_FANOUT] = {};
     bool                active    = false;
     bool                demoted   = false;     // past its no-intake deadline (v0.19.1)
     void clear() { *this = Batch{}; }
@@ -53573,12 +53739,33 @@ static bool gz_decomp_host_holds(int device_id, bool holds)
   R.host_holds = holds;
   return true;
 }
+// Lane `lane` of the batch in entry `entry` placed a frame (or started placing): its
+// prep deadline runs from now -- from the oldest lane still placing, that is
+// (GzDecompInflight::Batch::prep_lane_ns).  `lane_done`: the lane has placed its
+// share, and no longer holds the deadline back.  Only while that entry is still this
+// batch's and still in prep: a reclaim clears the entries, and a launched batch has
+// its own deadline.  Called from fan-out lanes; the registry's lock orders them.
+static void gz_decomp_prep_progress(int device_id, int entry, const std::vector<Task> * batch,
+                                    size_t lane, bool lane_done = false)
+{
+  if (device_id < 0 || device_id >= ADAPT_DL_MAX || entry < 0 || entry >= GZ_DECOMP_INFLIGHT)
+    return;
+  GzDecompInflight & R = g_decomp_inflight[device_id];
+  std::lock_guard<std::mutex> lk(R.m);
+  GzDecompInflight::Batch & x = R.b[entry];
+  if (R.reclaimed || !x.active || !x.prep || x.batch != batch) return;
+  x.prep_ns = now_ns();
+  if (lane < (size_t)GDS_READ_FANOUT) x.prep_lane_ns[lane] = lane_done ? 0 : x.prep_ns;
+}
 
 // How long a -d batch may take from being taken to its launch -- its buffers,
 // pinned memory and upload -- before the reclaimer takes it (GzDecompInflight).
 // Not the batch deadline: a first batch can pin gigabytes (measured ~6 s), and
-// --direct-stage reads its frames from the drive here.  GZSTD_DEBUG_GPU_PREP_SEC
-// overrides it, for the suite.
+// --direct-stage reads its frames from the drive here.  For those reads it runs
+// from the LAST FRAME PLACED (v0.19.8): 156 frames of ~14 MiB are 2.2 GiB, 22 s on
+// a 5400 rpm laptop drive and over 60 s below 37 MiB/s (a USB 2 drive), where a
+// worker reading steadily would have been retired as wedged.
+// GZSTD_DEBUG_GPU_PREP_SEC overrides it, for the suite.
 static constexpr int GPU_PREP_LIMIT_SECS = 60;
 static int gz_gpu_prep_limit_secs()
 {
@@ -53680,14 +53867,86 @@ public:
     stop_.store(true, std::memory_order_relaxed);
     { std::lock_guard<std::mutex> lk(m_); }
     cv_.notify_all();
-    if (q_) q_->notify_pickers();
+    notify_pickers();
     for (auto & t : thr_) if (t.joinable()) t.join();
     thr_.clear();
+    // A reclaimed worker may still unwind a hold after this input's queue is
+    // gone. Drain any notification in progress and detach the queue after the
+    // readers have stopped using it.
+    { std::lock_guard<std::mutex> lk(pickers_m_); q_ = nullptr; }
     std::lock_guard<std::mutex> lk(m_);
     if (free_buffers)
       for (void * b : bufs_) if (b) { if (pinned_) cudaFreeHost(b); else std::free(b); }
     bufs_.clear(); free_.clear(); ents_.clear();
   }
+
+  // ONE READ IN FLIGHT ON A SPINNING DISK (v0.19.8).  A disk-bound decode's worker
+  // always catches the read-ahead: it pops a batch, the frames it popped leave the
+  // queue the readers pick from, and every one not yet read the worker preads itself
+  // while the reader goes on to the NEXT batch's frames -- two reads two gigabytes
+  // apart, the heads seeking between them.  MEASURED, -d --direct-stage of a 108 GiB
+  // archive on a 5400 rpm laptop drive, one reader: 4,137 frames read ahead, 3,824 by
+  // the worker, 2,150 s of reads summed in a 1,094 s run.  So with one read in flight
+  // (g_dstage_read_fan == 1: a rotational archive, or --read-threads 1) the readers
+  // claim no new frame while a worker places a batch (batch_begin .. batch_end), and
+  // a worker starts placing only once the read in flight has landed.  The batch's
+  // remaining frames are then read in order, and the read-ahead resumes behind them
+  // while the card decodes: one stream.  Held per BATCH, not per read: between two of
+  // the worker's reads a reader would slip one in from the next batch, and the heads
+  // would still seek every read.  A reader holding a READING frame never waits here
+  // (it would deadlock a worker that popped that frame and waits in claim()); it
+  // declines to pick instead -- also while a worker waits to place, so the read in
+  // flight is the last -- and batch_end wakes it (notify_pickers).
+  //
+  // GPU WORKERS PLACE THEIR BATCHES AT THE SAME TIME, each waiting only for the read
+  // in flight.  Serialised (one placer at a time), two cards' reads never interleave,
+  // but a waiting worker's batch is already published and its wait runs on its own
+  // prep deadline (gz_gpu_prep_limit_secs): TRIED in the v0.19.8 review, a card
+  // waiting 3 s behind another's stalled upload was itself reclaimed as wedged, and
+  // the next input found no card left.  On a spinning disk one card already outpaces
+  // the drive (one GTX 1080 Ti sat idle most of a 108 GiB decode), so more cards there
+  // gain nothing either way, and -d --direct-stage starts one card by default.
+  void set_exclusive(bool on) { exclusive_ = on; }   // before start()
+  bool batch_begin() {
+    if (!exclusive_) return false;
+    std::unique_lock<std::mutex> lk(m_);
+    ++placement_waiters_;
+    cv_.wait(lk, [&] {
+      return reading_ == 0 || holds_cancelled_ || stop_.load(std::memory_order_relaxed);
+    });
+    --placement_waiters_;
+    if (holds_cancelled_ || stop_.load(std::memory_order_relaxed)) return false;
+    ++placing_;
+    held_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+  void batch_end() {
+    { std::lock_guard<std::mutex> lk(m_); if (placing_ > 0) --placing_; }
+    cv_.notify_all();
+    notify_pickers();    // a reader declined while the batch was placed
+  }
+  // A worker reclaimed mid-placement parks without unwinding its hold, and would
+  // keep the readers declining for the rest of this input.  The reclaimer lifts
+  // every hold for it: the surviving workers place, and the readers read, without.
+  void cancel_batch_holds() {
+    if (!exclusive_) return;
+    { std::lock_guard<std::mutex> lk(m_); holds_cancelled_ = true; }
+    cv_.notify_all();
+    notify_pickers();
+  }
+  // A return or throw releases the hold. Reclaim can cancel it without unwinding.
+  class BatchHold {
+  public:
+    explicit BatchHold(DStageAhead * a) : a_(a && a->batch_begin() ? a : nullptr) {}
+    ~BatchHold() { release(); }
+    void release() { if (a_) { a_->batch_end(); a_ = nullptr; } }
+    BatchHold(const BatchHold &) = delete;
+    BatchHold & operator=(const BatchHold &) = delete;
+  private:
+    DStageAhead * a_;
+  };
+  uint64_t held() const { return held_.load(std::memory_order_relaxed); }
+  bool exclusive() const { return exclusive_; }
 
   // The staged frame (seq, off, len), already read: returns a pointer to its first
   // byte, marked in use until release(seq).  Waits if a reader has THIS frame in
@@ -53753,6 +54012,12 @@ public:
   bool     pinned()   const { return pinned_; }
 
 private:
+  void notify_pickers() {
+    // Never hold m_ here. A picker takes the queue lock before m_.
+    std::lock_guard<std::mutex> lk(pickers_m_);
+    if (q_) q_->notify_pickers();
+  }
+
   enum St { READING, READY, IN_USE, FAILED };
   struct Ent { off_t off; size_t len; size_t pad; size_t buf; St st; };
 
@@ -53812,7 +54077,10 @@ private:
         if (want > slot_) return false;          // too big to cache: the worker reads it
         std::lock_guard<std::mutex> lk(m_);
         if (ents_.count(t.seq)) return false;    // cached, or another reader has it
+        if (exclusive_ && !holds_cancelled_ && (placing_ > 0 || placement_waiters_ > 0))
+          return false;                          // a worker is reading, or about to read, its batch
         ents_[t.seq] = Ent{t.src_off, t.len(), pad, b, READING};
+        if (exclusive_) ++reading_;
         seq = t.seq; off = t.src_off; len = t.len();
         return true;
       }, stop_, scan_max);
@@ -53845,8 +54113,9 @@ private:
         auto it = ents_.find(seq);
         if (it != ents_.end())
           it->second.st = (!rerr && hgot >= pad + len) ? READY : FAILED;
+        if (exclusive_ && reading_ > 0) --reading_;
       }
-      cv_.notify_all();                            // a worker waiting on this frame
+      cv_.notify_all();                            // a worker waiting on this frame, or to place
     }
   }
 
@@ -53862,14 +54131,16 @@ private:
         std::lock_guard<std::mutex> lk(m_);
         alloc_failed_ = true;
         shrunk_ = true;
+        reading_ = 0;                  // the ents_ node that failed was never read
         stop_.store(true, std::memory_order_relaxed);
       }
       cv_.notify_all();
-      if (q_) q_->notify_pickers();
+      notify_pickers();
     }
   }
 
   TaskQueue *                          q_;
+  std::mutex                           pickers_m_;      // queue lifetime for late notifications
   int                                  fd_;
   size_t                               slot_;
   const bool                           pinned_ = ::getenv("GZSTD_DEBUG_DSTAGE_AHEAD_PINNED") != nullptr;
@@ -53887,6 +54158,13 @@ private:
   std::vector<std::thread>             thr_;
   std::atomic<uint64_t>                hits_{0}, waits_{0}, misses_{0};
   std::atomic<uint64_t>                allocs_{0}, alloc_ns_{0};
+  // One read in flight (batch_begin): set before start(), then read-only.
+  bool                                 exclusive_ = false;
+  int                                  reading_ = 0;    // readers inside a pread (m_)
+  int                                  placing_ = 0;              // workers placing a batch (m_)
+  size_t                               placement_waiters_ = 0;    // workers waiting to place (m_)
+  bool                                 holds_cancelled_ = false;  // a reclaim lifted every hold (m_)
+  std::atomic<uint64_t>                held_{0};        // batches placed under the hold
 };
 static std::atomic<DStageAhead *> g_dstage_ahead{nullptr};
 
@@ -54507,6 +54785,7 @@ static void gpu_decomp_worker(
           if (std::strcmp(fb, "all") == 0 || std::atoi(fb) == device_id)
             throw std::runtime_error("cudaSetDevice: out of memory (GZSTD_DEBUG_FAIL_GPU_BRINGUP)");
         checkCuda(cudaFree(0), "cudaFree(0) [force context]");
+        gz_gpu_park_waits(device_id);   // its waits park, not spin (see there)
       });
     }
     if (nothing_left()) return;
@@ -54809,6 +55088,23 @@ static void gpu_decomp_worker(
     }
 
     bool producer_done_seen = false;
+    // FIRST BATCHES DOUBLE FROM 4 FRAMES WHEN ONE READ IS IN FLIGHT (v0.19.8).  A
+    // staged decode places a whole batch before the card starts it, and a frame
+    // counts as input only once delivered (credit_input), so until the first batch
+    // has been READ both meters sit at zero.  MEASURED, -d --direct-stage of a 108
+    // GiB archive on a 5400 rpm laptop drive, one GTX 1080 Ti: a first batch of 156
+    // frames of ~16 MiB, 2.4 GiB at ~100 MiB/s, and "in:0.0% 0.00 B" for over 20 s,
+    // long enough to look hung.  So batches here go 4, 8, 16 ... up to the batch the
+    // card fits: the first frames decode within a second, and each later batch is
+    // read while the one before it decodes.  ONLY WITH ONE READ IN FLIGHT (a
+    // spinning disk or --read-threads 1: DStageAhead::exclusive), where reads set the
+    // pace.  On fast media a small batch costs nearly a full one's kernel time --
+    // a frame decodes in a time set by its own length (tune_decomp_start: 440-480 ms
+    // at both 16 and 32 frames of text on an H100) -- so four extra batches would add
+    // over a second to a run the read never held back.  Per input: a new archive's
+    // read-ahead restarts the doubling.
+    const DStageAhead * ramp_ahead = nullptr;
+    size_t              ramp_n     = 0;
     // Even reading g_perf must follow the fence: a later run can replace it.
     gz_gpu_watch_leave(watch.get());
     if (g_perf) {
@@ -55967,6 +56263,20 @@ static void gpu_decomp_worker(
         // De-sync sink-limited completions so the in-order writer never flushes
         // one lockstep wave (see gpu_desync_batch); no-op unless frozen.
         pop_n = gpu_desync_batch(pop_n, tune ? tune->run : nullptr);
+        const size_t pop_full = pop_n;   // the read-ahead caches for the full batch
+        if (const DStageAhead * ah = g_dstage_ahead.load(std::memory_order_acquire);
+            ah && ah->exclusive()) {      // one read in flight: ramp up (see ramp_n)
+          if (ah != ramp_ahead) {
+            ramp_ahead = ah;
+            ramp_n = 4;
+            if (ramp_n < pop_n)
+              vlog(V_VERBOSE, opt, "[GPU" + std::to_string(device_id) + "/S"
+                   + std::to_string(C.stream_index) + "] first batches double from 4 frames to "
+                   + std::to_string(pop_n) + ": one read in flight, so the card starts on the "
+                   "first frames read\n");
+          }
+          if (ramp_n < pop_n) { pop_n = ramp_n; ramp_n *= 2; }
+        }
         C.pop_req = pop_n;   // what the tuner will judge this batch against
         C.pop_tune_epoch = tune ? tune->proposal_epoch : 0;
         // Deadlock-free batch intake (v0.14.58): wait for the batch — or the
@@ -56049,7 +56359,7 @@ static void gpu_decomp_worker(
             : (int)pop_n;
         C.throttle_limited = reserved < (int)pop_n;
         if (DStageAhead * ah = g_dstage_ahead.load(std::memory_order_acquire))
-          ah->want_frames(pop_n * (size_t)std::max(1, gpu_worker_count));
+          ah->want_frames(pop_full * (size_t)std::max(1, gpu_worker_count));
         if (sched) sched->gpu_wants_data();
         // Nothing of THIS batch has been delivered yet.  This must be reset at
         // INTAKE, not just before the decompress launch, because the catch
@@ -56391,10 +56701,18 @@ static void gpu_decomp_worker(
           }
         }
 
+        static const int rd_fan_hook = []{
+          const char * e = ::getenv("GZSTD_DEBUG_GDS_READ_FANOUT");
+          return e ? std::max(1, std::min(64, std::atoi(e))) : 0;
+        }();
+        const int rd_fan = rd_fan_hook > 0 ? rd_fan_hook
+                         : std::max(1, g_dstage_read_fan.load(std::memory_order_relaxed));
         // --direct-stage pinned lanes: one page-locked, page-aligned host buffer per
         // staged-read thread, sized to this batch's largest aligned frame window and
         // grown only when a batch needs more.  Pinned so the H2D is a DMA rather than
         // the driver's own bounce copy; page-aligned because O_DIRECT requires it.
+        // The fan-out is the input's (g_dstage_read_fan), and each input starts its
+        // own workers with their own contexts, so these lanes never meet another's.
         if (C.dstage && (C.h_dstage_n == 0 || max_comp > C.h_dstage_slot_bytes)) {
           // NOT CHARGED TO THE --pinned BUDGET, like compress's staging slots: the
           // budget governs the optional pinned D2H buffer, and these lanes are what
@@ -56412,7 +56730,8 @@ static void gpu_decomp_worker(
           // though a device processes its streams in turn.  Giving each stream
           // the whole eighth multiplies it by devices * streams.  Keep one lane
           // per stream as the minimum needed to stage a frame.
-          size_t lanes = (size_t)GDS_READ_FANOUT;
+          const size_t lane_cap = (size_t)std::min(rd_fan, GDS_READ_FANOUT);
+          size_t lanes = lane_cap;
           if (const uint64_t ram = get_available_ram_bytes()) {
             const uint64_t share = ram / 8 / (size_t)std::max(1, gpu_worker_count)
                                  / stream_count;
@@ -56425,9 +56744,9 @@ static void gpu_decomp_worker(
             }
             lanes = (size_t)std::min<uint64_t>(lanes, share / slot);
           }
-          if (lanes < (size_t)GDS_READ_FANOUT)
+          if (lanes < lane_cap)
             vlog(V_VERBOSE, opt, "[DSTAGE] memory: " + std::to_string(lanes) + " of "
-                 + std::to_string(GDS_READ_FANOUT) + " staging lanes pinned: they fit an eighth "
+                 + std::to_string(lane_cap) + " staging lanes pinned: they fit an eighth "
                  "of the memory left shared across devices and streams\n");
           C.h_dstage.assign(lanes, nullptr);
           C.h_dstage_n = 0;
@@ -56550,6 +56869,11 @@ static void gpu_decomp_worker(
         });
         bool staged_batch = false;
         bool staged_prefetched = false;   // fan-out already read this batch
+        // One read in flight: the read-ahead holds off while this batch is placed
+        // (DStageAhead::batch_begin), so its reads and this worker's never alternate.
+        DStageAhead::BatchHold ahead_hold(batch_ahead);
+        if (batch_ahead && batch_ahead->exclusive())
+          rc_bail_if_reclaimed();   // the wait can outlast ownership of this batch
         std::mutex rd_err_m;
         std::string rd_err;
         // A seek-table entry whose extent is not exactly one frame (see
@@ -56557,6 +56881,8 @@ static void gpu_decomp_worker(
         // read failure: rd_err is rethrown as a GPU failure and rescued on the
         // CPU, while a dishonest table is the archive's defect -- exit 4.
         std::string tab_err;
+        bool        tab_undeclared = false;   // tab_err is gz_stg_undeclared_why's
+        uint64_t    tab_window     = 0;       // a deferred header over -M's window
         // EVERY STAGED EXTENT IS PROVEN ONE WHOLE FRAME, IN HOST MEMORY (v0.18.33).
         // The producer walks only checksumless frames, trusting a checksummed
         // frame's trailer: an entry that swallows the next frame reads the WRONG
@@ -56571,7 +56897,50 @@ static void gpu_decomp_worker(
         // read for the upload, so zstd's own walk over its block headers costs
         // a few microseconds and no I/O.  (--gds-only reads drive -> VRAM and
         // has no host copy to walk; see ROADMAP.)
-        auto dstage_one_frame = [&](const char * fp, size_t n, uint64_t seq) {
+        auto dstage_one_frame = [&](const char * fp, size_t n, size_t i) {
+          const uint64_t seq = C.batch[i].seq;
+          // THE HEADER THE PRODUCER LEFT HERE (v0.19.8; gds_staged_frames_to_queue):
+          // a zstd frame where the entry starts, declaring the size the entry
+          // claims, within -M's window -- the producer's own checks, on this copy.
+          // First, so a frame that is not one gets the producer's wording.  Then the
+          // expected checksum: the frame's trailer when it has one, which replaces
+          // the table's the Task carried.  Each lane writes only its own frames'
+          // entries; nothing reads them until every frame of the batch is placed.
+          if (C.batch[i].stg_hdr_unchecked) {
+            const unsigned char * h = reinterpret_cast<const unsigned char *>(fp);
+            std::string why;
+            bool undeclared = false;
+            uint64_t win = 0;
+            unsigned long long declared = 0;
+            if (!gz_stg_is_frame(h, n)) {
+              why = gz_stg_no_frame_why(seq, (uint64_t)C.batch[i].src_off);
+            } else if ((win = gz_window_over_limit(h, n)) == 0) {
+              switch (gz_stg_size(h, n, C.batch[i].decomp_size, &declared)) {
+                case GzStgSize::agrees: break;
+                case GzStgSize::undeclared:
+                  why = gz_stg_undeclared_why(seq);
+                  undeclared = true;
+                  break;
+                case GzStgSize::differs:
+                  why = gz_stg_size_why(seq, C.batch[i].decomp_size, declared);
+                  break;
+              }
+            }
+            if (!why.empty() || win) {
+              std::lock_guard<std::mutex> lk(rd_err_m);
+              if (tab_err.empty() && !tab_window) {
+                tab_err = why;
+                tab_undeclared = undeclared;
+                tab_window = win;
+              }
+              return false;
+            }
+            if (!g_no_check && (h[4] & 0x04)) {
+              C.h_has_ck[i]    = 1;
+              C.h_expect_ck[i] = (unsigned int)h[n - 4] | ((unsigned int)h[n - 3] << 8)
+                               | ((unsigned int)h[n - 2] << 16) | ((unsigned int)h[n - 1] << 24);
+            }
+          }
           const size_t fc = ZSTD_findFrameCompressedSize(fp, n);
           if (!ZSTD_isError(fc) && fc == n) return true;
           std::lock_guard<std::mutex> lk(rd_err_m);
@@ -56584,17 +56953,18 @@ static void gpu_decomp_worker(
           return false;
         };
         auto check_table_extent = [&] {
+          if (tab_window) {         // -M's limit: exit 1, as everywhere it is enforced
+            rc_claim_fatal();
+            gz_die_window_too_large(tab_window);
+          }
           if (tab_err.empty()) return;
           rc_claim_fatal();         // a taken batch is the CPU's now
+          if (tab_undeclared) die_data(tab_err);   // not a lie: a claim it cannot check
           gds_table_defect(opt, tab_err);
           die(tab_err, EXIT_DATA);
         };
-        // ONE definition of "get frame i's compressed bytes into its slot",
-        // because there are TWO callers: this loop, and the re-upload after a
-        // temp grow reallocates the slab.  When the staged arm existed only
-        // here, that second caller still did cudaMemcpyAsync from a staged
-        // Task's non-existent host pointer and every run died with
-        // "cudaMemcpyAsync(H2D decomp re-upload): invalid argument".
+        // Both the sequential and fan-out uploads use the same placement.
+        // Scratch and slab sizing is complete before either starts.
         auto place_frame = [&](size_t i, size_t lane = 0) {
           void * d_dst = static_cast<char*>(C.d_comp_buf) + i * C.alloc_comp;
           if (C.batch[i].src_off >= 0 && C.dstage) {
@@ -56623,7 +56993,7 @@ static void gpu_decomp_worker(
             // reaches only this run's stopped, live cache.
             if (DStageAhead * ah = batch_ahead) {
               if (const char * fp = ah->claim(C.batch[i].seq, raw, flen)) {
-                if (!dstage_one_frame(fp, flen, C.batch[i].seq)) {
+                if (!dstage_one_frame(fp, flen, i)) {
                   ah->release(C.batch[i].seq);
                   return;
                 }
@@ -56642,6 +57012,7 @@ static void gpu_decomp_worker(
                 g_dstage_bytes.fetch_add(flen, std::memory_order_relaxed);
                 g_dstage_frames.fetch_add(1, std::memory_order_relaxed);
                 C.h_comp_ptrs[i] = static_cast<char*>(C.d_comp_buf) + i * C.alloc_comp;
+                if (rc_slot) gz_decomp_prep_progress(device_id, C.rc_i, &C.batch, lane);
                 return;
               }
             }
@@ -56670,6 +57041,13 @@ static void gpu_decomp_worker(
               static const char * fenv = ::getenv("GZSTD_DEBUG_DSTAGE_FAIL_FRAME");
               if (fenv && C.batch[i].seq == (uint64_t)::strtoull(fenv, nullptr, 10))
                 rerrno = EIO;
+              // Test-only: a slow drive, for the prep deadline's progress rule
+              // (gz_decomp_prep_progress).  Each of the worker's own reads takes N ms.
+              static const long dly = [] {
+                const char * e = ::getenv("GZSTD_DEBUG_DSTAGE_READ_DELAY_MS");
+                return e ? std::max(0L, std::atol(e)) : 0L;
+              }();
+              if (dly) std::this_thread::sleep_for(std::chrono::milliseconds(dly));
             }
             const size_t usable = (hgot > pad) ? std::min(hgot - pad, flen) : 0;
             if (rerrno != 0 || usable != flen) {
@@ -56678,7 +57056,7 @@ static void gpu_decomp_worker(
                    + " at offset " + std::to_string((long long)raw));
               return;
             }
-            if (!dstage_one_frame(hp + pad, flen, C.batch[i].seq)) return;
+            if (!dstage_one_frame(hp + pad, flen, i)) return;
             upload_stall("a staging lane's copy");
             const cudaError_t cs = cudaMemcpy(d_dst, hp + pad, flen, cudaMemcpyHostToDevice);
             rc_bail_if_reclaimed();   // taken meanwhile: park before the run's counters
@@ -56690,6 +57068,7 @@ static void gpu_decomp_worker(
             g_dstage_bytes.fetch_add(flen, std::memory_order_relaxed);
             g_dstage_frames.fetch_add(1, std::memory_order_relaxed);
             C.h_comp_ptrs[i] = static_cast<char*>(C.d_comp_buf) + i * C.alloc_comp;
+            if (rc_slot) gz_decomp_prep_progress(device_id, C.rc_i, &C.batch, lane);
             return;
           }
           if (C.batch[i].src_off >= 0) {
@@ -56708,6 +57087,9 @@ static void gpu_decomp_worker(
             const off_t  fo  = raw & ~(off_t)4095;         // aligned file offset
             const size_t pad = (size_t)(raw - fo);         // frame start within it
             const size_t want = (pad + C.batch[i].len() + 4095) & ~size_t(4095);
+            if (C.batch[i].stg_hdr_unchecked)   // its header check needs a host copy
+              throw std::runtime_error("internal error: frame " + std::to_string(C.batch[i].seq)
+                  + " was left for a --direct-stage worker to check, but reached the cuFile read");
             if (want > C.alloc_comp)
               throw std::runtime_error("--gds-only -t: frame window "
                   + std::to_string(want) + " exceeds the device slot "
@@ -56779,10 +57161,6 @@ static void gpu_decomp_worker(
         // cuFile's own max_io_threads parallelises WITHIN a request, not across
         // them, which is why the config knob measured as a no-op.
         {
-          static const int rd_fan = []{
-            const char * e = ::getenv("GZSTD_DEBUG_GDS_READ_FANOUT");
-            return e ? std::max(1, std::min(64, std::atoi(e))) : GDS_READ_FANOUT;
-          }();
           size_t staged_n = 0;
           for (size_t i = 0; i < C.filled; ++i)
             if (C.batch[i].src_off >= 0) ++staged_n;
@@ -56801,6 +57179,17 @@ static void gpu_decomp_worker(
             // corrupt both frames.
             if (C.dstage) nthr = std::min(nthr, std::max<size_t>(1, C.h_dstage_n));
             auto issue = [&](size_t k, size_t step) {
+              // This lane holds the batch's prep deadline from its start until it
+              // leaves, however it leaves (gz_decomp_prep_progress).
+              struct PrepLaneDone {
+                int dev, entry;
+                const std::vector<Task> * batch;
+                size_t lane;
+                ~PrepLaneDone() {
+                  if (batch) gz_decomp_prep_progress(dev, entry, batch, lane, true);
+                }
+              } prep_lane{device_id, C.rc_i, C.dstage && rc_slot ? &C.batch : nullptr, k};
+              if (prep_lane.batch) gz_decomp_prep_progress(device_id, C.rc_i, &C.batch, k);
               // CUDA's current device is host-thread-local and a spawned thread
               // starts on device 0; --direct-stage performs its H2D from here.
               if (C.dstage && k != 0) {
@@ -57004,6 +57393,7 @@ static void gpu_decomp_worker(
           if (C.in_off[i] != SIZE_MAX) continue;   // uploaded through the staging buffer
           if (!(staged_prefetched && C.batch[i].src_off >= 0)) place_frame(i);
         }
+        ahead_hold.release();   // every frame placed: the read-ahead goes on behind them
 
         // THE OTHER ERROR BOUNDARY.  place_frame() cannot throw from a fan-out
         // child thread -- an exception crossing a std::thread boundary calls
@@ -57022,7 +57412,7 @@ static void gpu_decomp_worker(
         // The pointer table is built once with fixed strides (see
         // ensure_capacity).  A staged batch puts each frame at its own pad
         // inside its slot, so the table is only right for THIS batch after a
-        // re-upload -- and the next non-staged batch would then be wrong, which
+        // upload -- and the next non-staged batch would then be wrong, which
         // is why the staged path rewrites it every time rather than once.
         if (staged_batch || C.ptrs_shifted) {
           checkCuda(cudaMemcpyAsync(C.d_comp_ptrs, C.h_comp_ptrs.data(),
@@ -57477,7 +57867,7 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
   size_t max_frame_decomp = 0;
   // Geometry is already in st.  Keep only the checksum evidence until every
   // entry is checked, then construct Tasks at the bounded queue hand-off.
-  struct FrameCheck { uint32_t checksum = 0; bool has_checksum = false; };
+  struct FrameCheck { uint32_t checksum = 0; bool has_checksum = false; bool deferred = false; };
   if (nframes > tarx::seek_metadata_budget() / sizeof(FrameCheck))
     die_io(gz_stage_name(opt) + ": frame metadata exceeds an eighth of available memory");
   std::vector<FrameCheck> checks(nframes);
@@ -57505,6 +57895,25 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
   //    every header (that pass IS serial -- see ROADMAP 35).
   // The code is on the roadmap35-device-checks branch; the old "1.23 s of a -d
   // run" note here was this loop's time, not a cost any run waited on.
+  //
+  // ONLY FRAME 0 IS READ HERE ON --direct-stage (v0.19.8).  Its worker reads every
+  // frame WHOLE into host memory before the upload, so the header and the trailer
+  // this loop preads are already in its hands, and it proves each extent there
+  // anyway (dstage_one_frame).  MEASURED, -d --direct-stage of a 108 GiB archive of
+  // 7,961 frames on a 5400 rpm laptop drive: 15,922 preads in 50.36 s, a seek per
+  // frame, before the first frame was queued -- the card idle and both meters at
+  // zero all that time (on NVMe the same pass is ~0.6 s, under the VRAM
+  // registration).  So the worker checks each header on its copy (the same
+  // gz_stg_* checks, the same exit 4) before any of its batch decodes, and takes the
+  // expected checksum from the frame's trailer.  What moves is WHEN a lying table
+  // is caught: at its frame, after the frames before it are written, as the extent
+  // proof always was.  Frame 0 is still read here, so an archive whose frames
+  // declare no size (zstd's streaming writers) still stands down to the ordinary
+  // reader before anything starts.  NOT under --keep-going, whose recovery needs
+  // every defect found while demoting is still possible (below), and not on
+  // --gds-only, whose frames never reach host memory.
+  const bool hdr_in_worker = opt.direct_stage && !opt.gds_only && !opt.keep_going_requested;
+  size_t hdr_deferred = 0;
   for (size_t k = 0; k < nframes; ++k) {
     const uint64_t off  = st.c_off[k];
     const uint64_t csz  = st.c_off[k + 1] - st.c_off[k];
@@ -57512,6 +57921,18 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
     if (csz < 9) return GDS_VERIFY_DEMOTE;          // not a frame we can read
 
     FrameCheck & ck = checks[k];
+    if (hdr_in_worker && k > 0) {
+      ck.deferred = true;
+      ++hdr_deferred;
+      // The table's checksum, as below for a frame with none of its own; the
+      // worker replaces it with the trailer's when the header says there is one.
+      if (!g_no_check && !st.checksums.empty() && k < st.checksums.size()) {
+        ck.has_checksum = true;
+        ck.checksum = (unsigned int)st.checksums[k];
+      }
+      if (dsz > max_frame_decomp) max_frame_decomp = (size_t)dsz;
+      continue;
+    }
 
     // METADATA ONLY: 9 header bytes + the 4-byte trailer.  Byte 4 of a zstd
     // frame header is the Frame Header Descriptor and bit 0x04 is
@@ -57524,11 +57945,8 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
     if (csz < (uint64_t)hwant) hwant = (size_t)csz;
     const size_t hgot = read_meta(hdr, hwant, off);
     if (hgot < 9) return GDS_VERIFY_DEMOTE;
-    if (hdr[0] != 0x28 || hdr[1] != 0xB5 || hdr[2] != 0x2F || hdr[3] != 0xFD) {
-      table_defect(                               // table disagrees with the file
-               "this archive's seek table puts frame " + std::to_string(k)
-             + " at offset " + std::to_string(off) + ", where there is no zstd "
-               "frame, so the table does not describe this file");
+    if (!gz_stg_is_frame(hdr, hgot)) {
+      table_defect(gz_stg_no_frame_why(k, off));  // table disagrees with the file
       return GDS_VERIFY_DEMOTE;
     }
     // CHECK THE SIZE THE TABLE CLAIMS, NOT ONLY THE BOUNDARY.  `dsz` becomes
@@ -57543,18 +57961,14 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
     // taken on trust either.
     {
       gz_enforce_window_limit(hdr, (size_t)hgot);
-      const unsigned long long fcs = ZSTD_getFrameContentSize(hdr, (size_t)hgot);
+      unsigned long long fcs = 0;
+      const GzStgSize sz = gz_stg_size(hdr, (size_t)hgot, dsz, &fcs);
       // A frame that declares NOTHING cannot be checked -- that is a limit of the
       // archive, not evidence against it, so it still demotes quietly.  A frame
       // that declares a DIFFERENT size is the table contradicting the stream.
-      if (fcs == ZSTD_CONTENTSIZE_ERROR || fcs == ZSTD_CONTENTSIZE_UNKNOWN)
-        return GDS_VERIFY_DEMOTE;
-      if (fcs != dsz) {
-        table_defect(
-                 "this archive's seek table claims frame " + std::to_string(k)
-               + " decodes to " + std::to_string(dsz) + " bytes but the frame "
-                 "itself declares " + std::to_string(fcs)
-               + ", so the table would misplace every frame after it");
+      if (sz == GzStgSize::undeclared) return GDS_VERIFY_DEMOTE;
+      if (sz == GzStgSize::differs) {
+        table_defect(gz_stg_size_why(k, dsz, fcs));
         return GDS_VERIFY_DEMOTE;
       }
     }
@@ -57660,6 +58074,7 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
     t.out_off     = st.u_off[k];
     t.stg_has_ck    = checks[k].has_checksum;
     t.stg_expect_ck = checks[k].checksum;
+    t.stg_hdr_unchecked = checks[k].deferred ? 1 : 0;
     queue.push(std::move(t));
   }
   queue.set_done();
@@ -57675,15 +58090,17 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
     // during most of it.  MEASURED on a 3072-frame archive: "23.76 s before any
     // batch ran", of which the metadata reads were ~8 s; the rest was queue
     // backpressure.  It sent an investigation after the wrong cost twice.
-    char pb[200];
+    char pb[320];
     std::snprintf(pb, sizeof(pb),
         "[GDS] producer: %zu frames, %llu metadata preads (%llu walked) in %.2f s, "
-        "then %.2f s handing frames to the queue\n",
+        "then %.2f s handing frames to the queue%s\n",
         nframes,
         (unsigned long long)g_gds_meta_preads.load(std::memory_order_relaxed),
         (unsigned long long)walked_frames,
         double(meta_ns) / 1e9,
-        double(now_ns() - prod_t0 - meta_ns) / 1e9);
+        double(now_ns() - prod_t0 - meta_ns) / 1e9,
+        hdr_deferred ? "; the workers check the other frames' headers on the copies "
+                       "they read" : "");
     std::cerr << pb;
     char sz[32]; human_bytes(double(st.u_off.back()), sz, sizeof(sz));
     vlog(V_VERBOSE, opt, "[GDS] verify: " + std::to_string(nframes)
@@ -58045,6 +58462,21 @@ static void decompress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m
              + "; using the ordinary read path.\n");
       } else {
         g_gds_verify_fd = dfd;
+        // Its reads' fan-out: --read-threads, else one on a spinning disk, else eight
+        // (see g_dstage_read_fan).
+        {
+          struct stat ast {};
+          const int fan = opt.read_threads > 0 ? (int)opt.read_threads
+                        : (::fstat(dfd, &ast) == 0 && device_is_rotational_st(ast)) ? 1
+                        : GDS_READ_FANOUT;
+          g_dstage_read_fan.store(fan, std::memory_order_relaxed);
+          if (fan != GDS_READ_FANOUT)
+            vlog(V_VERBOSE, opt, std::string("[DSTAGE] ") + std::to_string(fan) + " read"
+                 + (fan == 1 ? "" : "s") + " in flight, not " + std::to_string(GDS_READ_FANOUT)
+                 + (opt.read_threads > 0 ? " (--read-threads)\n"
+                                         : ": the archive is on a spinning disk, where reads at "
+                                           "several offsets make it seek\n"));
+        }
         // A staged request may run without the buffered rescue fd;
         // gpu_only_cpu_fallback refuses if it is later needed.
         g_gds_verify_plain_fd = plain_fd;
@@ -59107,6 +59539,78 @@ gds_out_declined:
     }
   };
 
+  // Publish read-ahead before any GPU worker can choose its first intake size.
+  // The cache readers wait for the producer and join before its O_DIRECT
+  // descriptor closes.
+  std::unique_ptr<DStageAhead> dstage_ahead;
+  auto stop_dstage_ahead = [&]() {
+    g_dstage_ahead.store(nullptr, std::memory_order_release);
+    // A batch reclaimed in this run may have left a thread copying out of a
+    // cache buffer, or about to claim or release one (GzDecompInflight's PREP):
+    // keep the buffers AND the cache object then -- stopped, so a late claim
+    // finds nothing and a late release does nothing.
+    if (!dstage_ahead) return;
+    const bool reclaimed = reclaimed_this_input();
+    dstage_ahead->stop(!reclaimed);
+    if (reclaimed) (void)dstage_ahead.release();
+  };
+  // -d ONLY.  -t downloads nothing, so its reads never waited behind a download
+  // and there is nothing to overlap: MEASURED (16 GiB cold, x3) -t wall 6.15-6.17 s
+  // with read-ahead against 6.18-6.42 without, while peak memory rose from 0.21 GiB
+  // to 1.60.  -d: 7.13-7.30 against 8.79-9.06.
+  if (g_gds_read_active.load(std::memory_order_acquire) && opt.direct_stage
+      && opt.mode == Mode::DECOMPRESS && g_gds_verify_fd >= 0) {
+    const size_t slot = (decomp_comp_slot(opt, true) + 4095) & ~size_t(4095);
+    // THE BATCH THE WORKERS WILL POP, not opt.gpu_batch_cap: without --gpu-batch the
+    // staged path pins its batch at the register budget (254 at 16 MiB
+    // frames) while gpu_batch_cap still holds the size-derived 64.  Sized from the
+    // latter, the cache grew only at the first pop, so ~230 of the first 254 frames
+    // were read by the worker (48 when the cache started at 254).
+    size_t frames = std::max<size_t>({1, opt.gpu_batch_cap,
+                                      tune_pinned_decomp})
+                  * std::max<size_t>(1, opt.gpu_streams)
+                  * (size_t)std::max(1, (int)opt.gpu_devices);
+    frames = std::max<size_t>(16, frames);
+    // THE READ-AHEAD THE MEMORY HOLDS (v0.18.31): an eighth of what is left, as
+    // the decode reader's ring takes (gz_dstage_ahead_bytes; 4 GiB at most, as
+    // before).  At least 16 frames, it was a quarter of a 1 GB limit before a
+    // frame was decoded, beside the staged lanes and the frames in flight;
+    // -d --direct-stage was killed under 512 MB.  Fewer frames read ahead, never
+    // a smaller read: a frame the cache does not hold is read by its worker, as
+    // before the cache existed.  The cache's own ceiling is the same, so the
+    // batch it follows upward (want_frames) cannot take it past either.
+    const size_t fit = (size_t)(gz_dstage_ahead_bytes() / slot);
+    if (fit < frames) {
+      if (fit < std::min<size_t>(frames, std::max<size_t>(1, (4ull << 30) / slot)))
+        vlog(V_VERBOSE, opt, "[DSTAGE] memory: read-ahead of at most " + std::to_string(fit)
+             + " frames, not " + std::to_string(frames) + ": they fit an eighth of the memory left\n");
+      frames = fit;
+    }
+    if (const char * e = ::getenv("GZSTD_DEBUG_DSTAGE_AHEAD"))
+      frames = (size_t)::strtoull(e, nullptr, 10);
+    if (frames > 0) {
+      try {
+        dstage_ahead = std::make_unique<DStageAhead>(&queue, g_gds_verify_fd, slot, frames);
+        const int fan = std::max(1, g_dstage_read_fan.load(std::memory_order_relaxed));
+        dstage_ahead->set_exclusive(fan == 1);   // one read in flight: see batch_begin
+        dstage_ahead->start(fan);
+        g_dstage_ahead.store(dstage_ahead.get(), std::memory_order_release);
+      } catch (const std::exception & e) {
+        // Read-ahead is optional. The writer is already live when construction
+        // allocates its index and start() creates its readers. Unwinding here would
+        // destroy joinable threads and call std::terminate. stop() joins any
+        // readers that started, and the workers read their frames directly.
+        if (dstage_ahead) dstage_ahead->stop();
+        dstage_ahead.reset();
+        // Stay allocation-free in the allocation-failure handler: constructing a
+        // std::string here could throw again and unwind through the live pools.
+        if (opt.verbosity >= V_NORMAL)
+          std::fprintf(stderr, "gzstd: warning: --direct-stage read-ahead could not "
+                       "start (%s); workers will read frames directly.\n", e.what());
+      }
+    }
+  }
+
   std::thread gpu_bringup_thr;
   if (defer_detect) {
     // Background bringup: main thread proceeds to the reader so cuInit +
@@ -59209,7 +59713,10 @@ gds_out_declined:
             held = true;
             uint64_t a, e1, e2;
             if (x.prep) {
-              a  = now - x.prep_ns;
+              uint64_t oldest = x.prep_ns;   // the oldest lane still placing
+              for (uint64_t lane_ns : x.prep_lane_ns)
+                if (lane_ns) oldest = std::min(oldest, lane_ns);
+              a  = now - oldest;
               e1 = e2 = uint64_t(gz_gpu_prep_limit_secs()) * 1000000000ull;
             } else {
               a  = now - x.submit_ns;
@@ -59273,6 +59780,7 @@ gds_out_declined:
                   t.src_len       = src.src_len;
                   t.stg_has_ck    = src.stg_has_ck;
                   t.stg_expect_ck = src.stg_expect_ck;
+                  t.stg_hdr_unchecked = src.stg_hdr_unchecked;
                 } else {
                   t.data.assign(src.ptr(), src.ptr() + src.len());
                 }
@@ -59299,6 +59807,9 @@ gds_out_declined:
         if (uncopyable_stage)
           die("a GPU decompress batch wedged while holding a transient staged "
               "buffer that cannot be transferred to another worker", EXIT_GPU_FAIL);
+        if (in_prep)
+          if (DStageAhead * ah = g_dstage_ahead.load(std::memory_order_acquire))
+            ah->cancel_batch_holds();
         const int n = (int)rescued.size();
         char l[240];
         std::snprintf(l, sizeof(l),
@@ -59412,76 +59923,6 @@ gds_out_declined:
   // is handled up front by peek_first_frame_decomp_size.
   size_t max_frame_decomp = 0;
   size_t n_frames = GDS_VERIFY_DEMOTE;
-  // --direct-stage read-ahead (see DStageAhead).  Started before the producer so it
-  // reads frames as they arrive; destroyed -- readers joined -- before any path
-  // closes the O_DIRECT descriptor they read.
-  std::unique_ptr<DStageAhead> dstage_ahead;
-  auto stop_dstage_ahead = [&]() {
-    g_dstage_ahead.store(nullptr, std::memory_order_release);
-    // A batch reclaimed in this run may have left a thread copying out of a
-    // cache buffer, or about to claim or release one (GzDecompInflight's PREP):
-    // keep the buffers AND the cache object then -- stopped, so a late claim
-    // finds nothing and a late release does nothing.
-    if (!dstage_ahead) return;
-    const bool reclaimed = reclaimed_this_input();
-    dstage_ahead->stop(!reclaimed);
-    if (reclaimed) (void)dstage_ahead.release();
-  };
-  // -d ONLY.  -t downloads nothing, so its reads never waited behind a download
-  // and there is nothing to overlap: MEASURED (16 GiB cold, x3) -t wall 6.15-6.17 s
-  // with read-ahead against 6.18-6.42 without, while peak memory rose from 0.21 GiB
-  // to 1.60.  -d: 7.13-7.30 against 8.79-9.06.
-  if (g_gds_read_active.load(std::memory_order_acquire) && opt.direct_stage
-      && opt.mode == Mode::DECOMPRESS && g_gds_verify_fd >= 0) {
-    const size_t slot = (decomp_comp_slot(opt, true) + 4095) & ~size_t(4095);
-    // THE BATCH THE WORKERS WILL POP, not opt.gpu_batch_cap: without --gpu-batch the
-    // staged path pins its batch at the register budget (254 at 16 MiB
-    // frames) while gpu_batch_cap still holds the size-derived 64.  Sized from the
-    // latter, the cache grew only at the first pop, so ~230 of the first 254 frames
-    // were read by the worker (48 when the cache started at 254).
-    size_t frames = std::max<size_t>({1, opt.gpu_batch_cap,
-                                      tune_pinned_decomp})
-                  * std::max<size_t>(1, opt.gpu_streams)
-                  * (size_t)std::max(1, (int)opt.gpu_devices);
-    frames = std::max<size_t>(16, frames);
-    // THE READ-AHEAD THE MEMORY HOLDS (v0.18.31): an eighth of what is left, as
-    // the decode reader's ring takes (gz_dstage_ahead_bytes; 4 GiB at most, as
-    // before).  At least 16 frames, it was a quarter of a 1 GB limit before a
-    // frame was decoded, beside the staged lanes and the frames in flight;
-    // -d --direct-stage was killed under 512 MB.  Fewer frames read ahead, never
-    // a smaller read: a frame the cache does not hold is read by its worker, as
-    // before the cache existed.  The cache's own ceiling is the same, so the
-    // batch it follows upward (want_frames) cannot take it past either.
-    const size_t fit = (size_t)(gz_dstage_ahead_bytes() / slot);
-    if (fit < frames) {
-      if (fit < std::min<size_t>(frames, std::max<size_t>(1, (4ull << 30) / slot)))
-        vlog(V_VERBOSE, opt, "[DSTAGE] memory: read-ahead of at most " + std::to_string(fit)
-             + " frames, not " + std::to_string(frames) + ": they fit an eighth of the memory left\n");
-      frames = fit;
-    }
-    if (const char * e = ::getenv("GZSTD_DEBUG_DSTAGE_AHEAD"))
-      frames = (size_t)::strtoull(e, nullptr, 10);
-    if (frames > 0) {
-      try {
-        dstage_ahead = std::make_unique<DStageAhead>(&queue, g_gds_verify_fd, slot, frames);
-        dstage_ahead->start(GDS_READ_FANOUT);
-        g_dstage_ahead.store(dstage_ahead.get(), std::memory_order_release);
-      } catch (const std::exception & e) {
-        // Read-ahead is optional.  Construction allocates its index and start()
-        // creates several threads after the decompress pools are already live;
-        // letting either exception unwind would destroy joinable worker threads
-        // and call std::terminate.  A partially-started cache joins its readers in
-        // stop(), then the established per-frame staging reads take over.
-        if (dstage_ahead) dstage_ahead->stop();
-        dstage_ahead.reset();
-        // Stay allocation-free in the allocation-failure handler: constructing a
-        // std::string here could throw again and unwind through the live pools.
-        if (opt.verbosity >= V_NORMAL)
-          std::fprintf(stderr, "gzstd: warning: --direct-stage read-ahead could not "
-                       "start (%s); workers will read frames directly.\n", e.what());
-      }
-    }
-  }
   if (g_gds_read_active.load(std::memory_order_acquire)) {
     try {
       n_frames = gds_staged_frames_to_queue(in, queue, m, opt, &max_frame_decomp);
@@ -59682,6 +60123,13 @@ gds_out_declined:
         (unsigned long long)dstage_ahead->hits(), (unsigned long long)dstage_ahead->waits(),
         (unsigned long long)dstage_ahead->misses());
       vlog(V_VERBOSE, opt, b);
+      if (dstage_ahead->exclusive()) {
+        std::snprintf(b, sizeof(b),
+          "[DSTAGE] one read in flight: the read-ahead held off while %llu batch%s were "
+          "placed, so the worker's own reads ran in order\n",
+          (unsigned long long)dstage_ahead->held(), dstage_ahead->held() == 1 ? "" : "es");
+        vlog(V_VERBOSE, opt, b);
+      }
       std::snprintf(b, sizeof(b),
         "[DSTAGE] allocated %llu %s cache buffers (%.0f MiB) in %.2f s summed across readers\n",
         (unsigned long long)dstage_ahead->allocs(), dstage_ahead->pinned() ? "pinned" : "pageable",
@@ -59750,12 +60198,14 @@ gds_out_declined:
     const uint64_t rn = g_gdsv_read_ns.load(std::memory_order_relaxed);
     const uint64_t rb = g_gdsv_read_bytes.load(std::memory_order_relaxed);
     const uint64_t rc = g_gdsv_reads.load(std::memory_order_relaxed);
-    char b[220];
+    // EVERY READ IS IN THE SUM, the read-ahead's and each worker's own (v0.19.8: the
+    // line said "across 1 reader(s)" over 2,150 s of reads in a 1,094 s run).
+    char b[256];
     std::snprintf(b, sizeof(b),
-        "[GDS] verify reads: %llu calls, %.1f MiB, %.2f s summed across %d reader(s)"
-        " (%.2f ms/call)\n",
+        "[GDS] verify reads: %llu calls, %.1f MiB, %.2f s summed over every read, the "
+        "read-ahead's and the workers' (up to %d at a time each; %.2f ms/call)\n",
         (unsigned long long)rc, double(rb) / 1048576.0, double(rn) / 1e9,
-        GDS_READ_FANOUT,
+        std::max(1, g_dstage_read_fan.load(std::memory_order_relaxed)),
         rc ? double(rn) / 1e6 / double(rc) : 0.0);
     std::cerr << b;
     if (const uint64_t ex = g_gds_extent_frames.load(std::memory_order_relaxed)) {
@@ -60653,7 +61103,7 @@ static void print_reader_diag(const Options & opt, const Meter & meter, double w
     const double c_busy = ps_pct + cp_pct;
     if (bk_pct > c_busy && bk_pct >= 0.30)
       vlog(V_VERBOSE, opt, "[READER] verdict: reader is NOT the bottleneck — it stalls "
-           "pushing to a full queue; the decompress consumers (GPU/CPU) are the faucet\n");
+           "pushing to a full queue; the decompress workers (GPU/CPU) are the faucet\n");
     else if (c_busy >= 0.70)
       vlog(V_VERBOSE, opt, std::string("[READER] verdict: the ordered consumer is saturated — ")
            + (cp_pct >= ps_pct
@@ -60692,8 +61142,10 @@ static void print_reader_diag(const Options & opt, const Meter & meter, double w
   const double r_busy    = double(r_io + r_ps + r_cp) / r_wall;
   const double r_blocked = double(r_bk) / r_wall;
   if (r_blocked > r_busy && r_blocked >= 0.30)
-    vlog(V_VERBOSE, opt, "[READER] verdict: reader is NOT the bottleneck — it stalls "
-         "pushing to a full queue; the decompress consumers (GPU/CPU) are the faucet\n");
+    // Both directions reach this line (v0.19.8: it said "decompress" on every compress).
+    vlog(V_VERBOSE, opt, std::string("[READER] verdict: reader is NOT the bottleneck — it stalls "
+         "pushing to a full queue; the ") + (opt.mode == Mode::COMPRESS ? "compress" : "decompress")
+         + " workers (GPU/CPU) are the faucet\n");
   else if (r_busy >= 0.85) {
     const char * why =
         (r_cp >= r_io && r_cp >= r_ps)
@@ -67748,6 +68200,20 @@ static int adapt_budget_choose(const Options & opt, unsigned cpus, bool static_s
 }
 #endif  // GZSTD_GPU && !_WIN32
 
+#ifdef GZSTD_GPU
+// --direct-stage's ONE-CARD DEFAULT, where it still holds (v0.19.8): -d and -t, and
+// a compress the cards encode with gzenc -- -3 and below, or any level on a libzstd
+// too old for gzlv -- where the staged reads set the pace: MEASURED, 8-H100 server,
+// a cached 16 GiB tar at -3, wall s, one card 5.39-5.54, two 5.84-5.92; 4 GiB, one
+// 2.71, four 4.59.  From -4 a compress counts its cards as --gpu-only does (the
+// planner in apply_backend_defaults; a --tar compress by its level).
+static bool gz_dstage_one_card(const Options & opt)
+{
+  return opt.mode != Mode::COMPRESS || opt.level <= GZENC_MAX_LEVEL
+      || !gzlv_level_supported(opt.level);
+}
+#endif
+
 /*======================================================================
  Apply asymmetric-mode default backend selection.  Called after
  parse_args.  No-op if the user explicitly chose a backend.
@@ -67833,9 +68299,10 @@ static void apply_backend_defaults(Options & opt)
 #endif
 #if defined(GZSTD_GPU) && !defined(_WIN32)
   // A SMALL CPU BUDGET STAGES THROUGH THE GPU (see gz_auto_stage_decline).
-  // Decided HERE, before the device mask below: --direct-stage runs on one
-  // device, and the mask is the last point before cuInit at which the others
-  // can be hidden (each visible device costs CUDA start-up time).  Committed
+  // Decided HERE, before the device count and the mask below: --direct-stage
+  // decodes on one device and compresses on the planner's count, and the mask is
+  // the last point before cuInit at which the others can be hidden (each visible
+  // device costs CUDA start-up time).  Committed
   // only after CUDA confirms the device, after the mask (see below).
   const int  stage_saved_devices = opt.gpu_devices;
   // --adapt on a small budget: the budget-keyed prior owns the backend choice
@@ -67872,7 +68339,9 @@ static void apply_backend_defaults(Options & opt)
       opt.stage_cpu = !::getenv("GZSTD_DEBUG_DSTAGE_NO_CPU");
       opt.gpu_only = true;
       opt.hybrid = false;
-      if (opt.gpu_devices == 0) opt.gpu_devices = 1;   // --direct-stage's default
+      // --direct-stage's default (gz_dstage_one_card); from -4 a compress is
+      // counted by the planner below, as an explicit --direct-stage one is (v0.19.8).
+      if (opt.gpu_devices == 0 && gz_dstage_one_card(opt)) opt.gpu_devices = 1;
 
     } else if (opt.verbosity >= V_DEBUG && !opt.list_mode) {
       vlog(V_DEBUG, opt, std::string("[STAGE] the default does not stage: ")
@@ -68180,7 +68649,7 @@ static void apply_backend_defaults(Options & opt)
   const std::vector<std::string> & sized_inputs = tar_gpu_only_decode ? opt.tar_sources : opt.inputs.get();
   if (!opt.cpu_only && (!opt.adapt || !adapt_counted)
       && !opt.calibrate && opt.gpu_devices == 0 && !opt.gds_only
-      && !opt.direct_stage && !opt.gpu_order_ranked
+      && (!opt.direct_stage || opt.mode == Mode::COMPRESS) && !opt.gpu_order_ranked
       && (!opt.tar_mode || tar_hybrid_compress || tar_gpu_only_decode)
       && (!sized_inputs.empty() || tar_hybrid_compress) && !::getenv("CUDA_VISIBLE_DEVICES")
       && (opt.mode == Mode::COMPRESS || opt.mode == Mode::DECOMPRESS || opt.mode == Mode::TEST)) {
@@ -68354,7 +68823,8 @@ static void apply_backend_defaults(Options & opt)
 #ifndef _WIN32
       // (Not at 16-22: two cards parse ~1 GB/s there, under any drive's rate.)
       if (n > 2 && !(lv_compress && opt.level >= 16)) {
-        if (opt.cold_read) {
+        // A staged read is O_DIRECT, from the drive whatever the page cache holds.
+        if (opt.cold_read || opt.direct_stage) {
           cold = true;
         } else {
           double out = 0.0;   // bytes outside the page cache
@@ -68424,6 +68894,27 @@ static void apply_backend_defaults(Options & opt)
            + " for " + why + "\n");
     }
   }
+  // A --direct-stage --tar COMPRESS FROM -4 IS COUNTED BY ITS LEVEL (v0.19.8).  A tree
+  // has no size before its walk, so the planner above cannot count it (--gpu-only
+  // --tar starts every card).  Two from -4 to -15, where two parse ~4 GB/s, past
+  // most drives -- the planner's cold count; every card from -16, where one parses
+  // 0.2-0.5 GB/s.  (Through -3 it keeps one card: gz_dstage_one_card.)  MEASURED,
+  // four GTX 1080 Ti, 20 GiB of .tar.gz data at -19 --tar: one card 268 s, four
+  // 69.6.  The default's staging counts the same.
+  if (opt.direct_stage && opt.tar_mode && opt.mode == Mode::COMPRESS && !opt.list_mode
+      && opt.gpu_devices == 0 && opt.level < 16 && !gz_dstage_one_card(opt)
+      && !opt.gds_only && !opt.calibrate && !opt.gpu_order_ranked
+      && !::getenv("CUDA_VISIBLE_DEVICES")) {
+    const int devices = gz_precuda_gpu_count();
+    if (devices > 2) {
+      opt.gpu_devices = 2;
+      opt.gpu_devices_auto = true;
+      vlog(V_VERBOSE, opt, "[GPU] devices: 2 of " + std::to_string(devices)
+           + " for a --direct-stage --tar compress at level " + std::to_string(opt.level)
+           + " (two cards parse past most drives there; every card from -16; "
+             "--gpu-devices sets the count)\n");
+    }
+  }
   // A ONE-GPU COMPRESS OF 4 GiB OR MORE takes up to six streams (v0.18.36; see
   // DEFAULT_GPU_WIDE_STREAMS) -- staged (the default's or --direct-stage's) and
   // --gpu-only -- decided here, where the device count is final: the user's
@@ -68437,7 +68928,7 @@ static void apply_backend_defaults(Options & opt)
   // only make it fewer, so it errs high).
   auto final_device_count = [&opt]() {
     int ndev = opt.gpu_devices > 0 ? opt.gpu_devices
-             : opt.direct_stage ? 1 : gz_precuda_gpu_count();
+             : (opt.direct_stage && gz_dstage_one_card(opt)) ? 1 : gz_precuda_gpu_count();
     // A caller's CUDA_VISIBLE_DEVICES names at most as many devices as it has
     // entries (CUDA stops at the first invalid one), so a one-card mask on a
     // larger host is one GPU.  gzstd's own mask is set further down.
@@ -72104,25 +72595,25 @@ static Options parse_args(int argc, char ** argv)
                 "another device cannot read them");
     if (opt.gpu_devices == 0) opt.gpu_devices = 1;
   }
-  // --direct-stage defaults to ONE device.  Two reasons hold on every host:
-  // cuInit charges roughly 950 ms plus 250 ms per VISIBLE device, and each
-  // device carries its own set of pinned staging slots (8 x the frame size).
+  // --direct-stage -d AND -t default to ONE device: cuInit charges roughly 950 ms
+  // plus 250 ms per VISIBLE device, each device carries its own pinned staging
+  // slots, and a card decodes far past what the staged reads deliver.
   //
-  // THE THIRD REASON USED TO BE "the drive sets the pace", measured on a host
-  // whose NVMe reads ~4.9 GiB/s against one datacenter GPU that compresses well
-  // past it.  That is a property of that box, not of this flag.  On a PCIe Gen3
-  // host with a consumer GPU the staged path runs at 1.04 GiB/s against a
-  // measured 2.0 GB/s O_DIRECT ceiling, with the writer reporting
-  // "upstream-bound ... starved 96.0%" -- the drive is nowhere near the limit.
-  // What actually paces it is that each batch's staged reads are JOINED before
-  // that batch is launched, so this path pays read + compute where the ordinary
-  // reader pipelines a reader pool ahead of the workers and pays
-  // max(read, compute).  Extra devices do not fix that either, so the DEFAULT is
-  // unchanged and only the reason is corrected; see the --direct-stage help text
-  // for the measured numbers and ROADMAP's GPU-staging section for the fix.
+  // A --direct-stage COMPRESS COUNTS ITS CARDS AS --gpu-only DOES (v0.19.8), in
+  // apply_backend_defaults' planner, for the level's parse rate.  One device was
+  // the default here too, on the argument that the drive or the read-then-launch
+  // join sets the pace -- measured at -3, on H100s, before the cards ran any level
+  // above it.  From -4 the card's parse is the pace: MEASURED, 8-H100 server, a
+  // cached 4 GiB tar, --direct-stage, wall s, cards 1 / 4: -19 12.55 / 6.86,
+  // --ultra -22 19.65 / 10.79 (and 1 / 2 / 3: -16 8.86-9.00 / 6.10-6.16 / 5.40,
+  // -12 3.97-4.24 / 3.74-3.77 / 3.97-3.99, -6 3.38-3.62 / 3.48-3.85 / 3.92-4.05,
+  // where the planner picks 3, 2 and 2); four GTX 1080 Ti, 20 GiB of .tar.gz data
+  // at -19 --tar: 268 s on the one card, 69.6 s on four, as --gpu-only's 69.7.
+  // At -3 and below one card still wins, and stays the default (gz_dstage_one_card).
   //
   // An explicit --gpu-devices still wins, so the choice is a default and not a limit.
-  if (opt.direct_stage && opt.gpu_devices == 0) opt.gpu_devices = 1;
+  if (opt.direct_stage && opt.gpu_devices == 0 && gz_dstage_one_card(opt))
+    opt.gpu_devices = 1;
 #endif
   if (opt.gpu_only && (opt.cpu_only || opt.hybrid)) die_usage("--gpu-only cannot be combined with --cpu-only or --hybrid");
   if (opt.cpu_only && opt.hybrid) die_usage("--cpu-only cannot be combined with --hybrid");
