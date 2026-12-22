@@ -10,6 +10,7 @@
 
 #ifdef __CUDACC__
 #include <cuda/atomic>
+#include <new>
 #define HD __host__ __device__ inline
 #else
 #define HD inline
@@ -85,7 +86,10 @@ struct Block {
     u32 base;
     Reps incoming;
 };
-struct Frame {
+// J bounds the page directory: MaxJobs for the batched decoder's frames, more
+// for a streamed frame's larger rounds (v0.19.9), whose own type leaves the
+// batched Frame's size, and so its workspace arithmetic, untouched.
+template<u32 J> struct FrameT {
     const u8 *next;
     size_t left;
     History history;
@@ -93,10 +97,14 @@ struct Frame {
     Reps reps;
     int status;
     bool last;
+    // The lowest output address a match may read: 0 for a whole frame; for a
+    // streamed job, the start of the history before its output (v0.19.9).
+    u32 floor;
     u32 jobs, ticket, published, stop;
-    u32 job[MaxJobs]; // packed (block, page within block)
+    u32 job[J]; // packed (block, page within block)
     Block blocks[Slots];
 };
+using Frame = FrameT<MaxJobs>;
 
 HD int header(Frame &f, const u8 *p, size_t n, u8 *out, size_t cap) {
     f.last = false;
@@ -129,6 +137,7 @@ HD int header(Frame &f, const u8 *p, size_t n, u8 *out, size_t cap) {
     f.left = n - bytes - trailer;
     f.history = {};
     f.reps = {1, 4, 8};
+    f.floor = 0;
     return GZDEC_OK;
 }
 
@@ -200,10 +209,14 @@ HD constexpr u32 rounds(u32 arena) {
     // bounded single-block fallback if the caller supplies minimum scratch.
     return arena >= smallestFull ? (bytes + step - 1) / step : 10;
 }
-HD int scan(Frame &f, u32 arena, u32 slots) {
+// Stream: a streamed job's input ends after a whole block that is not the
+// frame's last; the next job continues the frame (v0.19.9).
+template<bool Stream = false, class F>
+HD int scan(F &f, u32 arena, u32 slots) {
     u32 used = 0, limit = smaller(f.window, MaxBlock);
     f.count = 0;
     while (!f.last && f.count < slots) {
+        if (Stream && !f.left) break;
         if (f.left < 3) return GZDEC_CORRUPT;
         u32 word = le(f.next, 3), kind = (word >> 1) & 3, size = word >> 3;
         u32 bytes = kind == Rle ? 1 : size;
@@ -711,11 +724,14 @@ HD void entropy(Block &b, u32 window, u8 *arena, Entropy &work) {
     if (any(bad) && !tid()) b.failed = true;
 }
 
-HD u8 *scratch(Frame &f) { return reinterpret_cast<u8 *>(&f + 1); }
+template<class F> HD u8 *scratch(F &f) { return reinterpret_cast<u8 *>(&f + 1); }
 
 // Resolve one constant-size summary per block. No worker is launched on
 // partially validated output ranges, even when the last block is malformed.
-HD int place(Frame &f) {
+// Stream: the job's output need only fit its capacity; the caller checks the
+// frame's declared size across jobs (v0.19.9).
+template<bool Stream = false, class F>
+HD int place(F &f) {
     f.jobs = f.ticket = f.stop = 0;
     f.published = f.produced;
     for (u32 i = 0; i < f.count; ++i) {
@@ -731,7 +747,7 @@ HD int place(Frame &f) {
         // Sum ceil(size / Page) <= MaxFrame / Page + Slots.
         for (u32 p = 0; p * Page < b.size; ++p) f.job[f.jobs++] = i * Parts + p;
     }
-    return f.last && f.produced != f.expected ? GZDEC_CORRUPT : GZDEC_OK;
+    return !Stream && f.last && f.produced != f.expected ? GZDEC_CORRUPT : GZDEC_OK;
 }
 
 struct Run {
@@ -774,7 +790,7 @@ HD void expandRun(Links &s, Run r, u32 base, u32 begin, u32 end, u32 lane, u32 s
     }
 }
 
-HD bool makeLinks(Links &s, const Block &b, u32 window, const u64 *words, u32 part) {
+HD bool makeLinks(Links &s, const Block &b, u32 window, u32 floor, const u64 *words, u32 part) {
     u32 begin = part * Page, end = smaller(begin + Page, b.size);
     // Include the boundary tuple if it straddles the end. Clipping also
     // handles a literal or match which spans several pages.
@@ -786,7 +802,7 @@ HD bool makeLinks(Links &s, const Block &b, u32 window, const u64 *words, u32 pa
         Run r{};
         if (i < limit) {
             r = unpack(words, i, b.incoming);
-            if (!r.offset || r.offset > window || r.offset > b.base + r.match) {
+            if (!r.offset || r.offset > window || r.offset > b.base + r.match - floor) {
                 bad = true;
                 r = {};
             }
@@ -874,7 +890,8 @@ enum Result { Complete, Invalid, Deferred };
 // Only the last gather of references to in-flight pages needs the hand-off.
 // Acquire by the CTA leader followed by a barrier makes the prefix visible
 // to every lane. A bounded wait can always yield to a later kernel.
-HD bool awaitPrefix(Frame &f, Links &s, u32 base) {
+template<class F>
+HD bool awaitPrefix(F &f, Links &s, u32 base) {
 #ifdef __CUDA_ARCH__
     if (!tid()) {
         u32 attempts = 0;
@@ -897,8 +914,8 @@ HD bool awaitPrefix(Frame &f, Links &s, u32 base) {
 #endif
 }
 
-template<bool concurrent>
-HD Result page(Frame &f, u8 *out, Links &s, u32 job) {
+template<bool concurrent, class F>
+HD Result page(F &f, u8 *out, Links &s, u32 job) {
     const Block &b = f.blocks[job / Parts];
     u32 part = job % Parts, begin = Page * part, base = b.base + begin;
     u32 n = smaller(Page, b.size - begin);
@@ -910,7 +927,7 @@ HD Result page(Frame &f, u8 *out, Links &s, u32 job) {
         if (concurrent && !awaitPrefix(f, s, base)) return Deferred;
     } else {
         Values a;
-        if (!makeLinks(s, b, f.window, tuples(scratch(f), b), part) || !collapse(s, a, n))
+        if (!makeLinks(s, b, f.window, f.floor, tuples(scratch(f), b), part) || !collapse(s, a, n))
             return Invalid;
         // Literals and references into the already published prefix can
         // issue immediately. Save the other source positions in registers.
@@ -958,7 +975,8 @@ HD Result page(Frame &f, u8 *out, Links &s, u32 job) {
 
 // Remaining work after bounded deferral, or the serial reference path.
 // All concurrent workers have left the kernel before a replay can write.
-HD bool drain(Frame &f, u8 *out, Links &s) {
+template<class F>
+HD bool drain(F &f, u8 *out, Links &s) {
     for (u32 i = 0; i < f.jobs; ++i) {
         u32 job = f.job[i];
         if (f.blocks[job / Parts].base + Page * (job % Parts) < f.published) continue;
@@ -1260,4 +1278,361 @@ extern "C" cudaError_t gzdec_decompress_async(const void *const *in, const size_
 }
 #undef MARK
 #endif
+namespace d1 {
+// ---- One frame of any length, streamed as consecutive jobs (v0.19.9) ----
+// A single-frame file (stock zstd, `tar --zstd`, gzstd --sliding-window) is one
+// long chain of blocks: the batched decoder's 16 MiB frames never see it.  Here
+// the HOST walks the block headers and submits JOBS of whole blocks, in order.
+// A job is one round of the same stages on a frame SLOT; what carries from job
+// to job lives in Persist: the table owners (after each scan), the repeat
+// offsets (after each place) and the history.  Two slots let job k+1 scan and
+// entropy-decode on one stream while job k places and executes on another
+// (MEASURED, 2 GiB of zstd -3 text on an H100, serial: entropy 415 ms and
+// execute 493 ms of 1.05 s).
+//
+// Memory does not carry: input and output buffers are reused, so after each
+// scan the owner spans are copied into a carry half of their own (by job
+// parity: a span may already live in the other half), and the last `window`
+// bytes of output are copied ahead of the next job's output.  An output buffer
+// is [window bytes | job output]: the output always starts at offset `window`,
+// the history ends there, and `floor` stops a match short of whatever lies
+// before the history (a frame's first jobs have less than a window of it).
+constexpr u32 JobBlocks = Slots;
+constexpr u32 StreamJobs = JobBlocks * Parts + JobBlocks;
+// Concrete offsets stay clear of the symbolic repeat tag (Tag = 1 << 28).
+constexpr u32 StreamWindow = 1u << 27;
+constexpr size_t JobCap = size_t(JobBlocks) * MaxBlock;
+constexpr size_t JobInput = JobCap + 3 * size_t(JobBlocks);
+// The caller sums space() per job (gzdec_block_need) and keeps it under this,
+// so one round always takes the whole job.
+constexpr u32 StreamArena = 128u << 20;
+using StreamFrame = FrameT<StreamJobs>;
+
+struct Persist {
+    int status; u32 produced, last, prefix; // gzdec_stream_result of the last finished job
+    u64 total;
+    History history;                        // owners after the last scanned job
+    Reps reps;                              // after the last placed job
+    u32 window, scanned, failed;
+};
+HD constexpr size_t align256(size_t x) { return (x + 255) & ~size_t(255); }
+HD constexpr size_t slotBytes() { return align256(sizeof(StreamFrame) + StreamArena); }
+struct StreamLayout {
+    size_t slot[2], carry, in[2], out[2], total;
+};
+HD StreamLayout streamLayout(size_t window) {
+    StreamLayout l{};
+    size_t at = align256(sizeof(Persist));
+    for (int i = 0; i < 2; ++i) { l.slot[i] = at; at += slotBytes(); }
+    l.carry = at; at += 2 * 4 * size_t(MaxBlock);
+    for (int i = 0; i < 2; ++i) { l.in[i] = at; at = align256(at + JobInput); }
+    for (int i = 0; i < 2; ++i) { l.out[i] = at; at = align256(at + window + JobCap); }
+    l.total = at;
+    return l;
+}
+// A compressed block's arena need, as scan() will count it; MinArena when its
+// headers cannot be read (the device then finds the damage).
+HD u32 blockNeed(const u8 *p, size_t n) {
+    if (n < 2) return MinArena;
+    u32 mode = p[0] & 3, format = (p[0] >> 2) & 3, nb, literals, bytes;
+    if (mode < Compressed) {
+        nb = !(format & 1) ? 1 : format == 1 ? 2 : 3;
+        if (nb > n) return MinArena;
+        literals = le(p, nb) >> (nb == 1 ? 3 : 4);
+        bytes = mode == Raw ? literals : 1;
+    } else {
+        nb = format < 2 ? 3 : format + 2;
+        u32 bits = nb * 4 - 2;
+        if (nb > n) return MinArena;
+        literals = (le(p, 3) >> 4) & mask(bits);
+        bytes = le(p + nb - 3, 3) >> (24 - bits);
+    }
+    size_t at = size_t(nb) + bytes;
+    if (at >= n || literals > MaxBlock) return MinArena;
+    u32 count = p[at];
+    if (count >= 128) {
+        u32 more = count == 255 ? 2 : 1;
+        if (at + 1 + more > n) return MinArena;
+        count = ((count - 128) << 8) + le(p + at + 1, more);
+    }
+    if (count > MaxBlock / 3) return MinArena;
+    return space(mode >= Compressed ? literals : 0, count);
+}
+} // namespace d1
+
+extern "C" size_t gzdec_block_need(const void *payload, size_t bytes) {
+    return d1::blockNeed(static_cast<const d1::u8 *>(payload), bytes);
+}
+extern "C" unsigned gzdec_stream_job_blocks(void) { return d1::JobBlocks; }
+extern "C" size_t gzdec_stream_job_cap(void) { return d1::JobCap; }
+extern "C" size_t gzdec_stream_job_input(void) { return d1::JobInput; }
+extern "C" size_t gzdec_stream_job_arena(void) { return d1::StreamArena; }
+extern "C" size_t gzdec_stream_bytes(size_t window) {
+    return window && window <= d1::StreamWindow ? d1::streamLayout(window).total : 0;
+}
+
+#ifdef __CUDACC__
+namespace d1 {
+// Entropy stream: begin, scan, promote, entropy.
+static __global__ void k_sbegin(Persist *ps, StreamFrame *slot, int first, const u8 *in, size_t bytes,
+                                u32 window) {
+    if (threadIdx.x || blockIdx.x) return;
+    Persist &P = *ps;
+    StreamFrame &f = *slot;
+    if (first) {
+        P = Persist{};
+        P.reps = {1, 4, 8};
+        P.window = window;
+    }
+    // Blocks after the last one are corrupt input, as in a whole frame.
+    f.status = P.failed ? GZDEC_CORRUPT : P.scanned ? GZDEC_CORRUPT : GZDEC_OK;
+    f.history = P.history;
+    f.window = window;
+    f.last = false;
+    f.next = in;
+    f.left = bytes;
+    f.count = f.jobs = 0;
+}
+static __global__ void k_sscan(Persist *ps, StreamFrame *slot) {
+    if (threadIdx.x || blockIdx.x) return;
+    StreamFrame &f = *slot;
+    if (!f.status) {
+        f.status = scan<true>(f, StreamArena, JobBlocks);
+        if (!f.status && f.left && !f.last) f.status = GZDEC_UNSUPPORTED;
+    }
+    if (f.status) ps->failed = 1;
+    else ps->scanned = f.last;
+}
+// One CTA per owner span: copy it into this job's carry half unless an earlier
+// span is the same one, and point Persist at the copy.  The slot's blocks keep
+// pointing at the originals, which stay put until this job's entropy is done.
+static __global__ void k_spromote(Persist *ps, const StreamFrame *slot, u8 *half) {
+    const StreamFrame &f = *slot;
+    if (f.status) return;
+    u32 j = blockIdx.x;
+    const Span old[4] = {f.history.tree, f.history.tables[0], f.history.tables[1], f.history.tables[2]};
+    if (!old[j].n) return;
+    u32 k = 0;
+    while (old[k].p != old[j].p) ++k;
+    if (k == j)
+        for (u32 i = threadIdx.x; i < old[j].n; i += blockDim.x) half[j * MaxBlock + i] = old[j].p[i];
+    if (threadIdx.x) return;
+    Span *now[4] = {&ps->history.tree, &ps->history.tables[0], &ps->history.tables[1], &ps->history.tables[2]};
+    *now[j] = {half + k * MaxBlock, old[j].n};
+}
+static __global__ void k_sentropy(StreamFrame *slot) {
+    __shared__ Entropy e;
+    StreamFrame &f = *slot;
+    u32 k = blockIdx.x;
+    if (!f.status && k < f.count) entropy(f.blocks[k], f.window, scratch(f), e);
+}
+// Execution stream: place, execute, drain, end, prefix.
+static __global__ void k_splace(Persist *ps, StreamFrame *slot, u32 cap) {
+    if (tid() || blockIdx.x) return;
+    Persist &P = *ps;
+    StreamFrame &f = *slot;
+    if (!f.status && P.status) f.status = P.status; // an earlier job failed
+    if (f.status) return;
+    f.reps = P.reps;
+    f.floor = f.window - P.prefix;
+    f.produced = f.window;
+    f.expected = f.window + cap;
+    f.status = place<true>(f);
+    if (!f.status) P.reps = f.reps;
+}
+static __global__ __launch_bounds__(Threads, 2) void k_sexecute(StreamFrame *slot, u8 *out) {
+    __shared__ Links s;
+    StreamFrame &f = *slot;
+    if (f.status || !f.jobs) return;
+    for (;;) {
+        if (!tid()) {
+            s.stopped = atomicAdd(&f.stop, 0u);
+            s.ticket = atomicAdd(&f.ticket, 1u);
+            s.prefix = acquire(f.published);
+        }
+        sync();
+        if (s.stopped || s.ticket >= f.jobs) return;
+        Result rc = page<true>(f, out, s, f.job[s.ticket]);
+        if (rc != Complete) {
+            if (!tid() && rc == Invalid) atomicOr(&f.stop, 2u);
+            return;
+        }
+        sync();
+    }
+}
+static __global__ void k_sdrain(StreamFrame *slot, u8 *out) {
+    __shared__ Links s;
+    StreamFrame &f = *slot;
+    if (f.status || !f.stop) return;
+    if ((f.stop & 2) || !drain(f, out, s)) {
+        sync();
+        if (!tid()) f.status = GZDEC_CORRUPT;
+    }
+}
+static __global__ void k_send(Persist *ps, const StreamFrame *slot) {
+    if (threadIdx.x || blockIdx.x) return;
+    Persist &P = *ps;
+    const StreamFrame &f = *slot;
+    if (f.status) {
+        P.status = f.status;
+        P.produced = 0;
+        return;
+    }
+    u32 produced = f.produced - f.window;
+    P.produced = produced;
+    P.last = f.last;
+    P.total += produced;
+    P.prefix = smaller(f.window, P.prefix + produced);
+    P.status = GZDEC_OK;
+}
+// The next job's history: the last P.prefix bytes before this output's end.
+static __global__ void k_sprefix(const Persist *ps, const u8 *out, u8 *next) {
+    const Persist &P = *ps;
+    if (P.status || P.last) return;
+    u32 n = P.prefix, w = P.window;
+    const u8 *src = out + w + P.produced - n;
+    u8 *dst = next + w - n;
+    u32 i = blockIdx.x * blockDim.x + threadIdx.x, step = gridDim.x * blockDim.x;
+    if (((uintptr_t(src) ^ uintptr_t(dst)) & 15) == 0) {
+        u32 head = smaller(n, u32((16 - (uintptr_t(dst) & 15)) & 15));
+        if (i < head) dst[i] = src[i];
+        u32 words = (n - head) / 16;
+        const uint4 *s4 = reinterpret_cast<const uint4 *>(src + head);
+        uint4 *d4 = reinterpret_cast<uint4 *>(dst + head);
+        for (u32 j = i; j < words; j += step) d4[j] = s4[j];
+        for (u32 j = head + words * 16 + i; j < n; j += step) dst[j] = src[j];
+    } else {
+        for (u32 j = i; j < n; j += step) dst[j] = src[j];
+    }
+}
+} // namespace d1
+
+struct gzdec_stream {
+    int device;
+    size_t window, frameWindow; // capacity; the frame in progress
+    d1::StreamLayout lay;
+    d1::u8 *base;
+    cudaStream_t e, x, c;           // entropy, execution, copy
+    cudaEvent_t scanned[2], done[2], fetched[2];
+    bool fetchPending[2];
+};
+
+extern "C" gzdec_stream *gzdec_stream_create(size_t window, int *err) {
+    using namespace d1;
+    int e = 0;
+    gzdec_stream *g = nullptr;
+    if (err) *err = 0;
+    if (!window || window > StreamWindow) { if (err) *err = int(cudaErrorInvalidValue); return nullptr; }
+    g = new (std::nothrow) gzdec_stream{};
+    if (!g) { if (err) *err = int(cudaErrorMemoryAllocation); return nullptr; }
+    g->window = window;
+    g->lay = streamLayout(window);
+    cudaError_t rc = cudaGetDevice(&g->device);
+    if (!rc) rc = cudaMalloc(reinterpret_cast<void **>(&g->base), g->lay.total);
+    if (!rc) rc = cudaStreamCreateWithFlags(&g->e, cudaStreamNonBlocking);
+    if (!rc) rc = cudaStreamCreateWithFlags(&g->x, cudaStreamNonBlocking);
+    if (!rc) rc = cudaStreamCreateWithFlags(&g->c, cudaStreamNonBlocking);
+    for (int i = 0; i < 2 && !rc; ++i) {
+        rc = cudaEventCreateWithFlags(&g->scanned[i], cudaEventDisableTiming);
+        if (!rc) rc = cudaEventCreateWithFlags(&g->done[i], cudaEventDisableTiming | cudaEventBlockingSync);
+        if (!rc) rc = cudaEventCreateWithFlags(&g->fetched[i], cudaEventDisableTiming | cudaEventBlockingSync);
+    }
+    if (rc) e = int(rc);
+    if (e) {
+        if (err) *err = e;
+        // Partial construction: free what exists.
+        if (g->base) cudaFree(g->base);
+        if (g->e) cudaStreamDestroy(g->e);
+        if (g->x) cudaStreamDestroy(g->x);
+        if (g->c) cudaStreamDestroy(g->c);
+        for (int i = 0; i < 2; ++i) {
+            if (g->scanned[i]) cudaEventDestroy(g->scanned[i]);
+            if (g->done[i]) cudaEventDestroy(g->done[i]);
+            if (g->fetched[i]) cudaEventDestroy(g->fetched[i]);
+        }
+        delete g;
+        return nullptr;
+    }
+    return g;
+}
+
+extern "C" void gzdec_stream_destroy(gzdec_stream *g) {
+    if (!g) return;
+    cudaStreamSynchronize(g->e);
+    cudaStreamSynchronize(g->x);
+    cudaStreamSynchronize(g->c);
+    cudaFree(g->base);
+    cudaStreamDestroy(g->e);
+    cudaStreamDestroy(g->x);
+    cudaStreamDestroy(g->c);
+    for (int i = 0; i < 2; ++i) {
+        cudaEventDestroy(g->scanned[i]);
+        cudaEventDestroy(g->done[i]);
+        cudaEventDestroy(g->fetched[i]);
+    }
+    delete g;
+}
+
+extern "C" int gzdec_stream_submit(gzdec_stream *g, unsigned job, const void *h_in, size_t in_bytes,
+                                   unsigned nblocks, size_t cap, size_t window, void *h_result) {
+    using namespace d1;
+    if (!g || !h_in || !in_bytes || in_bytes > JobInput || !nblocks || nblocks > JobBlocks ||
+        cap > JobCap || !window || window > g->window || !h_result ||
+        (job && window != g->frameWindow))
+        return int(cudaErrorInvalidValue);
+    if (!job) g->frameWindow = window;
+    int b = job & 1;
+    Persist *P = reinterpret_cast<Persist *>(g->base);
+    StreamFrame *slot = reinterpret_cast<StreamFrame *>(g->base + g->lay.slot[b]);
+    u8 *in = g->base + g->lay.in[b];
+    u8 *out = g->base + g->lay.out[b], *next = g->base + g->lay.out[b ^ 1];
+    u8 *half = g->base + g->lay.carry + size_t(b) * 4 * MaxBlock;
+    cudaError_t rc = cudaSuccess;
+    // Job k-2 used this slot, its input buffer and its output buffer.
+    if (job >= 2) rc = cudaStreamWaitEvent(g->e, g->done[b], 0);
+    if (!rc) rc = cudaMemcpyAsync(in, h_in, in_bytes, cudaMemcpyHostToDevice, g->e);
+    if (rc) return int(rc);
+    k_sbegin<<<1, 32, 0, g->e>>>(P, slot, job == 0, in, in_bytes, u32(window));
+    k_sscan<<<1, 32, 0, g->e>>>(P, slot);
+    k_spromote<<<4, 256, 0, g->e>>>(P, slot, half);
+    k_sentropy<<<nblocks, 64, 0, g->e>>>(slot);
+    if ((rc = cudaGetLastError()) || (rc = cudaEventRecord(g->scanned[b], g->e))) return int(rc);
+    if ((rc = cudaStreamWaitEvent(g->x, g->scanned[b], 0))) return int(rc);
+    if (g->fetchPending[b]) {
+        if ((rc = cudaStreamWaitEvent(g->x, g->fetched[b], 0))) return int(rc);
+        g->fetchPending[b] = false;
+    }
+    k_splace<<<1, 32, 0, g->x>>>(P, slot, u32(cap));
+    k_sexecute<<<32, Threads, 0, g->x>>>(slot, out);
+    k_sdrain<<<1, Threads, 0, g->x>>>(slot, out);
+    k_send<<<1, 32, 0, g->x>>>(P, slot);
+    k_sprefix<<<64, 256, 0, g->x>>>(P, out, next);
+    if ((rc = cudaGetLastError())) return int(rc);
+    if ((rc = cudaMemcpyAsync(h_result, P, sizeof(gzdec_stream_result), cudaMemcpyDeviceToHost, g->x)))
+        return int(rc);
+    return int(cudaEventRecord(g->done[b], g->x));
+}
+
+extern "C" int gzdec_stream_fetch(gzdec_stream *g, unsigned job, size_t offset, void *h_out,
+                                  size_t bytes) {
+    if (!g || !h_out || offset > d1::JobCap || bytes > d1::JobCap - offset) return int(cudaErrorInvalidValue);
+    int b = job & 1;
+    cudaError_t rc = cudaStreamWaitEvent(g->c, g->done[b], 0);
+    if (!rc && bytes)
+        rc = cudaMemcpyAsync(h_out, g->base + g->lay.out[b] + g->frameWindow + offset, bytes,
+                             cudaMemcpyDeviceToHost, g->c);
+    if (!rc) rc = cudaEventRecord(g->fetched[b], g->c);
+    if (!rc) g->fetchPending[b] = true;
+    return int(rc);
+}
+
+extern "C" int gzdec_stream_wait(gzdec_stream *g, unsigned job) {
+    return g ? int(cudaEventSynchronize(g->done[job & 1])) : int(cudaErrorInvalidValue);
+}
+
+extern "C" int gzdec_stream_fetch_wait(gzdec_stream *g, unsigned job) {
+    return g ? int(cudaEventSynchronize(g->fetched[job & 1])) : int(cudaErrorInvalidValue);
+}
+#endif
+
 #undef HD

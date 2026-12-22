@@ -681,8 +681,12 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=681
-$EXTENSIVE && EXPECTED_TESTS=1052
+EXPECTED_TESTS=683
+$EXTENSIVE && EXPECTED_TESTS=1054
+# v0.19.9: +2 GPU cells in both modes: the one-frame --gpu-only cell from -4 (libzstd's
+# repeat offsets at every joint) and GPU decode of one frame (job cuts, a refused and a
+# hung job).  The --gpu-only refusal cell became the one-frame cell on a GPU build and
+# stays one cell on a CPU-only build, so the no-GPU deltas grow by 2.
 # v0.19.8: +9 GPU cells in both modes, in the default run: the staged decode's
 # headers in the workers, one read in flight and the per-lane prep deadline.
 # v0.19.7: +1 in both modes for repeated GNU sparse PAX records.
@@ -1188,8 +1192,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=237   # + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=328   # + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=239   # + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=330   # + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -7408,12 +7412,15 @@ fi
 # later of it and -T wins, as in zstd, and --rsyncable with it is refused, as zstd
 # refuses it ("not compatible with single thread mode"; exit 2, zstd 1).  The
 # input is past one zstd job at -3, so -T1's frame differs: the control.
+# --single-thread is zstd's own and only the CPU writes it (v0.19.9), so it gives
+# zstd's bytes in a GPU build too; a later -T4 leaves --sliding-window free to
+# take the GPUs, whose frame is not zstd's, so that case names --cpu-only.
 if same_zstd_lib_mt; then
   t0=$(now_ms); st_why=""; seq 1 2000000 > "$TMPDIR/tform-st.txt"
   zstd -q -f -3 --single-thread "$TMPDIR/tform-st.txt" -o "$TMPDIR/tform-st-z1.zst" 2>/dev/null
   zstd -q -f -3 -T4 "$TMPDIR/tform-st.txt" -o "$TMPDIR/tform-st-z4.zst" 2>/dev/null
   cmp -s "$TMPDIR/tform-st-z1.zst" "$TMPDIR/tform-st-z4.zst" && st_why+=" control:no-worker-frame-equals-T4(NOT-TESTED)"
-  for st_case in "--single-thread z1" "--single-thread -T4 z4" "-T4 --single-thread z1"; do
+  for st_case in "--single-thread z1" "--single-thread -T4 --cpu-only z4" "-T4 --single-thread z1"; do
     read -r -a st_args <<<"${st_case% *}"
     "$GZSTD" -q -f --sliding-window -3 "${st_args[@]}" "$TMPDIR/tform-st.txt" -o "$TMPDIR/tform-st-g.zst" 2>/dev/null
     cmp -s "$TMPDIR/tform-st-g.zst" "$TMPDIR/tform-st-${st_case##* }.zst" || st_why+=" [${st_case% *}]"
@@ -16768,22 +16775,24 @@ PYEOF
     pass "-d --tar --gpu-only --stats-json records the GPU's frames once"
   else fail "-d --tar --gpu-only --stats-json records the GPU's frames once" "rc=$tg_rc: $tg_st"; fi
 
-  # A one-frame archive (tar | zstd) cannot be split for a GPU: the -d and -t
-  # --tar routes name the request they could not meet, as a plain decode does.
+  # A one-frame archive (tar | zstd): until v0.19.9 no GPU could take it, and
+  # the -d and -t --tar routes named the request they could not meet.  Now one
+  # card decodes the frame as consecutive jobs (GpuFrameStream), and says so.
   if command -v zstd >/dev/null 2>&1; then
     tg_why=""
     tar -cf - -C "$tg/src" . | zstd -q -T2 -c > "$tg/one.tar.zst"
     tg_x "$tg/one.tar.zst" "$tg/o" --gpu-only
     { [[ $tg_rc -eq 0 ]] && diff -r "$tg/src" "$tg/o" >/dev/null 2>&1; } || tg_why+=" [-d rc=$tg_rc or differs]"
-    grep -aq 'gpu-only ignored for this input' "$tg/log" || tg_why+=" [-d: not said]"
+    grep -aq 'GPU[0-9]*\] single-frame stream: [0-9]* bytes' "$tg/log" || tg_why+=" [-d: not on a GPU]"
+    ! grep -aq 'gpu-only ignored for this input' "$tg/log" || tg_why+=" [-d: says ignored]"
     tg_rc=0
-    "$GZSTD" -t --tar --gpu-only "$tg/one.tar.zst" 2>"$tg/err" || tg_rc=$?
+    "$GZSTD" -t --tar --gpu-only -v "$tg/one.tar.zst" 2>"$tg/err" || tg_rc=$?
     [[ $tg_rc -eq 0 ]] || tg_why+=" [-t rc=$tg_rc]"
-    grep -aq 'gpu-only ignored for this input' "$tg/err" || tg_why+=" [-t: not said]"
-    [[ -z "$tg_why" ]] && pass "-d/-t --tar --gpu-only on a one-frame archive says the GPU was not used" \
-      || fail "-d/-t --tar --gpu-only on a one-frame archive says the GPU was not used" "$tg_why"
+    grep -aq 'GPU[0-9]*\] single-frame stream: [0-9]* bytes' "$tg/err" || tg_why+=" [-t: not on a GPU]"
+    [[ -z "$tg_why" ]] && pass "-d/-t --tar --gpu-only decodes a one-frame archive on a GPU" \
+      || fail "-d/-t --tar --gpu-only decodes a one-frame archive on a GPU" "$tg_why"
   else
-    skip "-d/-t --tar --gpu-only on a one-frame archive says the GPU was not used" "no zstd CLI"
+    skip "-d/-t --tar --gpu-only decodes a one-frame archive on a GPU" "no zstd CLI"
   fi
   rm -rf "$tg"
 else
@@ -16798,7 +16807,7 @@ else
               "-d --tar --cpu-share finishes on the CPU when a GPU stream's start never answers" \
               "-d --tar --gpu-only decodes on the CPU when its GPU worker cannot start, and says why" \
               "-d --tar --gpu-only --stats-json records the GPU's frames once" \
-              "-d/-t --tar --gpu-only on a one-frame archive says the GPU was not used"; do
+              "-d/-t --tar --gpu-only decodes a one-frame archive on a GPU"; do
     skip "$tg_n" "no GPU"
   done
 fi
@@ -17454,16 +17463,19 @@ fi
 # --sliding-window says its output matches zstd's.  It did, except for a file
 # whose size is an exact multiple of the 4 MiB read: that frame ended with an
 # empty block, 3 bytes zstd does not write (v0.17.91).  Both sides of the
-# boundary, from a file and from a pipe.
+# boundary, from a file and from a pipe.  The cells from here to the O_DIRECT
+# read failures test the CPU's frame and its reader, so they name --cpu-only:
+# since v0.19.9 --sliding-window takes the GPUs where an input repays them, and
+# this suite turns that size gate off.
 if command -v zstd >/dev/null 2>&1; then
   sz_d="$TMPDIR/swz"; mkdir -p "$sz_d"; swz_why=""
   head -c $((8*1048576 + 1)) /dev/urandom > "$sz_d/r"
   for swz_n in $((8*1048576)) $((8*1048576 + 1)); do
     head -c "$swz_n" "$sz_d/r" > "$sz_d/in"
-    "$GZSTD" --sliding-window -q -f "$sz_d/in" -o "$sz_d/g.zst" 2>/dev/null
+    "$GZSTD" --sliding-window --cpu-only -q -f "$sz_d/in" -o "$sz_d/g.zst" 2>/dev/null
     zstd -q -f "$sz_d/in" -o "$sz_d/z.zst"
     cmp -s "$sz_d/g.zst" "$sz_d/z.zst" || swz_why+=" [$swz_n bytes from a file: $(stat -c %s "$sz_d/g.zst") bytes, zstd $(stat -c %s "$sz_d/z.zst")]"
-    cat "$sz_d/in" | "$GZSTD" --sliding-window -q -c > "$sz_d/gp.zst" 2>/dev/null
+    cat "$sz_d/in" | "$GZSTD" --sliding-window --cpu-only -q -c > "$sz_d/gp.zst" 2>/dev/null
     cat "$sz_d/in" | zstd -q -c > "$sz_d/zp.zst"
     cmp -s "$sz_d/gp.zst" "$sz_d/zp.zst" || swz_why+=" [$swz_n bytes through a pipe differ]"
   done
@@ -17474,7 +17486,7 @@ if command -v zstd >/dev/null 2>&1; then
   if same_zstd_lib_mt; then
     seq 1 4000000 | head -c $((6*1048576 + 1)) > "$sz_d/r"
     for swz_n in $((6*1048576)) $((6*1048576 + 1)); do
-      head -c "$swz_n" "$sz_d/r" | "$GZSTD" --sliding-window --long=27 -3 -T1 -q -c > "$sz_d/gp.zst" 2>/dev/null
+      head -c "$swz_n" "$sz_d/r" | "$GZSTD" --sliding-window --cpu-only --long=27 -3 -T1 -q -c > "$sz_d/gp.zst" 2>/dev/null
       head -c "$swz_n" "$sz_d/r" | zstd --long=27 -3 -T1 -q -c > "$sz_d/zp.zst"
       cmp -s "$sz_d/gp.zst" "$sz_d/zp.zst" \
         || swz_why+=" [$swz_n bytes through a pipe in 2 MiB jobs: $(stat -c %s "$sz_d/gp.zst") bytes, zstd $(stat -c %s "$sz_d/zp.zst")]"
@@ -17502,8 +17514,8 @@ swd="$TMPDIR/swd"; mkdir -p "$swd"; swd_why=""
 head -c $((8*1048576 + 4097)) /dev/urandom > "$swd/r"
 for swd_n in $((8*1048576)) $((8*1048576 + 4097)) 1; do
   head -c "$swd_n" "$swd/r" > "$swd/in"
-  rc_b=0; "$GZSTD" --sliding-window --no-direct-read -v -f "$swd/in" -o "$swd/b.zst" 2>"$swd/b.log" || rc_b=$?
-  rc_d=0; "$GZSTD" --sliding-window --direct-read -v -f "$swd/in" -o "$swd/d.zst" 2>"$swd/d.log" || rc_d=$?
+  rc_b=0; "$GZSTD" --sliding-window --cpu-only --no-direct-read -v -f "$swd/in" -o "$swd/b.zst" 2>"$swd/b.log" || rc_b=$?
+  rc_d=0; "$GZSTD" --sliding-window --cpu-only --direct-read -v -f "$swd/in" -o "$swd/d.zst" 2>"$swd/d.log" || rc_d=$?
   swd_cnt=$(tr '\r' '\n' < "$swd/d.log" | sed -n 's/.*\[SLIDING-WINDOW\] read \([0-9][0-9]*\) of \([0-9][0-9]*\) bytes with O_DIRECT.*/\1 \2/p' | head -1)
   if [[ $rc_b -ne 0 || $rc_d -ne 0 ]]; then swd_why+=" [$swd_n: exit $rc_b buffered, $rc_d O_DIRECT]"
   elif ! cmp -s "$swd/b.zst" "$swd/d.zst"; then swd_why+=" [$swd_n: the O_DIRECT run wrote different bytes]"
@@ -17527,21 +17539,21 @@ head -c $((8*1048576 + 4097)) "$swd/r" > "$swd/cold"
 swc_evict() { "$swc_dc" "$swd/cold" >/dev/null 2>&1 \
                 && "$swc_dc" -c "$swd/cold" 2>/dev/null | grepq ', 0.0%)'; }
 if [[ -x "$swc_dc" ]] && swc_evict; then
-  rc=0; "$GZSTD" --sliding-window -v -f "$swd/cold" -o "$swd/c.zst" 2>"$swd/c.log" || rc=$?
+  rc=0; "$GZSTD" --sliding-window --cpu-only -v -f "$swd/cold" -o "$swd/c.zst" 2>"$swd/c.log" || rc=$?
   swc_log=$(tr '\r' '\n' < "$swd/c.log")
   swc_cnt=$(sed -n 's/.*\[SLIDING-WINDOW\] read \([0-9][0-9]*\) of \([0-9][0-9]*\) bytes with O_DIRECT.*/\1 \2/p' <<< "$swc_log" | head -1)
   [[ $rc -eq 0 ]] || swc_why+=" [cold rc=$rc]"
   grep -qF 'cold input (0% resident): reading O_DIRECT' <<< "$swc_log" || swc_why+=" [cold: no O_DIRECT decision]"
   [[ "$swc_cnt" == "$((8*1048576 + 4097)) $((8*1048576 + 4097))" ]] || swc_why+=" [cold: O_DIRECT read '${swc_cnt:-none}']"
-  rc_b=0; "$GZSTD" --sliding-window --no-direct-read -f "$swd/cold" -o "$swd/cb.zst" 2>/dev/null || rc_b=$?
+  rc_b=0; "$GZSTD" --sliding-window --cpu-only --no-direct-read -f "$swd/cold" -o "$swd/cb.zst" 2>/dev/null || rc_b=$?
   [[ $rc_b -eq 0 ]] || swc_why+=" [buffered oracle rc=$rc_b]"
   cmp -s "$swd/c.zst" "$swd/cb.zst" || swc_why+=" [cold: a different frame from the buffered run]"
-  rc_w=0; "$GZSTD" --sliding-window -v -f "$swd/cold" -o "$swd/w.zst" 2>"$swd/w.log" || rc_w=$?
+  rc_w=0; "$GZSTD" --sliding-window --cpu-only -v -f "$swd/cold" -o "$swd/w.zst" 2>"$swd/w.log" || rc_w=$?
   [[ $rc_w -eq 0 ]] || swc_why+=" [warm rc=$rc_w]"
   swc_wlog=$(tr '\r' '\n' < "$swd/w.log")
   grep -qE 'cold input|with O_DIRECT' <<< "$swc_wlog" && swc_why+=" [warm: read O_DIRECT]"
   if swc_evict; then
-    rc_n=0; "$GZSTD" --sliding-window --no-direct-read -v -f "$swd/cold" -o "$swd/n.zst" 2>"$swd/n.log" || rc_n=$?
+    rc_n=0; "$GZSTD" --sliding-window --cpu-only --no-direct-read -v -f "$swd/cold" -o "$swd/n.zst" 2>"$swd/n.log" || rc_n=$?
     [[ $rc_n -eq 0 ]] || swc_why+=" [--no-direct-read rc=$rc_n]"
     swc_nlog=$(tr '\r' '\n' < "$swd/n.log")
     grep -qE 'cold input|with O_DIRECT' <<< "$swc_nlog" && swc_why+=" [--no-direct-read: read O_DIRECT]"
@@ -17556,9 +17568,9 @@ fi
 # ...and a filesystem that accepts open(O_DIRECT) but refuses the read degrades
 # to buffered from the offset reached, once, with the same frame.  Every local
 # filesystem here accepts the reads, so the refusal is forced.
-rc=0; GZSTD_DEBUG_MT_DIRECT_EINVAL=1 "$GZSTD" --sliding-window --direct-read -v -f "$swd/r" \
+rc=0; GZSTD_DEBUG_MT_DIRECT_EINVAL=1 "$GZSTD" --sliding-window --cpu-only --direct-read -v -f "$swd/r" \
   -o "$swd/f.zst" 2>"$swd/f.log" || rc=$?
-"$GZSTD" --sliding-window -q -f "$swd/r" -o "$swd/rb.zst" 2>/dev/null
+"$GZSTD" --sliding-window --cpu-only -q -f "$swd/r" -o "$swd/rb.zst" 2>/dev/null
 swd_ref=$(tr '\r' '\n' < "$swd/f.log" | grep -c 'refused an O_DIRECT read')
 swd_cnt=$(tr '\r' '\n' < "$swd/f.log" | sed -n 's/.*\[SLIDING-WINDOW\] read \([0-9][0-9]*\) of.*/\1/p' | head -1)
 if [[ $rc -eq 0 && $swd_ref -eq 1 && "$swd_cnt" == 0 ]] && cmp -s "$swd/f.zst" "$swd/rb.zst"; then
@@ -17573,7 +17585,7 @@ fi
 # it the short read ends the frame early, and zstd's own size check turns a READ
 # error into a DATA one (exit 4).  GZSTD_DEBUG_MT_PREAD_EIO=2 fails the second
 # read, 4 MiB in.
-rc=0; GZSTD_DEBUG_MT_PREAD_EIO=2 "$GZSTD" --sliding-window --direct-read -f "$swd/r" \
+rc=0; GZSTD_DEBUG_MT_PREAD_EIO=2 "$GZSTD" --sliding-window --cpu-only --direct-read -f "$swd/r" \
   -o "$swd/e.zst" 2>"$swd/e.log" || rc=$?
 if [[ $rc -eq 3 && ! -e "$swd/e.zst" ]] && grep -q 'read error on' "$swd/e.log"; then
   pass "--sliding-window --direct-read: a failed read exits 3 with no archive"
@@ -17863,7 +17875,7 @@ grep -qE '\[zstd [0-9]+\.[0-9]+\.[0-9]+, (multithreaded|single-threaded)\]$' <<<
 zv_line=$(GZSTD_DEBUG_ZSTD_SINGLE_THREAD=1 "$GZSTD" --version 2>/dev/null | head -1)
 grep -q ', single-threaded\]$' <<< "$zv_line" || zv_why+=" [the hook did not report single-threaded: '$zv_line']"
 head -c 3000000 /dev/urandom | base64 > "$TMPDIR/zv.in"
-rc=0; GZSTD_DEBUG_ZSTD_SINGLE_THREAD=1 "$GZSTD" --sliding-window -f "$TMPDIR/zv.in" -o "$TMPDIR/zv.zst" \
+rc=0; GZSTD_DEBUG_ZSTD_SINGLE_THREAD=1 "$GZSTD" --sliding-window --cpu-only -f "$TMPDIR/zv.in" -o "$TMPDIR/zv.zst" \
   2> "$TMPDIR/zv.err" || rc=$?
 [[ $rc -eq 0 ]] && "$GZSTD" -d -q -c "$TMPDIR/zv.zst" 2>/dev/null | cmp -s - "$TMPDIR/zv.in" \
   || zv_why+=" [--sliding-window on a single-threaded zstd: exit $rc or a bad archive]"
@@ -19438,31 +19450,234 @@ files_match "$TMPDIR/large.bin" "$TMPDIR/sw-interop.dec" \
   || fail "--sliding-window zstd interop"
 rm -f "$TMPDIR/sw-interop.zst" "$TMPDIR/sw-interop.dec"
 
-# --sliding-window implies --cpu-only (no error without explicit --cpu-only)
-out=$("$GZSTD" -k -f --sliding-window \
+# --sliding-window by default (v0.19.9): an input smaller than one GPU batch gets
+# zstd's own frame on the CPU, quietly -- the default chose it, nothing was
+# refused.  Until v0.19.9 a GPU build warned that it "implies --cpu-only".  The
+# suite turns the size gate off; this cell tests it, so it runs with the default.
+out=$(env -u GZSTD_DEBUG_GPU_MIN_BYTES "$GZSTD" -v -k -f --sliding-window \
   "$TMPDIR/large.bin" -o "$TMPDIR/sw-impl.zst" 2>&1)
 rc=$?
-# The warning is about the GPU path, so only a build that has one prints it
-# (v0.17.91; the CPU-only build used to print it on every run).
-if "$GZSTD" --version 2>/dev/null | grepq "CPU-only"; then sw_want_warn=false; else sw_want_warn=true; fi
-sw_has_warn=false; grep -q "implies --cpu-only" <<< "$out" && sw_has_warn=true
-if [[ $rc -eq 0 && $sw_has_warn == "$sw_want_warn" ]]; then
-  pass "--sliding-window implies --cpu-only (warning)"
-else
-  fail "--sliding-window implies --cpu-only" "exit $rc, warning expected: $sw_want_warn"
+sw_why=""
+[[ $rc -eq 0 ]] || sw_why+=" [exit $rc]"
+grep -qi "implies --cpu-only\|warning" <<< "$out" && sw_why+=" [warned: $(head -c 120 <<< "$out")]"
+if has_gpu 2>/dev/null; then
+  tr '\r' '\n' <<< "$out" | grep -qa '< one GPU batch .*; cpu-only' || sw_why+=" [CPU size gate not taken]"
 fi
-rm -f "$TMPDIR/sw-impl.zst"
+if command -v zstd >/dev/null 2>&1 && same_zstd_lib_mt; then
+  zstd -q -f -3 "$TMPDIR/large.bin" -o "$TMPDIR/sw-impl.ref" 2>/dev/null
+  cmp -s "$TMPDIR/sw-impl.zst" "$TMPDIR/sw-impl.ref" || sw_why+=" [not zstd's bytes]"
+fi
+[[ -z "$sw_why" ]] && pass "--sliding-window on a small input writes zstd's frame, quietly" \
+  || fail "--sliding-window on a small input writes zstd's frame, quietly" "$sw_why"
+rm -f "$TMPDIR/sw-impl.zst" "$TMPDIR/sw-impl.ref"
 
-# --sliding-window with --gpu-only must be rejected (exit 2)
-"$GZSTD" -k -f --sliding-window --gpu-only \
-  "$TMPDIR/large.bin" -o "$TMPDIR/sw-bad.zst" 2>/dev/null
-rc=$?
-if [[ $rc -eq 2 ]]; then
-  pass "--sliding-window --gpu-only rejected (exit 2)"
+# --sliding-window --gpu-only (v0.19.9): one frame from the GPUs -- one frame,
+# decoded by stock zstd and by gzstd, its checksum the whole input's.  --hybrid,
+# staging and zstd's own settings are refused (exit 2): a frame cannot mix the
+# CPU's blocks and the GPUs'.
+if has_gpu 2>/dev/null && command -v zstd >/dev/null 2>&1; then
+  sw_why=""
+  for sw_lv in -3 -1 --fast=4; do
+    rc=0; "$GZSTD" -q -k -f --sliding-window --gpu-only $sw_lv \
+      "$TMPDIR/large.bin" -o "$TMPDIR/sw-gpu.zst" 2>"$TMPDIR/sw-gpu.err" || rc=$?
+    [[ $rc -eq 0 ]] || { sw_why+=" [$sw_lv: exit $rc: $(head -c 120 "$TMPDIR/sw-gpu.err")]"; continue; }
+    sw_n=$(zstd -l "$TMPDIR/sw-gpu.zst" 2>/dev/null | awk 'NR==2{print $1}')
+    [[ "$sw_n" == 1 ]] || sw_why+=" [$sw_lv: $sw_n frames]"
+    zstd -t -q "$TMPDIR/sw-gpu.zst" 2>/dev/null || sw_why+=" [$sw_lv: zstd -t failed]"
+    zstd -d -q -c "$TMPDIR/sw-gpu.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || sw_why+=" [$sw_lv: zstd -d differs]"
+    "$GZSTD" -d -q -c "$TMPDIR/sw-gpu.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || sw_why+=" [$sw_lv: gzstd -d differs]"
+  done
+  # Through a pipe: no content size, the same frame otherwise.
+  rc=0; cat "$TMPDIR/large.bin" | "$GZSTD" -q --sliding-window --gpu-only -3 -c > "$TMPDIR/sw-gpu.zst" || rc=$?
+  { [[ $rc -eq 0 ]] && zstd -d -q -c "$TMPDIR/sw-gpu.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin"; } \
+    || sw_why+=" [pipe: exit $rc or zstd -d differs]"
+  # --verify decodes the one frame as written (v0.19.9).  The hook damages the
+  # second segment after its GPU frame passed the per-frame check, which decodes
+  # each frame alone and cannot see a joint: only the one frame's round trip can
+  # catch it, and the CPU then writes zstd's frame.
+  for sw_lv in -3 -9; do
+    rc=0; GZSTD_DEBUG_SW_SEGMENT_FLIP=1 timeout -k 5 120 "$GZSTD" -f --sliding-window --gpu-only $sw_lv --verify \
+      "$TMPDIR/large.bin" -o "$TMPDIR/sw-gpu.zst" 2>"$TMPDIR/sw-gpu.err" || rc=$?
+    { [[ $rc -eq 0 ]] && grep -aq -- '--verify caught' "$TMPDIR/sw-gpu.err" \
+        && zstd -d -q -c "$TMPDIR/sw-gpu.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin"; } \
+      || sw_why+=" [$sw_lv --verify, a damaged joint: exit $rc: $(tr '\r' '\n' < "$TMPDIR/sw-gpu.err" | grep -a 'VERIFY\|caught' | head -2 | tr '\n' ' ')]"
+  done
+  for sw_bad in "-9 --hybrid" "-3 --hybrid" "-3 --long=27" "-3 --direct-stage" "-3 --rsyncable"; do
+    rc=0; "$GZSTD" -q -k -f --sliding-window --gpu-only $sw_bad \
+      "$TMPDIR/large.bin" -o "$TMPDIR/sw-bad.zst" 2>/dev/null || rc=$?
+    [[ $rc -eq 2 ]] || sw_why+=" [--gpu-only $sw_bad: exit $rc, want 2]"
+  done
+  for sw_bad in "--hybrid" "--cpu-share 0.5" "--cpu-share 0 --long=27"; do
+    rc=0; "$GZSTD" -q -k -f --sliding-window $sw_bad "$TMPDIR/large.bin" -o "$TMPDIR/sw-bad.zst" 2>/dev/null || rc=$?
+    [[ $rc -eq 2 ]] || sw_why+=" [$sw_bad: exit $rc, want 2]"
+  done
+  [[ -z "$sw_why" ]] && pass "--sliding-window --gpu-only writes one frame zstd decodes; mixed modes refused" \
+    || fail "--sliding-window --gpu-only writes one frame zstd decodes; mixed modes refused" "$sw_why"
+  rm -f "$TMPDIR/sw-gpu.zst" "$TMPDIR/sw-gpu.err" "$TMPDIR/sw-bad.zst"
+
+  # From -4 libzstd writes each GPU frame, and codes an offset equal to one of the
+  # repeat offsets a frame starts with (1, 4, 8) as a repcode; in the joined frame
+  # those slots hold the last frame's offsets.  gzlv's segment writer keeps such
+  # sequences out and checks the blocks libzstd wrote against its model (a raw
+  # block confirms no offsets).  The input opens each 16 MiB frame on a raw block
+  # (three matches in random bytes), then 512 KiB of raw blocks, then int32/int64
+  # records whose first matches are at 4 and 8, and ends each on matches at
+  # 1111-3333.  MUTATION-TESTED: without the filter and the guard every level
+  # here decodes wrong; without the block check and the guard, -16 and -19 do.
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$TMPDIR/sw-rep.bin" <<'PYEOF'
+import random, struct, sys
+random.seed(19)
+F = 16 << 20
+out = bytearray()
+for frame in range(3):
+    size = F if frame < 2 else 1 << 20
+    blk = bytearray(random.randbytes(128 << 10))
+    for at, back in ((20000, 5003), (60000, 6007), (100000, 7019)):
+        blk[at:at + 12] = blk[at - back:at - back + 12]
+    seg = bytearray(blk) + random.randbytes(512 << 10)
+    v = random.getrandbits(32)
+    while len(seg) < size:
+        k = random.random()
+        if k < 0.5:
+            for _ in range(random.randint(16, 512)):
+                v = (v + random.randint(0, 2)) & 0xffffffff
+                seg += struct.pack('<I', v)
+        elif k < 0.85:
+            for _ in range(random.randint(8, 256)):
+                seg += struct.pack('<Q', random.choice((0, v, v + 8, 1 << 40)))
+        else:
+            seg += random.randbytes(random.randint(16, 400))
+    seg = seg[:size - (256 << 10)]
+    tail = bytearray(random.randbytes(256 << 10))
+    for at in range(4096, len(tail) - 64, 97):
+        back = (1111, 2222, 3333)[(at // 97) % 3]
+        tail[at:at + 40] = tail[at - back:at - back + 40]
+    out += seg + tail
+open(sys.argv[1], 'wb').write(out)
+PYEOF
+    sw_why=""
+    for sw_lv in -4 -16 -19; do
+      rc=0; "$GZSTD" -q -k -f --sliding-window --gpu-only $sw_lv \
+        "$TMPDIR/sw-rep.bin" -o "$TMPDIR/sw-rep.zst" 2>"$TMPDIR/sw-gpu.err" || rc=$?
+      [[ $rc -eq 0 ]] || { sw_why+=" [$sw_lv: exit $rc: $(head -c 120 "$TMPDIR/sw-gpu.err")]"; continue; }
+      sw_n=$(zstd -l "$TMPDIR/sw-rep.zst" 2>/dev/null | awk 'NR==2{print $1}')
+      [[ "$sw_n" == 1 ]] || sw_why+=" [$sw_lv: $sw_n frames]"
+      zstd -d -q -c "$TMPDIR/sw-rep.zst" 2>/dev/null | cmp -s - "$TMPDIR/sw-rep.bin" || sw_why+=" [$sw_lv: zstd -d differs]"
+      "$GZSTD" -d -q -c "$TMPDIR/sw-rep.zst" 2>/dev/null | cmp -s - "$TMPDIR/sw-rep.bin" || sw_why+=" [$sw_lv: gzstd -d differs]"
+    done
+    [[ -z "$sw_why" ]] && pass "--sliding-window --gpu-only from -4: one frame zstd decodes, past libzstd's repeat offsets" \
+      || fail "--sliding-window --gpu-only from -4: one frame zstd decodes, past libzstd's repeat offsets" "$sw_why"
+    rm -f "$TMPDIR/sw-rep.bin" "$TMPDIR/sw-rep.zst" "$TMPDIR/sw-gpu.err"
+  else
+    skip "--sliding-window --gpu-only from -4: one frame zstd decodes, past libzstd's repeat offsets" "no python3"
+  fi
+
+  # GPU decode of one frame (v0.19.9, GpuFrameStream): zstd's own frame, and a
+  # gzstd --sliding-window frame with and without its checksum, decode on one card
+  # in jobs of one block each (the joined frame ends on an empty last block, a job
+  # with nothing to write).  A job the card refuses is decoded again on the CPU; a
+  # job that never answers is given up on at its deadline, the CPU finishing the
+  # frame -- and under --gpu-only that ends the run, exit 5.  The hooks: the size
+  # gate (4 GiB), one block per job, a refused job, a job whose wait never returns
+  # (held inside the device thread's call, as a driver that stopped answering).  A
+  # 32 MiB first frame went to the CPU under --gpu-only until v0.19.9 (said as
+  # --gpu-only ignored); it streams to a card now.
+  sd_why=""
+  zstd -q -f -3 -T2 "$TMPDIR/large.bin" -o "$TMPDIR/sd-z.zst" 2>/dev/null
+  "$GZSTD" -q -f --sliding-window --gpu-only -9 -c "$TMPDIR/large.bin" > "$TMPDIR/sd-g.zst" 2>/dev/null
+  "$GZSTD" -q -f --sliding-window --gpu-only -3 --no-check -c "$TMPDIR/large.bin" > "$TMPDIR/sd-n.zst" 2>/dev/null
+  for sd_f in sd-z sd-g sd-n; do
+    rc=0; GZSTD_DEBUG_GPU_STREAM_JOB_BLOCKS=1 "$GZSTD" -d --gpu-only -v -c "$TMPDIR/$sd_f.zst" \
+      2>"$TMPDIR/sd.err" > "$TMPDIR/sd.out" || rc=$?
+    { [[ $rc -eq 0 ]] && cmp -s "$TMPDIR/sd.out" "$TMPDIR/large.bin"; } || sd_why+=" [$sd_f: exit $rc or differs]"
+    tr '\r' '\n' < "$TMPDIR/sd.err" | grep -aqE 'single-frame stream: [0-9]+ bytes in [0-9]+ jobs' \
+      || sd_why+=" [$sd_f: not on a GPU]"
+  done
+  cat "$TMPDIR/sd-z.zst" "$TMPDIR/sd-n.zst" > "$TMPDIR/sd-m.zst"
+  rc=0; timeout -k 5 120 "$GZSTD" -d --gpu-only -v -c "$TMPDIR/sd-m.zst" \
+    2>"$TMPDIR/sd.err" > "$TMPDIR/sd.out" || rc=$?
+  { [[ $rc -eq 0 ]] && cat "$TMPDIR/large.bin" "$TMPDIR/large.bin" | cmp -s - "$TMPDIR/sd.out"; } \
+    || sd_why+=" [two frames: exit $rc or differs]"
+  [[ $(grep -acE 'single-frame stream: [0-9]+ bytes in [0-9]+ jobs' "$TMPDIR/sd.err") -eq 2 ]] \
+    || sd_why+=" [two frames: GPU did not finish both frames]"
+  rc=0; GZSTD_DEBUG_GPU_STREAM_FAIL_JOB=2 GZSTD_DEBUG_GPU_STREAM_JOB_BLOCKS=4 "$GZSTD" -d --gpu-only -v -c \
+    "$TMPDIR/sd-z.zst" 2>"$TMPDIR/sd.err" > "$TMPDIR/sd.out" || rc=$?
+  { [[ $rc -eq 0 ]] && cmp -s "$TMPDIR/sd.out" "$TMPDIR/large.bin"; } || sd_why+=" [refused job: exit $rc or differs]"
+  grep -aq 'the card refused job 2; decoding the frame again on the CPU' "$TMPDIR/sd.err" \
+    || sd_why+=" [refused job: the replay was not said]"
+  # Without --gpu-only only a frame past 256 MiB, or one with no size, streams:
+  # zstd's frame from a pipe has none.
+  cat "$TMPDIR/large.bin" | zstd -q -3 -T2 -c > "$TMPDIR/sd-p.zst" 2>/dev/null
+  rc=0; GZSTD_DEBUG_GPU_STREAM_MIN=1 GZSTD_DEBUG_GPU_STREAM_STALL=3:0.5 GZSTD_DEBUG_GPU_STREAM_JOB_BLOCKS=4 \
+    timeout -k 5 120 "$GZSTD" -d -c "$TMPDIR/sd-p.zst" 2>"$TMPDIR/sd.err" > "$TMPDIR/sd.out" || rc=$?
+  { [[ $rc -eq 0 ]] && cmp -s "$TMPDIR/sd.out" "$TMPDIR/large.bin"; } || sd_why+=" [hung job: exit $rc or differs]"
+  grep -aqE 'job 3 has not finished in [0-9]+\.[0-9]+ s; the GPU is given up on for this run' "$TMPDIR/sd.err" \
+    || sd_why+=" [hung job: $(head -c 160 "$TMPDIR/sd.err")]"
+  rc=0; GZSTD_DEBUG_GPU_STREAM_STALL=3:0.5 GZSTD_DEBUG_GPU_STREAM_JOB_BLOCKS=4 \
+    timeout -k 5 120 "$GZSTD" -d --gpu-only -c "$TMPDIR/sd-z.zst" 2>"$TMPDIR/sd.err" > /dev/null || rc=$?
+  { [[ $rc -eq 5 ]] && grep -aq 'stopped answering while decoding a single-frame stream' "$TMPDIR/sd.err"; } \
+    || sd_why+=" [hung job, --gpu-only: exit $rc, want 5]"
+  rc=0; GZSTD_DEBUG_GPU_STREAM_FAIL_JOB=0 GZSTD_DEBUG_GPU_STREAM_STALL=1:0.5 GZSTD_DEBUG_GPU_STREAM_JOB_BLOCKS=4 \
+    timeout -k 5 120 "$GZSTD" -d --gpu-only -c "$TMPDIR/sd-z.zst" 2>"$TMPDIR/sd.err" > /dev/null || rc=$?
+  { [[ $rc -eq 5 ]] && grep -aq 'job 1 has not finished' "$TMPDIR/sd.err"; } \
+    || sd_why+=" [hung later job during replay setup, --gpu-only: exit $rc, want 5]"
+  rc=0; GZSTD_DEBUG_THREADS=0 GZSTD_DEBUG_GPU_STREAM_MIN=1 \
+    timeout -k 5 120 "$GZSTD" -v -d -c "$TMPDIR/sd-p.zst" 2>"$TMPDIR/sd.err" > "$TMPDIR/sd.out" || rc=$?
+  { [[ $rc -eq 0 ]] && cmp -s "$TMPDIR/sd.out" "$TMPDIR/large.bin" \
+      && grep -aq 'could not start the GPU device thread' "$TMPDIR/sd.err"; } \
+    || sd_why+=" [device thread refused: exit $rc or CPU fallback not taken]"
+  rc=0; GZSTD_DEBUG_THREADS=0 timeout -k 5 120 "$GZSTD" -d --gpu-only -c \
+    "$TMPDIR/sd-z.zst" 2>"$TMPDIR/sd.err" > /dev/null || rc=$?
+  { [[ $rc -eq 5 ]] && grep -aq 'could not start the GPU device thread' "$TMPDIR/sd.err"; } \
+    || sd_why+=" [device thread refused, --gpu-only: exit $rc, want 5]"
+  if command -v python3 >/dev/null 2>&1; then
+    # Keep the checksum from a stock frame of 128 KiB of zeros. The fixture
+    # below uses the same plaintext in one full raw block and an empty last
+    # block, with a flipped checksum bit.
+    head -c 131072 /dev/zero | zstd --check -q -c > "$TMPDIR/sd-ref.zst"
+    if python3 - "$TMPDIR/sd-ref.zst" "$TMPDIR/sd-bad.zst" <<'PYEOF'
+from pathlib import Path
+import sys
+
+checksum = bytearray(Path(sys.argv[1]).read_bytes()[-4:])
+assert len(checksum) == 4
+checksum[0] ^= 1
+header = bytes.fromhex("28 b5 2f fd 04 38")
+blocks = bytes.fromhex("00 00 10") + bytes(128 * 1024) + bytes.fromhex("01 00 00")
+Path(sys.argv[2]).write_bytes(header + blocks + checksum)
+PYEOF
+    then
+      sd_cpu_rc=0; timeout -k 5 120 "$GZSTD" -d --cpu-only -c "$TMPDIR/sd-bad.zst" \
+        2>"$TMPDIR/sd-cpu.err" > "$TMPDIR/sd-cpu.out" || sd_cpu_rc=$?
+      rc=0; GZSTD_DEBUG_GPU_STREAM_JOB_BLOCKS=1 \
+        timeout -k 5 120 "$GZSTD" -v -d --gpu-only -c "$TMPDIR/sd-bad.zst" \
+        2>"$TMPDIR/sd.err" > "$TMPDIR/sd.out" || rc=$?
+      { [[ $sd_cpu_rc -eq 4 && $rc -eq 4 ]] \
+          && grep -aq 'checksum' "$TMPDIR/sd-cpu.err" && grep -aq 'checksum' "$TMPDIR/sd.err" \
+          && grep -aq 'single-frame stream: 131072 bytes in 2 jobs' "$TMPDIR/sd.err" \
+          && cmp -s "$TMPDIR/sd.out" "$TMPDIR/sd-cpu.out"; } \
+        || sd_why+=" [checksum after empty final job: GPU exit $rc, CPU exit $sd_cpu_rc or stdout differs]"
+    else
+      sd_why+=" [could not create the checksum fixture]"
+    fi
+    rm -f "$TMPDIR"/sd-{ref,bad}.zst "$TMPDIR"/sd-cpu.{err,out}
+  fi
+  [[ -z "$sd_why" ]] && pass "-d decodes one zstd frame on a GPU, and finishes on the CPU when a job fails or hangs" \
+    || fail "-d decodes one zstd frame on a GPU, and finishes on the CPU when a job fails or hangs" "$sd_why"
+  rm -f "$TMPDIR"/sd-[zgnpm].zst "$TMPDIR/sd.out" "$TMPDIR/sd.err"
 else
-  fail "--sliding-window --gpu-only rejection" "exit $rc"
+  if "$GZSTD" --version 2>/dev/null | grepq "CPU-only"; then
+    rc=0; "$GZSTD" -k -f --sliding-window --gpu-only "$TMPDIR/large.bin" -o "$TMPDIR/sw-bad.zst" 2>/dev/null || rc=$?
+    [[ $rc -eq 2 ]] && pass "--sliding-window --gpu-only: a CPU-only build refuses it (exit 2)" \
+      || fail "--sliding-window --gpu-only: a CPU-only build refuses it (exit 2)" "exit $rc"
+  else
+    skip "--sliding-window --gpu-only writes one frame zstd decodes; mixed modes refused" "no GPU"
+    skip "-d decodes one zstd frame on a GPU, and finishes on the CPU when a job fails or hangs" "no GPU"
+    skip "--sliding-window --gpu-only from -4: one frame zstd decodes, past libzstd's repeat offsets" "no GPU"
+  fi
+  rm -f "$TMPDIR/sw-bad.zst"
 fi
-rm -f "$TMPDIR/sw-bad.zst"
 
 # --sliding-window with -d must be rejected (exit 2)
 "$GZSTD" -k -f --sliding-window -d \
@@ -19478,7 +19693,7 @@ fi
 out=$("$GZSTD" -k -f --sliding-window --cpu-only \
   "$TMPDIR/large.bin" -o "$TMPDIR/sw-cpu.zst" 2>&1)
 rc=$?
-if [[ $rc -eq 0 ]] && ! grep -q "implies --cpu-only" <<< "$out"; then
+if [[ $rc -eq 0 ]] && ! grep -qi "implies --cpu-only\|warning" <<< "$out"; then
   pass "--sliding-window --cpu-only (no warning)"
 else
   fail "--sliding-window --cpu-only" "exit $rc or unexpected warning"
@@ -19492,7 +19707,9 @@ section "--sliding-window placement (v0.18.18)"
 # on the fewest L3 caches that hold it (GzSwPlacement).  The first four cells
 # run on any host with zstd worker threads; the count and -T placement cells
 # skip when usable L3 layout is unavailable.  The rest need two L3 caches this suite may use, and
-# skip_host otherwise.  None of it may change the frame.
+# skip_host otherwise.  None of it may change the frame.  Placement is the CPU's,
+# so every run names --cpu-only (v0.19.9: --sliding-window takes the GPUs where an
+# input repays them, and this suite turns that size gate off).
 swp_in="$TMPDIR/large.bin"
 swp_n() { sed -E "s/.*$1 ([0-9]+).*/\1/"; }   # the number after a phrase
 swp_affinity_works=0
@@ -19505,9 +19722,9 @@ fi
 
 # 1. zstd's workers write one frame for any count of at least one; a plan that
 #    fell to none (single-threaded mode, a different frame) would show here.
-"$GZSTD" -q -f --sliding-window -3 "$swp_in" -o "$TMPDIR/swp-a.zst" 2>/dev/null
+"$GZSTD" -q -f --sliding-window --cpu-only -3 "$swp_in" -o "$TMPDIR/swp-a.zst" 2>/dev/null
 swp_rc_a=$?
-GZSTD_DEBUG_SW_PLACE=off "$GZSTD" -q -f --sliding-window -3 "$swp_in" -o "$TMPDIR/swp-b.zst" 2>/dev/null
+GZSTD_DEBUG_SW_PLACE=off "$GZSTD" -q -f --sliding-window --cpu-only -3 "$swp_in" -o "$TMPDIR/swp-b.zst" 2>/dev/null
 swp_rc_b=$?
 if [[ $swp_rc_a -eq 0 && $swp_rc_b -eq 0 && -s "$TMPDIR/swp-a.zst" ]] \
    && cmp -s "$TMPDIR/swp-a.zst" "$TMPDIR/swp-b.zst"; then
@@ -19519,7 +19736,7 @@ rm -f "$TMPDIR/swp-a.zst" "$TMPDIR/swp-b.zst"
 
 # 2. Level 3 is dfast: half of an L3 cache's cores, at most 8, and zstd's pool
 #    is sized to the same number.
-"$GZSTD" -v -f --sliding-window -3 -c "$swp_in" 2>"$TMPDIR/swp2.err" >/dev/null
+"$GZSTD" -v -f --sliding-window --cpu-only -3 -c "$swp_in" 2>"$TMPDIR/swp2.err" >/dev/null
 swp_rc=$?
 swp_line=$(grep -ao "placement: level 3 (dfast) takes [0-9]* workers*: half of an L3 cache.s [0-9]* cores" "$TMPDIR/swp2.err" | head -1)
 swp_pool=$(grep -ao 'single-frame compression with [0-9]* zstd worker' "$TMPDIR/swp2.err" | swp_n with)
@@ -19548,9 +19765,9 @@ fi
 
 # 3. Level 13 is btlazy2, compute-bound: unplaced, and the count it had before
 #    (which GZSTD_DEBUG_SW_PLACE=off also gives).
-"$GZSTD" -v -f --sliding-window -13 -c "$swp_in" 2>"$TMPDIR/swp3.err" >/dev/null
+"$GZSTD" -v -f --sliding-window --cpu-only -13 -c "$swp_in" 2>"$TMPDIR/swp3.err" >/dev/null
 swp_rc_a=$?
-GZSTD_DEBUG_SW_PLACE=off "$GZSTD" -v -f --sliding-window -13 -c "$swp_in" 2>"$TMPDIR/swp3b.err" >/dev/null
+GZSTD_DEBUG_SW_PLACE=off "$GZSTD" -v -f --sliding-window --cpu-only -13 -c "$swp_in" 2>"$TMPDIR/swp3b.err" >/dev/null
 swp_rc_b=$?
 swp_p13=$(grep -ao 'single-frame compression with [0-9]* zstd worker' "$TMPDIR/swp3.err" | swp_n with)
 swp_off=$(grep -ao 'single-frame compression with [0-9]* zstd worker' "$TMPDIR/swp3b.err" | swp_n with)
@@ -19566,9 +19783,9 @@ else
 fi
 
 # 4. -T N is a count, still placed; -T 0 means every hardware thread, unplaced.
-"$GZSTD" -v -f --sliding-window -3 -T2 -c "$swp_in" 2>"$TMPDIR/swp4.err" >/dev/null
+"$GZSTD" -v -f --sliding-window --cpu-only -3 -T2 -c "$swp_in" 2>"$TMPDIR/swp4.err" >/dev/null
 swp_rc_a=$?
-"$GZSTD" -v -f --sliding-window -3 -T0 -c "$swp_in" 2>"$TMPDIR/swp4b.err" >/dev/null
+"$GZSTD" -v -f --sliding-window --cpu-only -3 -T0 -c "$swp_in" 2>"$TMPDIR/swp4b.err" >/dev/null
 swp_rc_b=$?
 if [[ $swp_rc_a -eq 0 && $swp_rc_b -eq 0 && $swp_no_mt -eq 1 ]]; then
   skip_host "--sliding-window placement: -T N is placed, -T 0 is not" "zstd has no worker threads"
@@ -19623,7 +19840,7 @@ else
     # so an unread release byte cannot free the next held run.
     exec {swp_gate_fd}<>"$swp_fifo" || return 1
     GZSTD_DEBUG_GPU_CLAIMS_DIR="$swp_cl" GZSTD_DEBUG_SLIDING_GATE="$swp_fifo" \
-      taskset -c "$swp_c1,$swp_c2" "$GZSTD" -v -f --sliding-window -3 -c "$swp_in" 2>"$1" >/dev/null &
+      taskset -c "$swp_c1,$swp_c2" "$GZSTD" -v -f --sliding-window --cpu-only -3 -c "$swp_in" 2>"$1" >/dev/null &
     swp_pid=$!
     for _ in $(seq 400); do
       if grep -qa 'single-frame compression' "$1" 2>/dev/null; then swp_ready=1; return 0; fi
@@ -19667,7 +19884,7 @@ else
   # 6. Two files in one run: the second is planned from the CPUs the process was
   #    given, not from the first file's placement (which would read as one cache).
   GZSTD_DEBUG_GPU_CLAIMS_DIR="$swp_cl" taskset -c "$swp_c1,$swp_c2" \
-    "$GZSTD" -v -f --sliding-window -3 -c "$swp_in" "$TMPDIR/medium.txt" 2>"$TMPDIR/swp6.err" >/dev/null
+    "$GZSTD" -v -f --sliding-window --cpu-only -3 -c "$swp_in" "$TMPDIR/medium.txt" 2>"$TMPDIR/swp6.err" >/dev/null
   swp_rc=$?
   if [[ $swp_rc -eq 0 && $(grep -ac 'placement: level 3 (dfast) .*on 1 of 2 L3 caches' "$TMPDIR/swp6.err") -eq 2 ]]; then
     pass "--sliding-window placement: placement is undone between files"
@@ -19681,7 +19898,7 @@ else
   swp_b=""
   if swp_held "$TMPDIR/swp7a.err"; then
     GZSTD_DEBUG_GPU_CLAIMS_DIR="$swp_cl" taskset -c "$swp_c1,$swp_c2" \
-      "$GZSTD" -v -f --sliding-window -3 -c "$swp_in" 2>"$TMPDIR/swp7b.err" >/dev/null
+      "$GZSTD" -v -f --sliding-window --cpu-only -3 -c "$swp_in" 2>"$TMPDIR/swp7b.err" >/dev/null
     swp_rc_b=$?
     swp_b=$(swp_cpus "$TMPDIR/swp7b.err")
   else swp_rc_b=1; fi
@@ -19696,10 +19913,10 @@ else
   # 8. Load: told the first cache is busy, a run takes the second, and the other
   #    way round.
   GZSTD_DEBUG_GPU_CLAIMS_DIR="$swp_cl" GZSTD_DEBUG_SW_BUSY=16,0 taskset -c "$swp_c1,$swp_c2" \
-    "$GZSTD" -v -f --sliding-window -3 -c "$swp_in" 2>"$TMPDIR/swp8a.err" >/dev/null
+    "$GZSTD" -v -f --sliding-window --cpu-only -3 -c "$swp_in" 2>"$TMPDIR/swp8a.err" >/dev/null
   swp_rc_a=$?
   GZSTD_DEBUG_GPU_CLAIMS_DIR="$swp_cl" GZSTD_DEBUG_SW_BUSY=0,16 taskset -c "$swp_c1,$swp_c2" \
-    "$GZSTD" -v -f --sliding-window -3 -c "$swp_in" 2>"$TMPDIR/swp8b.err" >/dev/null
+    "$GZSTD" -v -f --sliding-window --cpu-only -3 -c "$swp_in" 2>"$TMPDIR/swp8b.err" >/dev/null
   swp_rc_b=$?
   if [[ $swp_rc_a -eq 0 && $swp_rc_b -eq 0 && "$(swp_cpus "$TMPDIR/swp8a.err")" == "$swp_c2" \
         && "$(swp_cpus "$TMPDIR/swp8b.err")" == "$swp_c1" ]]; then
@@ -22451,7 +22668,9 @@ rm -f "$TMPDIR/nc-empty" "$TMPDIR/nc-empty-n.zst" "$TMPDIR/nc-empty-c.zst"
 if command -v zstd >/dev/null 2>&1 && ! same_zstd_lib_mt; then
   skip "--sliding-window --no-check: same bytes as zstd --no-check" "$ZSTD_LIB_PAIR, threads on both sides"
 elif command -v zstd >/dev/null 2>&1; then
-  "$GZSTD" -q -f --sliding-window -T2 --no-check "$TMPDIR/nc.txt" -o "$TMPDIR/nc-g.zst" 2>/dev/null
+  # The CPU's frame (v0.19.9: --sliding-window takes the GPUs where an input
+  # repays them, and this suite turns that size gate off).
+  "$GZSTD" -q -f --sliding-window --cpu-only -T2 --no-check "$TMPDIR/nc.txt" -o "$TMPDIR/nc-g.zst" 2>/dev/null
   zstd -q -f -T2 --no-check "$TMPDIR/nc.txt" -o "$TMPDIR/nc-z.zst" 2>/dev/null
   cmp -s "$TMPDIR/nc-g.zst" "$TMPDIR/nc-z.zst" \
     && pass "--sliding-window --no-check: same bytes as zstd --no-check" \
@@ -22541,12 +22760,12 @@ for f in --jobsize=128K "--split 128K" --block-size=128K; do
 done
 if [[ $("$GZSTD" --version 2>/dev/null) == *", multithreaded]"* ]]; then
   seq 1 400000 > "$TMPDIR/zc-js.txt"
-  "$GZSTD" -q -f --sliding-window -3 "$TMPDIR/zc-js.txt" -o "$TMPDIR/zc-js0.zst" 2>/dev/null
-  "$GZSTD" -q -f --sliding-window -3 -B512K "$TMPDIR/zc-js.txt" -o "$TMPDIR/zc-jsB.zst" 2>/dev/null
+  "$GZSTD" -q -f --cpu-only --sliding-window -3 "$TMPDIR/zc-js.txt" -o "$TMPDIR/zc-js0.zst" 2>/dev/null
+  "$GZSTD" -q -f --cpu-only --sliding-window -3 -B512K "$TMPDIR/zc-js.txt" -o "$TMPDIR/zc-jsB.zst" 2>/dev/null
   cmp -s "$TMPDIR/zc-js0.zst" "$TMPDIR/zc-jsB.zst" && why+=" control:-B-did-not-change-the-frame(NOT-TESTED)"
   for f in --jobsize=512K "--jobsize 512K" --block-size=512K; do
     rm -f "$TMPDIR/zc-jsJ.zst"
-    "$GZSTD" -q -f --sliding-window -3 $f "$TMPDIR/zc-js.txt" -o "$TMPDIR/zc-jsJ.zst" 2>/dev/null
+    "$GZSTD" -q -f --cpu-only --sliding-window -3 $f "$TMPDIR/zc-js.txt" -o "$TMPDIR/zc-jsJ.zst" 2>/dev/null
     cmp -s "$TMPDIR/zc-jsJ.zst" "$TMPDIR/zc-jsB.zst" || why+=" [$f]frame"
   done
 fi
@@ -26081,7 +26300,7 @@ else
   vout=$("$GZSTD" --cpu-only -T1 --verify -v -f -o "$TMPDIR/vf1.zst" "$TMPDIR/medium.txt" 2>&1)
   grep -qa "0 frames (0.00 B) checked" <<<"$vout" && vf_ok=0
   grep -qa "frames" <<<"$vout" || vf_ok=0
-  vout2=$("$GZSTD" --sliding-window --verify -v -f -o "$TMPDIR/vf2.zst" "$TMPDIR/medium.txt" 2>&1)
+  vout2=$("$GZSTD" --cpu-only --sliding-window --verify -v -f -o "$TMPDIR/vf2.zst" "$TMPDIR/medium.txt" 2>&1)
   grep -qa "round-trip OK" <<<"$vout2" || vf_ok=0
   if [ "$vf_ok" = 1 ]; then
     pass "--verify checks frames on -T1 and --sliding-window"
@@ -26099,14 +26318,14 @@ else
   #     clean.  Every pass (--verify-retries=1): exit 4 and no archive kept.
   t0=$(now_ms); swv_why=""
   rm -f "$TMPDIR/vf3.zst"; swv_rc=0
-  GZSTD_DEBUG_CORRUPT_FRAME=0 timeout 120 "$GZSTD" -f --sliding-window --verify \
+  GZSTD_DEBUG_CORRUPT_FRAME=0 timeout 120 "$GZSTD" -f --cpu-only --sliding-window --verify \
     "$TMPDIR/medium.txt" -o "$TMPDIR/vf3.zst" 2>"$TMPDIR/vf3.err" || swv_rc=$?
   [[ $swv_rc -eq 0 ]] || swv_why+=" once:rc=$swv_rc"
   grep -q -- "--verify caught" "$TMPDIR/vf3.err" || swv_why+=" once:not-caught"
   "$GZSTD" -q -t "$TMPDIR/vf3.zst" 2>/dev/null || swv_why+=" once:archive-bad"
   rm -f "$TMPDIR/vf3.zst"; swv_rc=0
   GZSTD_DEBUG_CORRUPT_FRAME=0 GZSTD_DEBUG_CORRUPT_PERSIST=1 timeout 120 "$GZSTD" -f \
-    --sliding-window --verify --verify-retries=1 "$TMPDIR/medium.txt" -o "$TMPDIR/vf3.zst" \
+    --cpu-only --sliding-window --verify --verify-retries=1 "$TMPDIR/medium.txt" -o "$TMPDIR/vf3.zst" \
     2>/dev/null || swv_rc=$?
   [[ $swv_rc -eq 4 ]] || swv_why+=" persist:rc=$swv_rc"
   [[ -e "$TMPDIR/vf3.zst" ]] && swv_why+=" persist:archive-kept"

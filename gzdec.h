@@ -32,6 +32,53 @@ cudaError_t gzdec_decompress_async(const void *const *d_in_ptrs, const size_t *d
                                    void *const *d_out_ptrs, int *d_statuses, cudaStream_t stream);
 #endif
 
+// ---- One frame of any length, streamed (v0.19.9) ----
+// For a frame the batched decoder cannot take: larger than 16 MiB, or with no
+// declared size.  The caller parses the frame header (no dictionary, window at
+// most 128 MiB), walks the block headers, and submits the frame's blocks in
+// order as JOBS of whole blocks, numbered from 0 within the frame:
+//   - at most gzdec_stream_job_blocks() blocks and gzdec_stream_job_input()
+//     bytes (block headers included, the checksum never);
+//   - `cap`, the job's output bound, at most gzdec_stream_job_cap(): 128 KiB
+//     (or the window, if smaller) per compressed block, a raw or RLE block's
+//     own size. A job of empty blocks may have a zero bound;
+//   - the sum of gzdec_block_need() over its compressed blocks' payloads at
+//     most gzdec_stream_job_arena().
+// Job k+1 may be submitted before job k is done; job k+2 only after
+// gzdec_stream_wait(g, k) succeeds (its host input may then be reused) and
+// job k's output is fetched.  Finish every job before a new frame's job 0.
+// The result of job k (gzdec_stream_result, into pinned host memory) is valid
+// after that wait succeeds; fetch then copies its `produced` bytes out.  A
+// failed job fails every later one.  Verify the checksum and the declared
+// size from the output: neither is checked here.
+typedef struct {
+    int status;        // GZDEC_*
+    unsigned produced; // output bytes
+    unsigned last;     // the job held the frame's last block
+    unsigned prefix;   // history bytes now ahead of the next job's output
+} gzdec_stream_result;
+typedef struct gzdec_stream gzdec_stream;
+size_t gzdec_stream_bytes(size_t window);   // device bytes; zero if unsupported
+unsigned gzdec_stream_job_blocks(void);
+size_t gzdec_stream_job_cap(void);
+size_t gzdec_stream_job_input(void);
+size_t gzdec_stream_job_arena(void);
+size_t gzdec_block_need(const void *payload, size_t bytes);   // host
+#if defined(__CUDACC__) || !defined(GZDEC_HOST_REFERENCE)
+// On the current device, for frames with windows up to `window`.
+gzdec_stream *gzdec_stream_create(size_t window, int *err);
+void gzdec_stream_destroy(gzdec_stream *g);
+// These return cudaError_t values.
+int gzdec_stream_submit(gzdec_stream *g, unsigned job, const void *h_in, size_t in_bytes,
+                        unsigned nblocks, size_t cap, size_t window, void *h_result);
+// Copies `bytes` of job k's output from `offset`, in as many pieces as the
+// caller likes, all before job k+2 is submitted.
+int gzdec_stream_fetch(gzdec_stream *g, unsigned job, size_t offset, void *h_out, size_t bytes);
+// Blocking CUDA waits. Run them on the device thread under the caller's deadline.
+int gzdec_stream_wait(gzdec_stream *g, unsigned job);
+int gzdec_stream_fetch_wait(gzdec_stream *g, unsigned job);
+#endif
+
 #ifdef GZDEC_HOST_REFERENCE
 // Test-only, one frame. Supply gzdec_temp_bytes(1, capacity, capacity) scratch.
 int gzdec_decompress_reference(const void *input, size_t bytes, void *output,

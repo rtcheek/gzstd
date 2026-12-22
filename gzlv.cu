@@ -32,6 +32,9 @@
 // two events, so the parse orders after the caller's upload and the caller's stream after
 // the parse.
 #define ZSTD_STATIC_LINKING_ONLY
+// ZSTD_generateSequences: a segment of one frame from a frame the cards do not parse
+// (cpu_frame), every byte of it checked against the source by the segment guard.
+#define ZSTD_DISABLE_DEPRECATE_WARNINGS
 #include <zstd.h>
 #include "gzlv.h"
 #include <cub/device/device_radix_sort.cuh>
@@ -2527,6 +2530,343 @@ struct BlockCutter {
 };
 static inline u64 ld64u(const u8 * p) { u64 v; memcpy(&v, p, 8); return v; }
 
+// ============================================================ segments of one frame (v0.19.9)
+// gzstd --sliding-window on the GPUs joins frames into one: each frame's blocks follow
+// the last frame's, under one header.  libzstd writes a frame from the repeat offsets
+// {1, 4, 8} and codes an offset equal to one as a repcode -- in the joined frame those
+// slots hold the previous segment's offsets instead, and the copy goes wrong.  So in a
+// segment no sequence may be coded against a starting value:
+//   filter  turns the opening sequences that could be coded against any repeat value
+//           into literals until three are kept: each kept one is then coded in full,
+//           and after three the offsets are the three kept -- if the blocks through
+//           there came out as modelled (a raw or RLE block confirms none);
+//   proof   compress_seqs reads the block types written back and checks them against
+//           the model; where one differs, the filter runs again knowing (3 passes);
+//   guard   a check of the model, not its proof: decodes the frame's opening behind a
+//           primer block whose repeat offsets are 503, 701 and 997, against the source;
+//   else    the frame again with repcode resolution off: every offset in full, a
+//           segment by construction; and if that cannot be had, stored blocks.
+// MUTATION-TESTED (gzstd-test.sh): without the filter and the guard, or the proof and
+// the guard, multi-frame inputs decode wrong; without the guard alone, nothing does.
+static std::atomic<int> g_one_frame{0};
+static std::atomic<unsigned long long> g_one_frame_guarded{0};
+namespace oneframe {
+// What filter() found: the source bytes through the end of the block the third kept
+// sequence comes in (`reach`; n when the frame has fewer than three), that block's index
+// (`last`; the last block's when there is no third), the count of non-empty blocks, and
+// the match bytes it made literals.  reach is (size_t)-1 when the array does not end in a
+// block delimiter.
+struct Filtered { size_t reach = (size_t)-1, last = 0, blocks = 0, dropped = 0; };
+// `out` gets the sequences with the opening ones that could be coded against a starting
+// value made literals (left empty when none is).  Until three are kept, a sequence whose
+// offset equals any repeat value or the first one less one becomes literals, whether a
+// starting value or not: one kept is then coded in full by any resolution, and pushes
+// itself, so after three the repeat offsets are exactly the three kept.  That holds if
+// the blocks through the third's come out as modelled: compressed, or, where `plain`
+// says (block types a previous encode wrote), raw or RLE -- such a block confirms no
+// offsets, so the filter goes back to the ones it had before it, as libzstd does.
+// compress_seqs checks the blocks written against the model.
+static Filtered filter(const ZSTD_Sequence * v, size_t count, std::vector<ZSTD_Sequence> & out, size_t n,
+                       const std::vector<bool> * plain = nullptr)
+{
+  Filtered f;
+  u32 r[3] = {1, 4, 8}, r0[3] = {1, 4, 8};
+  int kept = 0, kept0 = 0;
+  size_t pos = 0, j = 0, block = 0, bsize = 0;
+  u32 carry = 0;
+  bool changed = false, done = false;
+  out.clear();
+  for (; j < count; ++j) {
+    if (done) {   // past the third's block: only counting blocks
+      bsize += (size_t)v[j].litLength + v[j].matchLength;
+      if (v[j].offset == 0 && v[j].matchLength == 0) { if (bsize) ++f.blocks; bsize = 0; }
+      continue;
+    }
+    ZSTD_Sequence q = v[j];
+    q.litLength += carry;
+    carry = 0;
+    if (q.offset == 0 && q.matchLength == 0) {   // a block's end: its literals close it
+      if (changed) out.push_back(q);
+      pos += q.litLength;
+      bsize += q.litLength;
+      if (!bsize) continue;   // an empty block: libzstd writes none
+      bsize = 0;
+      if (plain && block < plain->size() && (*plain)[block]) {
+        memcpy(r, r0, sizeof r);
+        kept = kept0;
+      }
+      if (kept >= 3) {
+        f.reach = pos;
+        f.last = block;
+        done = true;
+        if (changed) out.insert(out.end(), v + j + 1, v + count);
+      }
+      ++block;
+      memcpy(r0, r, sizeof r);
+      kept0 = kept;
+      continue;
+    }
+    const u32 o = q.offset;
+    bsize += (size_t)q.litLength + q.matchLength;
+    if (kept < 3 && (o == r[0] || o == r[1] || o == r[2] || o + 1 == r[0])) {
+      if (!changed) { out.assign(v, v + j); changed = true; }
+      carry = q.litLength + q.matchLength;   // the next entry (a block's end at the latest) takes them
+      bsize -= carry;
+      f.dropped += q.matchLength;
+      continue;
+    }
+    if (kept < 3) {
+      r[2] = r[1]; r[1] = r[0]; r[0] = o;
+      ++kept;
+    }
+    if (changed) out.push_back(q);
+    pos += q.litLength + q.matchLength;
+  }
+  if (carry || bsize) { out.clear(); f.reach = (size_t)-1; return f; }
+  f.blocks = done ? block + f.blocks : block;
+  if (!done) { f.reach = n; f.last = block ? block - 1 : 0; }
+  return f;
+}
+// The blocks of frame z that are raw or RLE, in order; empty when it cannot be read.
+static std::vector<bool> plain_blocks(const void * z, size_t zl)
+{
+  std::vector<bool> out;
+  const u8 * f = (const u8 *)z;
+  const size_t hs = ZSTD_frameHeaderSize(f, zl);
+  if (ZSTD_isError(hs)) return out;
+  for (size_t pos = hs; pos + 3 <= zl;) {
+    const u32 w = (u32)f[pos] | (u32)f[pos + 1] << 8 | (u32)f[pos + 2] << 16;
+    const u32 kind = (w >> 1) & 3;
+    out.push_back(kind != 2);
+    if (w & 1) return out;
+    pos += 3 + (kind == 1 ? 1 : (w >> 3));
+  }
+  out.clear();
+  return out;
+}
+struct Primer { std::vector<u8> content, block; bool ok = false; };
+static const Primer & primer()
+{
+  static Primer p;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    const u32 L = 4096;
+    p.content.resize(L);
+    u64 x = 0x9E3779B97F4A7C15ull;
+    for (u32 i = 0; i < L; ++i) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; p.content[i] = (u8)(x >> 29); }
+    for (u32 i = 3000; i < 3100; ++i) p.content[i] = p.content[i - 503];
+    for (u32 i = 3100; i < 3200; ++i) p.content[i] = p.content[i - 701];
+    for (u32 i = 3200; i < 3300; ++i) p.content[i] = p.content[i - 997];
+    ZSTD_Sequence q[4] = {{503, 3000, 100, 0}, {701, 0, 100, 0}, {997, 0, 100, 0}, {0, L - 3300, 0, 0}};
+    ZSTD_CCtx * cc = ZSTD_createCCtx();
+    if (!cc) return;
+    ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, 3);
+    ZSTD_CCtx_setParameter(cc, ZSTD_c_checksumFlag, 0);
+    ZSTD_CCtx_setParameter(cc, ZSTD_c_blockDelimiters, ZSTD_sf_explicitBlockDelimiters);
+    std::vector<u8> f(ZSTD_compressBound(L) + 64);
+    const size_t r = ZSTD_compressSequences(cc, f.data(), f.size(), q, 4, p.content.data(), L);
+    ZSTD_freeCCtx(cc);
+    if (ZSTD_isError(r)) return;
+    const size_t hs = ZSTD_frameHeaderSize(f.data(), r);
+    if (ZSTD_isError(hs) || hs + 3 > r) return;
+    const u8 * b = f.data() + hs;
+    const u32 w = (u32)b[0] | (u32)b[1] << 8 | (u32)b[2] << 16;
+    if (((w >> 1) & 3) != 2 || !(w & 1) || hs + 3 + (w >> 3) != r) return;   // one compressed block
+    p.block.assign(b, b + 3 + (w >> 3));
+    p.block[0] &= (u8)~1u;
+    p.ok = true;
+  });
+  return p;
+}
+// The whole frame behind the primer, in one call into one buffer: no window buffer of the
+// decoder's own (a power of two over the frame -- 256 MiB at --ultra's 128 MiB frames).
+static bool safe_whole(const u8 * f, size_t hs, size_t end, const u8 * src, size_t n)
+{
+  const Primer & p = primer();
+  static thread_local std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dc(nullptr, ZSTD_freeDCtx);
+  static thread_local std::vector<u8> in, out;
+  if (!dc) dc.reset(ZSTD_createDCtx());
+  if (!dc) return false;
+  u32 wlog = 10;
+  while (wlog < 31 && ((size_t)1 << wlog) < 4096 + n) ++wlog;
+  const u8 head[6] = {0x28, 0xB5, 0x2F, 0xFD, 0x00, (u8)((wlog - 10) << 3)};
+  bool ok = false;
+  try {
+    in.assign(head, head + 6);
+    in.insert(in.end(), p.block.begin(), p.block.end());
+    in.insert(in.end(), f + hs, f + end);
+    out.resize(4096 + n + 1);
+    ZSTD_DCtx_reset(dc.get(), ZSTD_reset_session_and_parameters);
+    ZSTD_DCtx_setParameter(dc.get(), ZSTD_d_windowLogMax, 31);
+    const size_t r = ZSTD_decompressDCtx(dc.get(), out.data(), out.size(), in.data(), in.size());
+    ok = !ZSTD_isError(r) && r == 4096 + n && memcmp(out.data(), p.content.data(), 4096) == 0
+         && memcmp(out.data() + 4096, src, n) == 0;
+  } catch (const std::bad_alloc &) {
+    ok = false;
+  }
+  if (out.capacity() > (64u << 20)) std::vector<u8>().swap(out);
+  if (in.capacity() > (64u << 20)) std::vector<u8>().swap(in);
+  return ok;
+}
+// Frame z (its blocks, behind the primer) decodes to src through source byte `upto` at
+// least; whole when upto is past 8 MiB.  A check of the filter's model, not the proof of
+// it: compress_seqs checks the blocks written against it.
+static bool safe(const void * z, size_t zl, const u8 * src, size_t n, size_t upto)
+{
+  const Primer & p = primer();
+  if (!p.ok) return false;
+  const u8 * f = (const u8 *)z;
+  ZSTD_frameHeader fh{};
+  if (ZSTD_getFrameHeader(&fh, f, zl) != 0 || fh.frameType != ZSTD_frame || fh.dictID) return false;
+  const size_t hs = ZSTD_frameHeaderSize(f, zl);
+  if (ZSTD_isError(hs) || zl < hs + (fh.checksumFlag ? 4 : 0)) return false;
+  const size_t end = zl - (fh.checksumFlag ? 4 : 0);
+  if (upto >= n || upto > (8u << 20)) return safe_whole(f, hs, end, src, n);
+  // A window over the point and two blocks past it: the decoder may run one ahead.
+  const size_t need = upto + 4096 + (512u << 10);
+  u32 wlog = 10;
+  while (((size_t)1 << wlog) < need) ++wlog;
+  const u8 head[6] = {0x28, 0xB5, 0x2F, 0xFD, 0x00, (u8)((wlog - 10) << 3)};
+  static thread_local std::vector<u8> pre, out;
+  static thread_local std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dc(nullptr, ZSTD_freeDCtx);
+  if (!dc) dc.reset(ZSTD_createDCtx());
+  if (!dc) return false;
+  pre.assign(head, head + 6);
+  pre.insert(pre.end(), p.block.begin(), p.block.end());
+  if (out.size() < (128u << 10)) out.resize(128u << 10);
+  ZSTD_DCtx_reset(dc.get(), ZSTD_reset_session_and_parameters);
+  ZSTD_DCtx_setParameter(dc.get(), ZSTD_d_windowLogMax, 31);
+  const size_t want = 4096 + upto;
+  size_t got = 0;
+  bool ended = false;
+  ZSTD_inBuffer in[2] = {{pre.data(), pre.size(), 0}, {f + hs, end - hs, 0}};
+  for (int k = 0; k < 2 && got < want && !ended; ++k) {
+    for (;;) {
+      ZSTD_outBuffer o{out.data(), out.size(), 0};
+      const size_t r = ZSTD_decompressStream(dc.get(), &o, &in[k]);
+      if (ZSTD_isError(r)) return false;
+      for (size_t a = 0; a < o.pos;) {   // primer bytes, then the source
+        const size_t at = got + a;
+        if (at < 4096) {
+          const size_t m = std::min(o.pos - a, (size_t)4096 - at);
+          if (memcmp(out.data() + a, p.content.data() + at, m)) return false;
+          a += m;
+        } else {
+          const size_t m = o.pos - a;
+          if (at - 4096 + m > n || memcmp(out.data() + a, src + (at - 4096), m)) return false;
+          a += m;
+        }
+      }
+      got += o.pos;
+      if (r == 0) { ended = true; break; }
+      if (got >= want) break;
+      if (in[k].pos == in[k].size && o.pos < o.size) break;
+    }
+  }
+  if (ended) return got == 4096 + n;
+  return got >= want;
+}
+// A frame of stored blocks: a segment whatever came before it.
+static size_t stored(const u8 * src, size_t n, void * dst, size_t cap)
+{
+  if (n > 0xFFFFFFFFu) return 0;
+  const size_t blocks = n ? (n + (128u << 10) - 1) / (128u << 10) : 1;
+  const size_t total = 9 + n + 3 * blocks;
+  if (cap < total) return 0;
+  u8 * o = (u8 *)dst;
+  const u8 h[5] = {0x28, 0xB5, 0x2F, 0xFD, 0xA0};   // single segment, a 4-byte content size
+  memcpy(o, h, 5);
+  for (int i = 0; i < 4; ++i) o[5 + i] = (u8)(n >> (8 * i));
+  size_t at = 9;
+  for (size_t pos = 0, b = 0; b < blocks; ++b) {
+    const size_t m = std::min(n - pos, (size_t)128u << 10);
+    const u32 w = (b + 1 == blocks ? 1u : 0u) | (u32)m << 3;
+    o[at] = (u8)w; o[at + 1] = (u8)(w >> 8); o[at + 2] = (u8)(w >> 16);
+    memcpy(o + at + 3, src + pos, m);
+    at += 3 + m;
+    pos += m;
+  }
+  return at;
+}
+}  // namespace oneframe
+
+// libzstd's sequence writer, or in a segment of one frame the filtered, guarded one.
+// The frame again with repcode resolution off: every offset in full, a segment by
+// construction (the guard checks it whole all the same).  0 when it cannot be had.
+static size_t compress_seqs_unresolved(ZSTD_CCtx * cc, void * dst, size_t cap, const ZSTD_Sequence * v,
+                                       size_t count, const u8 * src, u32 n)
+{
+#if defined(ZSTD_c_repcodeResolution) || defined(ZSTD_c_searchForExternalRepcodes)
+#if defined(ZSTD_c_repcodeResolution)
+  const ZSTD_cParameter resolution = ZSTD_c_repcodeResolution;
+#else
+  const ZSTD_cParameter resolution = ZSTD_c_searchForExternalRepcodes;
+#endif
+  // A session reset first: ZSTD_compressSequences leaves the context mid-stream, where
+  // this parameter cannot change (stage_wrong).  Then back to what it was.
+  int was = 0;
+  ZSTD_CCtx_reset(cc, ZSTD_reset_session_only);
+  if (ZSTD_isError(ZSTD_CCtx_getParameter(cc, resolution, &was))
+      || ZSTD_isError(ZSTD_CCtx_setParameter(cc, resolution, ZSTD_ps_disable)))
+    return 0;
+  const size_t r = ZSTD_compressSequences(cc, dst, cap, v, count, src, n);
+  ZSTD_CCtx_reset(cc, ZSTD_reset_session_only);
+  ZSTD_CCtx_setParameter(cc, resolution, was);
+  if (!ZSTD_isError(r) && r && oneframe::safe(dst, r, src, n, n)) return r;
+#else
+  (void)cc; (void)dst; (void)cap; (void)v; (void)count; (void)src; (void)n;
+#endif
+  return 0;
+}
+
+static size_t compress_seqs(ZSTD_CCtx * cc, void * dst, size_t cap, const ZSTD_Sequence * v, size_t count,
+                            const u8 * src, u32 n, bool check_whole = false)
+{
+  if (!g_one_frame.load(std::memory_order_relaxed)) return ZSTD_compressSequences(cc, dst, cap, v, count, src, n);
+  static thread_local std::vector<ZSTD_Sequence> fv;
+  std::vector<bool> plain;   // the block types the last encode wrote: the next pass's model
+  size_t r = 0;
+  bool ok = false;
+  size_t dropped = 0;
+  for (int pass = 0; pass < 3 && !ok; ++pass) {
+    const oneframe::Filtered f = oneframe::filter(v, count, fv, n, pass ? &plain : nullptr);
+    if (f.reach == (size_t)-1) break;
+    r = fv.empty() ? ZSTD_compressSequences(cc, dst, cap, v, count, src, n)
+                   : ZSTD_compressSequences(cc, dst, cap, fv.data(), fv.size(), src, n);
+    if (ZSTD_isError(r) || !r) {
+      if (pass == 0) return r;   // the parse itself: the caller's to handle, as without the filter
+      break;
+    }
+    // THE PROOF: libzstd confirms a block's offsets only when it writes it compressed, so
+    // the filter's model holds exactly if the blocks through `last` came out as modelled.
+    std::vector<bool> wrote = oneframe::plain_blocks(dst, r);
+    if (wrote.size() != f.blocks) break;   // blocks not one-for-one: no model to check
+    bool held = true;
+    for (size_t b = 0; b <= f.last && b < wrote.size(); ++b)
+      if (wrote[b] != (pass && b < plain.size() && plain[b])) { held = false; break; }
+    plain.swap(wrote);
+    if (!held) continue;
+    dropped = f.dropped;
+    // and a check of it: the opening decoded behind other repeat offsets
+    ok = oneframe::safe(dst, r, src, n, check_whole || f.reach >= n ? n : f.reach + (128u << 10));
+    if (!ok) break;
+  }
+  // Matches made literals cost their length: past 1/64 of the frame, resolution off may
+  // cost less (it gives up every repcode, ~10% at -4 to -9).  The smaller one.
+  if (ok && dropped * 64 <= r) return r;
+  if (ok) {
+    static thread_local std::vector<u8> keep;   // the filtered frame's bytes, not a frame's capacity
+    try { keep.assign((const u8 *)dst, (const u8 *)dst + r); } catch (const std::bad_alloc &) { return r; }
+    const size_t u = compress_seqs_unresolved(cc, dst, cap, v, count, src, n);
+    if (u && u < r) return u;
+    memcpy(dst, keep.data(), r);
+    return r;
+  }
+  const size_t u = compress_seqs_unresolved(cc, dst, cap, v, count, src, n);
+  g_one_frame_guarded.fetch_add(1, std::memory_order_relaxed);
+  return u ? u : (size_t)-1;   // an error: the caller keeps what it had, or the CPU's frame (cpu_frame)
+}
+
 // Encode the first candidate in place. The next has to beat it in actual
 // bytes unless the lower bound already rules that out. Give an uncertain
 // trial the full destination capacity: the encoder can need scratch space
@@ -2540,7 +2880,7 @@ static size_t write_candidate(ZSTD_CCtx *cc, const u8 *src, u32 n, void *dst, si
     if (!trial) return best;
   }
   ZSTD_CCtx_reset(cc, ZSTD_reset_session_only);
-  const size_t size = ZSTD_compressSequences(cc, best ? trial.get() : dst, cap, v, count, src, n);
+  const size_t size = compress_seqs(cc, best ? trial.get() : dst, cap, v, count, src, n);
   if (ZSTD_isError(size) || !size || (best && size >= best)) return best;
   if (best) memcpy(dst, trial.get(), size);
   return size;
@@ -2740,6 +3080,39 @@ static size_t try_record_runs(const gzlv_ctx & x, size_t fi, const u8 *src, u32 
 
 static size_t cpu_frame(ZSTD_CCtx * cc, int level, const u8 * src, size_t n, void * dst, size_t cap)
 {
+#if GZLV_HAVE_SEQUENCES   // (without, no level reaches the cards: gzlv_level_supported)
+  if (g_one_frame.load(std::memory_order_relaxed)) {
+    // A segment of one frame (see compress_seqs): libzstd's own sequences of it, written
+    // by the segment writer -- libzstd's own frame codes against the repeat offsets it
+    // starts with.  Stored blocks if that cannot be had.
+    static thread_local std::vector<ZSTD_Sequence> seqs;
+    size_t r = 0;
+    if (n && n <= 0xFFFFFFFFu) {
+      try { seqs.resize(ZSTD_sequenceBound(n)); } catch (const std::bad_alloc &) { seqs.clear(); }
+      ZSTD_CCtx_reset(cc, ZSTD_reset_session_and_parameters);
+      ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, level);
+      ZSTD_CCtx_setParameter(cc, ZSTD_c_checksumFlag, 0);
+      const size_t ns = seqs.empty() ? (size_t)-1 : ZSTD_generateSequences(cc, seqs.data(), seqs.size(), src, n);
+      if (!ZSTD_isError(ns) && ns) {
+        ZSTD_CCtx_reset(cc, ZSTD_reset_session_and_parameters);
+        ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, level);
+        ZSTD_CCtx_setParameter(cc, ZSTD_c_checksumFlag, 0);
+        ZSTD_CCtx_setParameter(cc, ZSTD_c_blockDelimiters, ZSTD_sf_explicitBlockDelimiters);
+        ZSTD_CCtx_setParameter(cc, ZSTD_c_validateSequences, 1);
+#if defined(ZSTD_c_repcodeResolution)
+        ZSTD_CCtx_setParameter(cc, ZSTD_c_repcodeResolution, ZSTD_ps_enable);
+#elif defined(ZSTD_c_searchForExternalRepcodes)
+        ZSTD_CCtx_setParameter(cc, ZSTD_c_searchForExternalRepcodes, ZSTD_ps_enable);
+#endif
+        r = compress_seqs(cc, dst, cap, seqs.data(), ns, src, (u32)n, true);
+        if (ZSTD_isError(r)) r = 0;
+      }
+    }
+    if (r) return r;
+    g_one_frame_guarded.fetch_add(1, std::memory_order_relaxed);
+    return oneframe::stored(src, n, dst, cap);
+  }
+#endif
   ZSTD_CCtx_reset(cc, ZSTD_reset_session_and_parameters);
   ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, level);
   ZSTD_CCtx_setParameter(cc, ZSTD_c_checksumFlag, 0);
@@ -3010,6 +3383,13 @@ extern "C" int gzlv_fetch_host(gzlv_ctx * x, cudaStream_t stream, const void * h
   return h_src ? fetch(x, stream, h_src, h_stride) : (int)cudaErrorInvalidValue;
 }
 
+#if GZLV_HAVE_SEQUENCES
+extern "C" void gzlv_set_one_frame(int on) { g_one_frame.store(on, std::memory_order_relaxed); }
+extern "C" unsigned long long gzlv_one_frame_guarded(void) { return g_one_frame_guarded.load(std::memory_order_relaxed); }
+#else
+extern "C" void gzlv_set_one_frame(int) {}
+extern "C" unsigned long long gzlv_one_frame_guarded(void) { return 0; }
+#endif
 extern "C" size_t gzlv_write_frame(gzlv_ctx * x, size_t i, void * dst, size_t cap,
                                    void * zstd_cctx, int verify, int * how)
 {

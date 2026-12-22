@@ -75,6 +75,14 @@ int gzlv_fetch_host(gzlv_ctx * ctx, cudaStream_t stream, const void * h_src, siz
 size_t gzlv_write_frame(gzlv_ctx * ctx, size_t i, void * dst, size_t cap,
                         void * zstd_cctx, int verify, int * how);
 
+// --sliding-window (v0.19.9): while on, every frame written is a SEGMENT -- it decodes the
+// same after any other zstd blocks, so frames can be joined under one header: no sequence
+// is coded against the repeat offsets a frame starts with.  Process-wide; set before the
+// first write of a run, cleared after its last.  gzlv_one_frame_guarded counts the frames
+// the segment writer could not prove with repcodes (written with resolution off, or stored).
+void gzlv_set_one_frame(int on);
+unsigned long long gzlv_one_frame_guarded(void);
+
 #ifdef __cplusplus
 }
 #endif

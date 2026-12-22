@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.8
+**Covers:** v0.9.50 → v0.19.9
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,222 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.9 — --sliding-window on the GPUs, both ways
+
+A single-frame archive, zstd's or gzstd's --sliding-window, decoded on one CPU
+thread, and --sliding-window wrote only on the CPUs.  Both now run on the
+GPUs.  Stock zstd decodes every frame the GPUs write, and gzstd decodes every
+zstd frame.  `--sliding-window --cpu-only` is still byte-identical to zstd.
+
+- **A GPU decodes one frame.**  gzdec gains a streaming context.  It decodes
+  a frame in jobs of whole blocks, and each job's history is the window the
+  last one left.  A named file takes it when its frame declares 4 GiB or more
+  (a frame that declares no size is judged by the file's), or under
+  --gpu-only.  The window must be 128 MiB or less, and the frame must need
+  no dictionary.  Two 64 MiB input buffers and one 64 MiB output piece are
+  pinned, since pinning costs ~0.5 s/GiB.  MEASURED, one H100, 6 GiB of text
+  in one zstd -3 frame: -t 3.45 s, against 4.11 s on the CPU and 4.35 s for
+  zstd.  At 2 GiB the card's 1.35 s startup (cuInit and pinning) loses to the
+  CPU, which is why the gate sits at 4 GiB.  A job the card refuses, or a
+  device fault, rereads the frame and goes on in libzstd, dropping the bytes
+  already delivered.  A truncated or damaged frame gives the CPU's exact
+  bytes, exit code and message, for -d and -t.  A pipe stays on the CPU.
+  Every CUDA call of the decoder runs on a device thread of its own, and the
+  decode thread waits for each with a deadline.  A card can stop answering
+  inside any call: an event wait, a submission, the setup, or the teardown's
+  synchronisation.  A deadline checked between calls cannot reach a call that
+  never returns.  The deadlines:
+  - a job: decompression's stuck-GPU reclaim, 8x the stream's average
+    healthy wait, 6 s at least;
+  - the setup: GPU initialization's 60 s;
+  - the teardown: 6 s.
+  Past one, the device thread is given up on, and it parks if the call ever
+  returns.  The card is retired for the run, its buffers are left as they
+  are, main leaves by _Exit, and the CPU decodes the frame again, as it does
+  after a refused job.  If the cards were still being counted, later
+  inputs skip CUDA bringup.  Under --gpu-only a setup or job timeout exits
+  5.  A timeout while releasing the buffers of a finished decode warns.  If
+  the device thread cannot start, the default stays on the CPU and
+  --gpu-only exits 5.  Each task holds its own references to what it uses,
+  including the buffers an unfinished job can still touch, so a call that
+  returns late touches nothing the decode thread owns.  MEASURED, one H100,
+  -t, against the same decoder polling the card from the decode thread:
+  - 6 GiB in one frame: 3.69-3.78 s against 3.61-3.78; the CPU took
+    4.07-4.11 s and zstd 4.29-4.34.
+  - 300 MB: the stream's own time 0.15-0.17 s against 0.12 on a quiet
+    host.  On a second card under load, 0.18-0.19 against 0.16, and 3 GB
+    (53 jobs) 1.45-1.51 s against 1.27-1.51.  The cause is not found.  It
+    is not the hand-offs: about 20 for 300 MB, at about 30 us each.
+    Confining the process to one L3 closed the gap once (four cores, the
+    first card) and not again (eight cores and their siblings, the
+    second), and keeping only the device thread in the decode thread's L3
+    did not close it.  A decode thread polling for the answer in 50 us
+    naps closed it on the first card; on the second it narrowed only the
+    3 GB run.  It was not taken: gzstd waits on condition variables, not
+    sleep loops, in its scheduling paths.
+  Under --gpu-only a first frame over 16 MiB also streams to a card.  Until
+  now such a file went to the CPU with a warning that --gpu-only was ignored.
+- **--sliding-window --gpu-only writes one frame from the GPUs, at every
+  level.**  At -3 and below, the GPU encoder's frames never refer to the
+  repeat offsets they start with, so they join as they are.  Their blocks go
+  under one header, each frame's last-block bit is cleared, and the trailer
+  is an empty raw last block with the whole input's XXH64.  The input is
+  hashed in order on its own thread as the cards release it.  From -4,
+  libzstd writes each frame, and it codes an offset equal to one of the
+  frame's starting repeat offsets (1, 4, 8) as a repcode.  In a joined frame
+  those slots hold the previous frame's offsets, so the copy goes wrong.
+  gzlv's segment writer prevents that:
+  - **Filter:** until three sequences are kept, it turns into literals any
+    sequence whose offset equals a current repeat value, or the first one
+    less one.  Each kept sequence is then coded in full, so after three the
+    offsets are exactly those three.  That holds only if every block through
+    the third one's came out compressed, because a raw or RLE block confirms
+    no offsets.
+  - **Proof:** after each encode the writer reads the block types back and
+    checks them against the filter's model, through the block the third
+    kept sequence comes in.  Where a block came out raw or RLE, the filter
+    runs again knowing which, up to three passes.
+  - **Guard:** a backstop that decodes the frame's opening behind a primer
+    block whose repeat offsets are 503, 701 and 997, and compares it with
+    the source.
+  - **Fallback:** the frame with repcode resolution off.  The writer also
+    takes this encoding when it comes out smaller, which happens when the
+    filter had to turn long matches into literals.
+  A frame the cards do not parse (under 64 KiB, or a parse the writer
+  refuses) takes libzstd's own sequences through the same writer
+  (ZSTD_generateSequences: deprecated as unreliable, but the proof and the
+  guard check what it gives), and stored blocks if even that fails.
+  MUTATION-TESTED:
+  - With neither the filter nor the guard, every multi-frame input decoded
+    wrong.
+  - With neither the block check nor the guard, the binary tar and the
+    suite's input decoded wrong at -16.
+  - With only the guard gone, every output was right.  With only the filter
+    gone, the guard caught every frame.
+  -v counts the frames written with resolution off.
+- **--verify decodes the one frame as written,** as the CPU's one-frame writer
+  does.  The input reaches the verifier in order through the hasher, and the
+  writer feeds it every segment and the trailer.  A mismatch rebuilds zstd's
+  frame on the CPU.  The per-frame check alone decoded each GPU frame from
+  the repeat offsets a frame starts with.  It could not see a joint that
+  decodes wrong, the one fault this writer can make.  MUTATION-TESTED: with
+  the segment writer bypassed, -4 and -16 wrote frames that stock zstd
+  decodes wrong.  With --verify, each was caught and rebuilt as zstd's
+  bytes, exit 0.  The round trip is one frame decoded on one CPU, so it
+  bounds the run at that speed.  MEASURED, 3 GB of text at -3: 3.7 s against
+  1.8 s without --verify.  zstd -d itself takes 2.2 s on that frame, and as
+  long on zstd's own.  At -12 the difference is 4.5 s against 3.2 s.
+- **Size and speed against zstd's frame.**  A 300 MB text file came out 8.1%
+  smaller than zstd's at -4, 1.9% at -9, 1.7% at -12, and 0.9% and 3.0%
+  larger at -16 and -19.  A 300 MB tar of binaries: 5.9% smaller at -4, 1.0%
+  at -9, 1.0% and 2.4% larger at -16 and -19.  Mixed data stays within 0.05%
+  at every level.  On 6 GiB of text one H100 took 2.3-2.8 s at -3 against
+  zstd's 4.75 s on 256 cores (0.2% larger), 6.0 s at -12 against 9.6, and
+  17.5 s at -19 against 32.7.  Two cards took 10.4 s at -19.  The window is
+  the chunk's: 16 MiB to -19, and 32, 64 and 128 MiB at --ultra -20, -21 and
+  -22.
+- **The default takes the GPUs** for a named input of at least one GPU batch
+  (the same gate as any GPU compress), at every level.  Otherwise it writes
+  zstd's frame on the CPU: a pipe, a smaller input, or any of zstd's own
+  settings (--long, --zstd=, --max, -D, --patch-from, --rsyncable, -B#,
+  literal and row modes, --size-hint, --target-compressed-block-size).  With
+  --gpu-only, those settings exit 2.  A frame cannot mix the two backends,
+  so --hybrid, a --cpu-share between 0 and 1, --gds-only and --direct-stage
+  are refused.  --cpu-share 1 writes zstd's frame, and --cpu-share 0 acts
+  as --gpu-only.  A GPU fault, or a frame --verify rejects, rebuilds zstd's
+  frame on the CPU, byte-identical to zstd.  The V_DEFAULT warning that
+  --sliding-window implies --cpu-only is gone.
+- **A default decode of a single-frame file stayed on the CPU** whatever its
+  size.  The decode estimator read a frame past its 1 MiB probe as its
+  compressed size.  It now takes the larger of that and the frame's declared
+  content size.
+- **The single-frame notes** ("decoded on the CPU") warn only when
+  --gpu-only or a --cpu-share below 1 asked for the GPUs.  The verbose note
+  says why a frame stayed off them.
+- **Review fixes (Codex, gpt-6.2-sol at xhigh).**  These were found before
+  any release, and each is fixed here:
+  - The input hasher is joined before the readers are torn down, and the
+    writer skips the trailer of a pass it will rebuild.
+  - A joined frame's empty last block, alone in a job with nothing to write,
+    was refused by the card's job check.  It is accepted now.
+  - A GPU build with no usable card exited 2 on a default --sliding-window,
+    which had asked for the GPUs only where they repay.  --single-thread,
+    zstd's own mode, now always writes on the CPU.
+  - A segment the writer cannot join now rebuilds zstd's frame on the CPU
+    instead of ending the run.
+  - A frame from libzstd's own sequences is checked whole.
+  - The decoder sizes its window from the frame and honours an explicit
+    -M at its exact value.
+  - Under --no-check neither side hashes.
+  - Round 2:
+    - The joined-frame verifier could miss a wakeup: with its queue full,
+      a decode error left no thread to drain it, and the writer waited for
+      good.  The error is now published under the queue's lock.  The
+      verifier also shares the writer's segment buffers instead of copying
+      them, and bounds its queue by one segment's input (64 copies could
+      reach 8 GiB at --ultra -22).
+    - A refused job followed by a hung one exited 0 under --gpu-only.
+      Both waits now share the deadline and the exit.
+    - A last job with no output now checks the frame's end before the
+      call's output is committed, as libzstd does.
+    - On the new --gpu-only route, a later member with a window over
+      128 MiB was refused, where the batch route decoded it.  The route
+      also excludes --gds-only and --direct-stage.
+    - --cpu-share 0 took effect after the checks for zstd's own settings,
+      so --long=27 with it silently wrote on the CPU.  It now resolves
+      first, and --gpu-only with --cpu-share 1 is refused.
+    - Round 1 found the decoder blocking for good in a wait on a card that
+      stopped answering, and round 2 found that polling could not reach a
+      CUDA call that never returns.  The device thread above fixes both.
+  - Round 3, on the device thread:
+    - Where the system refused the thread, CUDA calls ran on the decode
+      thread again, with no deadline.  The decoder now declines the GPU
+      there: the default decodes on the CPU, and --gpu-only exits 5.  Its
+      check for a usable card under --gpu-only also runs on the device
+      thread now.
+    - A deadline missed while counting the cards, before one was chosen,
+      retired no card, so the next input could enter the same stuck call.
+      It now stops later CUDA bringup for the run, and --adapt records the
+      fault.
+    - A task queued just before its deadline could still start after it.
+      The device thread now checks before it takes a task, and between the
+      steps of the setup.
+    - A failed allocation while growing the window lost the old stream.  It
+      stays owned until the new one is made, and the teardown posts its task
+      without allocating.
+    - The device thread keeps its card selected from setup to release, and
+      a job's wait blocks on the card's event instead of polling it, all
+      under the same deadline.  This removes a poll loop and a device
+      switch per call.
+  - Round 4 confirmed that the shared check for a usable card, which every
+    --gpu-only path calls, stays as in v0.19.8, under the GPU initialization
+    timer.
+  - Round 5 found no race in the polling wait above, and held it against
+    the rule on sleep loops.  It was withdrawn.
+
+Suite: the one-frame --tar cell now expects -d and -t --gpu-only to decode
+on a GPU.  The --sliding-window cells: a small input writes zstd's frame
+quietly.  --gpu-only at -3, -1 and --fast=4, and through a pipe, writes one
+frame that stock zstd and gzstd decode.  Mixed modes exit 2.  New: from -4,
+a generated input built to break libzstd's repeat offsets at every frame
+joint (a raw opening block, then records at offsets 4 and 8, each frame
+ending on other distances) decodes byte-exact at -4, -16 and -19.  It fails
+under either mutant above.  New: zstd's frame and gzstd's joined frame, with
+and without a checksum, decode on a card in jobs of one block.  A refused
+job and a hung one finish on the CPU, and a hung one under --gpu-only exits
+5.  The cell fails with the job check restored and with the exit removed.
+The cells for the CPU's frame, its reader and its placement name --cpu-only.
+This suite turns off the GPU size gate, so without the flag those cells
+would test the GPUs.  The small-input cell restores the gate and checks
+that the gate made the choice.  The decode cell also decodes a two-member
+file and a hung job behind a refused one.  It fails with the job check
+restored, with the exit removed, and with the device thread's deadline
+removed.  It runs a refused device thread, by default and under --gpu-only.
+It also runs a frame whose 128 KiB of output all comes in its first job,
+whose second job is an empty last block, and whose checksum is wrong.
+Both decoders must write nothing and exit 4.  With the round-2 parity bug
+restored, the GPU wrote all 131,072 bytes.
 
 ## v0.19.8 — GPU waits sleep, a staged compress uses its cards, a staged decode reads a hard drive in order
 
