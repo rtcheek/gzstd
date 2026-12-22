@@ -141,6 +141,12 @@ extern "C" int gzv_kernel_available(void)
 // bit-identical result; 12.0..12.9 ms for 8..256 16 MiB frames on an H100.
 // The four compute lanes are still the algorithm's ceiling -- the block only
 // keeps them fed.
+//
+// A SHORTER CHAIN (v0.19.10).  in*P2 does not depend on the chain, so the threads
+// that load a tile multiply it on the way in; and the add of the next word folds
+// into the round's own multiply (gzx_step).  What is left in the dependent chain
+// is one rotate and one multiply-add.  MEASURED on two H100s, one chain over 1 GiB,
+// bit-identical: 1.38 -> 2.05 GB/s.
 // ---------------------------------------------------------------------------
 
 static constexpr unsigned long long GZX_P1 = 11400714785074694791ULL;
@@ -155,6 +161,22 @@ __device__ __forceinline__ unsigned long long gzx_rotl(unsigned long long x, int
 __device__ __forceinline__ unsigned long long gzx_round(unsigned long long acc,
                                                         unsigned long long in)
 { acc += in * GZX_P2; acc = gzx_rotl(acc, 31); acc *= GZX_P1; return acc; }
+
+// One round with the word already multiplied by P2 and the add folded in: s is
+// acc + w for this stripe, the result is the next acc + `w`, the next stripe's
+// word.  rotl(s, 31) * P1 + w in 32-bit pieces, so the 64-bit addend rides in the
+// wide multiply-add.  The chain's last acc is gzx_last(s).
+__device__ __forceinline__ unsigned long long gzx_step(unsigned long long s,
+                                                       unsigned long long w)
+{
+    const unsigned lo = (unsigned)s, hi = (unsigned)(s >> 32);
+    const unsigned rl = __funnelshift_l(hi, lo, 31), rh = __funnelshift_l(lo, hi, 31);
+    const unsigned long long m = (unsigned long long)rl * (unsigned)GZX_P1 + w;
+    const unsigned a = rl * (unsigned)(GZX_P1 >> 32), b = rh * (unsigned)GZX_P1;
+    return ((unsigned long long)((unsigned)(m >> 32) + a + b) << 32) | (unsigned)m;
+}
+__device__ __forceinline__ unsigned long long gzx_last(unsigned long long s)
+{ return gzx_rotl(s, 31) * GZX_P1; }
 
 __device__ __forceinline__ unsigned long long gzx_merge(unsigned long long acc,
                                                         unsigned long long val)
@@ -208,6 +230,54 @@ static constexpr int GZX_BLOCK = 256;
 static constexpr int GZX_TILE  = 512;                  // stripes per tile
 static constexpr int GZX_WORDS = GZX_TILE * 4;         // 64-bit words per tile
 
+// A frame's whole stripes through the four chains: threads 0..3 of the block pass
+// their accumulator and get it back, every other thread only loads.  All of the
+// block's threads must call it, with the same src and nblk.
+__device__ __forceinline__ unsigned long long
+gzx_stripes(unsigned long long v, const unsigned long long * src, size_t nblk,
+            unsigned long long (* tile)[GZX_WORDS])
+{
+    const size_t   ntile = nblk / GZX_TILE;
+    const unsigned lane  = threadIdx.x;             // 0..3 compute
+
+    // Every thread loads a strided share of one tile; consecutive threads take
+    // consecutive words, so each warp's load is one contiguous 256-byte run.
+    auto fill = [&](size_t t, int b) {
+        const unsigned long long * from = src + t * GZX_WORDS;
+        unsigned long long *       to   = tile[b];
+#pragma unroll
+        for (int i = threadIdx.x; i < GZX_WORDS; i += GZX_BLOCK) to[i] = __ldg(from + i) * GZX_P2;
+    };
+
+    if (ntile) fill(0, 0);
+    __syncthreads();
+    for (size_t t = 0; t < ntile; ++t) {
+        // The next tile's loads go out before this tile's rounds, so their
+        // latency hides behind the chains instead of stalling them.
+        if (t + 1 < ntile) fill(t + 1, (int)((t + 1) & 1));
+        if (lane < 4) {
+            // Accumulator j consumes word j of every stripe: stride 4 words.
+            const unsigned long long * w = tile[t & 1] + lane;
+            v += w[0];
+#pragma unroll 16
+            for (int j = 1; j < GZX_TILE; ++j) v = gzx_step(v, w[4 * j]);
+            v = gzx_last(v);
+        }
+        // Both: this tile is free to be overwritten, and the next one is loaded.
+        __syncthreads();
+    }
+    // The stripes after the last whole tile (fewer than GZX_TILE) straight from
+    // global memory; at most one tile's worth of rounds, so not worth staging.
+    if (lane < 4) {
+        // Form an address only for a stripe that exists.  On an exact tile
+        // boundary, a precomputed q would be beyond the last slot for lanes
+        // 1..3 even though the remainder loop has no iterations.
+        for (size_t k = ntile * GZX_TILE; k < nblk; ++k)
+            v = gzx_round(v, __ldg(src + 4 * k + lane));
+    }
+    return v;
+}
+
 __global__ void __launch_bounds__(GZX_BLOCK)
 gzx_xxh64_kernel(const unsigned char * __restrict__ base,
                  size_t stride,
@@ -226,7 +296,6 @@ gzx_xxh64_kernel(const unsigned char * __restrict__ base,
     const unsigned char *       p     = base + chunk * stride;
     const unsigned long long *  src   = reinterpret_cast<const unsigned long long *>(p);
     const size_t                nblk  = len >> 5;                // whole 32-byte stripes
-    const size_t                ntile = nblk / GZX_TILE;
     const unsigned              lane  = threadIdx.x;             // 0..3 compute
 
     unsigned long long v = 0;
@@ -238,39 +307,7 @@ gzx_xxh64_kernel(const unsigned char * __restrict__ base,
         default: break;                        // a loader, not a chain
     }
 
-    // Every thread loads a strided share of one tile; consecutive threads take
-    // consecutive words, so each warp's load is one contiguous 256-byte run.
-    auto fill = [&](size_t t, int b) {
-        const unsigned long long * from = src + t * GZX_WORDS;
-        unsigned long long *       to   = tile[b];
-#pragma unroll 4
-        for (int i = threadIdx.x; i < GZX_WORDS; i += GZX_BLOCK) to[i] = __ldg(from + i);
-    };
-
-    if (ntile) fill(0, 0);
-    __syncthreads();
-    for (size_t t = 0; t < ntile; ++t) {
-        // The next tile's loads go out before this tile's rounds, so their
-        // latency hides behind the chains instead of stalling them.
-        if (t + 1 < ntile) fill(t + 1, (int)((t + 1) & 1));
-        if (lane < 4) {
-            // Accumulator j consumes word j of every stripe: stride 4 words.
-            const unsigned long long * w = tile[t & 1] + lane;
-#pragma unroll 16
-            for (int j = 0; j < GZX_TILE; ++j) v = gzx_round(v, w[4 * j]);
-        }
-        // Both: this tile is free to be overwritten, and the next one is loaded.
-        __syncthreads();
-    }
-    // The stripes after the last whole tile (fewer than GZX_TILE) straight from
-    // global memory; at most one tile's worth of rounds, so not worth staging.
-    if (lane < 4) {
-        // Form an address only for a stripe that exists.  On an exact tile
-        // boundary, a precomputed q would be beyond the last slot for lanes
-        // 1..3 even though the remainder loop has no iterations.
-        for (size_t k = ntile * GZX_TILE; k < nblk; ++k)
-            v = gzx_round(v, __ldg(src + 4 * k + lane));
-    }
+    v = gzx_stripes(v, src, nblk, tile);
 
     // Gather the four accumulators onto thread 0.  Lanes 0..3 are warp 0, and
     // every thread of warp 0 reaches this point, as __shfl_sync's full mask needs.
@@ -322,6 +359,65 @@ extern "C" void gzx_launch_xxh64(const void * base, size_t stride,
     if (n_chunks == 0) return;
     gzx_xxh64_kernel<<<(unsigned)n_chunks, GZX_BLOCK, 0, stream>>>(
         (const unsigned char *)base, stride, sizes, n_chunks, out);
+}
+
+/*======================================================================
+ gzx_chain — ONE XXH64 over a whole input, batch after batch (v0.19.10)
+ -----------------------------------------------------------------------
+ --sliding-window writes one frame, whose checksum is XXH64 of the entire input
+ in order.  Under --gds-only and --direct-stage the card makes it, as it makes
+ the per-frame ones: the same four chains, carried from each batch to the next
+ in a small state both sides can read (page-locked host memory, so any card can
+ go on from where another stopped).  One block; the caller orders the launches.
+
+ Every frame but the input's last must be whole 32-byte stripes (they are whole
+ MiB; the caller checks).  The last one's odd bytes are left in the state, and
+ the host finishes the digest from it: at most 31 bytes of input leave the card.
+
+ 2 GB/s is this hash's ceiling whatever the number of cards.
+======================================================================*/
+struct GzxChain {                       // gzstd.cpp's GzxChainState, field for field
+    unsigned long long v[4];
+    unsigned long long total;
+    unsigned long long tail_n;
+    unsigned char      tail[32];
+};
+
+__global__ void __launch_bounds__(GZX_BLOCK)
+gzx_chain_kernel(GzxChain * st, const unsigned char * __restrict__ base, size_t stride,
+                 const size_t * __restrict__ sizes, int n)
+{
+    __shared__ __align__(16) unsigned long long tile[2][GZX_WORDS];
+    const unsigned lane = threadIdx.x;
+    unsigned long long v = lane < 4 ? st->v[lane] : 0ULL;
+    unsigned long long total = 0;
+    for (int f = 0; f < n; ++f) {
+        const size_t          len = sizes[f];
+        const unsigned char * p   = base + (size_t)f * stride;
+        v = gzx_stripes(v, reinterpret_cast<const unsigned long long *>(p), len >> 5, tile);
+        total += len;
+        const size_t odd = len & 31;
+        if (odd && lane < odd) st->tail[lane] = p[(len & ~(size_t)31) + lane];
+        if (odd && lane == 0)  st->tail_n = odd;
+        __syncthreads();                // the tiles are free for the next frame
+    }
+    if (lane < 4)  st->v[lane] = v;
+    if (lane == 0) st->total += total;
+}
+
+// Frames [0, n) at base + i*stride, in order, on `stream`.  In launches of 128 MiB
+// at most: a card that also drives a display stops a kernel after a few seconds,
+// and a batch can be 4 GiB.
+extern "C" void gzx_launch_chain(void * state, const void * base, size_t stride,
+                                 const size_t * sizes, size_t n, cudaStream_t stream)
+{
+    const size_t each = stride ? ((size_t)128 << 20) / stride : 1;
+    const size_t step = each ? each : 1;
+    for (size_t i = 0; i < n; i += step) {
+        const size_t k = n - i < step ? n - i : step;
+        gzx_chain_kernel<<<1, GZX_BLOCK, 0, stream>>>(
+            (GzxChain *)state, (const unsigned char *)base + i * stride, stride, sizes + i, (int)k);
+    }
 }
 
 /*======================================================================
@@ -391,8 +487,10 @@ extern "C" void gzp_launch_finalize(void * pack,
  dependent 3-byte loads -- tens of microseconds, with every frame of the batch
  walking at once.
 ======================================================================*/
+struct GzxWalk { unsigned long long hdr, last, body_end; };   // offsets: first block, last block, its end
 __device__ unsigned long long gzx_frame_extent(const unsigned char * p,
-                                               unsigned long long claimed)
+                                               unsigned long long claimed,
+                                               GzxWalk * walk = nullptr)
 {
   const unsigned long long BAD = ~0ULL;
   if (!p || claimed < 9) return BAD;
@@ -406,6 +504,7 @@ __device__ unsigned long long gzx_frame_extent(const unsigned char * p,
   const unsigned fcs_code = fhd >> 6;               // Frame_Content_Size
   pos += fcs_code == 0 ? ((fhd & 0x20u) ? 1u : 0u) : (1ull << fcs_code);
   if (pos > claimed) return BAD;
+  if (walk) walk->hdr = pos;
   for (;;) {
     if (claimed - pos < 3) return BAD;
     const unsigned bh = (unsigned)p[pos] | ((unsigned)p[pos + 1] << 8)
@@ -414,11 +513,13 @@ __device__ unsigned long long gzx_frame_extent(const unsigned char * p,
     const unsigned long long bsize = bh >> 3;
     if (type == 3u || bsize > 128ull * 1024ull) return BAD;
     const unsigned long long stored = type == 1u ? 1ull : bsize;
+    if (walk) walk->last = pos;
     pos += 3;
     if (stored > claimed - pos) return BAD;
     pos += stored;
     if (bh & 1u) break;                             // Last_Block
   }
+  if (walk) walk->body_end = pos;
   if (fhd & 0x04u) {                                // Content_Checksum_flag
     if (claimed - pos < 4) return BAD;
     pos += 4;
@@ -445,4 +546,65 @@ extern "C" void gzx_launch_extent(const void * d_ptrs, const size_t * d_sizes,
   const int blocks  = (n + threads - 1) / threads;
   gzx_extent_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
       (const unsigned char * const *)d_ptrs, d_sizes, n, d_out);
+}
+
+/*======================================================================
+ gzx_segment — a GPU frame as a piece of one longer frame (v0.19.10)
+ -----------------------------------------------------------------------
+ --sliding-window --gds-only packs its frames in VRAM and never brings them to
+ the host, so OneFrameJoin::segment's work is done here, on the encoder's output
+ slab, before the pack copies anything: walk the frame, clear its last block's
+ last-block bit, and report where its blocks begin and end.  The host packs only
+ that range.  A frame that does not walk exactly to its size, names a dictionary,
+ or reaches further back than the one frame's window reports end 0, and the run
+ is rebuilt.  In the slab, not in the pack: the pack is flushed in the middle of
+ a batch, and an edit made there could come after its bytes had left.
+======================================================================*/
+struct GzxSegment { unsigned long long begin, end; };   // gzstd.cpp's twin
+
+__global__ void gzx_segment_kernel(unsigned char * const * __restrict__ ptrs,
+                                   const size_t * __restrict__ sizes, int n,
+                                   unsigned long long window, GzxSegment * out)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  unsigned char * p = ptrs[i];
+  const unsigned long long size = sizes[i];
+  GzxSegment r{0, 0};
+  GzxWalk w{0, 0, 0};
+  if (gzx_frame_extent(p, size, &w) == size && (p[4] & 3u) == 0) {
+    const unsigned fhd = p[4], code = fhd >> 6;
+    const bool single = (fhd & 0x20u) != 0;
+    unsigned long long content = ~0ULL;               // not declared
+    if (code || single) {
+      const unsigned at = single ? 5 : 6, bytes = code ? 1u << code : 1u;
+      content = 0;
+      for (unsigned k = 0; k < bytes; ++k) content |= (unsigned long long)p[at + k] << (8 * k);
+      if (code == 1) content += 256;
+    }
+    // No offset reaches past the frame's window, nor past its own content.
+    unsigned long long reach = content;
+    if (!single) {
+      const unsigned long long base = 1ULL << (10 + (p[5] >> 3));
+      const unsigned long long win  = base + (base >> 3) * (p[5] & 7u);
+      if (win < reach) reach = win;
+    }
+    if (reach <= window) {
+      p[w.last] &= (unsigned char)~1u;
+      r.begin = w.hdr;
+      r.end   = w.body_end;
+    }
+  }
+  out[i] = r;
+}
+
+// `out` is page-locked host memory; read it once `stream` has finished.
+extern "C" void gzx_launch_segment(void * const * d_ptrs, const size_t * d_sizes, int n,
+                                   unsigned long long window, void * out, cudaStream_t stream)
+{
+  if (n <= 0) return;
+  const int threads = 64;
+  const int blocks  = (n + threads - 1) / threads;
+  gzx_segment_kernel<<<blocks, threads, 0, stream>>>(
+      (unsigned char * const *)d_ptrs, d_sizes, n, window, (GzxSegment *)out);
 }

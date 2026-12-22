@@ -1859,6 +1859,13 @@ payload.
 that are not 4 KiB multiples, a frame that declares no decompressed size. Those are limits of the
 archive or of the peer-to-peer path, not evidence that the table is lying.
 
+**Changed in v0.19.10 (rtcheek, 2026-12-22):** these modes exist to put the work on the GPUs and off
+the CPUs, so `--gds-only` no longer decodes through host memory an input it cannot READ peer-to-peer
+(no usable table, one long frame, a frame with no declared size, a pipe): it exits 2 and names
+`--gpu-only`. `--direct-stage` warns and still decodes it on a GPU. `--keep-going` stands down as
+before, an archive with no data in it is accepted, and frames off the 4 KiB grid still only move the
+OUTPUT to the ordinary writer.
+
 **`--keep-going` walks every frame, and that is not a contradiction.** Recovery means IGNORING the
 table, which only the ordinary producer can do, and the demote that reaches it exists at producer
 time only — the workers freeze their topology at spawn (see the v0.17.29 ordering trap), so a

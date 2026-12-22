@@ -312,6 +312,14 @@ refuses when either fails. A `--gds-only` run that completes has cleared both, b
   written: a dishonest entry exits 4, and `--keep-going` decodes every byte. The host-side walk a
   checksumless archive used to pay before the first batch (one 3-byte read per zstd block, ~1.7
   million on a 65 GiB archive) is gone outside `--keep-going`.
+- **What it decodes (v0.19.10).** `-d` and `-t` need a seekable file with gzstd's seek table and
+  frames of 16 MiB or less, which is what gzstd writes by default. One long frame (zstd's own
+  archives, `--sliding-window`'s), a pipe, or an archive with no table exits 2 and names
+  `--gpu-only`; it used to be decoded through host memory at exit 0. `--keep-going` still reads such an
+  input the ordinary way. `--direct-stage` warns, reads it the ordinary way and decodes it on a GPU.
+- **`--sliding-window` writes one frame (v0.19.10)**, joined in VRAM and written peer-to-peer, its
+  checksum made on the GPU. One checksum of the whole input is one chain: about 2 GB/s on an H100,
+  which bounds the run. Separate frames are hashed side by side and are not bound by it.
 - **Archives are identical either way.** The per-frame XXH64 content checksum is computed on the GPU
   instead of the host, so output is byte-for-byte an ordinary zstd archive and stock `zstd` reads it.
 

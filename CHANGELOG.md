@@ -1,11 +1,75 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.9
+**Covers:** v0.9.50 → v0.19.10
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
 - **Workstation 2 (from v0.18.36):** 61 GiB RAM, 16-core / 32-thread CPU, 1× NVIDIA RTX 5090 (32 GiB VRAM, PCIe Gen5), Gen4 NVMe ~5.9 GiB/s O_DIRECT read
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
+
+---
+
+## v0.19.10 — --sliding-window under --gds-only and --direct-stage
+
+--gds-only and --direct-stage put the work on the GPUs and off the CPUs.
+v0.19.9 refused both with --sliding-window on compress, and on decode it read
+one long frame through host memory without a word.
+
+- **Both flags write one frame.**  `--gds-only --sliding-window` and
+  `--direct-stage --sliding-window` work at every level the GPUs have, with
+  --verify and --no-check, and stock zstd decodes the result.  v0.19.9 gave as
+  its reason that the frame's checksum is computed on the host over the input
+  in order; a --gds-only input never reaches the host.
+- **The card makes the one checksum.**  XXH64 is one chain over the whole
+  input, so a kernel carries its four accumulators from batch to batch, and
+  from card to card, in the input's order.  Each batch waits on the event of
+  the batch before it.  The host only finishes the digest from the last state.
+- **--gds-only joins the frames in VRAM.**  A kernel walks each compressed
+  frame's blocks, clears the last-block bit and reports the range to keep.
+  The pack takes only that range, after the one header, and is written
+  peer-to-peer as before.  With several GPUs, or with --verify, the output
+  goes through the ordinary writer, as it did for separate frames.  --verify
+  decodes the one frame as written, and a mismatch or a GPU fault rebuilds
+  zstd's frame on the CPU.
+- **The checksum sets the pace.**  A round is a 64-bit multiply that depends
+  on the last one.  The rounds, separate frames' too, now take words
+  multiplied in advance and fold the next word's add into the multiply.
+  MEASURED in isolation, one H100, one chain: 2.05 GB/s against 1.4.
+  MEASURED, 6 GB at -3, flushed to disk: --gds-only 6.40-6.42 s for one
+  frame, against 4.75-5.24 for separate frames, whose checksums run side by
+  side; --direct-stage 4.3-4.9 s with 8-frame batches, against 3.55-3.58.
+  2.5 GB at -9 --gds-only: 4.5-5.1 s against 3.34-3.37.  One frame starts at
+  the ordinary batch, not --gds-only's 64: at -9 the 64 took 6.3-6.4 s.
+- **--gds-only decode refuses what it cannot read peer-to-peer.**  An archive
+  with a frame over 16 MiB or one that declares no size, a pipe, and an archive
+  with no usable seek table (several archives joined end to end, or zstd's own
+  small frames) exit 2 before any output, naming --gpu-only.  They used to be
+  decoded through host memory at exit 0, one long frame silently.
+  --keep-going still reads such an input the ordinary way, and an archive
+  with no data in it (empty frames, skippable frames) is accepted.  An input
+  on a filesystem cuFile will not register (tmpfs) is refused too.
+- **A --gds-only refusal no longer costs the old output.**  --overwrite removes
+  the old file when it opens the new one, and the host's GPUDirect check ran
+  after that, so a host without it lost the file and got nothing.  Every
+  refusal now comes before the output is touched, on compress and decompress.
+- **--direct-stage says what it cannot stage** and decodes one long frame on
+  a GPU.  Frames of 16 to 256 MiB join it there.
+- v0.19.9's entry says a frame cannot mix the two backends.  The format
+  allows it.  gzstd does not build one, so --hybrid is still refused.
+- **Review fixes (Codex, gpt-6.2-sol at xhigh),** found before any release: the
+  --overwrite loss above, for the new refusals; an archive of only skippable
+  frames was refused; an indexed archive whose frames declare no size still
+  decoded through host memory; and the checksum's turn no longer holds its lock
+  across CUDA calls, where an abort would have waited on a driver that never
+  answers.
+- Two GPU cells are added, one needing GPUDirect Storage, and three existing ones are changed.
+  MUTATION-TESTED: without the wait between batches, and without dropping
+  each frame's header, the matching cell fails.
+- **The default suite is shorter.**  32 GPU cells about timing and scheduling
+  (choosing cards, the batch tuner, a driver that stops answering) moved to -e,
+  which RELEASING.md requires before a tag.  Cells on tar parsing and output
+  names no longer start CUDA on every call: the sparse-map cell alone took 61 s.
+  685 -> 653 cells; -e is unchanged at 1056.
 
 ---
 

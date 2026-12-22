@@ -54,7 +54,8 @@ expected. Ask before bumping.
 **The default run is the normal one** when one is called for. Reach for `-e` only when the change is substantial
 enough to warrant it — always for `parse_args`, argument parsing, bundled-flag expansion or
 the zstd-compat flag layer, whose test sections are `$EXTENSIVE`-gated and therefore never
-run by default. On the 8-GPU server the extensive run costs ~20-30 min (958 cells in 27m43s,
+run by default. The same holds since v0.19.10 for GPU selection and ranking, the GPU batch
+tuner and the driver watchdogs: 32 of their cells are `-e` only, so a change there needs `-e`. On the 8-GPU server the extensive run costs ~20-30 min (958 cells in 27m43s,
 2026-11-25) against ~10-20 min for the default (591 cells in 19m21s down to 581 in 10m32s);
 both swing with the shared host's load.
 

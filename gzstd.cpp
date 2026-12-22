@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.9";
+static constexpr const char * GZSTD_VERSION = "0.19.10";
 //
 // Architecture overview:
 //
@@ -4314,6 +4314,9 @@ static void gz_stdout_will_be_written()
 // warns "declared static but never defined" in the CPU-only build.
 #ifdef GZSTD_GPU
 static bool gds_table_defect(const Options & opt, const std::string & what);
+static void gds_only_refuse_input(const Options & opt, const std::string & why);
+static bool gds_archive_is_empty(FILE * in);
+static void gds_input_preflight(FILE * in, const Options & opt);
 #endif
 
 #ifdef GZSTD_GPU
@@ -4478,9 +4481,13 @@ static std::string gz_nvfs_stale_reason(const Options & opt)
 #endif
 }
 
+// Set by gds_input_preflight, which runs this before the output is touched, and
+// cleared by the backend's own call for the same file.
+static bool g_gds_preflight_done = false;
 static void gds_preflight_or_die(const Options & opt, FILE * in)
 {
   if (!opt.gds_only) return;
+  if (g_gds_preflight_done) { g_gds_preflight_done = false; return; }
   // FIRST, before CUDA and before any cuFile call: every later step here pins
   // GPU pages, and a stale nvidia-fs turns the first pin into a kernel oops.
   {
@@ -6027,6 +6034,13 @@ static void print_help_long()
 "     cores and memory bandwidth back to everything else on the box —\n"
 "     and on an idle machine it will measure as very nearly nothing.\n"
 "\n"
+"     WHAT IT DECODES (v0.19.10).  -d and -t take a seekable file whose\n"
+"     seek table locates its frames, each of 16 MiB or less: what gzstd\n"
+"     writes by default.  A frame longer than that (zstd's own archives,\n"
+"     --sliding-window's), a pipe, or an archive with no seek table cannot\n"
+"     be read peer-to-peer and is a usage error (exit 2); --gpu-only\n"
+"     decodes it.  With --keep-going it is read the ordinary way.\n"
+"\n"
 "     Archives are unchanged: the per-frame XXH64 content checksum is\n"
 "     computed on the GPU instead of the host, so --gds-only output is\n"
 "     still self-verifying and identical in contract to a CPU archive.\n"
@@ -6107,6 +6121,10 @@ static void print_help_long()
 "     and this one registers nothing.  With that cap, 1 MiB frames were\n"
 "     held at 64 where the ordinary path runs 256: a 16 GiB compress\n"
 "     took 14.6 s, now 8.9.  Both are overridable.\n"
+"\n"
+"     An archive this mode cannot stage -- one long frame, as zstd and\n"
+"     --sliding-window write, or no seek table -- is read the ordinary way,\n"
+"     with a warning, and still decodes on a GPU.\n"
 "\n"
 "     WITH --tar (creation).  A tar frame is many member extents plus\n"
 "     headers gzstd writes, not one region of one file, so it is\n"
@@ -6296,11 +6314,15 @@ static void print_help_long()
 "     otherwise: a pipe, a smaller input, or any of zstd's own settings\n"
 "     (--long, --zstd=, --max, -D, --patch-from, --rsyncable, -B#,\n"
 "     --[no-]compress-literals, --[no-]row-match-finder, --size-hint,\n"
-"     --target-compressed-block-size), which only the CPU has.  A frame\n"
-"     cannot mix the two: --hybrid, a --cpu-share between 0 and 1,\n"
-"     --gds-only and --direct-stage are refused; --cpu-share 1 writes\n"
-"     zstd's frame, --cpu-share 0 the GPUs', as --gpu-only.  A GPU fault,\n"
-"     or a frame --verify rejects, rebuilds zstd's frame on the CPU.\n"
+"     --target-compressed-block-size), which only the CPU has.  One side\n"
+"     writes the whole frame: --hybrid and a --cpu-share between 0 and 1\n"
+"     are refused; --cpu-share 1 writes zstd's frame, --cpu-share 0 the\n"
+"     GPUs', as --gpu-only.  Under --gds-only and --direct-stage (v0.19.10)\n"
+"     the GPUs write it from their staged reads and make its checksum too,\n"
+"     which sets the pace at about 2 GB/s on an H100: one checksum of the\n"
+"     whole input is one chain, where separate frames are hashed side by\n"
+"     side.  --no-check drops it.  A GPU fault, or a frame --verify\n"
+"     rejects, rebuilds zstd's frame on the CPU.\n"
 "     On the CPU, one frame has a serial spine (reading, copying\n"
 "     into zstd's jobs, checksumming in order) that is fastest when the\n"
 "     compression threads share L3 caches, so the worker count follows\n"
@@ -18489,7 +18511,9 @@ static void gz_direct_read_release(int slot) {
 // GPU-fault abort protocol hook: wake a reader parked in DirectReadPool::acquire()
 // so the run can tear down and reach the CPU-only rebuild.  No-op when no pooled
 // read is active (mmap/fread paths, Windows).
+static void gz_one_frame_chain_wake();   // a GPU intake waiting for its turn at the one frame's checksum
 static void gz_direct_read_abort() {
+  gz_one_frame_chain_wake();
 #ifndef _WIN32
   DirectReadPool * p = g_direct_read_pool.load(std::memory_order_acquire);
   if (p) p->set_done();
@@ -23134,6 +23158,13 @@ namespace xxh {
 // it in sequence order and releases it.  The driver joins it before releasing
 // the reader's buffers and telling the writer to finish the frame.
 //
+// UNDER --gds-only AND --direct-stage THE CARD MAKES THE CHECKSUM (v0.19.10):
+// those modes keep the work off the CPUs, and a --gds-only input never reaches
+// the host at all.  OneFrameChain carries the four accumulators from batch to
+// batch in VRAM order; the trailer finishes the digest from its state.  And where
+// --gds-only writes peer-to-peer, the frames are joined in VRAM
+// (gzx_launch_segment, gpu_drain_batch): segment() below never sees them.
+//
 // The window is the frames' own: no offset reaches outside its frame, and a
 // frame is at most one chunk.  So the frame decodes in as much memory as the
 // chunk, 16 MiB by default, and stock zstd reads it with no --long.
@@ -23162,15 +23193,18 @@ struct OneFrameJoin {
   std::function<void(const void *, size_t)> on_input;
   std::function<void(const FrameBuf &)> on_output;
   bool hashing = true;   // the checksum or a verifier takes the input in order
+  std::function<xxh::State()> device_state;   // the card hashes the input (OneFrameChain)
   // Test hook GZSTD_DEBUG_SW_SEGMENT_FLIP=N: segment N is damaged after the GPU
   // frame passed the per-frame check -- a fault only the one frame's decode sees.
   long long flip_seg = -1;
 
   OneFrameJoin(uint64_t chunk, uint64_t content, bool with_checksum,
                std::function<void(const void *, size_t)> in_tap = nullptr,
-               std::function<void(const FrameBuf &)> out_tap = nullptr)
-      : checksum(with_checksum), on_input(std::move(in_tap)), on_output(std::move(out_tap)) {
-    hashing = checksum || on_input;
+               std::function<void(const FrameBuf &)> out_tap = nullptr,
+               std::function<xxh::State()> from_device = nullptr)
+      : checksum(with_checksum), on_input(std::move(in_tap)), on_output(std::move(out_tap)),
+        device_state(std::move(from_device)) {
+    hashing = !device_state && (checksum || on_input);
     if (const char * e = std::getenv("GZSTD_DEBUG_SW_SEGMENT_FLIP")) flip_seg = std::strtoll(e, nullptr, 10);
     // The smaller of the chunk and the input, when its size is known: a small
     // input then asks no more of a decoder's memory than it holds, as zstd's
@@ -23311,7 +23345,7 @@ struct OneFrameJoin {
     auto o = std::make_shared<FrameVec>(checksum ? 7 : 3);
     (*o)[0] = 1; (*o)[1] = 0; (*o)[2] = 0;   // the last block: raw, empty
     if (checksum) {
-      const uint64_t digest = st.digest();
+      const uint64_t digest = (device_state ? device_state() : st).digest();
       for (int i = 0; i < 4; ++i) (*o)[3 + i] = (char)(unsigned char)(digest >> (8 * i));
     }
     if (on_output) on_output(o);
@@ -31241,6 +31275,8 @@ public:
     in_d_.update(p, n);
     in_bytes_ += n;
   }
+  // The same digest, already made elsewhere (the card's, OneFrameChain).
+  void note_input_state(const xxh::State & s) { in_d_ = s; in_bytes_ = s.total; }
   // Compressor thread: compressed bytes as they are written.  Bounded — a full
   // queue back-pressures compression, exactly like the frame verifier.
   void note_output(const void * p, size_t n) {
@@ -47647,6 +47683,14 @@ extern "C" void gzp_launch_finalize(void * pack, const void * d_off,
 extern "C" void gzx_launch_xxh64(const void * base, size_t stride,
                                  const size_t * sizes, size_t n_chunks,
                                  unsigned int * out, cudaStream_t stream);
+// One XXH64 carried across batches, and a frame made a piece of one longer frame
+// (gpuverify.cu, v0.19.10).  The two structs are that file's, field for field.
+struct GzxChainState { unsigned long long v[4], total, tail_n; unsigned char tail[32]; };
+struct GzxSegment { unsigned long long begin, end; };
+extern "C" void gzx_launch_chain(void * state, const void * base, size_t stride,
+                                 const size_t * sizes, size_t n, cudaStream_t stream);
+extern "C" void gzx_launch_segment(void * const * d_ptrs, const size_t * d_sizes, int n,
+                                   unsigned long long window, void * out, cudaStream_t stream);
 // Each frame's real compressed extent, walked over its block headers in VRAM
 // (gpuverify.cu, v0.18.34): ~0ULL where no single frame fits the claimed size.
 extern "C" void gzx_launch_extent(const void * d_ptrs, const size_t * d_sizes,
@@ -47834,6 +47878,9 @@ struct StreamCtx {
   // finished -- which is why giving the kernel its own stream bought nothing
   // measurable.  The stream was fine; the destination was the problem.
   unsigned int * h_ck_pinned = nullptr;
+  // --sliding-window, peer-to-peer output: where each frame's blocks begin and end
+  // (gzx_launch_segment), page-locked.
+  GzxSegment *   h_segments  = nullptr;
 
   // Pinned host memory for H2D + D2H transfers (optional).
   // ONE buffer per stream is sized to max(gpu_chunk, max_out_chunk) per
@@ -47980,12 +48027,99 @@ struct StreamCtx {
   uint64_t pop_tune_epoch = 0;
 };
 
+static bool gpu_segment_checksum(const Options & opt);
+static void checkCuda(cudaError_t st, const char * msg);
+
+// THE ONE FRAME'S CHECKSUM ON THE CARD (v0.19.10; OneFrameJoin, gzx_chain_kernel).
+// One hash of the whole input, in order, so the batches take turns: each intake
+// waits until the batch before its own has been SUBMITTED, then launches its part
+// behind that batch's event -- on another card too, since the state is page-locked
+// host memory and CUDA orders streams across devices by events.  A pop takes a
+// contiguous run of frames, so a turn is a whole batch.  One card never waits.
+// An abort wakes the waiters (gz_direct_read_abort).
+struct OneFrameChain {
+  // An event the next batch waits for.  Its last holder destroys it, except in a
+  // run that gave up on a card: that call might not return.
+  struct Ev {
+    cudaEvent_t e{};
+    ~Ev() { if (e && !lost()) (void)cudaEventDestroy(e); }
+  };
+  static bool lost() {
+    return g_gpu_aborted.load() || g_gpu_call_abandoned.load() || g_gpu_init_abandoned.load();
+  }
+  std::mutex m;
+  std::condition_variable cv;
+  size_t next = 0;                 // the first frame not yet submitted
+  uint64_t bytes = 0;
+  GzxChainState * st = nullptr;
+  std::shared_ptr<Ev> prev;
+
+  OneFrameChain() = default;
+  ~OneFrameChain() { prev.reset(); if (st && !lost()) (void)cudaFreeHost(st); }
+  OneFrameChain(const OneFrameChain &) = delete;
+  OneFrameChain & operator=(const OneFrameChain &) = delete;
+
+  // This batch's frames, staged at C.d_in_base, on C.ck_stream.
+  void submit(StreamCtx & C) {
+    std::unique_lock<std::mutex> lk(m);
+    for (size_t i = 1; i < C.filled; ++i)
+      if (C.batch[i].seq != C.batch[0].seq + i)
+        throw std::logic_error("--sliding-window: a batch is not a run of consecutive frames");
+    cv.wait(lk, [&] { return next == C.batch[0].seq || g_gpu_aborted.load(); });
+    if (g_gpu_aborted.load()) throw std::runtime_error("the run was aborted");
+    // The turn is this batch's until next moves, so the mutex is not needed below --
+    // and must not be held there: an abort's wake() takes it, and a CUDA call that
+    // never returns would hold the abort too.
+    lk.unlock();
+    if (!st) {
+      checkCuda(cudaHostAlloc(reinterpret_cast<void **>(&st), sizeof *st, cudaHostAllocPortable),
+                "cudaHostAlloc(one-frame checksum state)");
+      const xxh::State s0(0);
+      *st = GzxChainState{{s0.v1, s0.v2, s0.v3, s0.v4}, 0, 0, {}};
+    }
+    for (size_t i = 0; i < C.filled; ++i) {
+      if (bytes & 31) throw std::logic_error("--sliding-window: a short frame before the input's last");
+      bytes += C.h_in_sizes[i];
+    }
+    auto ev = std::make_shared<Ev>();
+    checkCuda(cudaEventCreateWithFlags(&ev->e, cudaEventDisableTiming), "cudaEventCreate(one-frame checksum)");
+    checkCuda(cudaStreamWaitEvent(C.ck_stream, C.ev_h2d_end, 0), "cudaStreamWaitEvent(one-frame checksum <- staging)");
+    if (prev) checkCuda(cudaStreamWaitEvent(C.ck_stream, prev->e, 0), "cudaStreamWaitEvent(one-frame checksum order)");
+    gzx_launch_chain(st, C.d_in_base, C.gpu_chunk, C.d_in_sizes, C.filled, C.ck_stream);
+    checkCuda(cudaGetLastError(), "gzx_chain launch");
+    checkCuda(cudaEventRecord(ev->e, C.ck_stream), "cudaEventRecord(one-frame checksum order)");
+    lk.lock();
+    prev.swap(ev);                       // the old one is destroyed after the unlock
+    next += C.filled;
+    lk.unlock();
+    cv.notify_all();
+  }
+  void wake() { { std::lock_guard<std::mutex> lk(m); } cv.notify_all(); }
+  // Every batch has drained, and a batch's completion waits for its part.
+  xxh::State state() const {
+    xxh::State s(0);
+    if (!st) return s;
+    s.v1 = st->v[0]; s.v2 = st->v[1]; s.v3 = st->v[2]; s.v4 = st->v[3];
+    s.total = st->total;
+    s.buflen = (size_t)st->tail_n;
+    std::memcpy(s.buf, st->tail, sizeof s.buf);
+    return s;
+  }
+};
+static std::mutex g_one_frame_chain_m;       // for the abort's wake only
+static OneFrameChain * g_one_frame_chain = nullptr;
+static void gz_one_frame_chain_wake()
+{
+  std::lock_guard<std::mutex> lk(g_one_frame_chain_m);
+  if (g_one_frame_chain) g_one_frame_chain->wake();
+}
+
 static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size_t gpu_chunk, size_t max_out_chunk, const Options & opt)
 {
   C.per_stream_batch = per_stream_batch;
   C.gpu_chunk = gpu_chunk;
   C.max_out_chunk = max_out_chunk;
-  const bool staged_checksum = opt.region_staged() && !g_no_check;
+  const bool staged_checksum = opt.region_staged() && gpu_segment_checksum(opt);
 
   // Pre-check: estimate total VRAM needed and compare to free memory.
   // cudaMalloc can hang on some drivers if the request exceeds VRAM,
@@ -48087,6 +48221,13 @@ static bool allocate_stream_buffers(StreamCtx & C, size_t per_stream_batch, size
   if (cudaMalloc(&C.d_in_sizes,   sizeof(size_t)         * C.per_stream_batch) != cudaSuccess) return false;
   if (cudaMalloc(&C.d_comp_sizes, sizeof(size_t)         * C.per_stream_batch) != cudaSuccess) return false;
   if (cudaMalloc(&C.d_stats,      sizeof(int) * C.per_stream_batch) != cudaSuccess) return false;
+  if (g_gds_cout_active.load(std::memory_order_relaxed) && g_one_frame
+      && cudaHostAlloc(reinterpret_cast<void **>(&C.h_segments), sizeof(GzxSegment) * C.per_stream_batch,
+                       cudaHostAllocDefault) != cudaSuccess) {
+    C.h_segments = nullptr;
+    C.host_pin_failed = true;
+    return false;
+  }
   if (g_gds_cout_active.load(std::memory_order_relaxed) && C.pack_owner) {
     // Sized to hold a whole batch's worth of worst-case output plus slack, so a
     // flush is rare relative to frames.  Registered once; registration is what
@@ -48544,6 +48685,9 @@ static void free_stream_buffers_only(StreamCtx & C, const Options & opt)
   C.gds_in_reg.dereg();
   if (C.d_checksums) { cudaFree(C.d_checksums); C.d_checksums = nullptr; }
   if (C.h_ck_pinned) { cudaFreeHost(C.h_ck_pinned); C.h_ck_pinned = nullptr; }
+  // After a fault the segment kernel may still write it: left to the exit (1 KiB).
+  if (C.h_segments && !g_gpu_aborted.load()) cudaFreeHost(C.h_segments);
+  C.h_segments = nullptr;
   // The write-behind thread may still be writing one of these packs (a failed
   // run's teardown): join it before either registration goes.
   if (C.pack_owner && (C.d_pack_base || C.d_pack_alt)) gds_cout_wb_stop(false);
@@ -49605,9 +49749,26 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
       checkCuda(cudaGetLastError(), "gzp_finalize_kernel launch");
       h_off.clear(); h_csz.clear(); h_ck.clear();
     };
+    // --sliding-window: each frame becomes a piece of the one frame, in the slab,
+    // before any of it is packed (gzx_segment_kernel; OneFrameJoin::segment is the
+    // host's twin).  Only the range it reports is copied.
+    if (g_one_frame && C.filled) {
+      if (C.lv)                            // gzlv's sizes come from its writers, on the host
+        checkCuda(cudaMemcpyAsync(C.d_comp_sizes, C.h_comp_sizes.data(), sizeof(size_t) * C.filled,
+                                  cudaMemcpyHostToDevice, P.pack_stream), "segment sizes H2D");
+      gzx_launch_segment(C.d_out_ptrs, C.d_comp_sizes, (int)C.filled, g_one_frame->window,
+                         C.h_segments, P.pack_stream);
+      checkCuda(cudaGetLastError(), "gzx_segment launch");
+      checkCuda(cudaStreamSynchronize(P.pack_stream), "sync one-frame segments");
+      for (size_t i = 0; i < C.filled; ++i)
+        if (!C.h_segments[i].end)
+          throw std::runtime_error("--sliding-window: invalid GPU segment " + std::to_string(C.batch[i].seq));
+    }
     for (size_t i = 0; i < C.filled; ++i) {
-      const size_t csz  = C.h_comp_sizes[i];
-      const size_t need = csz + trailer;
+      const size_t from = g_one_frame ? (size_t)C.h_segments[i].begin : 0;
+      const size_t csz  = g_one_frame ? (size_t)C.h_segments[i].end - from : C.h_comp_sizes[i];
+      const size_t head = g_one_frame && g_one_frame->first ? g_one_frame->header.size() : 0;
+      const size_t need = head + csz + trailer;
       out_sum += need; in_sum += C.h_in_sizes[i];
       if (P.d_pack_used + need > P.d_pack_cap) {
         finalize_pending();                 // stamp before the bytes go out
@@ -49616,9 +49777,17 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
       if (P.d_pack_used + need > P.d_pack_cap)
         die("--gds-only: frame " + std::to_string(need)
             + " B exceeds the device pack buffer " + std::to_string(P.d_pack_cap));
+      if (g_one_frame) {
+        if (head)                          // the one frame's header (a vector: copied before this returns)
+          checkCuda(cudaMemcpyAsync(static_cast<char*>(P.d_pack_base) + P.d_pack_used,
+                                    g_one_frame->header.data(), head, cudaMemcpyHostToDevice,
+                                    P.pack_stream), "cudaMemcpyAsync(one-frame header -> device pack)");
+        g_one_frame->first = false;
+        ++g_one_frame->segments;
+      }
       // The batch was synchronized above, so the pack stream can read its output.
-      checkCuda(cudaMemcpyAsync(static_cast<char*>(P.d_pack_base) + P.d_pack_used,
-                                static_cast<char*>(C.d_out_base) + i * C.max_out_chunk,
+      checkCuda(cudaMemcpyAsync(static_cast<char*>(P.d_pack_base) + P.d_pack_used + head,
+                                static_cast<char*>(C.d_out_base) + i * C.max_out_chunk + from,
                                 csz, cudaMemcpyDeviceToDevice, P.pack_stream),
                 "cudaMemcpyAsync(frame -> device pack)");
       if (trailer) {
@@ -49889,7 +50058,7 @@ static void gpu_worker(
   // freeing its buffers (GzGpuCallWatch).  Teardown may give up on either.
   GzGpuCallWatchP watch)
 {
-  const bool staged_checksum = opt.region_staged() && !g_no_check;
+  const bool staged_checksum = opt.region_staged() && gpu_segment_checksum(opt);
   // Marked finished on EVERY way out, after every other local is gone: teardown
   // joins a worker only once it is.  Declared first, so destroyed last.
   struct WatchFinish {
@@ -50113,7 +50282,7 @@ static void gpu_worker(
       StreamCtx & C = ctxs[s];
       C.pack_owner = (s == 0);        // one peer-to-peer pack per device
       checkCuda(cudaStreamCreate(&C.stream), "cudaStreamCreate");
-      if (staged_checksum) {
+      if (staged_checksum || g_one_frame_chain) {
         checkCuda(cudaStreamCreate(&C.ck_stream), "cudaStreamCreate(checksum)");
         checkCuda(cudaEventCreateWithFlags(&C.ck_done, cudaEventDisableTiming),
                   "cudaEventCreate(checksum)");
@@ -51289,6 +51458,12 @@ static void gpu_worker(
           // exactly what the first attempt did, buying 0.3 s of an expected 2 s.
         }
 
+        // The one frame's checksum, this batch's part of it, on the same stream.
+        if (g_one_frame_chain) {
+          g_one_frame_chain->submit(C);
+          checkCuda(cudaEventRecord(C.ck_done, C.ck_stream), "cudaEventRecord(one-frame checksum)");
+        }
+
         // Release host-side input data  it's on the GPU now (and the per-frame
         // checksum was already computed above).  cudaMemcpyAsync with pageable
         // memory is host-synchronous, so the data is fully copied before the
@@ -51362,7 +51537,7 @@ static void gpu_worker(
         // the input was staged.  Join it now that the compressor is enqueued:
         // both read d_in_base and neither writes it, so they overlap, and the
         // drain that stamps h_checksums is ordered after both.
-        if (staged_checksum)
+        if (staged_checksum || g_one_frame_chain)
           checkCuda(cudaStreamWaitEvent(C.stream, C.ck_done, 0),
                     "cudaStreamWaitEvent(compress <- checksum)");
         cudaEventRecord(C.ev_comp_end, C.stream);
@@ -51487,6 +51662,25 @@ static void gpu_worker(
     if (g_gds_cout_active.load(std::memory_order_relaxed)) {
       gz_gpu_watched(watch.get(), "writing the last of the output (cuFile)", "write", [&] {
         std::lock_guard<std::mutex> lk(g_gds_cout_m);
+        // --sliding-window: the one frame's last block and checksum.  Every batch
+        // of the run has drained (peer-to-peer output is one card's).  t outlives
+        // the final flush, which waits for its copy.
+        FrameBuf t;
+        if (g_one_frame) {
+          t = gz_one_frame_trailer();
+          if (t) {
+            StreamCtx & P = ctxs[0];
+            if (P.d_pack_used + t->size() > P.d_pack_cap) gds_cout_flush(P, false);
+            checkCuda(cudaMemcpyAsync(static_cast<char*>(P.d_pack_base) + P.d_pack_used, t->data(), t->size(),
+                                      cudaMemcpyHostToDevice, P.pack_stream), "one-frame trailer H2D");
+            P.d_pack_used += t->size();
+            g_gds_cout_logical += t->size();
+            if (Meter * pm = g_gds_cout_meter) {
+              pm->total_out.fetch_add(t->size(), std::memory_order_relaxed);
+              pm->wrote_bytes.fetch_add(t->size(), std::memory_order_relaxed);
+            }
+          }
+        }
         for (auto & C : ctxs) gds_cout_flush(C, true);
       });
     }
@@ -51598,6 +51792,7 @@ static void gpu_worker(
     *any_gpu_failed = true;
     g_gpu_failed_restart.store(true);
     g_gpu_aborted.store(true);
+    gz_one_frame_chain_wake();
     *fatal_msg = std::string("[GPU") + std::to_string(device_id) + "] " + e.what();
     (void)gpu_worker_count;   // no CPU rescue on the compress abort path
 
@@ -52705,13 +52900,19 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
   // --verify's round trip of the one frame (OneFrameJoin): declared first, so it
   // outlives the join's hasher, which feeds it.
   std::unique_ptr<StreamVerifier> one_frame_sv;
+  std::unique_ptr<OneFrameChain> one_frame_chain;   // staged: the card's checksum, which the join reads
   std::unique_ptr<OneFrameJoin> one_frame;
   // From -4 gzlv writes each frame as a segment (gzlv_set_one_frame): libzstd codes
   // nothing against the repeat offsets a frame starts with.
   struct OneFrameScope {
     std::unique_ptr<OneFrameJoin> & j;
     std::unique_ptr<StreamVerifier> & sv;
+    std::unique_ptr<OneFrameChain> & chain;
     ~OneFrameScope() {
+      if (chain) {
+        std::lock_guard<std::mutex> lk(g_one_frame_chain_m);
+        g_one_frame_chain = nullptr;
+      }
       if (j) {
         g_one_frame = nullptr;
         j.reset();
@@ -52719,26 +52920,36 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
       }
       if (sv) sv->drop();   // a pass not judged below (rebuilt, aborted, unwound): quietly
     }
-  } one_frame_scope{one_frame, one_frame_sv};
+  } one_frame_scope{one_frame, one_frame_sv, one_frame_chain};
   const unsigned long long one_frame_guarded0 = opt.sliding_window ? gzlv_one_frame_guarded() : 0;
   if (opt.sliding_window) {
-    if (opt.tar_mode || opt.tar_index || !opt.gpu_only || opt.region_staged()
+    if (opt.tar_mode || opt.tar_index || !opt.gpu_only
         || (opt.level > 3 && !gzlv_level_supported(opt.level)))
       die("internal error: --sliding-window reached the GPU encoder in a mode it does not take");
     std::function<void(const void *, size_t)> in_tap;
     std::function<void(const FrameBuf &)> out_tap;
+    std::function<xxh::State()> from_device;
+    if (opt.region_staged() && !g_no_check) {
+      one_frame_chain = std::make_unique<OneFrameChain>();
+      OneFrameChain * ch = one_frame_chain.get();
+      from_device = [ch] { return ch->state(); };
+      std::lock_guard<std::mutex> lk(g_one_frame_chain_m);
+      g_one_frame_chain = ch;
+    }
     if (opt.verify) {
       one_frame_sv = std::make_unique<StreamVerifier>(opt, tune_frame_bytes);
       StreamVerifier * sv = one_frame_sv.get();
-      in_tap = [sv](const void * p, size_t n) { sv->note_input(p, n); };
+      if (!one_frame_chain) in_tap = [sv](const void * p, size_t n) { sv->note_input(p, n); };
       out_tap = [sv](const FrameBuf & f) { sv->note_output(f); };
     }
     one_frame = std::make_unique<OneFrameJoin>((uint64_t)host_chunk, total_in > 0 ? total_in : UINT64_MAX,
-                                               !g_no_check, std::move(in_tap), std::move(out_tap));
+                                               !g_no_check, std::move(in_tap), std::move(out_tap),
+                                               std::move(from_device));
     g_one_frame = one_frame.get();
     gzlv_set_one_frame(opt.level > 3 ? 1 : 0);
     vlog(V_VERBOSE, opt, "[GPU] --sliding-window: one frame of the GPU frames' blocks, a "
-         + std::to_string(one_frame->window >> 20) + " MiB window\n");
+         + std::to_string(one_frame->window >> 20) + " MiB window"
+         + (one_frame_chain ? "; its checksum on the GPU" : "") + "\n");
   }
   // Each device tuner's first proposal (see tune_default_start).  --gds-only
   // keeps the batch its REGISTERED slab is sized for; --direct-stage registers
@@ -52843,7 +53054,9 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
   // branch intentionally creates neither, so engaging it with a CPU VerifyPool
   // would report success after verifying zero frames.  GPU verification stays
   // wholly in VRAM and is compatible with this output path.
-  const bool gds_cout_verify_ok = !opt.verify || opt.gpu_verify;
+  // --sliding-window's --verify decodes the ONE frame as written, on the CPU: the
+  // GPU's check sees each frame alone and cannot judge the joints.
+  const bool gds_cout_verify_ok = !opt.verify || (opt.gpu_verify && !opt.sliding_window);
   if (opt.gds_only && !opt.tar_mode && !gds_cout_shape_ok) {
     vlog(V_ERROR, opt,
          "WARNING: --gds-only peer-to-peer compress output requires exactly one "
@@ -54772,6 +54985,7 @@ gds_cout_declined:
   // has no frame to judge.
   if (one_frame_sv && one_frame && one_frame->trailed && !g_gpu_failed_restart.load()
       && !g_gpu_aborted.load() && !run_abandoned()) {
+    if (one_frame_chain) one_frame_sv->note_input_state(one_frame_chain->state());
     if (!one_frame_sv->finish()) {
       g_verify_failed.store(true, std::memory_order_relaxed);
       if (g_verify_failed_seq.load(std::memory_order_relaxed) < 0)
@@ -59093,6 +59307,129 @@ static const size_t GDS_VERIFY_DEMOTE = SIZE_MAX;
 // rewritten keep_going.
 //
 // Returns true if the caller should carry on (demote); does not return otherwise.
+// --gds-only DECODES WHAT IT CAN READ PEER-TO-PEER, AND NOTHING ELSE (v0.19.10,
+// rtcheek: these modes put the work on the GPUs and off the CPUs; ROADMAP
+// "--gds-only REFUSES").  An input it cannot read that way used to be decoded
+// through host memory at exit 0, with a warning at best.  --keep-going asks for
+// whatever can be recovered, so it still stands down.
+static void gds_only_refuse_input(const Options & opt, const std::string & why)
+{
+  if (!opt.gds_only || opt.keep_going_requested) return;
+  die_usage("--gds-only cannot read this archive through GPUDirect Storage: " + why
+            + ".\n  Use --gpu-only instead: it reads through host memory and decodes on the GPU.");
+}
+// No data at all: skippable frames, and frames of no bytes (an empty input's, one
+// from a pipe declaring no size).  Nothing to transfer, so nothing to refuse.
+static bool gds_archive_is_empty(FILE * in)
+{
+  const int fd = in ? ::fileno(in) : -1;
+  struct stat st {};
+  if (fd < 0 || ::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return false;
+  const uint64_t end = (uint64_t)st.st_size;
+  for (uint64_t off = 0; off < end; ) {
+    unsigned char b[4096];               // an empty frame is far shorter
+    ssize_t n;
+    do { n = ::pread(fd, b, sizeof b, (off_t)off); } while (n < 0 && errno == EINTR);
+    if (n < 8) return false;
+    uint64_t len;
+    if ((rd_le32(b) & 0xFFFFFFF0u) == 0x184D2A50u) {
+      len = 8u + (uint64_t)rd_le32(b + 4);
+    } else {
+      const size_t c = ZSTD_findFrameCompressedSize(b, (size_t)n);
+      char none[1];                      // room for no data: any at all is an error or a count
+      if (ZSTD_isError(c) || ZSTD_decompress(none, sizeof none, b, c) != 0) return false;
+      len = c;
+    }
+    if (len > end - off) return false;
+    off += len;
+  }
+  return true;
+}
+
+// EVERY REFUSAL --gds-only CAN MAKE FROM THE INPUT AND THE HOST, BEFORE THE OUTPUT
+// IS TOUCHED (v0.19.10): --overwrite removes the old output when the new one is
+// opened, so a refusal after that cost the user the file.  Input that is not zstd
+// is left to the decoder's own answer.  The registration made here is the staged
+// read's own, handed over: dropping a trial one would meet a driver that stops
+// answering before the run had decoded anything.
+struct GdsPrepared {
+  bool strict = false;         // zstd data that must be read peer-to-peer, or refused
+  int  fd = -1;                // O_DIRECT, registered as file
+  GdsFile file;
+  void drop(int verbosity) {
+    if (file.valid() && !gz_gds_close_bounded(file, verbosity)) fd = -1;   // kept open
+    if (fd >= 0) ::close(fd);
+    fd = -1; strict = false;
+  }
+};
+static GdsPrepared g_gds_prepared;
+static void gds_input_preflight(FILE * in, const Options & opt)
+{
+  g_gds_preflight_done = false;
+  if (!opt.gds_only || opt.tar_mode || !in) return;
+  const int fd = ::fileno(in);
+  const bool decode = opt.mode == Mode::DECOMPRESS || opt.mode == Mode::TEST;
+  bool strict = decode && !opt.keep_going_requested
+             && ::getenv("GZSTD_DEBUG_GDS_NO_STAGED_READ") == nullptr;
+  if (strict) {
+    const off_t at = ::lseek(fd, 0, SEEK_CUR);
+    if (at < 0) gds_only_refuse_input(opt, "it is a pipe, which cannot be read by offset");
+    auto header = [&](off_t off, unsigned char * h) {
+      ssize_t n;
+      do { n = ::pread(fd, h, ZSTD_FRAMEHEADERSIZE_MAX, off); } while (n < 0 && errno == EINTR);
+      return n < 0 ? (size_t)0 : (size_t)n;
+    };
+    unsigned char h[ZSTD_FRAMEHEADERSIZE_MAX];
+    size_t n = header(at, h);
+    const uint32_t magic = n >= 4 ? rd_le32(h) : 0;
+    const bool skippable = (magic & 0xFFFFFFF0u) == 0x184D2A50u;
+    if (magic != 0xFD2FB528u && !skippable) return;
+    strict = !gds_archive_is_empty(in);
+    if (strict) {
+      tarx::TarSeekTable st;
+      const bool table = tarx::parse_foreign_seek_table(in, st, &opt) && st.valid() && st.u_off.size() > 1;
+      if (!skippable) {
+        const unsigned long long fcs = ZSTD_getFrameContentSize(h, n);
+        if (fcs == ZSTD_CONTENTSIZE_UNKNOWN)
+          gds_only_refuse_input(opt, "its first frame does not declare a size");
+        if (fcs != ZSTD_CONTENTSIZE_ERROR && fcs > (unsigned long long)GPU_SUBCHUNK_MAX)
+          gds_only_refuse_input(opt, "its first frame is " + std::to_string(fcs / ONE_MIB)
+                                     + " MiB, past the 16 MiB a GPU batch takes");
+      }
+      if (!table)
+        gds_only_refuse_input(opt, "it has no usable seek table, so its frames cannot be located "
+                                   "without reading them");
+      // The staged producer checks every frame.  It runs after the output is open,
+      // so where that costs the old output, its undeclared sizes are found here.
+      const size_t frames = st.c_off.size() - 1;
+      for (size_t k = 0; k < frames; ++k)
+        if (st.u_off[k + 1] - st.u_off[k] > (uint64_t)GPU_SUBCHUNK_MAX)
+          gds_only_refuse_input(opt, "its frame " + std::to_string(k) + " is "
+                                     + std::to_string((st.u_off[k + 1] - st.u_off[k]) / ONE_MIB)
+                                     + " MiB, past the 16 MiB a GPU batch takes");
+      for (size_t k = 1; opt.unsafe_overwrite && k < frames; ++k) {
+        n = header((off_t)st.c_off[k], h);
+        if (ZSTD_getFrameContentSize(h, n) == ZSTD_CONTENTSIZE_UNKNOWN)
+          gds_only_refuse_input(opt, "its frame " + std::to_string(k) + " does not declare a size");
+      }
+    }
+  }
+  if (g_gpu_call_abandoned.load(std::memory_order_relaxed)) return;   // the backend says so
+  gz_gpu_only_init_step(opt, "opening GPUDirect Storage", "bringup", false,
+                        [&] { gds_preflight_or_die(opt, in); });
+  g_gds_preflight_done = true;
+  if (!strict) return;
+  std::string why;
+  const int dfd = gz_reopen_input(fd, O_RDONLY | O_DIRECT);
+  if (dfd < 0)
+    gds_only_refuse_input(opt, std::string("it cannot be reopened with O_DIRECT: ") + std::strerror(errno));
+  if (!gz_gpu_only_init_step(opt, "registering the archive with cuFile", "setup", false,
+                             [&] { return g_gds_prepared.file.open(dfd, &why); }))
+    gds_only_refuse_input(opt, why.empty() ? std::string("cuFile will not register it") : why);
+  g_gds_prepared.fd = dfd;
+  g_gds_prepared.strict = true;
+}
+
 static bool gds_table_defect(const Options & opt, const std::string & what)
 {
   if (opt.keep_going_requested) {
@@ -59791,7 +60128,12 @@ static void decompress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m
       std::string why;
       const int cur = in ? ::fileno(in) : -1;
       int dfd = -1;
-      if (cur >= 0) {
+      const bool prepared = opt.gds_only && g_gds_prepared.fd >= 0;   // gds_input_preflight's
+      if (prepared) {
+        dfd = g_gds_prepared.fd;
+        g_gds_input = std::move(g_gds_prepared.file);
+        g_gds_prepared.fd = -1;
+      } else if (cur >= 0) {
         dfd = gz_reopen_input(cur, O_RDONLY | O_DIRECT);
         if (dfd < 0) why = std::string("cannot reopen the archive with O_DIRECT: ")
                          + std::strerror(errno);
@@ -59799,7 +60141,7 @@ static void decompress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m
         why = "the archive has no descriptor to read by offset";
       }
       // --direct-stage makes NO cuFile call: its workers pread this descriptor.
-      if (dfd >= 0 && opt.gds_only
+      if (dfd >= 0 && opt.gds_only && !prepared
           && !gz_gpu_only_init_step(opt, "registering the archive with cuFile", "setup", false,
                                     [&] { return g_gds_input.open(dfd, &why); })) {
         ::close(dfd); dfd = -1;
@@ -61289,6 +61631,9 @@ gds_out_declined:
       stop_dstage_ahead();          // before the descriptor its readers use closes
       gds_decomp_read_close(opt.verbosity);
       const std::string SF = gz_stage_name(opt);
+      if (g_gds_prepared.strict)
+        gds_only_refuse_input(opt, "its frames do not declare what staging needs (a size, and a "
+                                   "seek table that describes them)");
       vlog(gz_stage_notice_level(opt), opt,
            g_gds_table_rejected.load(std::memory_order_relaxed)
              ? "warning: " + SF + " located frames from the archive's seek table, "
@@ -66161,6 +66506,14 @@ static int gzstd_main(int argc, char ** argv)
   // through v0.15.88.
   if (in && in != stdin && !in_id_ok)
     die_io("cannot identify input before starting output transaction: " + opt.input);
+#if defined(GZSTD_GPU) && !defined(_WIN32)
+  // Dropped with this file, taken or not: cuFile's driver closes before statics go.
+  struct GdsPreparedScope {
+    int verbosity;
+    ~GdsPreparedScope() { g_gds_prepared.drop(verbosity); }
+  } gds_prepared_scope{opt.verbosity};
+  gds_input_preflight(in, opt);
+#endif
 #ifndef _WIN32
   // --cold (benchmarking only): drop the input file from the kernel's page
   // cache before reading so repeated benchmark iterations don't measure
@@ -67185,7 +67538,8 @@ static int gzstd_main(int argc, char ** argv)
           so.hybrid = false;
           so.cpu_share = -1.0;
           so.tar_index = false;   // one frame has no seek table
-          so.direct_stage = so.direct_stage_auto = so.stage_cpu = false;
+          if (!po.direct_stage || po.direct_stage_auto)   // --direct-stage by name stays
+            so.direct_stage = so.direct_stage_auto = so.stage_cpu = false;
           compress_gpu(in, out, so, &meter);
         } else {
           so.cpu_only = true;
@@ -67650,10 +68004,27 @@ static int gzstd_main(int argc, char ** argv)
     // the batch path would decode the whole file on the CPU, --gpu-only ignored.
     bool gpu_one_frame = false;
 #ifdef GZ_GPU_FRAME_STREAM
-    gpu_one_frame = opt.gpu_only && !opt.region_staged()
+    gpu_one_frame = opt.gpu_only
                  && first_frame_decomp > (int64_t)GPU_SUBCHUNK_MAX;
 #endif
     const bool needs_stream = needs_stream_decode(first_frame_decomp);
+#ifdef GZSTD_GPU
+    // THE STAGED BACKENDS CANNOT READ ONE LONG FRAME (v0.19.10): they fetch whole
+    // frames by offset, and a card's decoder takes such a frame in pieces from the
+    // host.  --gds-only has refused it already (gds_input_preflight) unless
+    // --keep-going asked for it; --direct-stage says so and the frame still decodes
+    // on a card.  v0.19.9 did both silently.
+    if (peekable && opt.region_staged()
+        && (needs_stream || first_frame_decomp > (int64_t)GPU_SUBCHUNK_MAX)) {
+      const std::string what = first_frame_decomp < 0
+          ? std::string("its first frame does not declare a size")
+          : "its first frame is " + std::to_string(first_frame_decomp / (int64_t)ONE_MIB)
+            + " MiB, past the 16 MiB a GPU batch takes";
+      if (!gds_archive_is_empty(in))
+        vlog(gz_stage_notice_level(opt), opt, "warning: " + gz_stage_name(opt)
+           + " cannot stage this archive: " + what + "; using the ordinary read path.\n");
+    }
+#endif
     if (peekable && (needs_stream || gpu_one_frame)) {
       // < 0: no content-size header (tar --zstd / piped zstd) — size unknown,
       // so the byte-level out% and preallocation have nothing to go on.
@@ -73679,9 +74050,6 @@ static Options parse_args(int argc, char ** argv)
     if (opt.hybrid)
       die_usage("--sliding-window is incompatible with --hybrid: one frame cannot mix the CPU's "
                 "blocks and the GPUs' (--gpu-only writes it on the GPUs, --cpu-only zstd's own frame)");
-    if (opt.gds_only || opt.direct_stage)
-      die_usage(std::string("--sliding-window is incompatible with ") + (opt.gds_only ? "--gds-only" : "--direct-stage")
-                + ": the one frame's checksum is computed on the host, over the input in order");
     // --cpu-share names a split: 1 is the CPU alone (zstd's frame), 0 the GPUs alone
     // (as --gpu-only), and anything between mixes them, which one frame cannot.
 #ifdef GZSTD_GPU
@@ -73696,7 +74064,8 @@ static Options parse_args(int argc, char ** argv)
     }
 #endif
     if (opt.gpu_only && !opt.cpu_only) {
-      const char * gpu_flag = sliding_gpu_flag;
+      const char * gpu_flag = opt.gds_only ? "--gds-only" : opt.direct_stage ? "--direct-stage"
+                                                          : sliding_gpu_flag;
       if (!cpu_why.empty())
         die_usage(std::string("--sliding-window ") + gpu_flag + ": " + cpu_why + " is zstd's own, which only "
                   "the CPU writes (drop " + gpu_flag + " for zstd's frame)");
@@ -73812,7 +74181,11 @@ static Options parse_args(int argc, char ** argv)
   // size -- 32 frames hash at ~9 GiB/s, on a side stream, overlapped -- and
   // 32 MEASURED best for --tar --direct-stage at 16 MiB (6.20-6.57 s against
   // 7.02-7.32 at 64).
-  if (opt.gds_only && opt.mode == Mode::COMPRESS && !opt.gpu_batch_user_set
+  //
+  // Nor --sliding-window (v0.19.10): its one checksum runs at one speed whatever
+  // the batch, and a batch is not done until its part is, so a smaller batch
+  // overlaps more of it with the encoder.
+  if (opt.gds_only && !opt.sliding_window && opt.mode == Mode::COMPRESS && !opt.gpu_batch_user_set
       && opt.gpu_batch_cap < 64)
     opt.gpu_batch_cap = 64;
   // Decompress benefits from large batches (nvCOMP's kernel was flat from 64
