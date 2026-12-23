@@ -65,11 +65,22 @@ int gzlv_parse_async(gzlv_ctx * ctx, const void * d_in_base, size_t in_stride,
 // frame i into d_out_base + i * out_stride (at least gzlv_frame_bound of its size), its size
 // into d_sizes[i] and 0 into d_status[i] -- a zstd frame with its content size and without
 // the checksum, as gzenc's.  GZLV_FRAME_HOST in d_status[i] instead: that frame is the
-// host's to write (one under 64 KiB, or of regular records), by gzlv_fetch and
+// host's to write (one under 64 KiB, or a parse out of bounds), by gzlv_fetch and
 // gzlv_write_frame, which serve any frame of the batch until the next parse.
 #define GZLV_FRAME_HOST 2
+// This bit with others below it: the frame is whole and in place, and its data regular
+// enough (records, long runs of one sequence) for another encoding to be smaller.
+// gzlv_encode_more tries those the bits name.
+#define GZLV_FRAME_MORE 16
 int gzlv_encode_async(gzlv_ctx * ctx, void * d_out_base, size_t out_stride, size_t * d_sizes,
                       int * d_status, cudaStream_t stream);
+
+// After gzlv_encode_async's work completes, and before the next parse: encode `count` frames
+// of the batch again, frames[i] with the encodings of its status want[i], in the same places.
+// A frame it makes smaller is replaced, and its size in d_sizes; the statuses stay.  On the
+// calling thread, with the work ordered on `stream` as gzlv_parse_async's.
+int gzlv_encode_more(gzlv_ctx * ctx, const unsigned * frames, const int * want, size_t count,
+                     void * d_out_base, size_t out_stride, size_t * d_sizes, cudaStream_t stream);
 
 // Waits for `stream`, then copies the batch's sequences and its frames to the host.
 int gzlv_fetch(gzlv_ctx * ctx, cudaStream_t stream);

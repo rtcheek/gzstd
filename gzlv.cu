@@ -21,11 +21,11 @@
 // resolves the repeat offsets, and codes literals and sequences as gzenc.cu does
 // (gzent.h) -- so the host touches no byte of a frame.  Until then the host wrote every
 // one from the card's sequences, with ZSTD_compressSequences: 40 ms of a core a 16 MiB
-// frame.  THE HOST STILL WRITES A FEW (GZLV_FRAME_HOST), the same way: a frame of regular
-// records, where libzstd's writer tries more encodings of the parse and keeps the smallest,
-// and those the parse cannot serve -- under 64 KiB, or a segment past its bounds -- which
-// libzstd compresses from the input at the same level.  Every frame is a plain zstd frame
-// that any decoder from 1.4.4 on takes.
+// frame.  Regular data the card encodes again, from its records and runs, and keeps the
+// smallest (v0.19.12, gzlv_regular.h; libzstd did).  THE HOST STILL WRITES the frames the
+// parse cannot serve (GZLV_FRAME_HOST) -- under 64 KiB, or a segment past its bounds --
+// from the input, at the same level.  Every frame is a plain zstd frame that any decoder
+// from 1.4.4 on takes.
 //
 // SHAPE: frames are one batch, up to `batch` of them, each up to `max_chunk` bytes (16 MiB
 // at levels 4-19, 128 MiB at 20-22) and each its own length.  Segments are laid
@@ -1696,11 +1696,8 @@ __device__ __forceinline__ PairRun pair_run(const u64 *s, u32 lo, u32 end, u32 w
 static_assert(sizeof(PairRun) == 8);  // stride uses the old padding byte
 struct RecordRun { u32 off; uint16_t width, phase; PairRun pair; };
 static_assert(alignof(RecordRun) == alignof(u32));
-static size_t offset_bytes(size_t nseg, bool fixedBlocks)
-{
-  // Append run descriptors only when libzstd can write their block cuts.
-  return (nseg + 1) * sizeof(u32) + (fixedBlocks ? 0 : nseg * sizeof(RecordRun));
-}
+// A batch's sequence offsets, and its runs after them.
+static size_t offset_bytes(size_t nseg) { return (nseg + 1) * sizeof(u32) + nseg * sizeof(RecordRun); }
 
 // Index of the sole differing byte, or 8 for zero or multiple differences.
 __device__ __forceinline__ u32 changed_column(u64 diff)
@@ -1992,6 +1989,7 @@ static size_t split_block(const u8 * p, size_t blockSize, int level, Work & w)
 }  // namespace gzps
 
 #include "gzlv_encode.h"
+#include "gzlv_regular.h"
 
 // ============================================================ the host side
 namespace {
@@ -2054,6 +2052,7 @@ struct Sizes {
   size_t device = 0, pinned = 0;
   // the frames' writing on the card (gzlv_encode.h), in the parse's buffers
   gzle::Room room;
+  gzle::RegularRoom regular;
   size_t spanBytes = 0;
 };
 static const int P1S = 4;   // pass 1 parses every 4th segment of a region (E9: +22% a card, -0.07%)
@@ -2111,21 +2110,24 @@ static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_
   // even 96 frames can exceed that range, though the segment count fits in int.
   if (z.nsegMax > UINT32_MAX / z.maxPer) return false;
   d += 2 * (size_t)z.nsegMax * z.maxPer * sizeof(gzo::Seq);   // per-segment sequences, packed
-  const size_t offsets = offset_bytes(z.nsegMax, z.fixedBlocks);
-  d += ((size_t)z.nsegMax + 1) * 4 + offsets;  // counts, offsets and optional runs
-  // The writing's own: a span a segment and one more a frame, then two words a frame.  Its
+  const size_t offsets = ((size_t)z.nsegMax + 1) * 4;
+  d += offsets + offset_bytes(z.nsegMax);      // counts, offsets and runs
+  // The writing's own: a span a segment and one more a frame, then six words a frame.  Its
   // bytes go in the sort buffers (16 F) and its sequences (8 + 6 bytes each) in the
   // candidates: 4 F a frame at the lazy levels, whose matches cover 4 bytes or more; 5 F at
   // the others, of 3 or more, from lists of 64 F a frame, or 8 F in all when tiled.
   static_assert(BLK == gzle::Block);
-  z.spanBytes = B * ((size_t)(z.segMax + 1) * sizeof(gzle::Span) + 8);
+  z.spanBytes = B * ((size_t)(z.segMax + 1) * sizeof(gzle::Span) + 6 * 4);
   d += z.spanBytes;
-  z.room.steps = (u32)((F + gzle::Step - 1) / gzle::Step);
-  z.room.stride = gzle::Room::bytes(z.room.steps);
+  z.room.steps = z.room.blocks = (u32)((F + gzle::Step - 1) / gzle::Step);
+  z.room.stride = z.room.bytes();
   z.room.seqStride = (p.fam == FAM_LAZY ? 4 : 5) * F;
   z.room.seqCap = (u32)(z.room.seqStride / 14);
   const size_t seqRoom = (p.fam == FAM_LAZY ? B * F * 4 : z.listBytes) / z.room.seqStride;
   z.room.waveFrames = maxChunk < MIN_GPU_FRAME ? 0 : (u32)std::min({ B, 16 * F / z.room.stride, seqRoom, (size_t)1024 });
+  // A regular frame's further encodings: all in the sort buffers, 14 F a frame.
+  z.regular.size(F, z.S, z.segMax);
+  z.regular.room.waveFrames = (u32)std::min<size_t>(B, 16 * F / z.regular.stride);
   z.device = d;
   // host: the frames, the offsets, the starts (pinned); the sequences start at 1/16 of the worst
   z.pinned = B * maxChunk + offsets + (size_t)z.nsegMax * 4 + B * 4
@@ -2180,7 +2182,6 @@ struct gzlv_ctx {
   const u8 * src = nullptr; size_t srcStride = 0;   // the fetched batch's frames: hsrc, or the caller's copy
   std::vector<u32> hlen;      // the frames' lengths
   gzo::Seq * hseqs = nullptr; size_t hseqsCap = 0;
-  const RecordRun * hruns = nullptr;   // after this batch's offsets in hoffs
   cudaEvent_t evIn = nullptr, evOut = nullptr;
   // the batch
   u32 nb = 0;
@@ -2436,85 +2437,6 @@ static void parse_lazy(gzlv_ctx & x, u32 nb)
 }
 
 #if GZLV_HAVE_SEQUENCES
-// ML transition bits of non-overlapping groups, excluding the final
-// match (no state update). Distinct codes AB cost at least one bit:
-// only a symbol occupying over half the FSE table can take zero.
-// AAAB costs at least two. If any A costs zero, B costs at least one.
-// Three zero-bit As each lower the decode state by at least f, the
-// frequency of B in a table of size N. Then B's rank plus f is below
-// N-2f, and also below 2f. Thus it is below N/2 and B needs >=2 bits.
-// Two successive AAABs cannot both cost two. For such a group with
-// B frequency f, let t=f+rank(B) (zero-based rank, see gzdec.cu build).
-// A zero-bit A lowers the state by >= f, or by >= t+1 immediately
-// before B since all those B slots lie below it. If B takes two bits,
-// all three As drop >= t+1, so 3(t+1)<N. The group starts above 3N/4
-// and ends below 4(t+1)-N <= N/3. If B takes one bit (f>N/4), it ends
-// below 4f-N. Two zeros immediately before B are impossible (t>=N/2).
-// Two initial zeros need a start >= 2f. In the remaining case 0101,
-// the last zero starts above N-f, so the first one-bit A must start
-// at s>=f/2 (its output <= N-2f+2s+1). Also s<N-2f after the initial
-// zero, giving f<2N/5. The start is >= s+f >= 3f/2. Thus in every case
-// the group crosses max(N/3,4f-N) downwards. Exclude the last match.
-// Compare exact lengths for equality, and only distinct ML codes for AB.
-static size_t ml_floor(const ZSTD_Sequence *v, size_t count)
-{
-  size_t bits = 0;
-  for (size_t i = 0; i + 2 < count;) {
-    const u32 a = v[i].matchLength, b = v[i+1].matchLength;
-    if (a != b && std::min(a, b) < 35) {
-      ++bits;
-      i += 2;
-    } else if (a == b && i + 4 < count && v[i+2].matchLength == a &&
-               v[i+3].matchLength != a && std::min(a, v[i+3].matchLength) < 35) {
-      if (i + 8 < count && v[i+4].matchLength == a && v[i+5].matchLength == a &&
-          v[i+6].matchLength == a && v[i+7].matchLength == v[i+3].matchLength) {
-        bits += 5;
-        i += 8;
-      } else {
-        bits += 2;
-        i += 4;
-      }
-    } else ++i;
-  }
-  return bits;
-}
-
-// Given an explicit block end, compute a lower bound on its cost.
-// Unrestricted Huffman merging bounds any zstd literal tree, even a
-// reused tree. Zero bits for a constant alphabet allows literal RLE.
-// Count only mandatory match-length bits. A completely constant block
-// may be RLE itself, and a raw block needs no entropy coding at all.
-static size_t block_floor(const u8 *src, const ZSTD_Sequence *v, size_t count)
-{
-  u32 freq[256] = {}, pos = 0;
-  size_t bits = 0;
-  for (size_t i = 0; i < count; ++i) {
-    const ZSTD_Sequence &q = v[i];
-    for (u32 j = 0; j < q.litLength; ++j) ++freq[src[pos++]];
-    const u32 ml = q.matchLength;
-    pos += ml;
-    // First three extra bits, ML codes 32, 36 and 38 (c_MLbits).
-    bits += (ml >= 35) + (ml >= 43) + (ml >= 51);
-  }
-  u32 n = 0;
-  for (u32 f : freq) if (f) freq[n++] = f;
-  if (n <= 1 && (pos < 2 || !memcmp(src, src + 1, pos - 1))) return 3 * 8;
-  auto greater = [](u32 a, u32 b) { return a > b; };
-  std::make_heap(freq, freq + n, greater);
-  while (n > 1) {
-    std::pop_heap(freq, freq + n, greater);
-    --n;
-    std::pop_heap(freq, freq + n, greater);
-    freq[n-1] += freq[n];
-    bits += freq[n-1];
-    std::push_heap(freq, freq + n, greater);
-  }
-  // Exclude the block delimiter. Every compressed block has at least
-  // one byte each of literal header and sequence count.
-  bits += ml_floor(v, count - 1) + 2 * 8;
-  return 3 * 8 + std::min(bits, (size_t)pos * 8);
-}
-
 // The frame's sequences, cut at its block ends as they are emitted (explicit block
 // delimiters): a match across an end is cut in two, a piece shorter than 3 becomes
 // literals, and each block closes with a delimiter.  One pass -- stitching into one
@@ -2524,32 +2446,19 @@ struct BlockCutter {
   ZSTD_Sequence * out; size_t n = 0;
   const u32 * ends; size_t nends, bi = 0;
   u32 cursor = 0;
-  // When a record frame already exists, price completed blocks while
-  // they are hot. Once they alone cannot win, stop building this parse.
-  const u8 * src = nullptr;
-  size_t first = 0, floor = 0, limit = 0;
-  bool delim() {
+  void delim() {
     out[n++] = ZSTD_Sequence{ 0, ends[bi] - cursor, 0, 0 };
-    if (src) {
-      floor += block_floor(src + (bi ? ends[bi-1] : 0), out + first, n - first);
-      first = n;
-    }
     cursor = ends[bi++];
-    return !limit || floor < limit;
   }
-  bool match(u32 ms, u32 me, u32 off) {   // a match of [ms, me) at distance off, literals before it
+  void match(u32 ms, u32 me, u32 off) {   // a match of [ms, me) at distance off, literals before it
     while (ms < me) {
-      while (ms >= ends[bi]) if (!delim()) return false;
+      while (ms >= ends[bi]) delim();
       const u32 e = me < ends[bi] ? me : ends[bi];
       if (e - ms >= 3) { out[n++] = ZSTD_Sequence{ off, ms - cursor, e - ms, 0 }; cursor = e; }
       ms = e;
     }
-    return true;
   }
-  void finish() {
-    while (bi < nends)
-      if (!delim()) return;
-  }
+  void finish() { while (bi < nends) delim(); }
 };
 static inline u64 ld64u(const u8 * p) { u64 v; memcpy(&v, p, 8); return v; }
 
@@ -2890,215 +2799,6 @@ static size_t compress_seqs(ZSTD_CCtx * cc, void * dst, size_t cap, const ZSTD_S
   return u ? u : (size_t)-1;   // an error: the caller keeps what it had, or the CPU's frame (cpu_frame)
 }
 
-// Encode the first candidate in place. The next has to beat it in actual
-// bytes unless the lower bound already rules that out. Give an uncertain
-// trial the full destination capacity: the encoder can need scratch space
-// beyond the final size.
-static size_t write_candidate(ZSTD_CCtx *cc, const u8 *src, u32 n, void *dst, size_t cap,
-                              size_t best, const ZSTD_Sequence *v, size_t count)
-{
-  std::unique_ptr<u8[]> trial;
-  if (best) {
-    trial.reset(new (std::nothrow) u8[cap]);
-    if (!trial) return best;
-  }
-  ZSTD_CCtx_reset(cc, ZSTD_reset_session_only);
-  const size_t size = compress_seqs(cc, best ? trial.get() : dst, cap, v, count, src, n);
-  if (ZSTD_isError(size) || !size || (best && size >= best)) return best;
-  if (best) memcpy(dst, trial.get(), size);
-  return size;
-}
-
-// The pre-splitter sees the input bytes. A change of offset or length
-// can change the literal alphabet even when the input histogram is flat.
-// Only visit the full list if repeated tuples dominate a segment-scale
-// sample. Never split a match or remove an existing delimiter.
-// Keep the two trial paths out of the ordinary stitching loop.
-__attribute__((noinline))
-static size_t try_run_cuts(ZSTD_CCtx *cc, const u8 *src, u32 n, void *dst, size_t cap, size_t original,
-                           const ZSTD_Sequence *v, size_t count, u32 segments)
-{
-  // At one bit saved per sequence, repay a block header and sequence count.
-  constexpr size_t minRun = (3 + 1) * 8;
-  if (count <= minRun) return original;
-  auto same = [](const ZSTD_Sequence &a, const ZSTD_Sequence &b) {
-    return a.offset && a.offset == b.offset && a.litLength == b.litLength && a.matchLength == b.matchLength;
-  };
-  const size_t stride = std::max(minRun, count / segments);
-  size_t repeats = 0, samples = 0;
-  for (size_t j = stride / 2; j < count; j += stride) {
-    ++samples;
-    if (same(v[j-1], v[j])) ++repeats;
-  }
-  if (2 * repeats < samples) return original;
-  std::vector<ZSTD_Sequence> split;
-  size_t copied = 0;
-  for (size_t j = 0; j < count;) {
-    size_t k = j + 1;
-    while (k < count && same(v[j], v[k])) ++k;
-    if (k - j >= minRun && j && v[j-1].offset) {
-      if (!copied) split.reserve(count + count / minRun);
-      split.insert(split.end(), v + copied, v + j);
-      split.push_back({0, 0, 0, 0});
-      copied = j;
-    }
-    j = k;
-  }
-  if (!copied) return original;
-  split.insert(split.end(), v + copied, v + count);
-  return write_candidate(cc, src, n, dst, cap, original, split.data(), split.size());
-}
-
-// Expand the card's proposed runs directly into the writer's sequence
-// buffer. Keep the original parse for uncovered intervals. End a block
-// before a record that would straddle it: cutting a match into one- or
-// two-byte pieces can spoil an entire block's single-symbol literal stream.
-__attribute__((noinline))
-static size_t try_record_runs(const gzlv_ctx & x, size_t fi, const u8 *src, u32 n,
-                              ZSTD_CCtx *cc, std::vector<ZSTD_Sequence> &v, void *dst, size_t cap)
-{
-  size_t original = 0;
-  if (!x.hruns) return original;
-  const size_t base = fi * x.z.segMax;
-  const RecordRun *runs = x.hruns + base;
-  const u32 S = x.z.S, count = (n + S - 1) / S;
-  u32 singles = 0, pairs = 0, even = 0;
-  size_t pairSlots = 0;
-  for (u32 i = 0; i < count; ++i) {
-    const RecordRun h = runs[i];
-    const u32 bytes = std::min(S, n - i * S);
-    if (h.off) {
-      if (h.off > i * S || h.off > x.window || h.width < 4 || h.width > 8 ||
-          h.phase >= h.width || bytes < h.width) return original;
-      singles += bytes;
-    }
-    const PairRun r = h.pair;
-    if (r.off) {
-      if (r.off > i * S || r.off > x.window || r.off <= (1u + r.extra) * r.width ||
-          r.width < 6 || r.width > FIELD_MAX || r.extra >= 32 ||
-          r.phase >= r.width || bytes < r.width) return original;
-      pairs += bytes;
-      if (!(r.width & 1)) even += bytes;
-      // Two matches per row, plus a prefix and a partial group of four.
-      pairSlots += 2 * bytes / r.width + 1 + 4;
-    } else {
-      pairSlots += x.hoffs[base + i + 1] - x.hoffs[base + i];
-    }
-  }
-  auto encode = [&](bool paired) -> size_t {
-    v.clear();
-    if (paired) v.reserve(pairSlots + n / BLK + count + 1);
-    u32 cursor = 0, block = 0;
-    size_t first = 0, floor = 0;
-    auto cut = [&](u32 end) {
-      v.push_back({ 0, end - cursor, 0, 0 });
-      if (original) {
-        floor += block_floor(src + block, v.data() + first, v.size() - first);
-        first = v.size();
-      }
-      cursor = block = end;
-      return !original || floor < original * 8;
-    };
-    auto match = [&](u32 a, u32 b, u32 off) {
-      if (b <= a + 2) return true;
-      while (a - block >= BLK) if (!cut(block + BLK)) return false;
-      if (b - block > BLK && !cut(a)) return false;
-      v.push_back({ off, a - cursor, b - a, 0 });
-      cursor = b;
-      return true;
-    };
-    for (u32 i = 0; i < count;) {
-      const RecordRun h = runs[i];
-      const u32 lo = i * S;
-      u32 j = i + 1;
-      const PairRun r = h.pair;
-      if (paired) {
-        while (j < count && runs[j].pair.off == r.off && runs[j].pair.width == r.width &&
-               runs[j].pair.phase == r.phase && runs[j].pair.reverse == r.reverse &&
-               runs[j].pair.extra == r.extra) ++j;
-      } else {
-        while (j < count && runs[j].off == h.off && runs[j].width == h.width &&
-               (!h.off || (lo + h.phase) % h.width == (j * S + runs[j].phase) % h.width)) ++j;
-      }
-      const u32 hi = std::min(n, j * S);
-      if (paired && r.off) {
-        // The probe covers only the start. Test each proposed copy,
-        // leaving misses as literals. The host source has no PAD.
-        const u32 w = r.width, m = w / 2;
-        const u32 near = (1 + r.extra) * w;
-        const u32 a = r.reverse ? r.off : near, b = r.reverse ? near : r.off;
-        const u32 last = 2*w - 3*m;
-        const u64 mask = m >= 8 ? ~0ull : ~0ull >> (8 * (8 - m));
-        const u64 tail = last >= 8 ? ~0ull : ~0ull >> (8 * (8 - last));
-        auto diff = [&](u32 p, u32 d) { return ld64u(src + p) ^ ld64u(src + p - d); };
-        auto copy = [&](u32 p, u32 end, u32 d) {
-          if (end <= p + 2 || memcmp(src + p, src + p - d, end - p)) return true;
-          return match(p, end, d);
-        };
-        u32 p = lo + (w + r.phase - lo % w) % w;
-        if (!copy(lo, p, b)) return original;
-        while (p - block >= BLK) if (!cut(block + BLK)) return original;
-        for (; p < hi; p += 2*w) {
-          if (p + 2*w - block > BLK && !cut(p)) return original;
-          // Check a complete group with four masked word compares.
-          // The last load must also fit. Wider copies, carries and tails
-          // use the individual comparisons below.
-          if (last <= 8 && p + 3*m + 8 <= hi &&
-              !(((diff(p, a) | diff(p + m, b) | diff(p + 2*m, a)) & mask) |
-                (diff(p + 3*m, b) & tail))) {
-            v.push_back({a, p - cursor, m, 0});
-            v.push_back({b, 0, m, 0});
-            v.push_back({a, 0, m, 0});
-            v.push_back({b, 0, last, 0});
-            cursor = p + 2*w;
-            continue;
-          }
-          if (!copy(p, std::min(hi, p + m), a) ||
-              !copy(p + m, std::min(hi, p + 2*m), b) ||
-              !copy(p + 2*m, std::min(hi, p + 3*m), a) ||
-              !copy(p + 3*m, std::min(hi, p + 2*w), b)) return original;
-        }
-      } else if (!paired && h.off) {
-        // Phase is relative to the segment. Join equal phases in frame
-        // coordinates so a record crossing a segment edge stays whole.
-        if (!match(lo, lo + h.phase, h.off)) return original;
-        while (lo + h.phase - block > BLK) if (!cut(block + BLK)) return original;
-        for (u32 p = lo + h.phase; p < hi; p += h.width) {
-          if (p + h.width - block > BLK && !cut(p)) return original;
-          if (!match(p + 1, std::min(p + h.width, hi), h.off)) return original;
-        }
-      } else {
-        for (u32 sg = i; sg < j; ++sg) {
-          const size_t g = base + sg;
-          u32 parsed = x.p.fam == FAM_OPT ? x.hstart[g] : sg * S;
-          for (u32 t = x.hoffs[g]; t < x.hoffs[g + 1]; ++t) {
-            const gzo::Seq q = x.hseqs[t];
-            if (parsed > n || q.ll > n - parsed || q.ml > n - parsed - q.ll ||
-                q.ml > BLK || !q.off || q.off > parsed + q.ll) return original;
-            const u32 start = parsed + q.ll;
-            parsed = start + q.ml;
-            if (!match(std::max(cursor, start), std::min(hi, parsed), q.off)) return original;
-          }
-        }
-      }
-      i = j;
-    }
-    while (n - block > BLK) if (!cut(block + BLK)) return original;
-    if (block < n && !cut(n)) return original;
-    return write_candidate(cc, src, n, dst, cap, original, v.data(), v.size());
-  };
-  // Try constant-length pairs first. Order affects work only: a competing
-  // parse still gets an exact comparison unless its bound rules it out.
-  try {
-    const bool pairFirst = 2 * pairs >= n && even == pairs;
-    if (pairFirst) original = encode(true);
-    if (2 * singles >= n) original = encode(false);
-    if (!pairFirst && 2 * pairs >= n) original = encode(true);
-  } catch (const std::bad_alloc &) {
-    // Keep a completed candidate, or let the ordinary writer run.
-  }
-  return original;
-}
 #endif
 
 static size_t cpu_frame(ZSTD_CCtx * cc, int level, const u8 * src, size_t n, void * dst, size_t cap)
@@ -3260,11 +2960,11 @@ extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chun
     dmalloc(*x, x->dseqs, (size_t)z.nsegMax * z.maxPer * sizeof(gzo::Seq));
     dmalloc(*x, x->dpack, (size_t)z.nsegMax * z.maxPer * sizeof(gzo::Seq));
     dmalloc(*x, x->dcounts, ((size_t)z.nsegMax + 1) * 4);
-    dmalloc(*x, x->doffs, offset_bytes(z.nsegMax, z.fixedBlocks));
+    dmalloc(*x, x->doffs, offset_bytes(z.nsegMax));
     dmalloc(*x, x->dspans, z.spanBytes);
     dmalloc(*x, x->dscan, z.scanBytes);
     // hsrc and hseqs: at the first fetch that needs them (most batches need no fetch)
-    hmalloc(*x, x->hoffs, offset_bytes(z.nsegMax, z.fixedBlocks));
+    hmalloc(*x, x->hoffs, ((size_t)z.nsegMax + 1) * 4);
     hmalloc(*x, x->hstart, (size_t)z.nsegMax * 4);
     hmalloc(*x, x->hnf, B * 4);
     CK(cudaEventCreateWithFlags(&x->evIn, cudaEventDisableTiming));
@@ -3325,9 +3025,8 @@ extern "C" int gzlv_parse_async(gzlv_ctx * x, const void * d_in_base, size_t in_
     size_t sb = z.scanBytes;
     CK(cub::DeviceScan::ExclusiveSum(x->dscan, sb, x->dcounts, x->doffs, (int)(nseg + 1)));
     k_pack<<<nseg, 64>>>(nseg, z.maxPer, x->dseqs, x->dcounts, x->doffs, (size_t)z.nsegMax * z.maxPer, x->dpack);
-    if (!z.fixedBlocks)
-      k_record_runs<<<nseg, 32>>>(x->dsrc, z.fstride / 8, x->dnf, z.segMax, z.S, x->window,
-                                  (RecordRun *)(x->doffs + nseg + 1), x->dseqs, x->dcounts, z.maxPer);
+    k_record_runs<<<nseg, 32>>>(x->dsrc, z.fstride / 8, x->dnf, z.segMax, z.S, x->window,
+                                (RecordRun *)(x->doffs + nseg + 1), x->dseqs, x->dcounts, z.maxPer);
     CK(cudaGetLastError());
     CK(cudaEventRecord(x->evOut, cudaStreamPerThread));
     CK(cudaStreamWaitEvent(stream, x->evOut, 0));
@@ -3348,6 +3047,28 @@ extern "C" int gzlv_parse_async(gzlv_ctx * x, const void * d_in_base, size_t in_
   }
 }
 
+// The batch as parsed, for its writing.  The spans' block ends with the frames' words: their
+// bad, block count and what more to try, then three lists of frames (gzlv_encode_more).
+static gzle::Args writer_args(const gzlv_ctx & x)
+{
+  const Sizes & z = x.z;
+  const bool opt = x.p.fam == FAM_OPT;
+  gzle::Args a{};
+  a.src = x.dsrc; a.fwords = z.fstride / 8; a.nf = x.dnf; a.nframes = x.nb;
+  a.counts = x.dcounts; a.offs = x.doffs; a.starts = opt ? x.dstart : nullptr;
+  a.runs = x.doffs + (size_t)x.nb * z.segMax + 1;
+  a.hits = x.dseqs;
+  a.S = z.S; a.segMax = z.segMax; a.maxPer = z.maxPer; a.window = x.window; a.minKeep = opt ? 3 : 4;
+  a.spans = x.dspans;
+  a.bad = (u32 *)(x.dspans + x.batch * (z.segMax + 1)); a.nblk = a.bad + x.batch; a.more = a.nblk + x.batch;
+  a.room = z.room;
+  a.splitLevel = x.splitLevel; a.wlog = x.wlog;
+#if GZLV_HAVE_SEQUENCES   // (without, no level reaches the cards: gzlv_level_supported)
+  a.oneFrame = g_one_frame.load(std::memory_order_relaxed);
+#endif
+  return a;
+}
+
 extern "C" int gzlv_encode_async(gzlv_ctx * x, void * d_out_base, size_t out_stride, size_t * d_sizes,
                                  int * d_status, cudaStream_t stream)
 {
@@ -3363,21 +3084,8 @@ extern "C" int gzlv_encode_async(gzlv_ctx * x, void * d_out_base, size_t out_str
     if (!z.room.waveFrames) {
       gzle::k_none<<<(x->nb + 255) / 256, 256>>>(x->nb, d_sizes, d_status);
     } else {
-      const bool opt = x->p.fam == FAM_OPT;
-      gzle::Args a{};
-      a.src = x->dsrc; a.fwords = z.fstride / 8; a.nf = x->dnf; a.nframes = x->nb;
-      a.counts = x->dcounts; a.offs = x->doffs; a.starts = opt ? x->dstart : nullptr;
-      a.runs = z.fixedBlocks ? nullptr : x->doffs + (size_t)x->nb * z.segMax + 1;
-      a.hits = x->dseqs;
-      a.S = z.S; a.segMax = z.segMax; a.maxPer = z.maxPer; a.window = x->window; a.minKeep = opt ? 3 : 4;
-      a.spans = x->dspans;
-      a.bad = (u32 *)(x->dspans + x->batch * (z.segMax + 1)); a.nblk = a.bad + x->batch;
-      a.room = z.room;
-      a.bytes = (u8 *)x->dkey; a.seqs = opt ? (u8 *)x->dlist : (u8 *)x->dcand;
-      a.splitLevel = x->splitLevel; a.wlog = x->wlog;
-#if GZLV_HAVE_SEQUENCES   // (without, no level reaches the cards: gzlv_level_supported)
-      a.oneFrame = g_one_frame.load(std::memory_order_relaxed);
-#endif
+      gzle::Args a = writer_args(*x);
+      a.bytes = (u8 *)x->dkey; a.seqs = x->p.fam == FAM_OPT ? (u8 *)x->dlist : (u8 *)x->dcand;
       a.out = (u8 *)d_out_base; a.outStride = out_stride; a.sizes = d_sizes; a.status = d_status;
       gzle::encode(a);
     }
@@ -3392,6 +3100,46 @@ extern "C" int gzlv_encode_async(gzlv_ctx * x, void * d_out_base, size_t out_str
   }
 }
 
+extern "C" int gzlv_encode_more(gzlv_ctx * x, const unsigned * frames, const int * want, size_t count,
+                                void * d_out_base, size_t out_stride, size_t * d_sizes, cudaStream_t stream)
+{
+  if (!x || !x->nb || !frames || !want || count > x->nb || !d_out_base || !d_sizes) return (int)cudaErrorInvalidValue;
+  if (!count || !x->z.regular.room.waveFrames) return 0;
+  bool on_parse_stream = false;
+  std::vector<u32> list;   // keep the upload source alive through error cleanup
+  (void)cudaGetLastError();   // as gzlv_parse_async: only this call's errors from here
+  try {
+    CK(cudaSetDevice(x->dev));
+    u32 counts[3] = { 0, 0, 0 };
+    list.reserve(3 * count);
+    for (u32 v = 0; v < 3; ++v)
+      for (size_t i = 0; i < count; ++i) {
+        if (frames[i] >= x->nb) return (int)cudaErrorInvalidValue;
+        if (want[i] & (1 << v)) { list.push_back(frames[i]); ++counts[v]; }
+      }
+    if (list.empty()) return 0;
+    CK(cudaEventRecord(x->evIn, stream));
+    CK(cudaStreamWaitEvent(cudaStreamPerThread, x->evIn, 0));
+    on_parse_stream = true;
+    gzle::Args a = writer_args(*x);
+    u32 * dlist = a.more + x->batch;
+    CK(cudaMemcpyAsync(dlist, list.data(), list.size() * 4, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    a.out = (u8 *)d_out_base; a.outStride = out_stride; a.sizes = d_sizes;
+    gzle::encode_more(a, x->z.regular, (u8 *)x->dkey, dlist, counts);
+    CK(cudaEventRecord(x->evOut, cudaStreamPerThread));
+    CK(cudaStreamWaitEvent(stream, x->evOut, 0));
+    // Finish the pageable upload before releasing its source.
+    CK(cudaStreamSynchronize(cudaStreamPerThread));
+    return 0;
+  } catch (const GzlvError & e) {
+    if (on_parse_stream) (void)cudaStreamSynchronize(cudaStreamPerThread);
+    (void)cudaGetLastError();   // see gzlv_parse_async
+    return (int)e.e;
+  } catch (const std::bad_alloc &) {
+    return (int)cudaErrorMemoryAllocation;
+  }
+}
+
 static int fetch(gzlv_ctx * x, cudaStream_t stream, const void * h_src, size_t h_stride)
 {
   if (!x || !x->nb || (h_src && h_stride < x->z.maxChunk)) return (int)cudaErrorInvalidValue;
@@ -3401,8 +3149,7 @@ static int fetch(gzlv_ctx * x, cudaStream_t stream, const void * h_src, size_t h
     const Sizes & z = x->z;
     const u32 nseg = x->nb * z.segMax;
     if (!h_src && !x->hsrc) hmalloc(*x, x->hsrc, (size_t)x->batch * z.maxChunk);
-    CK(cudaMemcpyAsync(x->hoffs, x->doffs, offset_bytes(nseg, z.fixedBlocks), cudaMemcpyDeviceToHost, stream));
-    x->hruns = z.fixedBlocks ? nullptr : (const RecordRun *)(x->hoffs + nseg + 1);
+    CK(cudaMemcpyAsync(x->hoffs, x->doffs, ((size_t)nseg + 1) * 4, cudaMemcpyDeviceToHost, stream));
     reading = true;
     if (x->p.fam == FAM_OPT)
       CK(cudaMemcpyAsync(x->hstart, x->dstart, (size_t)nseg * 4, cudaMemcpyDeviceToHost, stream));
@@ -3498,9 +3245,6 @@ extern "C" size_t gzlv_write_frame(gzlv_ctx * x, size_t i, void * dst, size_t ca
 #elif defined(ZSTD_c_searchForExternalRepcodes)
     ZSTD_CCtx_setParameter(cc, ZSTD_c_searchForExternalRepcodes, ZSTD_ps_enable);
 #endif
-    // Record candidates expand from the packed parse, so they can run
-    // before the ordinary frame, reusing the same sequence vector.
-    const size_t record = try_record_runs(*x, i, src, n, cc, zb, dst, cap);
     // blocks where zstd's own policy would cut them: the first 128 KiB whole, then the pre-splitter
     ends.clear();
     for (u32 pos = 0; pos < n;) {
@@ -3514,16 +3258,11 @@ extern "C" size_t gzlv_write_frame(gzlv_ctx * x, size_t i, void * dst, size_t ca
     const size_t total = x->hoffs[(size_t)i * z.segMax + nsegs] - x->hoffs[(size_t)i * z.segMax];
     if (zb.size() < total + 2 * ends.size() + 1) zb.resize(total + 2 * ends.size() + 1);
     BlockCutter bc{ zb.data(), 0, ends.data(), ends.size() };
-    if (record) {
-      bc.src = src;
-      bc.limit = record * 8;
-    }
     // the pending match [pms, pme) at distance poff, emitted when the next does not continue it
     u32 pms = 0, pme = 0, poff = 0;
     bool pend = false;
     u32 covered = 0;
-    bool possible = true;
-    for (u32 sg = 0; sg < nsegs && possible; ++sg) {
+    for (u32 sg = 0; sg < nsegs; ++sg) {
       const u32 g = (u32)i * z.segMax + sg, cnt = x->hoffs[g + 1] - x->hoffs[g];
       u32 parsed = opt ? x->hstart[g] : sg * z.S;
       const gzo::Seq * q = x->hseqs + x->hoffs[g];
@@ -3544,22 +3283,17 @@ extern "C" size_t gzlv_write_frame(gzlv_ctx * x, size_t i, void * dst, size_t ca
               && memcmp(src + trim, src + trim - poff, len) == 0))) {
           pme = parsed;
         } else {
-          if (pend && !bc.match(pms, pme, poff)) { possible = false; break; }
+          if (pend) bc.match(pms, pme, poff);
           pms = trim; pme = parsed; poff = q->off; pend = true;
         }
         covered = parsed;
       }
     }
-    if (possible && (!pend || bc.match(pms, pme, poff))) bc.finish();
-    r = record && bc.floor >= record * 8 ? record :
-        write_candidate(cc, src, n, dst, cap, record, zb.data(), bc.n);
-    if (r && !record && x->hruns) {
-      try {
-        r = try_run_cuts(cc, src, n, dst, cap, r, zb.data(), bc.n, nsegs);
-      } catch (const std::bad_alloc &) {
-        // The ordinary frame is already complete.
-      }
-    }
+    if (pend) bc.match(pms, pme, poff);
+    bc.finish();
+    ZSTD_CCtx_reset(cc, ZSTD_reset_session_only);
+    r = compress_seqs(cc, dst, cap, zb.data(), bc.n, src, n);
+    if (ZSTD_isError(r)) r = 0;
     if (r == 0) {
     bad_parse:
       path = 1;

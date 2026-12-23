@@ -689,8 +689,8 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=655
-$EXTENSIVE && EXPECTED_TESTS=1058
+EXPECTED_TESTS=656
+$EXTENSIVE && EXPECTED_TESTS=1059
 # v0.19.11: +2 GPU cells in both modes (levels 4-22 written on the cards: raw, run and mixed
 # blocks; the cards' start priced at the level from -4 to -12): 653 -> 655, -e 1056 -> 1058,
 # no-GPU deltas +2.  DERIVED.
@@ -1212,8 +1212,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=211   # + two v0.19.11 (the hard blocks, the -4 price); - 32 moved to -e in v0.19.10; + two v0.19.10 (one frame, staged); + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=334   # + two v0.19.11; + two v0.19.10; + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=212   # + one v0.19.12 (the short last block); + two v0.19.11 (the hard blocks, the -4 price); - 32 moved to -e in v0.19.10; + two v0.19.10 (one frame, staged); + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=335   # + one v0.19.12; + two v0.19.11; + two v0.19.10; + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -15069,8 +15069,8 @@ rm -rf "$gf_dir"
 section "GPU compression at the level named (v0.19.4)"
 
 # From -4 the cards find the matches, parse each frame at the level named and (since
-# v0.19.11) write it (gzlv.cu).  A frame they leave -- regular records, one under 64
-# KiB, a parse out of bounds -- libzstd writes on the CPU: the right bytes at exit 0.
+# v0.19.11) write it (gzlv.cu).  A frame they leave -- one under 64 KiB, or a parse out
+# of bounds -- libzstd writes on the CPU: the right bytes at exit 0.
 # So a round trip proves nothing about the cards, and the first cell also asserts
 # -v's count of frames written on them.  The second asserts that a verified run
 # writes the default's bytes, and a --tar create.  The fixture is the start of the
@@ -15169,7 +15169,9 @@ PYEOF
     skip "$gl_name" "no python3"
   fi
 
-  # Regular records are the frames the host still writes: it tries several parses.
+  # Regular data: the cards write each frame, and since v0.19.12 encode it again, from
+  # its records and runs, keeping the smallest (gzlv_regular.h; libzstd did, on the
+  # CPUs).  -v counts both.  MUTATION-TESTED, each by a ratio or a round trip here.
   # The ordinary parse and the single-column matcher both miss this
   # alternating pair. The old best was 3.56 MB. Allow for writer version
   # and framing overhead above the new 0.80-0.83 MB on 40 MiB.
@@ -15183,37 +15185,111 @@ PYEOF
     for (i=0; i*36 < 40*1048576; ++i) printf "%08d,%08d,%08d,%08d\n", i, 3*i, 7*i, 13*i
   }' > "$gl_fields"
   truncate -s $((40*1048576)) "$gl_fields"
+  # Counters, one literal column a record: 4-byte integers, with a byte damaged every so
+  # often (a run is only a proposal; each copy is checked).  And stretches of one sequence
+  # repeated, a new one every few hundred: blocks cut where each begins.
+  gl_count="$TMPDIR/gl-count"; gl_runs="$TMPDIR/gl-runs"; gl_cases="rows fields"
+  if command -v python3 >/dev/null 2>&1; then
+    gl_cases+=" count runs"
+    python3 - "$gl_count" "$gl_runs" <<'PYEOF'
+import array, random, sys
+r = random.Random(1912)
+a = array.array('I', range(5 << 20))
+if sys.byteorder == 'big': a.byteswap()
+b = bytearray(a.tobytes()) * 2
+for _ in range(60): b[r.randrange(len(b))] ^= 1 << r.randrange(8)
+open(sys.argv[1], 'wb').write(b[:40 << 20])
+o = bytearray(r.getrandbits(8 * 5000).to_bytes(5000, 'little'))
+while len(o) < 5 << 20:
+    d, ml, ll = r.randrange(40, 4000), r.randrange(4, 40), r.randrange(3)
+    for _ in range(r.randrange(100, 500)):
+        o += r.getrandbits(8 * ll).to_bytes(ll, 'little')
+        q = len(o) - d
+        o += o[q:q + ml]
+open(sys.argv[2], 'wb').write((o[:5 << 20] * 8))
+PYEOF
+  fi
   for gl_l in 9 16 19 22; do
-    gl_name="GPU -$gl_l regular rows and fields, at least 32:1 and 12:1 with byte-exact round trips"
-    if ! gz_lib_at_least 1.5.4; then
-      skip_host "$gl_name" "record runs require libzstd 1.5.4"
+    gl_what="rows and fields"; gl_do="rows fields"; gl_detail=""
+    if [[ $gl_l == 9 || $gl_l == 19 ]]; then
+      if [[ $gl_cases == *count* ]]; then
+        gl_what="rows, fields, counters and runs"; gl_do=$gl_cases
+      else
+        gl_detail="[counters and runs skipped: no python3]"
+      fi
+    fi
+    gl_name="GPU -$gl_l regular $gl_what: small, written on the cards, byte-exact round trips"
+    if ! gz_lib_at_least 1.5.0; then
+      skip_host "$gl_name" "libzstd before 1.5.0"
       continue
     fi
     gl_frames=3
     if (( gl_l == 22 )); then gl_frames=1; fi
     gl_why=""
-    for gl_case in rows fields; do
-      if [[ $gl_case == rows ]]; then
-        gl_fixture="$gl_reg"; gl_ratio=32
-      else
-        gl_fixture="$gl_fields"; gl_ratio=12
-      fi
+    for gl_case in $gl_do; do
+      case $gl_case in
+        rows)   gl_fixture="$gl_reg";    gl_ratio=32 ;;
+        fields) gl_fixture="$gl_fields"; gl_ratio=12 ;;
+        count)  gl_fixture="$gl_count";  gl_ratio=32 ;;
+        # between the frames cut at the runs and those not: 0.88 / 0.96 MB at -9, 0.84 / 0.96 at -19
+        runs)   gl_fixture="$gl_runs";   gl_ratio=45.5 ;;
+      esac
       rc=0
       timeout --foreground -k 10 180 "$GZSTD" --gpu-only --gpu-devices=1 --ultra -$gl_l \
         -v -f "$gl_fixture" -o "$gl_zst" > "$gl_log" 2>&1 || rc=$?
       if (( rc )); then gl_why+=" [$gl_case exit $rc]"; continue; fi
-      grep -aq "\[GPU\] level $gl_l: 0 of $gl_frames GPU frames written on the cards, $gl_frames by libzstd from the cards' parse" "$gl_log" \
-        || gl_why+=" [$gl_case expected $gl_frames frames from the cards' parse]"
+      grep -aq "\[GPU\] level $gl_l: $gl_frames of $gl_frames GPU frames written on the cards, 0 by libzstd" "$gl_log" \
+        || gl_why+=" [$gl_case expected $gl_frames frames written on the cards]"
+      grep -aq "\[GPU\] level $gl_l: $gl_frames frames of regular data encoded again on the cards, $gl_frames of them smaller" "$gl_log" \
+        || gl_why+=" [$gl_case: $(tr '\r' '\n' < "$gl_log" | grep -ao '[0-9]* frames of regular data.*' | head -1 || echo 'not encoded again')]"
       gl_g=$(stat -c %s "$gl_zst")
-      (( gl_g > 0 && gl_g * gl_ratio <= 40 * 1048576 )) || gl_why+=" [$gl_case $gl_g bytes]"
+      awk -v g="$gl_g" -v x="$gl_ratio" 'BEGIN { exit !(g > 0 && g * x <= 40 * 1048576) }' || gl_why+=" [$gl_case $gl_g bytes]"
       "$GZSTD" -q -d --cpu-only -c "$gl_zst" 2>/dev/null | cmp -s - "$gl_fixture" || gl_why+=" [$gl_case gzstd -d differs]"
       if command -v zstd >/dev/null 2>&1; then
         zstd -qdc "$gl_zst" 2>/dev/null | cmp -s - "$gl_fixture" || gl_why+=" [$gl_case zstd -d differs]"
       fi
     done
-    [[ -z "$gl_why" ]] && pass "$gl_name" || fail "$gl_name" "$gl_why"
+    [[ -z "$gl_why" ]] && pass "$gl_name" "$gl_detail" || fail "$gl_name" "$gl_why"
   done
-  rm -f "$gl_reg" "$gl_fields"
+  rm -f "$gl_reg" "$gl_fields" "$gl_count" "$gl_runs"
+
+  # The first block is RLE. The last block has no matches and needs more room
+  # for its 255 literals than a single quarter of the four-stream buffer (v0.19.12;
+  # MUTATION-TESTED: given a quarter, it is stored raw).
+  gl_name="GPU compress at -6 codes the literals of a 255-byte last block"
+  if ! gz_lib_at_least 1.5.0; then
+    skip_host "$gl_name" "libzstd before 1.5.0"
+  else
+    gl_why=""
+    gl_tail="$TMPDIR/gl-tail"
+    {
+      head -c 131072 /dev/zero
+      LC_ALL=C awk 'BEGIN { s = 7; for (i = 0; i < 255; i++) {
+        s = (s * 48271) % 2147483647; printf "%c", 40 + int(s / 33554432)
+      } }'
+    } > "$gl_tail.bin"
+    rc=0
+    timeout --foreground -k 10 180 "$GZSTD" -v --gpu-only --gpu-devices=1 --chunk-size=1 -6 -f \
+      "$gl_tail.bin" -o "$gl_tail.zst" > "$gl_log" 2>&1 || rc=$?
+    [[ $rc -eq 0 ]] && "$GZSTD" -q -d --cpu-only -c "$gl_tail.zst" 2>/dev/null | cmp -s - "$gl_tail.bin" \
+      || gl_why+=" [exit $rc or wrong bytes]"
+    grep -aq '\[GPU\] level 6: 1 of 1 GPU frames written on the cards, 0 by libzstd' "$gl_log" \
+      || gl_why+=" [expected one frame written on the card]"
+    # The card writes a 9-byte single-segment frame header. The first block's
+    # three header bytes and its RLE byte precede the last block's headers.
+    if read -ra gl_head < <(od -An -v -tu1 -N19 -w19 "$gl_tail.zst" 2>/dev/null) && (( ${#gl_head[@]} == 19 )); then
+      gl_first=$(( gl_head[9] | gl_head[10] << 8 | gl_head[11] << 16 ))
+      gl_last=$(( gl_head[13] | gl_head[14] << 8 | gl_head[15] << 16 ))
+      gl_lit=$(( gl_head[16] | gl_head[17] << 8 | gl_head[18] << 16 ))
+      (( (gl_head[4] & 0xfb) == 0xa0 && gl_first == (131072 << 3 | 2) \
+          && (gl_last & 7) == 5 && (gl_lit & 15) == 2 && ((gl_lit >> 4) & 1023) == 255 )) \
+        || gl_why+=" [expected 255 Huffman-coded literals in the last block's single stream]"
+    else
+      gl_why+=" [missing block headers]"
+    fi
+    rm -f "$gl_tail.bin" "$gl_tail.zst"
+    [[ -z "$gl_why" ]] && pass "$gl_name" || fail "$gl_name" "$gl_why"
+  fi
 
   gl_why=""
   gl_ver="$TMPDIR/gl-ver.zst"
@@ -15316,9 +15392,11 @@ PYEOF
 else
   skip "GPU compress at -4, -9, -16, -19: every frame written on the cards, decoded by zstd and gzstd" "no GPU"
   for gl_l in 9 16 19 22; do
-    skip "GPU -$gl_l regular rows and fields, at least 32:1 and 12:1 with byte-exact round trips" "no GPU"
+    case $gl_l in 9|19) gl_what="rows, fields, counters and runs" ;; *) gl_what="rows and fields" ;; esac
+    skip "GPU -$gl_l regular $gl_what: small, written on the cards, byte-exact round trips" "no GPU"
   done
   skip "GPU compress of raw, run and mixed blocks at -5 and -19: written on the cards, decoded by zstd and gzstd" "no GPU"
+  skip "GPU compress at -6 codes the literals of a 255-byte last block" "no GPU"
   skip "GPU compress at -9: the verified path writes the default's bytes; --tar round trip" "no GPU"
   $EXTENSIVE && skip "--hybrid -19 with no card coming: the CPU gate opens, at once or on its timer" "no GPU"
 fi
@@ -19451,25 +19529,46 @@ fi
 # (gz_lv_engage_price).  And a frame takes a core up to 0.6 s, so bytes finished in a
 # 0.15 s window say nothing: the rate is the frames done, and those under way, over the
 # time so far.  From -13 the CPU gate is armed instead.  The verdict depends on this
-# host's pace, so what is checked is that it follows from the two figures it prints.
+# host's pace, so what is checked is that it follows from the two figures it prints --
+# and that the price is the rule's, for the cards and CPU workers it names: 1.95 s, 0.4 a
+# card, and what the CPUs would do meanwhile, their rate over the cards' (v0.19.12;
+# MUTATION-TESTED: before, a doubled price passed).
 lp_t="from -4 to -12 the cards' start is priced at the level and weighed by frames; from -13 the CPU gate"
 if [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
   lp_why=""; lp_note=""
   while cat "$GZSTD"; do :; done 2>/dev/null | head -c $((96*1048576)) > "$TMPDIR/lp.bin" || true
-  lp_run() {   # lp_run ARGS... -> lp.err, lp.zst: no guard hook, no calibrated price, one CPU worker
+  lp_run() {   # lp_run WORKERS ARGS... -> lp.err, lp.zst: no guard override or calibrated price
+    local workers=$1
+    shift
     rc=0
+    lp_guard=""
     env -u GZSTD_DEBUG_GPU_GUARD_SEC XDG_CACHE_HOME="$TMPDIR/lp-x" GZSTD_DEBUG_NO_FEW_FRAMES_CPU=1 \
-      timeout --foreground -k 10 180 "$GZSTD" --hybrid -vv -T 1 -f "$@" -o "$TMPDIR/lp.zst" "$TMPDIR/lp.bin" \
+      GZSTD_DEBUG_GPU_SAMPLER_SIGNAL="${lp_signal:-}" \
+      timeout --foreground -k 10 180 "$GZSTD" --hybrid -vv -T "$workers" -f "$@" -o "$TMPDIR/lp.zst" "$TMPDIR/lp.bin" \
       2> "$TMPDIR/lp.raw" || rc=$?
     tr '\r' '\n' < "$TMPDIR/lp.raw" > "$TMPDIR/lp.err"
     [[ $rc -eq 0 ]] && "$GZSTD" --cpu-only -q -dc "$TMPDIR/lp.zst" | cmp -s - "$TMPDIR/lp.bin" \
       || lp_why+=" [$*: exit $rc or wrong bytes]"
   }
+  lp_price() {   # lp_price LEVEL MIB_PER_S_A_CORE WORKERS [CARDS]
+    lp_guard=$(sed -n "s/.*bringup guard: \([0-9.]*\) s; .*-$1's own, \([0-9]*\) GPUs* beside \([0-9]*\) CPU worker.*/\1 \2 \3/p" "$TMPDIR/lp.err" | head -1)
+    awk -v core="$2" -v workers="$3" -v cards="${4:-0}" '
+      { if (NF != 3 || $2 < 1 || $3 != workers || (cards > 0 && $2 != cards)) exit 1
+        want = 1.95 + 0.4*$2 + 0.9 * $3*core*1.048576e-3 / ($2*2.0)
+        d = $1 - want; exit !(d < 0.00501 && d > -0.00501) }' <<< "${lp_guard:-none}" \
+      || lp_why+=" [-$1 with $3 CPU workers: wrong price or counts: ${lp_guard:-none printed}]"
+  }
   # A light job and a heavy one: ~0.7 s and ~4 s of one core.
   for lp_l in 4 12; do
-    lp_run -$lp_l
-    grep -q "bringup guard: [0-9.]* s; .*-$lp_l's own, [0-9]* GPU.* beside 1 CPU worker" "$TMPDIR/lp.err" \
-      || lp_why+=" [-$lp_l: $(grep -m1 -o 'bringup guard:.*' "$TMPDIR/lp.err" | cut -c1-120)]"
+    lp_run 1 -$lp_l
+    if [[ $lp_l == 4 ]]; then lp_core=146; else lp_core=25; fi
+    lp_early=false
+    if ! grep -q 'bringup guard:' "$TMPDIR/lp.err" \
+      && grep -qE 'bringup sample:.*(run ended during warm-up|already done)' "$TMPDIR/lp.err"; then
+      lp_early=true
+    else
+      lp_price "$lp_l" "$lp_core" 1
+    fi
     lp_line=$(grep -m1 'bringup sample:.*from the frames done so far' "$TMPDIR/lp.err")
     # "-> R s remaining (guard G s, this level's start-up price) -> engage|skip"
     lp_verdict=$(sed -n "s/.*-> \([0-9.]*\) s remaining (guard \([0-9.]*\) s, this level's start-up price) -> \([a-z]*\).*/\1 \2 \3/p" <<< "$lp_line")
@@ -19477,17 +19576,29 @@ if [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
       # The guard is printed to 0.1 s, so an answer within that of it is either's.
       awk '{ exit !(($3 == "engage" && $1 >= $2 - 0.06) || ($3 == "skip" && $1 <= $2 + 0.06)) }' <<< "$lp_verdict" \
         || lp_why+=" [-$lp_l: $lp_verdict]"
+      awk -v g="${lp_guard%% *}" '{ d = $2 - g; exit !(d < 0.06 && d > -0.06) }' <<< "$lp_verdict" \
+        || lp_why+=" [-$lp_l: weighed against ${lp_verdict}, not the price ${lp_guard%% *}]"
       lp_note+=" -$lp_l:${lp_verdict##* }"
-    elif grep -qE 'bringup sample:.*(run ended|already done|still too close|no completed CPU frame|the output sets the pace)' "$TMPDIR/lp.err"; then
+    elif grep -qE 'bringup sample:.*(run ended|already done|still too close|no completed CPU frame|the output sets the pace|the CPU pool keeps up with the reader)' "$TMPDIR/lp.err"; then
       lp_note+=" -$lp_l:over"
     else
       lp_why+=" [-$lp_l: no verdict by frames: $(grep -m1 -o 'bringup sample:.*' "$TMPDIR/lp.err" | cut -c1-140)]"
     fi
     ! grep -q 'a CPU worker takes a frame only while' "$TMPDIR/lp.err" || lp_why+=" [-$lp_l: the gate was armed]"
+    # A fast run may end during warm-up. Use a virtual sample to check the price
+    # in that case, after checking any verdict the real run produced above.
+    if $lp_early; then
+      lp_signal=empty lp_run 1 -$lp_l
+      lp_price "$lp_l" "$lp_core" 1
+    fi
   done
-  lp_run -3
+  # The virtual sample asks even when the fixture would finish in warm-up. Use
+  # one card so the extra CPUs' contribution survives rounding on any host.
+  lp_signal=empty lp_run 16 -12 --gpu-devices=1
+  lp_price 12 25 16 1
+  lp_run 1 -3
   ! grep -q "this level's start-up price\|from the frames done" "$TMPDIR/lp.err" || lp_why+=" [-3: priced as a level above it]"
-  lp_run -13
+  lp_run 1 -13
   grep -q '\[HYBRID\] -13: a CPU worker takes a frame only while' "$TMPDIR/lp.err" || lp_why+=" [-13: the gate was not armed]"
   rm -rf "$TMPDIR"/lp.bin "$TMPDIR"/lp.zst "$TMPDIR"/lp.err "$TMPDIR"/lp.raw "$TMPDIR/lp-x"
   [[ -z "$lp_why" ]] && pass "$lp_t" "[$lp_note ]" || fail "$lp_t" "$lp_why"
@@ -19525,7 +19636,7 @@ if [[ -n $lu_host_no ]]; then
   skip_host "--ultra runs on the GPUs in the level's own window, tiled where it must be, and decodes there" "$lu_host_no"
 elif [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
   lu_why=""
-  # Code, not numbers: regular records are written on the host.
+  # Code, not numbers: the frame as first written, with no other encoding tried.
   while cat "$GZSTD"; do :; done 2>/dev/null | head -c $((40*1048576+123)) > "$TMPDIR/lu.bin" || true
   # One stream and batch of one make the hook's budget a single frame's budget.
   lu_gpu=(--gpu-only --ultra -20 --gpu-streams=1 --gpu-batch=1 --gpu-mem-frac=0.90)

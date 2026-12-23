@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.11
+**Covers:** v0.9.50 → v0.19.12
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,41 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.12 — regular data written on the GPUs too
+
+- **Frames of regular data are finished on the cards** (gzlv_regular.h):
+  counters, numeric columns, rows of fields, at -4 to -22.  The host wrote them
+  until now, trying several encodings of the cards' parse and keeping the
+  smallest.  Now the card writes such a frame as any other, encodes it again
+  from its records and runs, and keeps the smallest.  Only frames under 64 KiB
+  are still the host's.  Ordinary data runs no extra kernel and comes out byte
+  for byte as in v0.19.11.  MEASURED, 2 GB of regular data, one H100,
+  --gpu-only, v0.19.11 -> v0.19.12:
+
+  | data | host CPU, s | wall, s |
+  |---|---|---|
+  | 4-byte counters, -6 | 18-20 -> 3.5-4.3 | 4.1-5.9 -> 2.7-3.5 |
+  | rows of fields, -6 | 23-25 -> 4.6 | 4.0-6.0 -> 3.5-4.5 |
+  | JSON lines, -6 | 7.7-8.5 -> 3.3-4.2 | |
+  | 4-byte counters, -19 | 18-19 -> 4.2 | |
+  | rows of fields, -19 | 17.4 -> 4.3 | |
+
+  Sizes against v0.19.11 on 19 such files: from 21% smaller to 1.6% larger.
+  What is larger is libzstd's reuse of one block's tables in the next, which the
+  cards do not do.  -v counts the frames encoded again and those smaller for it.
+- **From -13 a hybrid run no longer waits for its CPU workers' last frames.**
+  A CPU worker takes a frame only while the cards would still be busy when it
+  finished, but the frame was priced at the speed of one core alone; in a full
+  pool the slowest takes twice that, so the CPUs finished ~2 s after the cards.
+  MEASURED, 128 cores, medians of 3, before -> after: 4 GiB at -13 4.93 -> 3.49
+  s, at -16 7.09 -> 4.86; 2 GiB at -13 3.87 -> 2.56, at -16 4.23 -> 3.36; 8 GiB
+  at -16 7.49 -> 6.93, for 3 s of CPU time and not 280.  What it costs: one card
+  with a long run ahead gets less help, 8 GiB at -16 beside 32 CPUs 15.2 -> 16.0
+  s, at -19 beside 16 CPUs 25.8 -> 27.1.
+- **The suite checks the price of starting the cards** (-4 to -12) against the
+  rule it comes from; a doubled price used to pass.
+- **--help's level timings are measured again**; they were v0.19.4's.
 
 ## v0.19.11 — levels 4 to 22 written on the GPUs, and the last nvCOMP-era rules
 

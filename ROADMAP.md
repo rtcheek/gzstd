@@ -1412,10 +1412,10 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     at -22: from -16 the cards' kernels are the limit (per 100 MB, -19: match finding 105 ms, DP passes 38 and
     111).  Levels 1, 2 and --fast=N still run gzenc's one policy (-3's ratio) -- see (v): they are next.
     **The cards write the frames too since v0.19.11** (gzlv_encode.h): the host's 4-5 core-seconds a GB of
-    entropy coding are gone at every level, for at most 0.05% in size (CHANGELOG).  **Still the host's: frames of
-    regular records** (GZLV_FRAME_HOST), ~14 core-seconds a GiB.  libzstd's writer there tries several encodings of
-    the parse and keeps the smallest; on the card that needs blocks cut at the records' boundaries, and each
-    candidate encoded.  It is what keeps --gds-only from being wholly off the CPUs on such data.
+    entropy coding are gone at every level, for at most 0.05% in size (CHANGELOG).  **Frames of
+    regular records too since v0.19.12** (gzlv_regular.h): the card encodes such a frame again from its records and
+    runs and keeps the smallest.  Left: frames under 64 KiB; and ~1% on regular data, libzstd's reuse of a block's
+    tables in the next (repeat FSE modes, treeless literals), which the cards do not write.
     **What is left:** (i) ~~the default~~ DONE v0.19.4: -4 to -19 hybrid, 50(a) above; its priors (one core's
     rate a level, a card's, a card's start) are this server's H100s -- per-host pricing, as --adapt's, is
     open, and a slower card (the fleet's 2080 Ti and 1080 Ti) makes the size rule start cards a small input
@@ -1508,15 +1508,16 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     v0.19.5**: the parse lost its repeat offsets at every 4 KiB segment, and a local price cannot prefer a
     long run of small repeated matches; the record warps now recover alternating pairs and repeated field
     layouts per segment and the writer joins them across segments.  Nine regular inputs now come out under
-    libzstd at -9 to -22 (CHANGELOG v0.19.5).  Still open: the same before libzstd 1.5.4, below.  The
+    libzstd at -9 to -22 (CHANGELOG v0.19.5).  (The same before libzstd 1.5.4 since
+    v0.19.12, whose cards write the frames themselves.)  The
     original finding: the GPU parse's match walk stops at 256
     candidates, and its local price cannot see a block's literals collapsing to one symbol, so on regular data
     the cards wrote 2-3 times the CPUs' size (seq's output at -19, 40 MiB: 1,223,837 bytes against 566,074).
     v0.19.4 added a record matcher (fixed-width records of 4-8 bytes, one changing column; Codex Astra) that
-    beats libzstd there by 2-3 times, but every 7th integer, one per line (records of varying width), is still
-    33-45% larger on the cards at -9 to -22.  Next (Astra's diagnosis): a deeper walk (2,048 took -20 from
+    beats libzstd there by 2-3 times, but every 7th integer, one per line (records of varying width), was still
+    33-45% larger on the cards at -9 to -22 (v0.19.12: now 55-75% smaller; a CSV of timestamps is still 15-50% larger).  Next (Astra's diagnosis): a deeper walk (2,048 took -20 from
     1,347,818 to 1,188,570 bytes in its simulation) and a price that sees run-wide literal savings.  Before
-    libzstd 1.5.4 the record matcher is off (that libzstd refuses its block splits), so the gap there is
+    libzstd 1.5.4 the record matcher was off until v0.19.12 (that libzstd refuses its block splits), so the gap there is
     the old one: against 1.5.1, seq at -19 is 1,245,133 bytes from the cards, 994,836 from the CPUs.
 
 ## FIXED v0.17.85: the GPU intake deadlocked behind the throttle when one read stalled

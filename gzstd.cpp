@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.11";
+static constexpr const char * GZSTD_VERSION = "0.19.12";
 //
 // Architecture overview:
 //
@@ -5932,28 +5932,27 @@ static void print_help_long()
 "\n"
 "ALL LEVELS ARE HYBRID BY DEFAULT.  From --fast=N up\n"
 "to -22 (above -3 with libzstd 1.5.0 on) the cards encode each frame\n"
-"at that level, the entropy coding included.  Two kinds of frame\n"
-"above -3 are finished on the host: of fixed-size records, which\n"
-"libzstd writes from the cards' parse, and under 64 KiB.  Any zstd\n"
-"decodes them all.  Hybrid starts the cards only where they pay; from\n"
-"-13, an input the CPUs would finish first (a few frames on many\n"
-"cores: -v gives both estimates) stays on the CPUs.\n"
-"Measured (v0.19.4) on 128 cores and 8 H100s, 4 GiB tar, --cpu-only /\n"
-"--gpu-only / --hybrid, s: -6 1.3-1.4 / 3.3-3.4 / 1.1-1.3 (the GPUs'\n"
-"output 6.8% smaller, smaller than the CPUs' -12); -12 3.0-3.5 /\n"
-"3.5-3.6 / 2.9-3.0 (2.8% smaller); -16 7.8-8.1 / 5.4 / 5.2 (0.5%\n"
-"smaller); -19 15.2-15.9 / 6.1-6.3 / 6.1-6.3 (0.3% larger).  --hybrid\n"
-"stayed on the CPUs at -6 and -12, where they were faster.  About\n"
-"1.5-2 s of each GPU run is CUDA's own start-up, which a larger input\n"
-"repays; --gpu-only starts only the cards the input repays (-v names\n"
-"them).  --ultra (-20 to -22) runs on the GPUs in the level's own\n"
-"window, frames of 32-128 MiB; a card that cannot hold a whole frame's\n"
-"matches parses it in tiles, the same bytes, slower.  At -22, the 4\n"
-"GiB tar: --cpu-only 78 s, --hybrid on four cards 6.3-6.4 s and 0.3%\n"
-"larger (stock zstd -T0, one frame: 285 s, 2.8% smaller).  Some\n"
-"highly regular data still comes out larger on the cards from -16\n"
-"(every 7th integer, one per line: a third larger); --cpu-only keeps\n"
-"the CPUs' ratio.\n"
+"at that level, the entropy coding included; above -3 only a frame\n"
+"under 64 KiB is left to the CPUs.  Any zstd decodes them all.\n"
+"Hybrid starts the cards only where they pay; from -13, an input the\n"
+"CPUs would finish first (a few frames on many cores: -v gives both\n"
+"estimates) stays on the CPUs.\n"
+"Measured (v0.19.12) on 128 cores and 8 H100s, 4 GiB tar, --cpu-only /\n"
+"--gpu-only / --hybrid, s: -6 1.8-2.9 / 3.7-4.0 / 1.9-2.8 (the GPUs'\n"
+"output 4.1% smaller, smaller than the CPUs' -12); -12 3.5-4.0 /\n"
+"3.7-4.0 / 3.8-4.4 (1.5% smaller); -16 9.6-10.1 / 4.7-6.5 / 4.9-5.2\n"
+"(0.6% smaller); -19 17.5-17.8 / 5.9-6.6 / 5.5-6.4 (0.2% larger).\n"
+"--hybrid stayed on the CPUs at -6 and -12, where they are as fast.\n"
+"About 1.5-2 s of each GPU run is CUDA's own start-up, which a larger\n"
+"input repays; --gpu-only starts only the cards the input repays (-v\n"
+"names them).  --ultra (-20 to -22) runs on the GPUs in the level's\n"
+"own window, frames of 32-128 MiB; a card that cannot hold a whole\n"
+"frame's matches parses it in tiles, the same bytes, slower.  At -22,\n"
+"the 4 GiB tar: --cpu-only 84 s, --hybrid on five cards 6.9-7.5 s and\n"
+"0.2% larger.  Highly regular data (counters, numeric columns) mostly\n"
+"comes out much smaller on the cards; some still comes out larger (a\n"
+"CSV of timestamps by 15-50%, 16-byte structs by 22% at -19), and\n"
+"--cpu-only keeps the CPUs' ratio.\n"
 "\n"
 "HYBRID DECIDES FOR ITSELF WHETHER THE GPUS ARE WORTH STARTING.  The\n"
 "CPU workers start at once.  A background thread measures how fast\n"
@@ -47713,10 +47712,12 @@ struct StatsSink {
 // at 16-17, 1.28 at 18-22 and 0.2 at 4-15, plus 1.77 / 0.5 GiB of shared scratch
 // (MEASURED, gzlv_device_bytes).
 static std::atomic<int> g_lv_level{0};
-// Who wrote this pass's GPU frames (-v): the cards; libzstd, from the cards' parse (a
-// frame of regular records); or the CPU from the input (a frame under 64 KiB, or a
-// parse libzstd refused) -- the observable that the cards did the work at all.
+// Who wrote this pass's GPU frames (-v): the cards; libzstd, from the cards' parse (only
+// where the cards could not: GZLV_FRAME_HOST); or the CPU from the input (a frame under
+// 64 KiB, or a parse refused) -- the observable that the cards did the work at all.
 static std::atomic<uint64_t> g_lv_frames_card{0}, g_lv_frames_parsed{0}, g_lv_frames_cpu{0};
+// Of the cards' frames, those of regular data, encoded again; and those that came out smaller.
+static std::atomic<uint64_t> g_lv_frames_again{0}, g_lv_frames_smaller{0};
 // The parse's batch ceiling: the frames of a batch are sorted and walked one after
 // another (each fills the card on its own), and only the segment parses run them
 // together.  MEASURED, one H100, 1 GiB of a tar of system files, parse seconds at
@@ -49635,8 +49636,8 @@ static bool gpu_segment_checksum(const Options & opt)
 }
 
 // GZSTD_DEBUG_LV_HOST=1: every frame of a gzlv level is written by libzstd on the host,
-// as all were before v0.19.11 and a few still are (GZLV_FRAME_HOST): the suite's way to
-// that writer on any input.
+// as all were before v0.19.11, and as one the cards refuse still is (GZLV_FRAME_HOST): the
+// suite's way to that writer on any input.
 static bool gz_debug_lv_host()
 {
   static const bool on = [] {
@@ -49648,9 +49649,10 @@ static bool gz_debug_lv_host()
 
 // What is left of a gzlv batch once the card has parsed and written it (a posted job on
 // the writer pool, from the batch's launch on: gzlv_finish_post): the sizes and statuses
-// come back, and a frame the card left to the host (GZLV_FRAME_HOST: under 64 KiB, or
-// regular records) is written there by libzstd, from the card's parse, and sent up to its
-// place in d_out_base.  So the drain finds every frame on the card, whoever wrote it, as
+// come back.  A frame of regular data (GZLV_FRAME_MORE) goes back to the card, which
+// encodes it in other ways too and keeps the smallest (gzlv_encode_more).  One the card
+// left to the host (GZLV_FRAME_HOST: under 64 KiB, or a parse out of bounds) is written
+// there by libzstd and sent up to its place in d_out_base.  So the drain finds every frame on the card, whoever wrote it, as
 // gzenc's.  If the CPU fallback also fails to write a frame, its nonzero status fails the
 // batch in the drain.
 static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & writers)
@@ -49661,8 +49663,29 @@ static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & 
             "cudaMemcpyAsync(D2H gzlv sizes)");
   checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(gzlv frames)");
   std::vector<size_t> host;
-  for (size_t i = 0; i < C.filled; ++i)
+  std::vector<unsigned> again;     // regular data: the card tries other encodings of it
+  std::vector<int> want;
+  for (size_t i = 0; i < C.filled; ++i) {
     if (C.h_stats[i] == GZLV_FRAME_HOST) host.push_back(i);
+    if (C.h_stats[i] & GZLV_FRAME_MORE) {
+      again.push_back((unsigned)i);
+      want.push_back(C.h_stats[i]);
+      C.h_stats[i] = 0;
+    }
+  }
+  if (!again.empty()) {
+    const std::vector<size_t> first(C.h_comp_sizes.begin(), C.h_comp_sizes.begin() + C.filled);
+    checkCuda(static_cast<cudaError_t>(gzlv_encode_more(C.lv, again.data(), want.data(), again.size(),
+                  C.d_out_base, C.max_out_chunk, C.d_comp_sizes, C.stream)),
+              "gzlv_encode_more (regular data)");
+    checkCuda(cudaMemcpyAsync(C.h_comp_sizes.data(), C.d_comp_sizes, sizeof(size_t) * C.filled, cudaMemcpyDeviceToHost, C.stream),
+              "cudaMemcpyAsync(D2H gzlv sizes, regular data)");
+    checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(gzlv regular frames)");
+    uint64_t smaller = 0;
+    for (unsigned i : again) smaller += C.h_comp_sizes[i] < first[i];
+    g_lv_frames_again.fetch_add(again.size(), std::memory_order_relaxed);
+    g_lv_frames_smaller.fetch_add(smaller, std::memory_order_relaxed);
+  }
   g_lv_frames_card.fetch_add(C.filled - host.size(), std::memory_order_relaxed);
   if (!host.empty()) {
     checkCuda(static_cast<cudaError_t>(C.lv_src_host
@@ -52815,6 +52838,8 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
   g_lv_frames_card.store(0, std::memory_order_relaxed);
   g_lv_frames_parsed.store(0, std::memory_order_relaxed);
   g_lv_frames_cpu.store(0, std::memory_order_relaxed);
+  g_lv_frames_again.store(0, std::memory_order_relaxed);
+  g_lv_frames_smaller.store(0, std::memory_order_relaxed);
   if (opt.verbosity >= V_VERBOSE && opt.level_user_set) {
     if (g_lv_level.load(std::memory_order_relaxed))
       vlog(V_VERBOSE, opt, "[GPU] the GPUs compress at level " + std::to_string(opt.level)
@@ -53491,7 +53516,16 @@ gds_cout_declined:
     // brings its GPUs up behind the CPU pool: a fixed share is the user's split.
     const int lv = g_lv_level.load(std::memory_order_relaxed);
     if (defer_detect && lv >= GZ_LV_GATE_LEVEL && lv <= 22 && tick_thr.joinable()) {
-      const double cpu_frame_s = double(host_chunk) / (gz_lv_core_mibs(lv) * 1048576.0);
+      // THE POOL'S SLOWEST FRAME ENDS THE RUN, NOT ONE CORE'S USUAL ONE (v0.19.12).  Priced
+      // at a core alone, the whole pool took a first frame each and finished them 2 s after
+      // the cards had done the rest.  MEASURED, 128 cores, a pool of 8 to 128 on a tar:
+      // the slowest frame 1.9-2.7 times the core's rate at -13 to -19 (the mean 1.1-1.6).
+      // Hybrid, wall s, medians of 3, before / this: 4 GiB on the cards the planner picks,
+      // -13 4.93 / 3.49, -16 7.09 / 4.86; 2 GiB 3.87 / 2.56 and 4.23 / 3.36; 8 GiB at -16
+      // 7.49 / 6.93, for 3 s of CPU time and not 280.  What it costs: one card and a long
+      // run, 8 GiB, -16 beside 32 CPUs 15.2 / 16.0, -19 beside 16 25.8 / 27.1.
+      const double cpu_frame_s = double(host_chunk) / (gz_lv_core_mibs(lv) * 1048576.0)
+                               * (cpu_threads >= 8 ? 2.0 : 1.0);
       const bool device_limit = opt.gpu_devices > 0 || ::getenv("CUDA_VISIBLE_DEVICES");
       // With no selection, device_count is the throttle's eight-card allowance.
       lv_price_devices = std::max(1, device_limit ? device_count : gz_precuda_gpu_count());
@@ -55282,8 +55316,12 @@ gds_cout_declined:
       vlog(V_VERBOSE, opt, "[GPU] level " + std::to_string(opt.level) + ": "
            + std::to_string(card) + " of " + std::to_string(card + parsed + cpu)
            + " GPU frames written on the cards, " + std::to_string(parsed)
-           + " by libzstd from the cards' parse (regular records), " + std::to_string(cpu)
+           + " by libzstd from the cards' parse, " + std::to_string(cpu)
            + " compressed on the CPU instead (under 64 KiB, or a parse refused)\n");
+    if (const uint64_t again = g_lv_frames_again.load(std::memory_order_relaxed))
+      vlog(V_VERBOSE, opt, "[GPU] level " + std::to_string(opt.level) + ": " + std::to_string(again)
+           + " frames of regular data encoded again on the cards, "
+           + std::to_string(g_lv_frames_smaller.load(std::memory_order_relaxed)) + " of them smaller for it\n");
   }
 
   perf_mark(PerfCounters::HM_END);
@@ -70958,13 +70996,11 @@ static void apply_backend_defaults(Options & opt)
       }
     }
   }
-  // LEVELS 4-15 ON THE GPUS TAKE SIX STREAMS (v0.19.4): the cards parse them at
-  // 2-3 GB/s, and a frame the host writes takes it ~40 ms (gzlv.cu), so a card needs ~10
-  // such frames writing at once to keep up -- and a stream holds a batch of 4
-  // (GZLV_BATCH_MAX).  At ~1.2 GiB of VRAM a stream.  Then every frame was the host's;
-  // since v0.19.11 the cards write all but frames of regular records, and the six are for
-  // those.  MEASURED, 8-H100 server, --gpu-only -6, one card, 9.2 GB, wall s, 2 / 3 / 6
-  // streams: ordinary data the same within noise, regular records 8.1 / 7.4 / 4.3.
+  // LEVELS 4-15 ON THE GPUS TAKE SIX STREAMS (v0.19.4), at ~1.2 GiB of VRAM a stream.
+  // They were for the frames the host wrote, ~40 ms each; since v0.19.12 the cards write
+  // every one, and six are kept for being no slower: MEASURED, 8-H100 server, --gpu-only,
+  // one card, 6.4 GB, wall s, 2 / 3 / 6 streams: regular data at -6 5.4 / 5.3-5.8 /
+  // 3.8-5.2, at -13 5.4 / 4.9-5.6 / 4.5-5.3; ordinary data the same within noise.
   // (At 16-22 the parse is the cards' limit and two streams are as fast as four or
   // faster: -16 on three cards 5.74 / 6.06, -19 on four 6.13 / 7.01.)
   // Set here, with the count every consumer sizes from (the watchdog's per-stream
