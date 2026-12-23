@@ -817,14 +817,18 @@ __global__ void k_encode(Args a, u32 margin)
   __syncthreads();
   if (!t) planLiterals(c, s);
   __syncthreads();
-  const u32 streams = c.streams;
-  for (u32 k = t / 32; k < 3; k += Threads / 32) {
-    if (!lane) {
-      c.fseSize[k] = 0;
-      if (nseq) s.mode[k] = s.table[k].setupSeq(k, s.hist[k], nseq, c.fseHeader[k], c.fseSize[k]);
-    }
-    if (nseq) chain(s.table[k], Codes{ seq, k }, a.step(i, k) + c.seqAt, nseq, s.tile[k]);
+  const u32 streams = c.streams, own = t / 32;       // own: the table this warp codes
+  if (!lane && own < 3) {
+    c.fseSize[own] = 0;
+    if (nseq) s.mode[own] = s.table[own].setupSeq(own, s.hist[own], nseq, c.fseHeader[own], c.fseSize[own]);
   }
+  // THE WARP MUST BE WHOLE BEFORE chain().  Without this barrier the compiler joined the two
+  // tests of nseq, and lane 0 met the others only after the chain: Volta and later wait at its
+  // __syncwarp, but on Pascal that is no instruction, and 31 lanes copied out states lane 0
+  // had not computed.  v0.19.11 and .12 wrote corrupt frames there, at -4 to -22, exit 0
+  // (scripts/check-warp-sync.py looks for this shape in every kernel).
+  __syncthreads();
+  if (nseq && own < 3) chain(s.table[own], Codes{ seq, own }, a.step(i, own) + c.seqAt, nseq, s.tile[own]);
   // The streams' words, zeroed: the writers merge into them.
   u32 * stream = a.stream(i) + (size_t)c.slot * 4 * StreamSlot;
   // One stream can hold all the literals of a small block.

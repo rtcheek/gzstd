@@ -988,14 +988,16 @@ HD void encodeBlock(const u8 *src, u32 n, Work &work, Symbols &sym, Scratch &s,
     }
     barrier();
     // The Huffman weight writer has relinquished table[0].
-    for (u32 c = tid() / Lanes; c < 3; c += Workers / Lanes) {
+    for (u32 c = tid() / Lanes; c < 3; c += Workers / Lanes)
         if (tid() % Lanes == 0) {
             out.fseSize[c] = 0;
             if (s.nseq)
                 s.mode[c] = s.table[c].setupSeq(c, s.hist[c], s.nseq, out.fseHeader[c], out.fseSize[c]);
         }
+    // The warp must be whole before chain(): see gzlv_encode.h, k_encode.
+    barrier();
+    for (u32 c = tid() / Lanes; c < 3; c += Workers / Lanes)
         if (s.nseq) chain(s.table[c], SymbolCodes{sym.value[c]}, sym.step[c], s.nseq, s.tile[c]);
-    }
     for (u32 i = tid(); i < out.streams * StreamWords; i += Workers)
         out.stream[i / StreamWords][i % StreamWords] = 0;
     if (s.nseq)

@@ -121,6 +121,19 @@ that a Gen5 box never executes.
 
 Any second host helps, including a GPU-less one.
 
+**When GPU code changed, one of them must have a Pascal card (GTX 10xx, compute capability
+6.1), and it must run the workflow's binary (4b).** v0.19.12 passed every suite, both Codex
+reviews and 21 round trips on H100s, and on a GTX 1080 Ti wrote corrupt frames at every level
+from -4 to -22, at exit 0. Pascal relies on warp reconvergence at `__syncwarp()`.
+The release build screens its Pascal PTX for divergent collectives in gzstd's kernels.
+Copy the workflow artifact and the script over. On a mixed-GPU host, set
+`CUDA_VISIBLE_DEVICES` to the Pascal card's UUID so the round-trips exercise that card.
+Use an O_DIRECT-capable work directory for the `--direct-stage` row.
+
+```bash
+scripts/release-check.sh ./gzstd /path/to/workdir     # ends "23 ok, 0 failed"
+```
+
 ## 4b. The released binary is not the one the suites test
 
 The suites run the dev builds, linked against conda's shared zstd. The release is built by

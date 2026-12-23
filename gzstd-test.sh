@@ -690,7 +690,7 @@ human_size() {
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
 EXPECTED_TESTS=656
-$EXTENSIVE && EXPECTED_TESTS=1059
+$EXTENSIVE && EXPECTED_TESTS=1060
 # v0.19.11: +2 GPU cells in both modes (levels 4-22 written on the cards: raw, run and mixed
 # blocks; the cards' start priced at the level from -4 to -12): 653 -> 655, -e 1056 -> 1058,
 # no-GPU deltas +2.  DERIVED.
@@ -1327,6 +1327,55 @@ if [[ -x "$_eg" && -f "$(dirname "$_eg")/../gzstd.cpp" ]]; then
   fi
 else
   skip "no host-order reads of on-disk fields" "checker or source not alongside this script"
+fi
+
+# On Pascal a warp's lanes must be together at every warp-wide operation: there
+# __syncwarp() is no instruction, and no newer card shows the difference.  v0.19.11
+# and .12 wrote corrupt frames at -4 to -22 on a GTX 1080 Ti while every suite
+# passed (v0.19.13).  The checker must also still know the shape that did it.
+if $EXTENSIVE; then
+  _ws="$(cd "$(dirname "$0")" && pwd)/scripts/check-warp-sync.py"
+  _wsi=""
+  for _d in "$(dirname "$(command -v zstd 2>/dev/null || echo /usr/bin/zstd)")/../include" \
+            "${CONDA_PREFIX:-/usr}/include" /usr/include; do
+    [[ -z "$_wsi" && -f "$_d/zstd.h" ]] && _wsi="$_d"
+  done
+  _ws_nvcc=$(command -v nvcc || true)
+  if [[ -z "$_ws_nvcc" && -x /usr/local/cuda/bin/nvcc ]]; then _ws_nvcc=/usr/local/cuda/bin/nvcc; fi
+  if [[ -z "$_ws_nvcc" ]] || ! command -v python3 >/dev/null 2>&1 \
+     || [[ -z "$_wsi" || ! -f "$_ws" ]]; then
+    skip_host "the GPU kernels keep a warp's lanes together where Pascal needs it" "needs nvcc, python3, zstd.h and the sources"
+  elif _ws_archs=$("$_ws_nvcc" --list-gpu-arch 2>/dev/null) && ! grep -qx compute_61 <<< "$_ws_archs"; then
+    skip_host "the GPU kernels keep a warp's lanes together where Pascal needs it" "this nvcc cannot compile compute_61"
+  else
+    # lane 0 works, then a wait: whole where the lanes meet first (good), split where
+    # the test of n is made on both sides of the lane's own part (bad)
+    _ws_ptx() {
+      printf '%s\n' '.version 7.0' '.target sm_61' '.visible .entry _Z4k_tsv(' ')' '{' \
+        '.reg .b32 %r1, %r2, %r3;' '.reg .pred %p1, %p2;' '.shared .b32 n, x;' \
+        'mov.u32 %r1, %tid.x;' 'and.b32 %r2, %r1, 31;' 'setp.ne.s32 %p1, %r2, 0;' \
+        'ld.shared.u32 %r3, [n];' 'setp.eq.s32 %p2, %r3, 0;' '@%p1 bra $L_rest;' 'st.shared.u32 [x], %r3;'
+      [[ $1 == bad ]] && printf '%s\n' '@%p2 bra $L_out;' 'bra.uni $L_wait;' '$L_rest:' '@%p2 bra $L_out;'
+      [[ $1 == good ]] && printf '%s\n' '$L_rest:' '@%p2 bra $L_out;'
+      printf '%s\n' '$L_wait:' 'bar.warp.sync -1;' '$L_out:' 'ret;' '}'
+    }
+    _ws_ptx bad > "$TMPDIR/warp-bad.ptx"; _ws_ptx good > "$TMPDIR/warp-good.ptx"
+    printf '%s\n' '.version 7.0' '.target sm_61' '.visible .entry predicated() {' \
+      '.reg .b32 %r;' '.reg .pred %p;' 'mov.u32 %r, %tid.x;' 'setp.lt.u32 %p, %r, 32;' \
+      '@%p bar.sync 0;' 'bar.sync 1;' 'ret;' '}' > "$TMPDIR/warp-predicated.ptx"
+    python3 "$_ws" "$TMPDIR/warp-bad.ptx" >/dev/null 2>&1; _ws_b=$?
+    python3 "$_ws" "$TMPDIR/warp-good.ptx" >/dev/null 2>&1; _ws_g=$?
+    python3 "$_ws" "$TMPDIR/warp-predicated.ptx" >/dev/null 2>&1; _ws_p=$?
+    _ws_src="$(dirname "$_ws")/.."
+    _ws_out=$(python3 "$_ws" -I "$_wsi" "$_ws_src"/gzenc.cu "$_ws_src"/gzlv.cu "$_ws_src"/gzdec.cu "$_ws_src"/gpuverify.cu 2>&1); _ws_rc=$?
+    if [[ $_ws_b -eq 1 && $_ws_g -eq 0 && $_ws_p -eq 1 && $_ws_rc -eq 0 ]]; then
+      pass "the GPU kernels keep a warp's lanes together where Pascal needs it"
+    else
+      fail "the GPU kernels keep a warp's lanes together where Pascal needs it" \
+           "split sample exit $_ws_b (want 1), whole sample $_ws_g (0), predicated sample $_ws_p (1), sources $_ws_rc (0): $(printf '%s' "$_ws_out" | tail -3)"
+    fi
+    rm -f "$TMPDIR/warp-bad.ptx" "$TMPDIR/warp-good.ptx" "$TMPDIR/warp-predicated.ptx"
+  fi
 fi
 
 # The binary's library search path must not reach the current directory

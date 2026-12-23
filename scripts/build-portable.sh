@@ -23,7 +23,7 @@
 #
 # Requirements on the build host:
 #   * docker (with --gpus support not required for the build itself)
-#   * curl, sha256sum
+#   * curl, sha256sum, python3
 #   * ~100 MB free disk for the zstd tarball + build artifacts
 
 set -euo pipefail
@@ -73,6 +73,7 @@ done
 command -v docker >/dev/null 2>&1 || { echo "ERROR: docker not found"; exit 1; }
 command -v curl   >/dev/null 2>&1 || { echo "ERROR: curl not found"; exit 1; }
 command -v sha256sum >/dev/null 2>&1 || { echo "ERROR: sha256sum not found"; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 not found (check-warp-sync.py)"; exit 1; }
 
 # Resolve repo root from script location so this works from any cwd.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -112,6 +113,12 @@ if $CLEAN; then
 fi
 
 # -------- build --------
+# The host owns the directory and can remove the container's output files.
+PTX_DIR=$(mktemp -d "$REPO_ROOT/.ptx61.XXXXXX")
+trap 'rm -rf -- "$PTX_DIR"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 echo "Building inside $BASE_IMAGE ..."
 # --entrypoint bash: the CUDA image's own entrypoint prints its banner, license
 # text and, with no GPU passed in (none is needed to build), "WARNING: The NVIDIA
@@ -121,6 +128,7 @@ docker run --rm \
   --entrypoint bash \
   -v "$REPO_ROOT":/src \
   -v "$ZSTD_SRC":/zstd-src:ro \
+  -v "$PTX_DIR":/ptx61 \
   -w /src \
   -e BUILD_DIR="$BUILD_DIR" \
   -e ZSTD_VERSION="$ZSTD_VERSION" \
@@ -208,11 +216,28 @@ docker run --rm \
     grep -q "sm_61" /tmp/gzstd-elf.txt || {
       echo "ERROR: the binary carries no sm_61 (Pascal) code:"; cat /tmp/gzstd-elf.txt; exit 1; }
     echo "GPU code: $(grep -o "sm_[0-9]*" /tmp/gzstd-elf.txt | sort -uV | tr "\n" " ")"
+    # And the Pascal kernels as THIS nvcc compiles them, for check-warp-sync.py below
+    # (the container has no python3).
+    NVCC=$(sed -n "s/^CMAKE_CUDA_COMPILER:[^=]*=//p" "$BUILD_DIR/CMakeCache.txt")
+    [[ -x "$NVCC" ]] || { echo "ERROR: could not find the build CUDA compiler"; exit 1; }
+    umask 022
+    for f in gzenc gzlv gzdec gpuverify; do
+      stream=()
+      if [[ "$f" == gzlv ]]; then stream=(--default-stream=per-thread); fi
+      "$NVCC" -ptx -O3 -DNDEBUG -std=c++17 "${stream[@]}" -w -arch=compute_61 \
+        -I/tmp/zstd/lib "$f.cu" -o "/ptx61/$f.ptx"
+    done
   '
 
 # -------- verify --------
 BIN="$REPO_ROOT/$BUILD_DIR/gzstd"
 [[ -x "$BIN" ]] || { echo "ERROR: build did not produce $BIN"; exit 1; }
+
+# No warp-wide operation where a warp's lanes are split (v0.19.13): right on every card
+# from Volta on, and corrupt frames at exit 0 on Pascal, which no machine that builds or
+# tests a release has.  On the kernels as the container's nvcc compiled them.
+python3 "$SCRIPT_DIR/check-warp-sync.py" "$PTX_DIR"/{gzenc,gzlv,gzdec,gpuverify}.ptx || {
+  echo "ERROR: Pascal PTX check failed"; exit 1; }
 
 # The library search path must not reach the CURRENT DIRECTORY (v0.18.3).  An
 # empty RUNPATH/RPATH element means the current directory to the dynamic loader,
