@@ -69,9 +69,15 @@ Calibrate again after a hardware change, a driver update, or a move to a differe
 In the default mode a compress starts on the CPUs, and in its first half second it measures how much
 work they have left. Starting GPUs costs about one to two seconds before they help, plus the time to
 tear them down when the program exits, so they are only worth it when enough work is left. Without a
-measurement for your machine, gzstd starts them when the CPUs have more than **4.0 s** of work left.
+measurement for your machine, gzstd's rule depends on the level:
 
-That one number is too high on a few CPUs and too low on many. Measured on a host with 8 H100 GPUs,
+- **up to -3**, it starts them when the CPUs have more than **4.0 s** of work left;
+- **from -4 to -12** (v0.19.11), it estimates the point from the level's usual speed on this many CPUs
+  and GPUs, 2.4 s in one case on one CPU core and one GPU. `-vv` prints the figure used;
+- **from -13**, it doesn't wait for a measurement. If the GPUs would finish the job first they start
+  at once, and the CPUs leave them the frames they would finish first.
+
+For the first of these, that one number is too high on a few CPUs and too low on many. Measured on a host with 8 H100 GPUs,
 compressing a cached file to `/dev/null` with two GPUs, the remaining work above which starting
 them pays off was about 2.5–3.1 s on 4–8 CPUs, but about 13 s on 24 CPUs. There, a 97 GiB file had
 5 s of work left, so the 4.0 s rule started the GPUs, and the run took 6.1–6.2 s instead of 5.4.
@@ -80,7 +86,7 @@ them pays off was about 2.5–3.1 s on 4–8 CPUs, but about 13 s on 24 CPUs. Th
 use the `-T` or CPU limit you use for real work). It compresses FILE several times in separate
 processes, starting the GPUs early, starting them later, and not starting them, three times each.
 Then it repeats that with `--no-mmap` and with `--tar`. It prints one price per way of reading the
-input:
+input (from -13 there is no price to measure, and it says so):
 
 ```
 [CALIBRATE] hybrid price (FILE as named): start the GPUs above 7.34 s of CPU work left (the legacy guard: 4.0 s) -- above both measured points (extrapolated)
@@ -88,9 +94,9 @@ input:
 
 A later compress uses a price only when it runs the same way: the same way of reading, number of CPU
 workers and CPU limit, number of GPUs, frame size, level, `--read-threads` and
-`CUDA_VISIBLE_DEVICES`. Otherwise it keeps 4.0 s. A price measured below 4.0 s is used only when
-the output goes to `/dev/null`, as during calibration. For any other output gzstd uses 4.0 s
-instead, because when writing the output is the slowest part, faster compression saves nothing.
+`CUDA_VISIBLE_DEVICES`. Otherwise it keeps the rule above. A price measured below that rule's own is used
+only when the output goes to `/dev/null`, as during calibration. For any other output gzstd uses the
+rule's instead, because when writing the output is the slowest part, faster compression saves nothing.
 `-vv` shows which price a run used and why:
 
 ```

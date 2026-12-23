@@ -1,12 +1,10 @@
 // gzlv.cu -- gzstd's GPU encoder for zstd levels 4 to 22 (gzenc.cu runs the -3 class).
 //
-// THE CARD PARSES, LIBZSTD WRITES.  Per batch of frames, all on the card: a radix sort of
+// THE CARD PARSES AND WRITES.  Per batch of frames, all on the card: a radix sort of
 // every position's first bytes puts each position's earlier matches next to it, a walk over
 // those neighbours keeps the candidates, and a parse picks the sequences -- one segment of
-// the frame at a time, every segment in parallel.  The host then hands each frame's
-// sequences to libzstd's ZSTD_compressSequences at the level asked for, so the literals,
-// the FSE tables and the block format are stock zstd's, and the frame is a plain zstd
-// frame any decoder takes.  Two parses, by strategy (ZSTD_getCParams for the level):
+// the frame at a time, every segment in parallel.  Two parses, by strategy (ZSTD_getCParams
+// for the level):
 //   greedy, lazy, lazy2, btlazy2 (levels 4-15): the lazy family -- one candidate a position,
 //     the longest of D exact-prefix neighbours in the frame, and zstd's lazy/lazy2 rules
 //     over 4 KiB segments that may end a match up to 1 KiB into the next (E3/E4 in the
@@ -14,15 +12,20 @@
 //   btopt, btultra, btultra2 (16-22): the optimal-parse family -- Pareto frontiers of
 //     candidates from 8-, 4- and 3-byte keys, and zstd_opt.c's price-driven dynamic
 //     program run twice over 8 KiB segments, the first pass's statistics seeding the
-//     second's prices (E5-E9).  Measured on eight H100s: -16..-19 within -0.37..+0.58% of
-//     libzstd's ratio, hybrid -19 5.4-5.7 times the CPUs alone.
+//     second's prices (E5-E9).
 // Both families also check for records with one literal column or a pair of
-// alternating repeat offsets. The writer keeps the smallest verified encoding.
-// Each family's frames were round-tripped by stock zstd in the prototypes, frame by frame.
-// The writer cuts blocks where zstd 1.6.0's pre-splitter would (ported below, BSD notice),
-// validates every sequence, and falls back to stock ZSTD_compress2 at the same level for a
-// frame the card's parse cannot serve (one under 64 KiB, or a segment past its bounds), so
-// a frame is never the parse's to get wrong.
+// alternating repeat offsets.
+//
+// Then the card writes the frames (v0.19.11, gzlv_encode.h): it joins the segments'
+// sequences, cuts blocks where zstd 1.6.0's pre-splitter would (ported below, BSD notice),
+// resolves the repeat offsets, and codes literals and sequences as gzenc.cu does
+// (gzent.h) -- so the host touches no byte of a frame.  Until then the host wrote every
+// one from the card's sequences, with ZSTD_compressSequences: 40 ms of a core a 16 MiB
+// frame.  THE HOST STILL WRITES A FEW (GZLV_FRAME_HOST), the same way: a frame of regular
+// records, where libzstd's writer tries more encodings of the parse and keeps the smallest,
+// and those the parse cannot serve -- under 64 KiB, or a segment past its bounds -- which
+// libzstd compresses from the input at the same level.  Every frame is a plain zstd frame
+// that any decoder from 1.4.4 on takes.
 //
 // SHAPE: frames are one batch, up to `batch` of them, each up to `max_chunk` bytes (16 MiB
 // at levels 4-19, 128 MiB at 20-22) and each its own length.  Segments are laid
@@ -37,6 +40,7 @@
 #define ZSTD_DISABLE_DEPRECATE_WARNINGS
 #include <zstd.h>
 #include "gzlv.h"
+#include "gzent.h"
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 #include <cuda_runtime.h>
@@ -1987,6 +1991,8 @@ static size_t split_block(const u8 * p, size_t blockSize, int level, Work & w)
 }
 }  // namespace gzps
 
+#include "gzlv_encode.h"
+
 // ============================================================ the host side
 namespace {
 
@@ -2046,6 +2052,9 @@ struct Sizes {
   size_t listBytes = 0, countBytes = 0, h3Bytes = 0;
   size_t sortBytes = 0, scanBytes = 0, scanTBytes = 0;
   size_t device = 0, pinned = 0;
+  // the frames' writing on the card (gzlv_encode.h), in the parse's buffers
+  gzle::Room room;
+  size_t spanBytes = 0;
 };
 static const int P1S = 4;   // pass 1 parses every 4th segment of a region (E9: +22% a card, -0.07%)
 static constexpr u32 OPT_SEGMENT = 8192, OPT_HALO = 1024;
@@ -2104,6 +2113,19 @@ static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_
   d += 2 * (size_t)z.nsegMax * z.maxPer * sizeof(gzo::Seq);   // per-segment sequences, packed
   const size_t offsets = offset_bytes(z.nsegMax, z.fixedBlocks);
   d += ((size_t)z.nsegMax + 1) * 4 + offsets;  // counts, offsets and optional runs
+  // The writing's own: a span a segment and one more a frame, then two words a frame.  Its
+  // bytes go in the sort buffers (16 F) and its sequences (8 + 6 bytes each) in the
+  // candidates: 4 F a frame at the lazy levels, whose matches cover 4 bytes or more; 5 F at
+  // the others, of 3 or more, from lists of 64 F a frame, or 8 F in all when tiled.
+  static_assert(BLK == gzle::Block);
+  z.spanBytes = B * ((size_t)(z.segMax + 1) * sizeof(gzle::Span) + 8);
+  d += z.spanBytes;
+  z.room.steps = (u32)((F + gzle::Step - 1) / gzle::Step);
+  z.room.stride = gzle::Room::bytes(z.room.steps);
+  z.room.seqStride = (p.fam == FAM_LAZY ? 4 : 5) * F;
+  z.room.seqCap = (u32)(z.room.seqStride / 14);
+  const size_t seqRoom = (p.fam == FAM_LAZY ? B * F * 4 : z.listBytes) / z.room.seqStride;
+  z.room.waveFrames = maxChunk < MIN_GPU_FRAME ? 0 : (u32)std::min({ B, 16 * F / z.room.stride, seqRoom, (size_t)1024 });
   z.device = d;
   // host: the frames, the offsets, the starts (pinned); the sequences start at 1/16 of the worst
   z.pinned = B * maxChunk + offsets + (size_t)z.nsegMax * 4 + B * 4
@@ -2149,6 +2171,7 @@ struct gzlv_ctx {
   u32 * dend = nullptr, * drep = nullptr, * dstart = nullptr, * dinitrep = nullptr, * dp1map = nullptr;
   u32 * dfp = nullptr;
   gzo::Seq * dseqs = nullptr, * dpack = nullptr; u32 * dcounts = nullptr, * doffs = nullptr;
+  gzle::Span * dspans = nullptr;
   void * dtemp = nullptr, * dscan = nullptr, * dscant = nullptr;
   std::vector<void *> dallocs;
   std::vector<std::pair<void *, bool>> hallocs;   // host, and whether registered (else cudaHostAlloc)
@@ -3211,7 +3234,8 @@ extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chun
     }
     dmalloc(*x, x->dsrc, B * z.fstride);
     dmalloc(*x, x->dnf, B * 4);
-    dmalloc(*x, x->dkey, F * 4); dmalloc(*x, x->dpos, F * 4); dmalloc(*x, x->dkey2, F * 4); dmalloc(*x, x->dpos2, F * 4);
+    dmalloc(*x, x->dkey, 4 * F * 4);   // one block of four: gzlv_encode_async's bytes go there
+    x->dpos = x->dkey + F; x->dkey2 = x->dpos + F; x->dpos2 = x->dkey2 + F;
     if (!z.tile) dmalloc(*x, x->dpfx, F * 8);
     dmalloc(*x, x->dtemp, z.sortBytes);
     if (p.fam == FAM_LAZY) {
@@ -3237,13 +3261,12 @@ extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chun
     dmalloc(*x, x->dpack, (size_t)z.nsegMax * z.maxPer * sizeof(gzo::Seq));
     dmalloc(*x, x->dcounts, ((size_t)z.nsegMax + 1) * 4);
     dmalloc(*x, x->doffs, offset_bytes(z.nsegMax, z.fixedBlocks));
+    dmalloc(*x, x->dspans, z.spanBytes);
     dmalloc(*x, x->dscan, z.scanBytes);
-    // hsrc: at the first fetch that needs it (gzlv_fetch_host does not)
+    // hsrc and hseqs: at the first fetch that needs them (most batches need no fetch)
     hmalloc(*x, x->hoffs, offset_bytes(z.nsegMax, z.fixedBlocks));
     hmalloc(*x, x->hstart, (size_t)z.nsegMax * 4);
     hmalloc(*x, x->hnf, B * 4);
-    x->hseqsCap = B * F / 16;
-    hmalloc(*x, x->hseqs, x->hseqsCap * sizeof(gzo::Seq));
     CK(cudaEventCreateWithFlags(&x->evIn, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&x->evOut, cudaEventDisableTiming));
     x->bad.assign(B, 0);
@@ -3321,6 +3344,50 @@ extern "C" int gzlv_parse_async(gzlv_ctx * x, const void * d_in_base, size_t in_
     // stack, see k_seed; 2 of 3 rounds it rebuilt 384 MiB on the CPUs, 63-70 s where
     // the cards take 5).
     (void)cudaGetLastError();
+    return (int)e.e;
+  }
+}
+
+extern "C" int gzlv_encode_async(gzlv_ctx * x, void * d_out_base, size_t out_stride, size_t * d_sizes,
+                                 int * d_status, cudaStream_t stream)
+{
+  if (!x || !x->nb || !d_out_base || !d_sizes || !d_status) return (int)cudaErrorInvalidValue;
+  bool on_parse_stream = false;
+  (void)cudaGetLastError();   // as gzlv_parse_async: only this call's errors from here
+  try {
+    CK(cudaSetDevice(x->dev));
+    const Sizes & z = x->z;
+    CK(cudaEventRecord(x->evIn, stream));
+    CK(cudaStreamWaitEvent(cudaStreamPerThread, x->evIn, 0));
+    on_parse_stream = true;
+    if (!z.room.waveFrames) {
+      gzle::k_none<<<(x->nb + 255) / 256, 256>>>(x->nb, d_sizes, d_status);
+    } else {
+      const bool opt = x->p.fam == FAM_OPT;
+      gzle::Args a{};
+      a.src = x->dsrc; a.fwords = z.fstride / 8; a.nf = x->dnf; a.nframes = x->nb;
+      a.counts = x->dcounts; a.offs = x->doffs; a.starts = opt ? x->dstart : nullptr;
+      a.runs = z.fixedBlocks ? nullptr : x->doffs + (size_t)x->nb * z.segMax + 1;
+      a.hits = x->dseqs;
+      a.S = z.S; a.segMax = z.segMax; a.maxPer = z.maxPer; a.window = x->window; a.minKeep = opt ? 3 : 4;
+      a.spans = x->dspans;
+      a.bad = (u32 *)(x->dspans + x->batch * (z.segMax + 1)); a.nblk = a.bad + x->batch;
+      a.room = z.room;
+      a.bytes = (u8 *)x->dkey; a.seqs = opt ? (u8 *)x->dlist : (u8 *)x->dcand;
+      a.splitLevel = x->splitLevel; a.wlog = x->wlog;
+#if GZLV_HAVE_SEQUENCES   // (without, no level reaches the cards: gzlv_level_supported)
+      a.oneFrame = g_one_frame.load(std::memory_order_relaxed);
+#endif
+      a.out = (u8 *)d_out_base; a.outStride = out_stride; a.sizes = d_sizes; a.status = d_status;
+      gzle::encode(a);
+    }
+    CK(cudaGetLastError());
+    CK(cudaEventRecord(x->evOut, cudaStreamPerThread));
+    CK(cudaStreamWaitEvent(stream, x->evOut, 0));
+    return 0;
+  } catch (const GzlvError & e) {
+    if (on_parse_stream) (void)cudaStreamSynchronize(cudaStreamPerThread);
+    (void)cudaGetLastError();   // see gzlv_parse_async
     return (int)e.e;
   }
 }

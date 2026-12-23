@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.10";
+static constexpr const char * GZSTD_VERSION = "0.19.11";
 //
 // Architecture overview:
 //
@@ -2794,6 +2794,12 @@ static const size_t SINGLE_FRAME_STREAM_MIN = size_t(256) * ONE_MIB;
 // references it from CPU-visible code (dead branch when cpu_only, but it must
 // compile), and v0.14.81 broke USE_NVCOMP=OFF builds by guarding it.
 static const size_t GPU_SUBCHUNK_MAX = size_t(16) * ONE_MIB;
+// THE LARGEST FRAME A GPU DECODE BATCH TAKES (v0.19.11): 128 MiB (gzdec.cu's MaxFrame),
+// --ultra -22's window and so the largest frame the cards write.  It was 16 MiB,
+// nvCOMP's cap, long after gzdec needed none: --gpu-only decoded gzstd's own --ultra
+// archives one frame at a time, on one card.  MEASURED, 16 GiB in 32 MiB frames to
+// /dev/null, one H100: 14.2 s, where the same data in 16 MiB frames took 2.65.
+static const size_t GPU_DECODE_FRAME_MAX = size_t(128) * ONE_MIB;
 // gzenc encodes through level 3, including --fast. Above it gzlv parses
 // for ZSTD_compressSequences (libzstd 1.5.0 on, apply_backend_defaults).
 static constexpr int GZENC_MAX_LEVEL = 3;
@@ -2806,24 +2812,41 @@ static constexpr int GZENC_MAX_LEVEL = 3;
 // rotated rounds, wall s, a 16 GiB tar at -6, cards 2 / 3 / 5: 5.89-6.18 / 5.82-6.01
 // / 7.11-8.98 (1.0 picked 5; 2.0 picks 3); 4 GiB at -6, cards 1 / 2 / 3: 3.22-3.64 /
 // 3.07-3.28 / 3.81-3.91, at -12 3.68-3.80 / 3.44-3.48 / 3.73-3.86 (2.0 picks 2).
-// The device planner and the hybrid's CPU gate (HybridSched::arm_lv_gate, from 16)
-// both read it.
+// The device planner, the hybrid's CPU gate (HybridSched::arm_lv_gate) and the sampler's
+// price (gz_lv_engage_price) read it.  Kept in v0.19.11, whose cards also write the
+// frames: at 1 and 4 GiB, -6 to -19, the counts it picks are still the fastest or within
+// noise of it.
 static inline double gz_lv_card_gbs(int level)
 {
   return level <= 15 ? 2.0 : level == 16 ? 0.5 : level == 17 ? 0.4
        : level == 18 ? 0.33 : level == 19 ? 0.27 : 0.22;
 }
-// What one CPU core compresses at a level from 16, MiB/s: MEASURED, zstd -T1, a
-// 16 MiB frame of a /usr tar (re-measured v0.19.4: -16 8.69, -19 2.72 MB/s; and
-// below, for the record, -4 153, -6 77.6, -9 53.9, -12 25.7, -15 10.7).  The
-// hybrid's CPU gate (HybridSched::arm_lv_gate) and the size rule of a default
-// compress (gz_lv_size_call) read it.
+// What one CPU core compresses at a level from 4, MiB/s: MEASURED, zstd -T1, a
+// 16 MiB frame of a /usr tar (v0.19.4: -4 153, -6 77.6, -9 53.9, -12 25.7, -15 10.7,
+// -16 8.69, -19 2.72 MB/s; the levels between placed by zstd -b on a tar of
+// programs, v0.19.11, where a pool of 8 made 57 MiB/s a core at -9, 29 at -12 and
+// 8.2 at -15).  The hybrid's CPU gate (HybridSched::arm_lv_gate), the size rule of a
+// default compress (gz_lv_size_call) and the sampler's price below the gate's levels
+// (gz_lv_engage_price) read it.
 static inline double gz_lv_core_mibs(int level)
 {
-  static const double r[] = { 8.1, 4.6, 3.7, 2.5, 2.0, 2.0, 1.7 };   // -16 .. -22
-  return r[std::min(22, std::max(16, level)) - 16];
+  static const double r[] = { 146, 90, 74, 66, 55, 51, 38, 27, 25, 13, 11.5, 10,   // -4 .. -15
+                              8.1, 4.6, 3.7, 2.5, 2.0, 2.0, 1.7 };                 // -16 .. -22
+  return r[std::min(22, std::max(4, level)) - 4];
 }
 #endif
+// THE GATE'S FIRST LEVEL (v0.19.11; it was 16).  From here a 16 MiB frame takes a
+// core longer (1.1 s at -13) than a card takes to start, so a default compress starts
+// its cards at once and holds its CPU workers off the frames the cards would finish
+// first (HybridSched::arm_lv_gate), and gz_lv_size_call answers for any size.  Below
+// it a frame ends soon enough (0.6 s at -12) for the bringup sampler to read the
+// CPUs' real pace on this data.  MEASURED, 8-H100 server, default runs, wall s, the
+// gate from -10 / from -13 / --cpu-only: 1 GiB of programs at -12, 8 CPUs 2.22-2.24 /
+// 3.01-3.19 / 4.46, 32 CPUs 1.94-2.03 / 1.36-1.75 / 1.42; of source text, 32 CPUs
+// 1.93-2.16 / 1.14-1.23 / 1.33; of zeros, 1.49-1.59 / 0.19-0.26 / 0.19-0.23.  And at
+// -15, v0.19.10 / this: 1 GiB on 8 CPUs 15.4 / 2.5, 4 GiB on 32 7.7-8.4 / 3.9-4.2,
+// 4 GiB on 96 7.5-7.8 / 4.0-6.0.  Zeros from -13 are what it costs: ~1.5 s for 0.2.
+static constexpr int GZ_LV_GATE_LEVEL = 13;
 // --direct-stage, plain file: O_DIRECT readers filling the pinned pool ahead of
 // the GPU (dstage_read_plain); --read-threads overrides, for a striped array.
 // TWO IS THE DOUBLE BUFFER: one large read in flight while the other hands its
@@ -3336,7 +3359,7 @@ struct Options {
 };
 
 // THE GPU FRAME (v0.19.4): 16 MiB at most (GPU_SUBCHUNK_MAX -- nvCOMP's per-chunk cap,
-// kept by gzenc, gzdec and gzlv: ROADMAP 52(a)), except an --ultra compress the GPU
+// kept by gzenc and gzlv: ROADMAP 52(a)), except an --ultra compress the GPU
 // parse serves in the level's own window (gzlv_frame_max): -20 32 MiB, -21 64, -22
 // 128, the frames a --cpu-only --ultra run makes.  Every GPU path: --gds-only and
 // --direct-stage size their staging to the frame (measured byte-identical to the
@@ -5907,13 +5930,15 @@ static void print_help_long()
 "  * compress, decompress and -t, GPU present: --hybrid (CPU + GPU)\n"
 "  * inputs too small to fill one GPU batch:  --cpu-only\n"
 "\n"
-"ALL LEVELS ARE HYBRID BY DEFAULT.  At --fast, --fast=N and -1 to -3\n"
-"the cards encode each frame, including the entropy coding.  At -4 to\n"
-"-22 the cards parse it and libzstd (1.5.0 on) writes it at that level.\n"
-"Any zstd decodes the frames.  Hybrid starts the cards only\n"
-"where they pay; from -16, an input the CPUs would finish first (a few\n"
-"frames on many cores: -v gives both estimates) stays on the CPUs.\n"
-"Measured on 128 cores and 8 H100s, a 4 GiB tar, --cpu-only /\n"
+"ALL LEVELS ARE HYBRID BY DEFAULT.  From --fast=N up\n"
+"to -22 (above -3 with libzstd 1.5.0 on) the cards encode each frame\n"
+"at that level, the entropy coding included.  Two kinds of frame\n"
+"above -3 are finished on the host: of fixed-size records, which\n"
+"libzstd writes from the cards' parse, and under 64 KiB.  Any zstd\n"
+"decodes them all.  Hybrid starts the cards only where they pay; from\n"
+"-13, an input the CPUs would finish first (a few frames on many\n"
+"cores: -v gives both estimates) stays on the CPUs.\n"
+"Measured (v0.19.4) on 128 cores and 8 H100s, 4 GiB tar, --cpu-only /\n"
 "--gpu-only / --hybrid, s: -6 1.3-1.4 / 3.3-3.4 / 1.1-1.3 (the GPUs'\n"
 "output 6.8% smaller, smaller than the CPUs' -12); -12 3.0-3.5 /\n"
 "3.5-3.6 / 2.9-3.0 (2.8% smaller); -16 7.8-8.1 / 5.4 / 5.2 (0.5%\n"
@@ -12367,25 +12392,24 @@ static uint64_t gpu_min_useful_bytes(const Options & opt)
 // `work` is in the gate's domain, uncompressed bytes, and must be KNOWN: a caller
 // that cannot size its input (a pipe) does not ask.
 #ifdef GZSTD_GPU
-// A DEFAULT COMPRESS FROM -16: ITS SIZE RULE IS THE GATE'S OWN QUESTION (v0.19.4).
-// The size rules of a default compress -- one GPU batch (gpu_min_useful_bytes,
-// here, in compress_gpu and in apply_backend_defaults) and one CPU wave
-// (gz_input_one_cpu_wave) -- were priced at -3, where a 16 MiB frame takes a core
-// ~0.1 s and no input below a batch repays CUDA's start.  From -16 a default
-// compress is hybrid (v0.19.4), its CPU workers held off the frames the cards
-// would finish first (HybridSched::arm_lv_gate), its cards started at once, and a
-// frame takes one core 2 s at -16 and 6.2 at -19: those rules sent a 16 MiB -19
-// input to one core for 6.18 s that the cards finished in 1.46 (MEASURED, 8-H100
-// server).  So from -16 to -19 the size rule asks what the gate asks, of the whole
-// job: does the CPU path finish first -- its rounds of frames over its workers at
-// one core's rate (gz_lv_core_mibs), zstd's own workers inside a frame -- or the
-// cards: their start and their parse at the planner's count (gz_lv_card_gbs).
-// Below -16 the -3 rules stand, since a hybrid run there weighs the CPU's time
-// left against its bringup price (GPU_INIT_GUARD_SEC) and engages no card for an
-// input either rule would move; -20 to -22 stay on the CPUs (apply_backend_defaults).
+// A HIGH LEVEL'S SIZE RULE IS THE GATE'S OWN QUESTION (v0.19.4; every level from -4
+// since v0.19.11).  The size rules of a default compress -- one GPU batch
+// (gpu_min_useful_bytes, here, in compress_gpu and in apply_backend_defaults) and one
+// CPU wave (gz_input_one_cpu_wave) -- were priced at -3, where a 16 MiB frame takes a
+// core ~0.1 s and no input below a batch repays CUDA's start.  A frame takes one core
+// 1.4 s at -15, 2 at -16 and 6.2 at -19: those rules sent a 16 MiB -19 input to one
+// core for 6.18 s that the cards finished in 1.46 (MEASURED, 8-H100 server).  So the
+// size rule asks what the gate asks, of the whole job: does the CPU path finish first
+// -- its rounds of frames over its workers at one core's rate (gz_lv_core_mibs), zstd's
+// own workers inside a frame -- or the cards: their start and their parse at the
+// planner's count (gz_lv_card_gbs).  From GZ_LV_GATE_LEVEL up it answers for any size,
+// since the run it allows holds its CPU workers off the frames the cards would finish
+// first (HybridSched::arm_lv_gate).  From -4 up to there it answers only below one GPU
+// batch, where nothing else would ever start a card: a larger input goes to the sampler, which times the CPUs on this data before it decides
+// (gpu_bringup_worth_it, with gz_lv_engage_price).
 // Not for decompression, whose callers share gz_input_below_gpu_batch.
 struct GzLvSizeCall {
-  bool     gated  = false;   // from -16 to -19, a compress: this call decides
+  bool     gated  = false;   // a compress this call decides (see above)
   bool     cpu    = false;   // the CPU path finishes first
   double   cpu_s  = 0.0, gpu_s = 0.0;
   uint64_t frames = 0;
@@ -12397,8 +12421,9 @@ static GzLvSizeCall gz_lv_size_call(const Options & opt, uint64_t work, bool fra
                                     int cards_given = 0)
 {
   GzLvSizeCall c;
-  if (opt.mode != Mode::COMPRESS || opt.level < 16 || opt.level > 22
+  if (opt.mode != Mode::COMPRESS || opt.level <= GZENC_MAX_LEVEL || opt.level > 22
       || !gzlv_level_supported(opt.level)) return c;
+  if (opt.level < GZ_LV_GATE_LEVEL && work >= gpu_min_useful_bytes(opt)) return c;
   c.gated = true;
   const uint64_t frame = gpu_gate_frame_bytes(opt);
   c.frames = std::max<uint64_t>(1, work / frame + (work % frame != 0));
@@ -12425,7 +12450,8 @@ static GzLvSizeCall gz_lv_size_call(const Options & opt, uint64_t work, bool fra
   double frame_s = double(fbytes) / core;
   if (per > 1 && frame_workers) {
     const ZSTD_compressionParameters cp = ZSTD_getCParams(opt.level, fbytes, 0);
-    const int olog = cp.strategy >= ZSTD_btultra2 ? 9 : 8;
+    const int olog = cp.strategy >= ZSTD_btultra2 ? 9 : cp.strategy >= ZSTD_btopt ? 8
+                   : cp.strategy >= ZSTD_lazy2 ? 7 : 6;
     const double overlap = double(uint64_t(1) << cp.windowLog) / double(uint64_t(1) << (9 - olog));
     const double mt_s = double((jobs + per - 1) / per) * (double(std::min(job, fbytes)) + overlap) / core;
     frame_s = std::min(frame_s, mt_s);
@@ -12450,6 +12476,24 @@ static std::string gz_lv_size_note(const Options & opt, const GzLvSizeCall & c)
   std::snprintf(b, sizeof(b), "-%d: the CPUs would take ~%.1f s for %llu frame%s, the cards ~%.1f s",
                 opt.level, c.cpu_s, (unsigned long long)c.frames, c.frames == 1 ? "" : "s", c.gpu_s);
   return b;
+}
+// THE SAMPLER'S PRICE FROM -4 TO THE GATE (v0.19.11): the CPU time left above which
+// the cards pay.  The legacy 4.0 s (GPU_INIT_GUARD_SEC) was priced at -3, whose fast
+// pool leaves the cards little to add, and kept -9 and -12 runs on the CPUs that the
+// cards finish in half the time.  Engaged at R seconds of CPU work left, a run ends
+// at the cards' start S, then the rest at both rates, then a tail and exit E: it
+// saves when R > S + E x (1 + c/a), c the pool's rate and a the cards'.  S is the size
+// rule's (1.05 s + 0.4 a card); E 0.9 fits what -3 measured to /dev/null (16 CPUs:
+// 2.5-2.9 s left lost 0.4, 3.8 won 0.1; 24: 3.6 tied; 12: 3.6 won 0.4; 32: 2.6 lost
+// 0.6).  MEASURED, 8-H100 server, default runs, wall s, v0.19.10 / this / --cpu-only:
+// 1 GiB at -9, 4 CPUs 3.6 / 2.5 / 3.6; at -12, 8 CPUs 4.3 / 3.0 / 4.5; 4 GiB at -6, 8
+// CPUs 4.7 / 3.5 / 4.7.  At -3 and below the legacy price stays: it is within 0.7 s of
+// those break-evens, and a card there meets a pool it can only match.
+static double gz_lv_engage_price(const Options & opt, int workers, int cards)
+{
+  const double n = std::max(1, cards);
+  const double pool = std::max(1, workers) * gz_lv_core_mibs(opt.level) * 1048576.0 / 1e9;
+  return 1.05 + 0.4 * n + 0.9 * (1.0 + pool / (n * gz_lv_card_gbs(opt.level)));
 }
 static bool gz_input_below_gpu_batch(const Options & opt, uint64_t work,
                                      GzLvSizeCall * lv_out = nullptr)
@@ -12500,9 +12544,9 @@ static bool gz_input_one_cpu_wave(const Options & opt, uint64_t work, size_t fra
   const uint64_t chunk = std::max<size_t>(1, frame_bytes);
   const uint64_t frames = work / chunk + (work % chunk != 0);
   if (frames_out) *frames_out = frames;
-  // From -16 every frame does NOT start at once: the gate holds the CPU workers
+  // From GZ_LV_GATE_LEVEL every frame does NOT start at once: the gate holds the CPU workers
   // off the frames the cards will finish first.  gz_lv_size_call decides there.
-  if (opt.mode == Mode::COMPRESS && opt.level >= 16 && gzlv_level_supported(opt.level))
+  if (opt.mode == Mode::COMPRESS && opt.level >= GZ_LV_GATE_LEVEL && gzlv_level_supported(opt.level))
     return false;
   return frames < (uint64_t)resolve_cpu_threads(0);
 }
@@ -12529,6 +12573,10 @@ static uint64_t adapt_decomp_uncompressed_est(int fd, uint64_t comp_size);
 //     ARCHIVE priced                         -> that price, which under -t or to
 //                                               /dev/null also replaces the growth and
 //                                               bound tests (decompress_gpu)
+//   a hybrid COMPRESS from GZ_LV_GATE_LEVEL  -> no sample, no price: the size rule
+//                                               decides, then the CPU gate (v0.19.11)
+//   any other known-size hybrid COMPRESS from
+//     -4 up to there                         -> the level's own (gz_lv_engage_price)
 //   any other known-size hybrid run, or
 //     --no-profile                           -> this legacy price
 //   an unknown-size (piped) hybrid, --adapt  -> the backlog gate, no time price
@@ -13185,6 +13233,26 @@ struct GpuSamplerTestClock {
   double seconds = 0.0;
 };
 
+// Whose price the sampler weighs the CPU time left against (its `price` callback).
+enum class GzPriceKind { Calibrated,    // --calibrate's, for another output than it measured
+                         AsMeasured,    // --calibrate's, where it was measured: /dev/null, or -t
+                         Level };       // the level's own rates (gz_lv_engage_price)
+struct GzPrice {
+  double sec;                           // -1 the legacy price, -2 the reader is not settled
+  GzPriceKind kind;
+  explicit GzPrice(double s = -1.0, GzPriceKind k = GzPriceKind::Calibrated) : sec(s), kind(k) {}
+  // FROM -4 (kind Level): BOUNDS, NOT A WINDOWED RATE.  A CPU frame there can outlast
+  // the sampler's 0.15 s window, and the pool's first frames end together: a window
+  // that catches them reads a pool several times as fast as it is, one before them no
+  // rate at all (MEASURED, -12, 6 workers, 1 GiB: 1.5 s left where 4 were, or a decision
+  // 0.75-1.4 s in).  So the frames are counted: with D of N done by W workers t seconds
+  // in, the W under way may be about to end or only just begun, so what is left takes
+  // the pool between (N - D - W) t / (D + W) and (N - D) t / D.  The first bound above
+  // the price engages, the second below it declines.  After a whole wave (D >= W) the
+  // frames under way are half done on average, and W / 2 in the first decides both.
+  double frames = 0.0, workers = 0.0;   // N (0: the windowed rate decides) and W
+  std::function<double()> done;         // D, in any order, in N's units: whole frames' bytes
+};
 static bool gpu_bringup_worth_it(const Options & opt,
                                  const std::function<double()> & progress,
                                  std::mutex & mx, std::condition_variable & cv,
@@ -13195,7 +13263,7 @@ static bool gpu_bringup_worth_it(const Options & opt,
                                  size_t behind_frames = 0, int * pool_keeps_up = nullptr,
                                  const std::function<size_t()> & pushed = {},
                                  GpuSamplerTestClock * test_clock = nullptr,
-                                 const std::function<double(std::string &, bool &)> & price = {},
+                                 const std::function<GzPrice(std::string &)> & price = {},
                                  const std::function<GpuSinkSample()> & sink = {})
 {
   if (opt.gpu_only) return true;
@@ -13621,21 +13689,23 @@ static bool gpu_bringup_worth_it(const Options & opt,
   // records its key at its decision instead (below).
   bool priced = false;
   bool priced_as_measured = false;   // where it was measured: /dev/null, or -t (no sink)
+  GzPrice level;                     // from -4, the frames to count (see GzPrice)
   if (price && !hchild.mode && !guard_hooked) {
     std::string why;
-    bool am = false;
-    double pg = price(why, am);
-    for (int i = 0; pg == -2.0 && test_signal && i < 50; ++i) {
+    GzPrice pg = price(why);
+    for (int i = 0; pg.sec == -2.0 && test_signal && i < 50; ++i) {
       std::unique_lock<std::mutex> lk(mx);
       cv.wait_for(lk, std::chrono::milliseconds(10));
       lk.unlock();
-      pg = price(why, am);
+      pg = price(why);
     }
-    if (!hchild.mode && pg > 0.0 && std::isfinite(pg)) {
-      guard_sec = pg;
+    if (!hchild.mode && pg.sec > 0.0 && std::isfinite(pg.sec)) {
+      guard_sec = pg.sec;
       priced = true;
-      priced_as_measured = am;
-      guard_note = ", this machine's calibrated price";
+      priced_as_measured = pg.kind == GzPriceKind::AsMeasured;
+      guard_note = pg.kind == GzPriceKind::Level ? ", this level's start-up price"
+                                                 : ", this machine's calibrated price";
+      if (!test_signal) level = pg;
     }
     if (!hchild.mode) {
       char gb[48];
@@ -13705,7 +13775,7 @@ static bool gpu_bringup_worth_it(const Options & opt,
     const double t = secs_in();
     if (p >= 0.98) return say(false, "already done", 0.0, p);
     const double rate = (p - p_prev) / std::max(1e-6, t - t_prev);   // fraction per second
-    const double remaining = (rate > 0.0) ? (1.0 - p) / rate : -1.0;
+    double remaining = (rate > 0.0) ? (1.0 - p) / rate : -1.0;
     // A CALIBRATION CHILD (hprice_child) decides here and nowhere else: at the first
     // window at or after its time whose rate has settled (or a second later, if it
     // never does), engaging or declining as told, and keeps the R it decided on.
@@ -13724,7 +13794,7 @@ static bool gpu_bringup_worth_it(const Options & opt,
           && (rate <= prev_rate * GPU_SAMPLE_SETTLED || t >= hchild.at_s + 1.0)) {
         const double rate_all = (p - p_warm) / std::max(1e-6, t - t_warm);
         const double r_late = hchild.at_s > 0.0 && rate_all > 0.0 ? (1.0 - p) / rate_all : remaining;
-        if (price) { std::string w; bool am = false; (void)price(w, am); }   // records the run's key
+        if (price) { std::string w; (void)price(w); }   // records the run's key
         g_hprice_decide_s.store(gz_since_start_s(), std::memory_order_relaxed);
         g_hprice_child_r.store(r_late, std::memory_order_relaxed);
         g_hprice_child_t.store(t, std::memory_order_relaxed);
@@ -13736,7 +13806,15 @@ static bool gpu_bringup_worth_it(const Options & opt,
       t_prev = t;
       continue;
     }
-    if (rate > 0.0 && remaining <= guard_sec) return say(false, "windowed rate", remaining, p);
+    if (level.frames > 0.0) {
+      const double d = std::min(level.frames, level.done()), wave = level.workers;
+      const double under_way = d >= wave ? 0.5 * wave : wave;
+      remaining = std::max(0.0, level.frames - d - under_way) * t / (d + under_way);
+      const double most = d >= wave ? remaining : d > 0.0 ? (level.frames - d) * t / d : -1.0;
+      if (d > 0.0 && most <= guard_sec) return say(false, "from the frames done so far", most, p);
+    } else if (rate > 0.0 && remaining <= guard_sec) {
+      return say(false, "windowed rate", remaining, p);
+    }
     // Is the CPU pool behind the reader?  Asked of every window, never latched:
     // a pool that falls behind later (a slower stretch of the archive) still
     // engages within the budget.
@@ -13947,8 +14025,11 @@ static bool gpu_bringup_worth_it(const Options & opt,
     // a pool that keeps up nothing measurable -- an empty queue lets nothing run
     // ahead: 6.44 s against --cpu-only 6.64 in that run.  v0.18.47's 0.15-0.9 s was
     // the cost of sampling on BEHIND a reader, which it already stopped.
-    if (behind && rate > 0.0 && prev_rate > 0.0 && rate <= prev_rate * GPU_SAMPLE_SETTLED)
-      return enough_time ? say(true, (std::string("settled rate") + behind_why).c_str(), remaining, p)
+    const bool settled = level.frames > 0.0 ? remaining > guard_sec
+        : rate > 0.0 && prev_rate > 0.0 && rate <= prev_rate * GPU_SAMPLE_SETTLED;
+    if (behind && settled)
+      return enough_time ? say(true, (std::string(level.frames > 0.0 ? "from the frames done so far"
+                                                                     : "settled rate") + behind_why).c_str(), remaining, p)
                          : sink_short ? sink_bound() : short_bound();
     if (t >= budget) {
       if (!behind) {
@@ -13967,6 +14048,8 @@ static bool gpu_bringup_worth_it(const Options & opt,
         return say(false, behind_why, remaining, p);
       }
       if (!enough_time) return sink_short ? sink_bound() : short_bound();
+      if (level.frames > 0.0)
+        return say(false, "at the sampling budget, still too close to call", remaining, p);
       return (rate > 0.0) ? say(true, (std::string("rate at sampling budget") + behind_why).c_str(),
                                 remaining, p)
                           : say(true, "no measurable progress", -1.0, p);
@@ -19222,6 +19305,7 @@ using FrameBuf = std::shared_ptr<FrameVec>;
  --direct-stage lanes' share) and serve every later stream, file and archive of
  the run.  Not charged to the --pinned budget, which governs that flag's slab.
 ------------------------------------------------------------------------------*/
+// A slot holds 16 MiB, or for a larger frame (v0.19.11) the next power of two.
 static constexpr size_t GZ_PINNED_SLOT_BYTES = GPU_SUBCHUNK_MAX;
 struct GzPinnedSlot { FrameVec v; char * base = nullptr; size_t bytes = 0; };
 struct GzPinnedSlots {
@@ -19260,6 +19344,10 @@ struct GzPinnedSlotRelease {
 static void gz_retire_pinned_slot(const FrameBuf & buf) noexcept {
   if (auto * release = std::get_deleter<GzPinnedSlotRelease>(buf))
     release->reuse = false;
+}
+// Whether `buf` is a registered slot, which must never grow past its capacity.
+static bool gz_is_pinned_slot(const FrameBuf & buf) noexcept {
+  return std::get_deleter<GzPinnedSlotRelease>(buf) != nullptr;
 }
 
 // Huge pages for the registered buffers -- output slots and input staging (v0.19.2)?
@@ -19310,25 +19398,31 @@ static void gz_pin_free(void * mem, size_t, bool registered) {
   else cudaFreeHost(mem);
 }
 
-// A registered output buffer, empty, with GZ_PINNED_SLOT_BYTES of capacity; or null
-// (the cap is reached, or a registration failed) and the caller uses an ordinary
-// FrameVec.  Call on a GPU worker thread, with its device current.  A slot must
-// never grow: resize it only up to GZ_PINNED_SLOT_BYTES.
-static FrameBuf gz_pinned_out_slot() {
+// A registered output buffer, empty, with room for `need` bytes; or null (the cap is
+// reached, or a registration failed) and the caller uses an ordinary FrameVec.  Call
+// on a GPU worker thread, with its device current.  A slot must never grow: resize it
+// only up to its capacity.
+static FrameBuf gz_pinned_out_slot(size_t need) {
   GzPinnedSlots & P = g_pinned_slots;
   GzPinnedSlot * s = nullptr;
+  size_t want = GZ_PINNED_SLOT_BYTES;
+  while (want < need) want <<= 1;
   {
     std::lock_guard<std::mutex> lk(P.m);
-    if (!P.idle.empty()) { s = P.idle.back(); P.idle.pop_back(); }
+    // The newest idle slot of this size.  Every slot is one size unless the run reads
+    // archives of frames over 16 MiB, so this is the last one, as it always was.
+    size_t i = P.idle.size();
+    while (i > 0 && P.idle[i - 1]->bytes != want) --i;
+    if (i > 0) { s = P.idle[i - 1]; P.idle.erase(P.idle.begin() + (std::ptrdiff_t)(i - 1)); }
     else {
       if (P.refused) return nullptr;
       if (P.cap == 0) {
         const uint64_t avail = get_available_ram_bytes();
         P.cap = (avail ? avail : uint64_t(8) << 30) / 8;
       }
-      if (P.registered + GZ_PINNED_SLOT_BYTES > P.cap) return nullptr;
+      if (P.registered + want > P.cap) return nullptr;
       try { P.idle.reserve(P.slots + 1); } catch (...) { return nullptr; }
-      P.registered += GZ_PINNED_SLOT_BYTES;   // claimed now; given back on failure
+      P.registered += want;   // claimed now; given back on failure
       ++P.slots;
     }
   }
@@ -19347,7 +19441,7 @@ static FrameBuf gz_pinned_out_slot() {
           ThpAsk() { FrameMem::fresh_thp_here() = gz_slot_thp(); }
           ~ThpAsk() { FrameMem::fresh_thp_here() = false; }
         } thp_ask;
-        ns->v.reserve(GZ_PINNED_SLOT_BYTES);
+        ns->v.reserve(want);
       }
       ns->base = ns->v.data();
       ns->bytes = ns->v.capacity();
@@ -19369,7 +19463,7 @@ static FrameBuf gz_pinned_out_slot() {
     if (!ok) {
       delete ns;                              // never registered: FrameMem may have it
       std::lock_guard<std::mutex> lk(P.m);
-      P.registered -= GZ_PINNED_SLOT_BYTES; --P.slots;
+      P.registered -= want; --P.slots;
       P.refused = true;
       P.why = why;
       return nullptr;
@@ -23531,6 +23625,11 @@ static inline size_t decomp_comp_slot(const Options & opt, bool staged)
 static bool table_checksum_for(uint64_t uoff, size_t seq, bool empty, uint32_t * ck)
 {
   if (g_tbl_ck_val.empty()) return false;
+#if defined(GZSTD_GPU) && !defined(_WIN32)
+  // --keep-going said it ignores this table: its checksums go with its offsets.  A
+  // wrong size puts one frame where the table has the next one's (v0.19.11).
+  if (g_gds_table_rejected.load(std::memory_order_relaxed)) return false;
+#endif
   // The ordinal distinguishes consecutive empty frames and usually saves
   // a binary search. Only a nonempty frame can fall back to offset alone.
   if (seq >= g_tbl_ck_val.size() || g_tbl_ck_off[seq] != uoff) {
@@ -25894,8 +25993,8 @@ public:
   // Must be called before GPU workers start.
   void set_queue(TaskQueue * tq) { queue_ = tq; }
 
-  // A CPU FRAME AT -16 AND UP OUTLIVES THE CARDS' WORK (v0.19.4).  From -16 the
-  // GPUs parse at the level named (gzlv.cu), about 0.5 GB/s a card, while one core
+  // A CPU FRAME AT A HIGH LEVEL OUTLIVES THE CARDS' WORK (v0.19.4 from -16; from
+  // GZ_LV_GATE_LEVEL, -13, since v0.19.11).  At -16 a card encodes ~0.7 GB/s, while one core
   // takes 2 s for a 16 MiB frame at -16, 6.3 at -19 and 9.4 at -22 (MEASURED, zstd
   // -T1, one core of the 128-core host).  The CPU pool took every frame while the
   // cards came up ("before any GPU is ready: CPU runs wild"), the bringup sample
@@ -26238,7 +26337,7 @@ public:
         return true;
       return false;
     }
-    // The CPU gate at -16 and up is this level's tail rule (arm_lv_gate).
+    // The CPU gate (arm_lv_gate) is its levels' tail rule.
     if (lv_gate_on()) return true;
     // Ranked-engine path (--adapt): the generalized inequality.  Engine E
     // takes work only while the work left exceeds what all strictly faster
@@ -26758,7 +26857,7 @@ private:
   TaskQueue * queue_ = nullptr;  // for waking CPU workers from gpu_got_data()
 
   std::atomic<bool> gpu_ready_{false};
-  // The CPU gate at -16 and up (arm_lv_gate).
+  // The CPU gate from GZ_LV_GATE_LEVEL up (arm_lv_gate).
   std::atomic<LvGate>   lv_gate_{LvGate::inactive};
   std::atomic<int>      lv_gpu_arrivals_{0};
   std::atomic<uint64_t> lv_dev_mask_{0};
@@ -34046,21 +34145,22 @@ static void checkCuda(cudaError_t st, const char * msg);
 static constexpr size_t GZ_DEC_MAX_BATCH = 512;
 // The workspace a batch of n frames of at most max_out bytes needs: host arithmetic,
 // no device query and no wait.  0 when the decoder refuses the shape (no frames, or
-// a frame above 16 MiB, which the readers never send it).
+// a frame above GPU_DECODE_FRAME_MAX, which goes to the CPU).
 static inline size_t gz_dec_temp_bytes(size_t n, size_t max_out, size_t total_out) {
   const size_t k = std::min(n, GZ_DEC_MAX_BATCH);
   if (k == 0) return 0;
   return gzdec_temp_bytes(k, max_out, std::min(total_out, k * max_out));
 }
+// `max_out`: the batch's largest frame, which bounds the rounds of kernels launched.
 static inline cudaError_t gz_dec_async(const void * const * d_in, const size_t * d_in_sizes,
                                        const size_t * d_caps, size_t * d_out_sizes, size_t n,
                                        void * d_temp, size_t temp_bytes, void * const * d_out,
-                                       int * d_statuses, cudaStream_t stream) {
+                                       int * d_statuses, size_t max_out, cudaStream_t stream) {
   for (size_t i = 0; i < n; i += GZ_DEC_MAX_BATCH) {
     const size_t k = std::min(GZ_DEC_MAX_BATCH, n - i);
     const cudaError_t e = gzdec_decompress_async(d_in + i, d_in_sizes + i, d_caps + i,
                                                  d_out_sizes + i, k, d_temp, temp_bytes,
-                                                 d_out + i, d_statuses + i, stream);
+                                                 d_out + i, d_statuses + i, max_out, stream);
     if (e != cudaSuccess) return e;
   }
   return cudaSuccess;
@@ -38432,9 +38532,9 @@ static FrameBuf decode_seek_frame(int fd,
 // {FrameBufs} on a GPU-rich box whose few CPU decoders would otherwise leave the
 // streams idle.  Its checksum and its waits are the streaming worker's, though
 // (v0.18.69): see d_ck.
-// GPU zstd decode is capped at GPU_SUBCHUNK_MAX per chunk, so the caller
+// GPU zstd decode is capped at GPU_DECODE_FRAME_MAX per frame, so the caller
 // must route any frame with a larger decompressed size to the CPU path; this
-// decoder assumes every k it is handed decompresses to <= GPU_SUBCHUNK_MAX.
+// decoder assumes every k it is handed decompresses to <= GPU_DECODE_FRAME_MAX.
 struct PoolGpuDecoder {
   int device_id = -1;
   cudaStream_t stream{};
@@ -38611,7 +38711,8 @@ struct PoolGpuDecoder {
                                 cudaMemcpyHostToDevice, stream), "pool-gpu: H2D decomp sizes");
       checkCuda(gz_dec_async((const void * const *)d_comp_ptrs, d_comp_sizes, d_decomp_sizes,
                              d_actual, n, d_temp, temp_bytes, (void * const *)d_decomp_ptrs,
-                             d_stats, stream), "pool-gpu: decompress");
+                             d_stats, *std::max_element(uszs.begin(), uszs.end()), stream),
+                "pool-gpu: decompress");
       // GZSTD_DEBUG_POOL_GPU_CORRUPT=1: flip the first byte of the FIRST frame this
       // decoder produces, in VRAM and before the hash, as a GPU mis-decode of the
       // right size would.  The check below must catch it and hand the frame to the
@@ -38663,7 +38764,7 @@ struct PoolGpuDecoder {
         // Own the destination before enqueueing: if any later allocation, copy or
         // event call throws, the catch drains the stream before clearing out.  A
         // registered slot where it fits (see gz_pinned_out_slot).
-        if (uszs[i] <= GZ_PINNED_SLOT_BYTES) out[i] = gz_pinned_out_slot();
+        out[i] = gz_pinned_out_slot(uszs[i]);
         if (out[i]) out[i]->resize(uszs[i]);
         else        out[i] = std::make_shared<FrameVec>(uszs[i]);
         checkCuda(cudaMemcpyAsync(out[i]->data(), (char*)d_decomp + i * stride_decomp, uszs[i],
@@ -38754,7 +38855,7 @@ struct PoolGpuDecoder {
 // LAZY is --adapt's controller bringing the GPUs in once the CPU pool cannot
 // keep up; HOOK is the GZSTD_POOL_GPU test hook's eager start.  ONLY and SHARE
 // are the explicit requests, and they ROUTE: a GPU-eligible frame (it decodes to
-// at most GPU_SUBCHUNK_MAX, the GPU decoder's limit) and any other frame are told apart
+// at most GPU_DECODE_FRAME_MAX, the GPU decoder's limit) and any other frame are told apart
 // as they are read, and the CPU decoders take an ineligible or reclaimed frame
 // whenever there is one, but an eligible frame only when the mode lets them:
 //   ONLY  -- once no GPU stream is left (all failed, were retired, or none could
@@ -38780,7 +38881,7 @@ static inline bool tar_gpu_routed(TarGpuMode m)
 static inline bool tar_gpu_eligible(const std::vector<uint64_t> & u_off, size_t k)
 {
   const uint64_t usz = u_off[k + 1] - u_off[k];
-  return usz > 0 && usz <= GPU_SUBCHUNK_MAX;
+  return usz > 0 && usz <= GPU_DECODE_FRAME_MAX;
 }
 
 // The GPU request a -d --tar indexed route honours (TarDecodePool): --gpu-only,
@@ -38801,7 +38902,7 @@ static TarGpuMode tar_requested_gpu_mode(const Options & opt)
 static void tar_note_no_gpu_frames(const Options & opt, TarGpuMode m)
 {
   vlog(V_DEFAULT, opt, std::string("warning: no frame of this archive that the extract needs "
-       "decompresses to 16 MiB or less (GPU max: 16 MiB).\n  Decompressing on CPU (")
+       "decompresses to 128 MiB or less (GPU max: 128 MiB).\n  Decompressing on CPU (")
        + (m == TarGpuMode::ONLY ? "--gpu-only" : "--cpu-share") + " ignored for this archive).\n");
 }
 
@@ -39921,7 +40022,7 @@ void TarDecodePool::gpu_worker(int dev, std::shared_ptr<GpuWatch> w, GzGpuCallWa
   ddcv.notify_all();   // a share's barrier, and this stream's own first look
   gz_dpass_up(dev, uuid);   // the extract's --stats-json record lists this device (gz_dpass_take)
   // Per-worker CPU rescue context, used only when the GPU decoder fails a frame
-  // or a claimed frame is too large for the GPU (> GPU_SUBCHUNK_MAX).
+  // or a claimed frame is too large for the GPU (> GPU_DECODE_FRAME_MAX).
   ZSTD_DCtx * rescue_dctx = nullptr;
   auto rescue_ctx = [&]() -> ZSTD_DCtx * {
     if (!rescue_dctx) {
@@ -45321,6 +45422,9 @@ static void table_checksums_clear()
   g_input_geom_known.store(false, std::memory_order_relaxed);
 #ifdef GZSTD_GPU
   g_input_ratio_class.store(-1, std::memory_order_relaxed);
+#ifndef _WIN32
+  g_gds_table_rejected.store(false, std::memory_order_relaxed);   // of this input's table
+#endif
 #endif
 }
 
@@ -45364,6 +45468,28 @@ static void table_checksums_load(FILE * in, const Options * opt)
   g_tbl_ck_off = std::move(st.u_off);
   g_tbl_ck_val = std::move(st.checksums);
 }
+
+#ifdef GZSTD_GPU
+// Do the GPU decode batches take an input whose first frame decodes to `ff` bytes?
+// Up to 16 MiB always; up to GPU_DECODE_FRAME_MAX with a usable seek table, whose
+// frame sizes the memory budgets and the batches are fitted from (decomp_frame_cap).
+// Without one a run would count 128 MiB frames as 16 MiB, and one frame is likely
+// the whole file (stock zstd): --gpu-only streams it, any other mode uses the CPUs.
+static bool gz_gpu_batch_takes(FILE * in, const Options & opt, int64_t ff)
+{
+  if (ff <= (int64_t)GPU_SUBCHUNK_MAX)    return true;
+  if (ff > (int64_t)GPU_DECODE_FRAME_MAX) return false;
+  if (g_input_geom_known.load(std::memory_order_relaxed)) return true;
+  tarx::TarSeekTable st;
+  return tarx::parse_foreign_seek_table(in, st, &opt) && st.valid();
+}
+// Why not, for a message: "past the 128 MiB a GPU batch takes".
+static const char * gz_gpu_batch_limit_why(int64_t ff)
+{
+  return ff > (int64_t)GPU_DECODE_FRAME_MAX ? "past the 128 MiB a GPU batch takes"
+       : "past the 16 MiB a GPU batch takes without a seek table";
+}
+#endif
 #endif  // !_WIN32
 
 // `prebuilt_layout` (--tar creation only, may be null): a source walk the caller
@@ -47587,10 +47713,10 @@ struct StatsSink {
 // at 16-17, 1.28 at 18-22 and 0.2 at 4-15, plus 1.77 / 0.5 GiB of shared scratch
 // (MEASURED, gzlv_device_bytes).
 static std::atomic<int> g_lv_level{0};
-// What the GPU parse's writer did with this pass's frames (-v): written from the
-// cards' parse, or compressed on the CPU instead (a frame under 64 KiB, or a
-// parse the writer refused) -- the observable that the cards parsed at all.
-static std::atomic<uint64_t> g_lv_frames_parsed{0}, g_lv_frames_cpu{0};
+// Who wrote this pass's GPU frames (-v): the cards; libzstd, from the cards' parse (a
+// frame of regular records); or the CPU from the input (a frame under 64 KiB, or a
+// parse libzstd refused) -- the observable that the cards did the work at all.
+static std::atomic<uint64_t> g_lv_frames_card{0}, g_lv_frames_parsed{0}, g_lv_frames_cpu{0};
 // The parse's batch ceiling: the frames of a batch are sorted and walked one after
 // another (each fills the card on its own), and only the segment parses run them
 // together.  MEASURED, one H100, 1 GiB of a tar of system files, parse seconds at
@@ -47831,20 +47957,17 @@ struct StreamCtx {
   void * d_in_base   = nullptr;   // input data (N * gpu_chunk bytes)
   void * d_out_base  = nullptr;   // compressed output (N * max_out_chunk bytes)
   void * d_temp      = nullptr;   // the encoder's workspace (gzenc_temp_bytes)
-  // A LEVEL ABOVE THE ENCODER'S (v0.19.4): the card parses and a pool writes the
-  // frames (gzlv.cu), in place of d_temp.  They go straight into the drain's
-  // buffers (lv_bufs, lv_host_ready), and to the card only for what reads them
-  // there -- --gds-only's pack and the GPU verify -- through lv_pinned.
+  // A LEVEL ABOVE THE ENCODER'S (v0.19.4): the card parses and writes the frames
+  // (gzlv.cu; the writing since v0.19.11), in place of d_temp.  The few it leaves
+  // to libzstd go up to d_out_base through lv_pinned (gzlv_finish_batch).
   // lv_src_host: the batch's input is still in h2d_pinned_base (not staged), so
-  // the writer reads it there rather than copying it back from the card.
+  // that writer reads it there rather than copying it back from the card.
   gzlv_ctx *        lv = nullptr;
   size_t            lv_tile = 0;      // the parse's tile, 0 the whole frame (gz_lv_next_tile)
   char *            lv_pinned = nullptr;
-  std::vector<FrameBuf> lv_bufs;
-  bool              lv_host_ready = false;
   bool              lv_src_host = false;
-  // The batch's write runs on the writer pool from its launch on (gzlv_finish_post),
-  // so a device's batches write at once; the drain waits here for its batch's.
+  // The batch's finish runs on the writer pool from its launch on (gzlv_finish_post);
+  // the drain waits here for its batch's.
   struct LvSync { std::mutex m; std::condition_variable cv; bool busy = false; std::exception_ptr err; };
   std::shared_ptr<LvSync> lv_sync;
 
@@ -48706,8 +48829,6 @@ static void free_stream_buffers_only(StreamCtx & C, const Options & opt)
   if (C.d_temp) { cudaFree(C.d_temp); }
   if (C.lv) { gzlv_destroy(C.lv); C.lv = nullptr; }
   if (C.lv_pinned) { cudaFreeHost(C.lv_pinned); C.lv_pinned = nullptr; }
-  C.lv_bufs.clear();
-  C.lv_host_ready = false;
   if (C.d_in_ptrs) { cudaFree(C.d_in_ptrs); }
   if (C.d_out_ptrs) { cudaFree(C.d_out_ptrs); }
   if (C.d_in_sizes) { cudaFree(C.d_in_sizes); }
@@ -48932,11 +49053,19 @@ static void gpu_verify_check(StreamCtx & C, const Options & opt)
   checkCuda(cudaMemcpyAsync(&v_mism, C.d_verify_mismatch, sizeof(int), cudaMemcpyDeviceToHost, C.stream),
             "cudaMemcpyAsync(D2H verify mismatch)");
   checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(D2H verify)");
-  for (size_t i = 0; i < C.filled; ++i)
-    if (C.h_verify_stats[i] != GZDEC_OK)
+  for (size_t i = 0; i < C.filled; ++i) {
+    if (C.h_verify_stats[i] != GZDEC_OK) {
+      int64_t expected = -1;
+      g_verify_failed_seq.compare_exchange_strong(expected, (int64_t)C.batch[i].seq);
+      g_verify_failed.store(true, std::memory_order_relaxed);
       throw std::runtime_error("GPU verify: a frame failed to decompress (compressed output is corrupt)");
-  if (v_mism)
+    }
+  }
+  if (v_mism) {
+    // The device reports one mismatch flag for the batch, without a frame index.
+    g_verify_failed.store(true, std::memory_order_relaxed);
     throw std::runtime_error("GPU verify: decompressed output != input (the GPU corrupted the data)");
+  }
 
   // Passed — accumulate -v stats.  The verify ran comp_end..d2h_end on the stream.
   float v_ms = 0.0f;
@@ -49373,6 +49502,7 @@ static void gpu_enqueue_verify(StreamCtx & C, const Options & opt)
     C.verify_temp_bytes,
     (void * const *)C.d_verify_ptrs,       // decompressed output
     C.d_verify_stats,
+    C.gpu_chunk,
     C.stream), "GPU decoder (verify)");
   gzv_launch_compare(C.d_verify_base, C.d_in_base, C.d_verify_actual, C.d_in_sizes,
                      C.filled, C.gpu_chunk, C.d_verify_mismatch, C.stream);
@@ -49380,34 +49510,31 @@ static void gpu_enqueue_verify(StreamCtx & C, const Options & opt)
   cudaEventRecord(C.ev_d2h_end, C.stream);   // mark end of verify (for -v timing)
 }
 
-// THE FRAME WRITERS OF A gzlv LEVEL (v0.19.4).  The card's parse leaves each frame
-// as sequences; libzstd writes them into a frame (ZSTD_compressSequences at the
-// level asked for), ~2.5 core-seconds a GB -- about 40 ms a 16 MiB frame, against
-// the card's 6-35 ms of parse per frame.  So a device's drain cannot write its
-// batches alone: it hands the frames to this pool and writes alongside it.  One
-// pool for the process, every device's drain sharing it, started at the first
-// gzlv batch and sized to the CPUs the run may use; never torn down (its threads
-// sleep on a condition variable, and a process exit takes them).
+// THE HOST'S SIDE OF A gzlv BATCH (v0.19.4).  A thread waits for each batch in flight,
+// then writes the frames the card left to the host (GZLV_FRAME_HOST) with libzstd, from
+// the card's parse: ~2.5 core-seconds a GB, about 40 ms a 16 MiB frame, so a device's
+// drain cannot write a batch of them alone.  One pool for the process, every device's
+// drain sharing it, at most a thread a CPU the run may use; never torn down (its
+// threads sleep on a condition variable, and a process exit takes them).
+//
+// THREADS AS THE WORK ASKS, AND NO MORE WOKEN (v0.19.11).  Until the cards wrote their
+// own frames every batch had work for the whole pool, so it started whole and each job
+// woke all of it.  Now most batches need one thread, to wait.  So a job starts a thread
+// only when none is idle, and wakes as many as it has parts.  MEASURED, 128 CPUs, one
+// H100, --gpu-only -6, before / after: 9.2 GB, 39,000 / 16,000 context switches; 1.8 GB
+// with every frame written here (GZSTD_DEBUG_LV_HOST), 13.1 / 8.6 s of CPU time and
+// 28,000 / 7,600 switches, the same wall clock and bytes.
 class GzlvWriters {
 public:
-  explicit GzlvWriters(int n) {
-    for (int i = 0; i < n; ++i) {
-      std::thread t;
-      if (!gz_try_thread(t, [this] { loop(); })) break;   // fewer threads: the callers write more
-      t.detach();
-      ++threads_;
-    }
-  }
+  explicit GzlvWriters(int n) : max_(n) {}
   // The caller claims its own indices, so a pool full of posted jobs can still
   // run their frame writes. If a write throws, wait for the other writes before
   // rethrowing: they can still be using the caller's buffers.
   void run(size_t n, std::function<void(size_t)> fn) {
     if (n == 0) return;
-    if (n == 1 || threads_ == 0) {
-      for (size_t i = 0; i < n; ++i) fn(i);
-      return;
-    }
-    auto job = enqueue(n, std::move(fn));
+    if (n == 1) { fn(0); return; }
+    auto job = std::make_shared<Job>(std::move(fn), n);
+    enqueue(job, n - 1);
     work(*job);
     std::unique_lock<std::mutex> lk(job->m);
     job->cv.wait(lk, [&] { return job->done == job->n; });
@@ -49416,11 +49543,12 @@ public:
   // fn() once, on a pool thread, without waiting -- or here, with no pool thread
   // to run it.  fn must not throw.
   void post(std::function<void()> fn) {
-    if (threads_ == 0) { fn(); return; }
-    enqueue(1, [f = std::move(fn)](size_t) { f(); });
+    auto job = std::make_shared<Job>([f = std::move(fn)](size_t) { f(); }, 1);
+    if (!enqueue(job, 1)) work(*job);
   }
 private:
   struct Job {
+    Job(std::function<void(size_t)> f, size_t count) : fn(std::move(f)), n(count) {}
     std::function<void(size_t)> fn;
     size_t n = 0;
     std::atomic<size_t> next{0};
@@ -49429,15 +49557,25 @@ private:
     size_t done = 0;             // under m
     std::exception_ptr err;      // under m
   };
-  std::shared_ptr<Job> enqueue(size_t n, std::function<void(size_t)> fn) {
-    auto job = std::make_shared<Job>();
-    job->fn = std::move(fn); job->n = n;
-    {
-      std::lock_guard<std::mutex> lk(m_);
-      q_.push_back(job);
+  // Queue the job for up to `parts` threads: idle ones first, then new ones.  Every
+  // awake thread empties the queue before it idles, so with none idle and none to add
+  // the job still runs.  False where the pool has no thread at all.
+  bool enqueue(const std::shared_ptr<Job> & job, size_t parts) {
+    std::lock_guard<std::mutex> lk(m_);
+    q_.push_back(job);
+    const size_t wake = std::min(parts, idle_);
+    idle_ -= wake;               // theirs from here: a second job cannot count on them too
+    wake_ += wake;
+    for (size_t i = 0; i < wake; ++i) cv_.notify_one();
+    for (size_t grow = parts - wake; grow && threads_ < max_; --grow) {
+      std::thread t;
+      if (!gz_try_thread(t, [this] { loop(); })) break;   // fewer threads: the callers write more
+      t.detach();
+      ++threads_;
     }
-    cv_.notify_all();
-    return job;
+    if (threads_ > 0) return true;
+    q_.pop_back();               // nobody would ever take it off: the caller does it all
+    return false;
   }
   static void work(Job & j) {
     for (size_t i; (i = j.next.fetch_add(1)) < j.n;) {
@@ -49450,22 +49588,27 @@ private:
     }
   }
   void loop() {
+    std::unique_lock<std::mutex> lk(m_);
     for (;;) {
-      std::shared_ptr<Job> j;
-      {
-        std::unique_lock<std::mutex> lk(m_);
-        // the first job with an index left; jobs whose indices are all claimed
-        // leave the queue (their callers, or the threads on them, finish them)
-        cv_.wait(lk, [&] {
-          while (!q_.empty() && q_.front()->next.load() >= q_.front()->n) q_.pop_front();
-          return !q_.empty();
-        });
-        j = q_.front();
+      // Jobs whose indices are all claimed leave the queue: their callers, or the
+      // threads on them, finish them.
+      while (!q_.empty() && q_.front()->next.load() >= q_.front()->n) q_.pop_front();
+      if (!q_.empty()) {
+        const std::shared_ptr<Job> j = q_.front();
+        lk.unlock();
+        work(*j);
+        lk.lock();
+        continue;
       }
-      work(*j);
+      ++idle_;
+      cv_.wait(lk, [&] { return wake_ > 0; });
+      --wake_;                   // enqueue took it off idle_
     }
   }
-  int threads_ = 0;
+  const int max_;
+  int threads_ = 0;              // under m_, as everything below
+  size_t idle_ = 0;              // waiting, and not yet asked to wake
+  size_t wake_ = 0;              // asked to wake, not yet awake
   std::mutex m_;
   std::condition_variable cv_;
   std::deque<std::shared_ptr<Job>> q_;
@@ -49491,92 +49634,76 @@ static bool gpu_segment_checksum(const Options & opt)
   return !g_no_check && (!opt.sliding_window || opt.verify);
 }
 
-// A gzlv batch's frames, written (a posted job on the writer pool, from the batch's
-// launch on: gzlv_finish_post): the sequences and the frames come back from the card
-// once its parse ends, the pool writes each frame into its host slot, and the
-// drain gets their sizes and statuses from the host. The frames go up into
-// d_out_base for the peer-to-peer pack or GPU verify. If the CPU fallback also
-// fails to write a frame, its nonzero status fails the batch in the drain.
-static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & writers, bool to_device)
+// GZSTD_DEBUG_LV_HOST=1: every frame of a gzlv level is written by libzstd on the host,
+// as all were before v0.19.11 and a few still are (GZLV_FRAME_HOST): the suite's way to
+// that writer on any input.
+static bool gz_debug_lv_host()
 {
-  checkCuda(static_cast<cudaError_t>(C.lv_src_host
-                ? gzlv_fetch_host(C.lv, C.stream, C.h2d_pinned_base, C.h_io_slot_bytes)
-                : gzlv_fetch(C.lv, C.stream)),
-            "gzlv_fetch (the GPU parse's readback)");
-  const size_t slot = C.max_out_chunk;
-  const size_t trailer = gpu_segment_checksum(opt) ? 4 : 0;
-  // THE FRAMES STAY ON THE HOST unless something reads them on the card (v0.19.4):
-  // written there, sent up and read straight back down, they crossed the bus
-  // twice for nothing.
-  C.lv_host_ready = false;
-  if (!to_device) {
-    // Acquire serially before writing in parallel. The drain waits for this
-    // job and uses these buffers directly.
-    C.lv_bufs.resize(C.filled);
-    for (size_t i = 0; i < C.filled; ++i)
-      C.lv_bufs[i] = C.acquire_out_buf(std::max<size_t>(2, C.per_stream_batch) * 2, nullptr);
-    writers.run(C.filled, [&C, slot, trailer](size_t i) {
+  static const bool on = [] {
+    const char * e = std::getenv("GZSTD_DEBUG_LV_HOST");
+    return e && *e && std::strcmp(e, "0") != 0;
+  }();
+  return on;
+}
+
+// What is left of a gzlv batch once the card has parsed and written it (a posted job on
+// the writer pool, from the batch's launch on: gzlv_finish_post): the sizes and statuses
+// come back, and a frame the card left to the host (GZLV_FRAME_HOST: under 64 KiB, or
+// regular records) is written there by libzstd, from the card's parse, and sent up to its
+// place in d_out_base.  So the drain finds every frame on the card, whoever wrote it, as
+// gzenc's.  If the CPU fallback also fails to write a frame, its nonzero status fails the
+// batch in the drain.
+static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & writers)
+{
+  checkCuda(cudaMemcpyAsync(C.h_stats.data(), C.d_stats, sizeof(int) * C.filled, cudaMemcpyDeviceToHost, C.stream),
+            "cudaMemcpyAsync(D2H gzlv statuses)");
+  checkCuda(cudaMemcpyAsync(C.h_comp_sizes.data(), C.d_comp_sizes, sizeof(size_t) * C.filled, cudaMemcpyDeviceToHost, C.stream),
+            "cudaMemcpyAsync(D2H gzlv sizes)");
+  checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(gzlv frames)");
+  std::vector<size_t> host;
+  for (size_t i = 0; i < C.filled; ++i)
+    if (C.h_stats[i] == GZLV_FRAME_HOST) host.push_back(i);
+  g_lv_frames_card.fetch_add(C.filled - host.size(), std::memory_order_relaxed);
+  if (!host.empty()) {
+    checkCuda(static_cast<cudaError_t>(C.lv_src_host
+                  ? gzlv_fetch_host(C.lv, C.stream, C.h2d_pinned_base, C.h_io_slot_bytes)
+                  : gzlv_fetch(C.lv, C.stream)),
+              "gzlv_fetch (the GPU parse's readback)");
+    // To the card from pinned memory: a pageable source makes each copy a synchronous
+    // bounce through the driver's buffer.
+    const size_t slot = C.max_out_chunk;
+    if (!C.lv_pinned)
+      checkCuda(cudaHostAlloc(reinterpret_cast<void **>(&C.lv_pinned), C.per_stream_batch * slot,
+                              cudaHostAllocPortable),
+                "cudaHostAlloc(gzlv frames)");
+    writers.run(host.size(), [&C, &host, slot](size_t k) {
+      const size_t i = host[k];
       if (!tl_cctx_owner.p) tl_cctx_owner.p = ZSTD_createCCtx();
-      // Written into a scratch and copied to a buffer of its own size: a buffer of
-      // the frame bound would hold 16 MiB for every 5 MiB frame in flight.
-      static thread_local FrameVec scratch;
-      if (scratch.size() < slot) scratch.resize(slot);
       int how = 2;
       const size_t r = tl_cctx_owner.p
-          ? gzlv_write_frame(C.lv, i, scratch.data(), slot, tl_cctx_owner.p, 0, &how) : 0;
+          ? gzlv_write_frame(C.lv, i, C.lv_pinned + i * slot, slot, tl_cctx_owner.p, 0, &how) : 0;
       if (r) (how == 0 ? g_lv_frames_parsed : g_lv_frames_cpu).fetch_add(1, std::memory_order_relaxed);
-      if (r) {
-        FrameVec & b = *C.lv_bufs[i];
-        // The drain's sizing: frame + checksum trailer, a pooled buffer grows by an eighth.
-        const size_t size = r + trailer;
-        if (b.capacity() < size) b.reserve(std::min(slot + trailer, size + size / 8));
-        b.resize(size);
-        std::memcpy(b.data(), scratch.data(), r);
-      }
       C.h_comp_sizes[i] = r;
       C.h_stats[i] = r ? 0 : 1;
     });
-    C.lv_host_ready = true;
-    return;
-  }
-  // To the card, from pinned memory: a pageable source makes each copy a
-  // synchronous bounce through the driver's buffer.
-  char * host = C.lv_pinned;
-  if (!host) {
-    checkCuda(cudaHostAlloc(reinterpret_cast<void **>(&C.lv_pinned), C.per_stream_batch * slot,
-                            cudaHostAllocPortable),
-              "cudaHostAlloc(gzlv frames)");
-    host = C.lv_pinned;
-  }
-  writers.run(C.filled, [&C, host, slot](size_t i) {
-    if (!tl_cctx_owner.p) tl_cctx_owner.p = ZSTD_createCCtx();
-    int how = 2;
-    const size_t r = tl_cctx_owner.p
-        ? gzlv_write_frame(C.lv, i, host + i * slot, slot, tl_cctx_owner.p, 0, &how) : 0;
-    if (r) (how == 0 ? g_lv_frames_parsed : g_lv_frames_cpu).fetch_add(1, std::memory_order_relaxed);
-    C.h_comp_sizes[i] = r;
-    C.h_stats[i] = r ? 0 : 1;
-  });
-  for (size_t i = 0; i < C.filled; ++i)
-    if (C.h_comp_sizes[i])
-      checkCuda(cudaMemcpyAsync(static_cast<char*>(C.d_out_base) + i * C.max_out_chunk, host + i * slot,
-                                C.h_comp_sizes[i], cudaMemcpyHostToDevice, C.stream), "cudaMemcpyAsync(H2D gzlv frame)");
-  if (opt.verify && C.d_verify_base) {
+    for (size_t i : host)
+      if (C.h_comp_sizes[i])
+        checkCuda(cudaMemcpyAsync(static_cast<char*>(C.d_out_base) + i * slot, C.lv_pinned + i * slot,
+                                  C.h_comp_sizes[i], cudaMemcpyHostToDevice, C.stream), "cudaMemcpyAsync(H2D gzlv frame)");
     checkCuda(cudaMemcpyAsync(C.d_comp_sizes, C.h_comp_sizes.data(), sizeof(size_t) * C.filled,
                               cudaMemcpyHostToDevice, C.stream), "cudaMemcpyAsync(H2D gzlv sizes)");
-    gpu_enqueue_verify(C, opt);
   }
+  if (opt.verify && C.d_verify_base) gpu_enqueue_verify(C, opt);
 }
 
-// Post a launched gzlv batch's write to the pool: it waits for the parse, so every
-// batch in flight on a device writes at once, where the device's one drain thread
-// wrote them one batch at a time (MEASURED: a card that parses 4 GB/s at -6 drained
-// 0.64).  The drain waits for it (gzlv_finish_wait); the stream's teardown too.
+// Post a launched gzlv batch's finish to the pool: it waits for the card, so where the
+// host has frames to write every batch in flight on a device writes at once, not the
+// device's one drain thread one batch at a time (MEASURED, when the host wrote them all:
+// a card that parses 4 GB/s at -6 drained 0.64).  The drain waits for it
+// (gzlv_finish_wait); the stream's teardown too.
 static void gzlv_finish_post(StreamCtx & C, int device_id, const Options & opt)
 {
   GzlvWriters & writers = gzlv_writers(opt);
-  const bool to_device = g_gds_cout_active.load(std::memory_order_relaxed)
-                         || (opt.verify && C.d_verify_base);
   const auto sync = C.lv_sync;
   {
     std::lock_guard<std::mutex> lk(sync->m);
@@ -49592,11 +49719,11 @@ static void gzlv_finish_post(StreamCtx & C, int device_id, const Options & opt)
     sync->cv.notify_all();
   };
   try {
-    writers.post([&C, device_id, &opt, &writers, to_device, complete]() noexcept {
+    writers.post([&C, device_id, &opt, &writers, complete]() noexcept {
       std::exception_ptr err;
       try {
         checkCuda(cudaSetDevice(device_id), "cudaSetDevice(gzlv write)");
-        gzlv_finish_batch(C, opt, writers, to_device);
+        gzlv_finish_batch(C, opt, writers);
       } catch (...) {
         err = std::current_exception();
       }
@@ -49655,16 +49782,20 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
   // H2D, kernel and D2H measured as three SERIAL stages summing to 98 ms/batch
   // instead of overlapping, and why --gpu-streams=2 bought nothing: a second
   // context cannot overlap anything through a device-wide barrier.
-  // The gzlv writers already supplied sizes and statuses on the host. A GDS
-  // pack with no GPU verify still needs to wait for the frame uploads.
-  const bool lv_host = C.lv && C.lv_host_ready;
+  // A gzlv batch's finish job already read its sizes and statuses back, and can
+  // have sent frames up since: the stream ends with those.
   if (!C.lv) {
     checkCuda(cudaMemcpyAsync(C.h_stats.data(), C.d_stats, sizeof(int)*C.filled, cudaMemcpyDeviceToHost, C.stream), "cudaMemcpyAsync(D2H statuses)");
     checkCuda(cudaMemcpyAsync(C.h_comp_sizes.data(), C.d_comp_sizes, sizeof(size_t)*C.filled, cudaMemcpyDeviceToHost, C.stream), "cudaMemcpyAsync(D2H comp_sizes)");
     checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(D2H meta)");
-  } else if (!lv_host && (!opt.verify || !C.d_verify_base)) {
+  } else {
     checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(gzlv frame uploads)");
   }
+  // Encoder failure is a GPU fault. Only verify a batch the encoder supplied.
+  for (size_t i = 0; i < C.filled; ++i)
+    if (C.h_stats[i] != 0)
+      throw std::runtime_error("the GPU encoder failed frame " + std::to_string(C.batch[i].seq)
+                               + " (status " + std::to_string(C.h_stats[i]) + ")");
   gpu_verify_check(C, opt);
   if (tr) ns_meta = now_ns() - t_a;
   // Measure per-phase timing from CUDA events
@@ -49691,14 +49822,6 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
     ++C.stats.batches;
     C.stats.chunks   += C.filled;
   };
-  // Statuses are already on the host, so check them ALL before issuing a copy.
-  // Throwing from inside the readback window below would unwind with a transfer
-  // still in flight into a frame buffer the unwind is about to release.
-  for (size_t i=0;i<C.filled;++i)
-    if (C.h_stats[i] != 0)
-      throw std::runtime_error("the GPU encoder failed frame " + std::to_string(C.batch[i].seq)
-                               + " (status " + std::to_string(C.h_stats[i]) + ")");
-
   // ---- PURE PEER-TO-PEER OUTPUT: pack in VRAM, write VRAM -> NVMe ----------
   // No D2H, no host buffer, no ResultStore, no writer thread.  Frames are
   // appended to the device pack buffer, stamped there by gzp_finalize_kernel,
@@ -49753,9 +49876,6 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
     // before any of it is packed (gzx_segment_kernel; OneFrameJoin::segment is the
     // host's twin).  Only the range it reports is copied.
     if (g_one_frame && C.filled) {
-      if (C.lv)                            // gzlv's sizes come from its writers, on the host
-        checkCuda(cudaMemcpyAsync(C.d_comp_sizes, C.h_comp_sizes.data(), sizeof(size_t) * C.filled,
-                                  cudaMemcpyHostToDevice, P.pack_stream), "segment sizes H2D");
       gzx_launch_segment(C.d_out_ptrs, C.d_comp_sizes, (int)C.filled, g_one_frame->window,
                          C.h_segments, P.pack_stream);
       checkCuda(cudaGetLastError(), "gzx_segment launch");
@@ -49855,10 +49975,6 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
   try {
     for (size_t i=0;i<C.filled;++i) {
       const size_t csz = C.h_comp_sizes[i]; out_sum += csz; in_sum += C.h_in_sizes[i];
-      if (lv_host) {                       // written in place, sized frame + trailer
-        C.drain_bufs[i] = std::move(C.lv_bufs[i]);
-        continue;
-      }
       if (tr) t_a = now_ns();
       auto h_out = C.acquire_out_buf(std::max<size_t>(2, C.per_stream_batch) * 2, bp);
       if (tr) ns_acq += now_ns() - t_a;
@@ -49901,8 +50017,7 @@ static void gpu_drain_batch(StreamCtx & C, int device_id, int slot_index,
       C.drain_bufs[i] = std::move(h_out);
     }
     if (tr) t_a = now_ns();
-    if (!lv_host)
-      checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(D2H frames)");
+    checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(D2H frames)");
     if (tr) ns_copy += now_ns() - t_a;
   } catch (...) {
     // Close the window before unwinding, whatever went wrong: no transfer may
@@ -50708,7 +50823,7 @@ static void gpu_worker(
           cudaError_t st = cudaEventSynchronize(C->ev_done);
           wd_sync(slot_index, (int)C->stats.stream_index, (int)st);
           checkCuda(st, "cudaEventSynchronize(batch done)");
-          if (C->lv) gzlv_finish_wait(*C);   // a gzlv level: its frames, written
+          if (C->lv) gzlv_finish_wait(*C);   // a gzlv level: the host's frames, written
           gpu_drain_batch(*C, device_id, slot_index, opt, results, devstats,
                           sched, tune, bp);
           wd_idle(slot_index, (int)C->stats.stream_index);
@@ -51500,11 +51615,18 @@ static void gpu_worker(
         // launch just overwrites d_out_base.  So surrender the reserve and go
         // again before letting the throw abort the output and rebuild on CPU.
         auto launch_compress = [&]() -> cudaError_t {
-          // A gzlv level: the card parses the batch here, and the drain writes its
-          // frames into d_out_base (gzlv_finish_batch) before the readback.
-          if (C.lv)
-            return static_cast<cudaError_t>(gzlv_parse_async(
-              C.lv, C.d_in_base, C.gpu_chunk, C.h_in_sizes.data(), C.filled, C.stream));
+          // A gzlv level: the card parses the batch and writes its frames; the ones it
+          // leaves to the host follow in the batch's finish (gzlv_finish_batch).
+          if (C.lv) {
+            const int e = gzlv_parse_async(C.lv, C.d_in_base, C.gpu_chunk, C.h_in_sizes.data(), C.filled, C.stream);
+            if (e || gz_debug_lv_host()) {
+              for (size_t i = 0; i < C.filled; ++i) C.h_stats[i] = GZLV_FRAME_HOST;
+              return e ? static_cast<cudaError_t>(e)
+                       : cudaMemcpyAsync(C.d_stats, C.h_stats.data(), sizeof(int) * C.filled, cudaMemcpyHostToDevice, C.stream);
+            }
+            return static_cast<cudaError_t>(gzlv_encode_async(C.lv, C.d_out_base, C.max_out_chunk,
+                                                              C.d_comp_sizes, C.d_stats, C.stream));
+          }
           return static_cast<cudaError_t>(gzenc_compress_async(
             (const void * const *)C.d_in_ptrs,
             (const size_t *)C.d_in_sizes,
@@ -51531,7 +51653,7 @@ static void gpu_worker(
           if (C.lv) checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(gzlv retry)");
           cst = launch_compress();             // (the encoder takes its launch error off the thread)
         }
-        checkCuda(cst, C.lv ? "gzlv_parse_async (the GPU parse's launch)"
+        checkCuda(cst, C.lv ? "gzlv (the GPU encoder's launch)"
                             : "gzenc_compress_async (the GPU encoder's launch)");
         // --gds-only: the checksum kernel has been running on ck_stream since
         // the input was staged.  Join it now that the compressor is enqueued:
@@ -51548,14 +51670,14 @@ static void gpu_worker(
         // The GPU is disk-bound here, so this rides its idle compute.  Any decode
         // failure or byte mismatch throws → the gpu_worker catch aborts and the
         // driver rebuilds CPU-only (same response as a hard GPU fault).
-        // A gzlv batch has no frames yet: its drain enqueues this once they exist.
+        // A gzlv batch can have frames for the host to write: its finish enqueues this.
         if (!C.lv) gpu_enqueue_verify(C, opt);
         // ---- 5) Hand the batch to the drain thread ----
         // ev_done is ordered after everything this batch enqueued (H2D,
         // kernel, verify chain); the drain thread parks on it and takes
         // over readback + delivery from here.
         checkCuda(cudaEventRecord(C.ev_done, C.stream), "cudaEventRecord(done)");
-        if (C.lv) gzlv_finish_post(C, device_id, opt);   // its write starts with the parse
+        if (C.lv) gzlv_finish_post(C, device_id, opt);
         wd_phase(slot_index, WatchPhase::Submit);
         wd_submit(slot_index, (int)C.stats.stream_index,
                   C.batch.front().seq, C.batch.back().seq, C.filled);
@@ -52541,7 +52663,7 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
     // !backend_user_set mirrors apply_backend_defaults: the size gate only ever
     // moves a DEFAULT.  An explicit --hybrid (or --cpu-share/--gpu-batch/
     // --gpu-streams, which imply one) must not be silently downgraded here.
-    // From -16, the gate's own question (gz_lv_size_call).
+    // Above -3, the gate's own question (gz_lv_size_call).
     const GzLvSizeCall lv_size = bound && !opt.backend_user_set
                                ? gz_lv_size_call(opt, pre_layout.total_size) : GzLvSizeCall{};
     if (bound && !opt.backend_user_set && lv_size.gated)
@@ -52683,19 +52805,20 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
   }
 
   // THE GPUS COMPRESS AT THE LEVEL ASKED FOR (v0.19.4).  Above the encoder's own
-  // (-3), the cards parse each frame and libzstd writes it at that level (gzlv.cu):
+  // (-3), gzlv.cu's parses at that level, written on the cards since v0.19.11:
   // a ratio at or above the CPU's at 4-18 and within 0.3% at 19-22 (measured,
   // 16 MiB frames). At -3 and below gzenc takes the signed level directly.
   // Only a higher level with an old libzstd falls back to gzenc level 3.
   // Set before any worker starts: every stream sizes and builds its context from it.
   g_lv_level.store(opt.level > GZENC_MAX_LEVEL && gzlv_level_supported(opt.level) ? opt.level : 0,
                    std::memory_order_relaxed);
+  g_lv_frames_card.store(0, std::memory_order_relaxed);
   g_lv_frames_parsed.store(0, std::memory_order_relaxed);
   g_lv_frames_cpu.store(0, std::memory_order_relaxed);
   if (opt.verbosity >= V_VERBOSE && opt.level_user_set) {
     if (g_lv_level.load(std::memory_order_relaxed))
       vlog(V_VERBOSE, opt, "[GPU] the GPUs compress at level " + std::to_string(opt.level)
-           + ": the cards parse each frame, libzstd writes it\n");
+           + ": the cards parse each frame and write it\n");
     else if (opt.level > GZENC_MAX_LEVEL)
       vlog(V_VERBOSE, opt, "note: this libzstd is older than 1.5.0, so the GPUs compress at "
            "a fixed level 3; CPU frames honor level " + std::to_string(opt.level) + "\n");
@@ -53361,13 +53484,13 @@ gds_cout_declined:
       vlog(V_VERBOSE, opt, os.str() + "\n");
     }
     cpu_pool.reserve((size_t)cpu_threads);
-    // -16 and up: the CPU gate (HybridSched::arm_lv_gate).  Its priors: one core's
+    // From GZ_LV_GATE_LEVEL up: the CPU gate (HybridSched::arm_lv_gate).  Its priors: one core's
     // rate at each level (MEASURED, zstd -T1, a 16 MiB frame of a /usr tar: MiB/s),
     // a card's rate at the level (gz_lv_card_gbs), and the cards up after cuInit's
     // ~0.9 s + ~0.3 s a device and a first context.  Only the adaptive hybrid that
     // brings its GPUs up behind the CPU pool: a fixed share is the user's split.
     const int lv = g_lv_level.load(std::memory_order_relaxed);
-    if (defer_detect && lv >= 16 && lv <= 22 && tick_thr.joinable()) {
+    if (defer_detect && lv >= GZ_LV_GATE_LEVEL && lv <= 22 && tick_thr.joinable()) {
       const double cpu_frame_s = double(host_chunk) / (gz_lv_core_mibs(lv) * 1048576.0);
       const bool device_limit = opt.gpu_devices > 0 || ::getenv("CUDA_VISIBLE_DEVICES");
       // With no selection, device_count is the throttle's eight-card allowance.
@@ -53480,7 +53603,7 @@ gds_cout_declined:
   GzGpuCallWatch * const bw = bringup_watch.get();
   const std::shared_ptr<const Options> bopt = std::make_shared<const Options>(opt);
   auto gpu_bringup = [&]() {
-    // The CPU gate at -16 and up holds while this decides (HybridSched::arm_lv_gate):
+    // The CPU gate, where armed, holds while this decides (HybridSched::arm_lv_gate):
     // on every way out it says so, after the workers it spawned are counted.
     struct LvBringupDone {
       HybridSched * s;
@@ -53585,20 +53708,42 @@ gds_cout_declined:
 #endif
       // -2 = the reader has not settled its path (the suite's virtual clock waits for
       // it; nothing else does); -1 = legacy, `why` says why.
-      auto hprice_for_run = [&](std::string & why, bool & as_measured) -> double {
-        as_measured = false;
+      // From -4 to the gate's first level, no record means the level's own price, not
+      // the legacy one, whatever the output: what binds the output is asked apart.
+      const auto no_record = [&](std::string & why) -> GzPrice {
+        if (opt.level <= GZENC_MAX_LEVEL || opt.level >= GZ_LV_GATE_LEVEL
+            || !gzlv_level_supported(opt.level)) return GzPrice{};
+        const bool limit = opt.gpu_devices > 0 || ::getenv("CUDA_VISIBLE_DEVICES");
+        const int cards = std::max(1, limit ? device_count : gz_precuda_gpu_count());
+        why += "; -" + std::to_string(opt.level) + "'s own, " + std::to_string(cards) + " GPU"
+             + (cards == 1 ? "" : "s") + " beside " + std::to_string(cpu_threads) + " CPU workers";
+        GzPrice g{ gz_lv_engage_price(opt, cpu_threads, cards), GzPriceKind::Level };
+        if (m && cpu_threads > 0) {
+          g.frames = double(total_in) / double(host_chunk);
+          g.workers = cpu_threads;
+          g.done = [m, host_chunk] {
+            return double(m->cpu_pool_in_bytes.load(std::memory_order_relaxed)) / double(host_chunk);
+          };
+        }
+        return g;
+      };
+      auto hprice_for_run = [&](std::string & why) -> GzPrice {
         const char * rd = opt.tar_mode ? "tar" : g_hprice_reader.load(std::memory_order_relaxed);
-        if (!rd) { why = "no calibrated price yet: the reader has not settled its path"; return -2.0; }
+        if (!rd) {
+          why = "no calibrated price yet: the reader has not settled its path";
+          GzPrice own = no_record(why);
+          return own.sec > 0.0 ? own : GzPrice{ -2.0 };
+        }
         const std::string key = hprice_key(rd, cpu_threads, hprice_device_bound(opt), host_chunk, opt);
         {
           std::lock_guard<std::mutex> lk(g_hprice_key_mx);
           g_hprice_key = key;
         }
-        if (!hp_skip.empty()) { why = hp_skip + " (key " + key + ")"; return -1.0; }
+        if (!hp_skip.empty()) { why = hp_skip + " (key " + key + ")"; return no_record(why); }
         const auto it = hp_recs.find(key);
         if (it == hp_recs.end()) {
           why = "no calibrated price for " + key + ": " + (hp_none.empty() ? "none measured" : hp_none);
-          return -1.0;
+          return no_record(why);
         }
         const HpriceRec & r = it->second;
         bool null_sink = false;
@@ -53607,16 +53752,24 @@ gds_cout_declined:
           null_sink = out && ::fstat(::fileno(out), &st) == 0 && S_ISCHR(st.st_mode)
                    && ::stat("/dev/null", &nd) == 0 && S_ISCHR(nd.st_mode) && st.st_rdev == nd.st_rdev;
         }
+        // What a run without a record would use: a null-sink price below it does not
+        // hold for another output.
+        std::string own_why;
+        GzPrice own = no_record(own_why);
+        const double base = own.sec > 0.0 ? own.sec : GPU_INIT_GUARD_SEC;
+        char low[128] = "";
+        if (!null_sink && r.price < base)
+          std::snprintf(low, sizeof low, "; this run writes elsewhere, so %s %.1f s (a lower price "
+                        "applies to /dev/null only)", own.sec > 0.0 ? "the level's own" : "the legacy", base);
         char b[400];
         std::snprintf(b, sizeof b, "%s, measured to /dev/null at R %.2f s (saved %+.2f s) and %.2f s "
                                    "(%+.2f s), bringup %.2f s: %s%s", key.c_str(), r.r_early, r.s_early,
                       r.r_late, r.s_late, r.b, r.how.c_str(),
-                      !null_sink && r.price < GPU_INIT_GUARD_SEC
-                        ? "; this run writes elsewhere, so the legacy 4.0 s (a lower price applies to /dev/null only)"
-                        : "");
+                      low);
         why = b;
-        as_measured = null_sink;
-        return null_sink ? r.price : std::max(r.price, GPU_INIT_GUARD_SEC);
+        if (null_sink) return GzPrice{ r.price, GzPriceKind::AsMeasured };
+        if (r.price < base) return own.sec > 0.0 ? own : GzPrice{ base };
+        return GzPrice{ r.price };
       };
       // A PIPE BEHIND THE CPU GATE WAITS FOR ITS FIRST FRAME (v0.19.4).  The gate
       // starts the cards at once, so a pipe that ends inside a frame paid their start
@@ -55122,13 +55275,15 @@ gds_cout_declined:
   }
 
   if (g_lv_level.load(std::memory_order_relaxed) && opt.verbosity >= V_VERBOSE) {
+    const uint64_t card = g_lv_frames_card.load(std::memory_order_relaxed);
     const uint64_t parsed = g_lv_frames_parsed.load(std::memory_order_relaxed);
     const uint64_t cpu = g_lv_frames_cpu.load(std::memory_order_relaxed);
-    if (parsed + cpu)
+    if (card + parsed + cpu)
       vlog(V_VERBOSE, opt, "[GPU] level " + std::to_string(opt.level) + ": "
-           + std::to_string(parsed) + " of " + std::to_string(parsed + cpu)
-           + " GPU frames written from the cards' parse, " + std::to_string(cpu)
-           + " compressed on the CPU instead (under 64 KiB, or a parse the writer refused)\n");
+           + std::to_string(card) + " of " + std::to_string(card + parsed + cpu)
+           + " GPU frames written on the cards, " + std::to_string(parsed)
+           + " by libzstd from the cards' parse (regular records), " + std::to_string(cpu)
+           + " compressed on the CPU instead (under 64 KiB, or a parse refused)\n");
   }
 
   perf_mark(PerfCounters::HM_END);
@@ -56030,12 +56185,13 @@ static void gpu_decomp_worker(
         if (!empty_out) empty_out = std::make_shared<FrameVec>();
         return empty_out;
       }
+      // Not a registered slot this frame would outgrow (an archive of mixed sizes).
       for (auto & b : out_pool)
-        if (b.use_count() == 1) return b;
+        if (b.use_count() == 1 && (b->capacity() >= actual || !gz_is_pinned_slot(b))) return b;
       // A new buffer is a registered slot while the process cap allows (see
       // gz_pinned_out_slot): the D2H then runs at the page-locked rate.
       FrameBuf nb;
-      if (!h_decomp_pinned) nb = gz_pinned_out_slot();
+      if (!h_decomp_pinned) nb = gz_pinned_out_slot(actual);
       if (!nb) nb = std::make_shared<FrameVec>();
       if (out_pool.size() < cap) {
         out_pool.push_back(std::move(nb));
@@ -57456,11 +57612,6 @@ static void gpu_decomp_worker(
             delivery_committed = true;
           } else {
             size_t out_pool_cap = std::max<size_t>(2, C.alloc_batch) * 2;
-            // All output vectors can hold a GPU frame without growing a
-            // registered slot, including when a staging slab is in use.
-            if (actual > GZ_PINNED_SLOT_BYTES)
-              throw std::runtime_error("GPU decompress: frame of " + std::to_string(actual)
-                                       + " bytes exceeds the GPU decoder's 16 MiB");
             auto h_out = C.acquire_out_buf(out_pool_cap, actual);
             const void * d_src = static_cast<char*>(C.d_decomp_buf) + i * C.alloc_decomp;
             if (actual == 0) {
@@ -59036,6 +59187,7 @@ static void gpu_decomp_worker(
             C.temp_bytes,
             (void * const *)C.d_decomp_ptrs,
             C.d_statuses,
+            max_decomp,
             C.stream), "GPU decoder");
 
         cudaEventRecord(C.ev_end, C.stream);
@@ -59356,8 +59508,15 @@ struct GdsPrepared {
   bool strict = false;         // zstd data that must be read peer-to-peer, or refused
   int  fd = -1;                // O_DIRECT, registered as file
   GdsFile file;
-  void drop(int verbosity) {
-    if (file.valid() && !gz_gds_close_bounded(file, verbosity)) fd = -1;   // kept open
+  void drop(int verbosity) noexcept {
+    try {
+      if (file.valid() && !gz_gds_close_bounded(file, verbosity)) fd = -1;   // kept open
+    } catch (...) {
+      // Deregistration could not be set up. Keep the descriptor with the handle
+      // until process teardown, as when the deregistration is given up on.
+      file.abandon();
+      fd = -1;
+    }
     if (fd >= 0) ::close(fd);
     fd = -1; strict = false;
   }
@@ -59374,13 +59533,19 @@ static void gds_input_preflight(FILE * in, const Options & opt)
   if (strict) {
     const off_t at = ::lseek(fd, 0, SEEK_CUR);
     if (at < 0) gds_only_refuse_input(opt, "it is a pipe, which cannot be read by offset");
-    auto header = [&](off_t off, unsigned char * h) {
-      ssize_t n;
-      do { n = ::pread(fd, h, ZSTD_FRAMEHEADERSIZE_MAX, off); } while (n < 0 && errno == EINTR);
-      return n < 0 ? (size_t)0 : (size_t)n;
+    auto header = [&](off_t off, unsigned char * h, size_t want) {
+      size_t got = 0;
+      while (got < want) {
+        const ssize_t n = ::pread(fd, h + got, want - got, off + (off_t)got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) die_io("--gds-only: cannot read a frame header: " + std::string(std::strerror(errno)));
+        if (n == 0) break;
+        got += (size_t)n;
+      }
+      return got;
     };
     unsigned char h[ZSTD_FRAMEHEADERSIZE_MAX];
-    size_t n = header(at, h);
+    size_t n = header(at, h, sizeof h);
     const uint32_t magic = n >= 4 ? rd_le32(h) : 0;
     const bool skippable = (magic & 0xFFFFFFF0u) == 0x184D2A50u;
     if (magic != 0xFD2FB528u && !skippable) return;
@@ -59392,25 +59557,34 @@ static void gds_input_preflight(FILE * in, const Options & opt)
         const unsigned long long fcs = ZSTD_getFrameContentSize(h, n);
         if (fcs == ZSTD_CONTENTSIZE_UNKNOWN)
           gds_only_refuse_input(opt, "its first frame does not declare a size");
-        if (fcs != ZSTD_CONTENTSIZE_ERROR && fcs > (unsigned long long)GPU_SUBCHUNK_MAX)
+        if (fcs != ZSTD_CONTENTSIZE_ERROR && fcs > (unsigned long long)GPU_DECODE_FRAME_MAX)
           gds_only_refuse_input(opt, "its first frame is " + std::to_string(fcs / ONE_MIB)
-                                     + " MiB, past the 16 MiB a GPU batch takes");
+                                     + " MiB, past the 128 MiB a GPU batch takes");
       }
       if (!table)
         gds_only_refuse_input(opt, "it has no usable seek table, so its frames cannot be located "
                                    "without reading them");
-      // The staged producer checks every frame.  It runs after the output is open,
-      // so where that costs the old output, its undeclared sizes are found here.
+      // The staged producer rechecks the headers after opening the output.
+      // With destructive overwrite, check them before that can cost the old file.
       const size_t frames = st.c_off.size() - 1;
-      for (size_t k = 0; k < frames; ++k)
-        if (st.u_off[k + 1] - st.u_off[k] > (uint64_t)GPU_SUBCHUNK_MAX)
-          gds_only_refuse_input(opt, "its frame " + std::to_string(k) + " is "
-                                     + std::to_string((st.u_off[k + 1] - st.u_off[k]) / ONE_MIB)
-                                     + " MiB, past the 16 MiB a GPU batch takes");
-      for (size_t k = 1; opt.unsafe_overwrite && k < frames; ++k) {
-        n = header((off_t)st.c_off[k], h);
-        if (ZSTD_getFrameContentSize(h, n) == ZSTD_CONTENTSIZE_UNKNOWN)
+      for (size_t k = 0; k < frames; ++k) {
+        const uint64_t dsz = st.u_off[k + 1] - st.u_off[k];
+        if (!opt.unsafe_overwrite && dsz <= GPU_DECODE_FRAME_MAX) continue;
+        const uint64_t off = st.c_off[k];
+        const uint64_t csz = st.c_off[k + 1] - off;
+        n = header((off_t)off, h, std::min<uint64_t>(sizeof h, csz));
+        if (!gz_stg_is_frame(h, n)) gds_table_defect(opt, gz_stg_no_frame_why(k, off));
+        gz_enforce_window_limit(h, n);
+        unsigned long long declared = 0;
+        const GzStgSize size = gz_stg_size(h, n, dsz, &declared);
+        if (size == GzStgSize::undeclared)
           gds_only_refuse_input(opt, "its frame " + std::to_string(k) + " does not declare a size");
+        if (size == GzStgSize::differs)
+          gds_table_defect(opt, gz_stg_size_why(k, dsz, declared));
+        if (dsz > GPU_DECODE_FRAME_MAX)
+          gds_only_refuse_input(opt, "its frame " + std::to_string(k) + " is "
+                                     + std::to_string(dsz / ONE_MIB)
+                                     + " MiB, past the 128 MiB a GPU batch takes");
       }
     }
   }
@@ -59423,10 +59597,10 @@ static void gds_input_preflight(FILE * in, const Options & opt)
   const int dfd = gz_reopen_input(fd, O_RDONLY | O_DIRECT);
   if (dfd < 0)
     gds_only_refuse_input(opt, std::string("it cannot be reopened with O_DIRECT: ") + std::strerror(errno));
+  g_gds_prepared.fd = dfd;
   if (!gz_gpu_only_init_step(opt, "registering the archive with cuFile", "setup", false,
                              [&] { return g_gds_prepared.file.open(dfd, &why); }))
     gds_only_refuse_input(opt, why.empty() ? std::string("cuFile will not register it") : why);
-  g_gds_prepared.fd = dfd;
   g_gds_prepared.strict = true;
 }
 
@@ -59545,8 +59719,17 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
 
   const uint64_t prod_t0 = now_ns();
   g_gds_meta_preads.store(0, std::memory_order_relaxed);
-  g_gds_table_rejected.store(false, std::memory_order_relaxed);
   size_t walked_frames = 0;        // frames that needed the block-header walk
+  // A FRAME NO GPU BATCH TAKES STANDS THE WHOLE RUN DOWN (v0.19.11), once the table
+  // is checked in full here, not in the workers.  Staged as a file region it went to
+  // the CPU rescue, which reads the whole compressed frame at once and refuses past an
+  // eighth of the memory there is: a 512 MiB frame under a 2 GiB limit ended in exit 3
+  // where the ordinary reader decodes it.
+  bool past_gpu_batch = false;
+  for (size_t k = 0; k < nframes && !past_gpu_batch; ++k)
+    past_gpu_batch = st.u_off[k + 1] - st.u_off[k] > (uint64_t)GPU_DECODE_FRAME_MAX;
+  const bool walk_all = opt.keep_going_requested || past_gpu_batch;
+  bool sizeless = false;           // a frame declared no size, and walk_all went on
   // BUILD FIRST, PUSH LAST.  Every demote below must leave the queue exactly as
   // it was found: the caller falls through to the ordinary producer, which
   // re-reads the archive from the start, so a half-filled queue would deliver
@@ -59599,7 +59782,8 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
   // reader before anything starts.  NOT under --keep-going, whose recovery needs
   // every defect found while demoting is still possible (below), and not on
   // --gds-only, whose frames never reach host memory.
-  const bool hdr_in_worker = opt.direct_stage && !opt.gds_only && !opt.keep_going_requested;
+  const bool hdr_in_worker = opt.direct_stage && !opt.gds_only && !opt.keep_going_requested
+                          && !past_gpu_batch;
   size_t hdr_deferred = 0;
   for (size_t k = 0; k < nframes; ++k) {
     const uint64_t off  = st.c_off[k];
@@ -59653,7 +59837,16 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
       // A frame that declares NOTHING cannot be checked -- that is a limit of the
       // archive, not evidence against it, so it still demotes quietly.  A frame
       // that declares a DIFFERENT size is the table contradicting the stream.
-      if (sz == GzStgSize::undeclared) return GDS_VERIFY_DEMOTE;
+      // Where standing down must know whether the table is right (walk_all), the
+      // rest of it is checked first: its checksums judge the ordinary read.
+      // The sizeless frame is not refused here, as a worker must (hdr_in_worker,
+      // too late to stand down): the archive may be intact, and the ordinary reader
+      // decodes it.  A false claim on that frame alone then goes unreported, as it
+      // does in a run that stages nothing.
+      if (sz == GzStgSize::undeclared) {
+        if (!walk_all) return GDS_VERIFY_DEMOTE;
+        sizeless = true;
+      }
       if (sz == GzStgSize::differs) {
         table_defect(gz_stg_size_why(k, dsz, fcs));
         return GDS_VERIFY_DEMOTE;
@@ -59702,10 +59895,9 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
     // ~1.7 million QD1 preads a checksumless archive paid here are gone.  What
     // stays is --keep-going's reason above: to find the lie while demoting to the
     // ordinary producer is still possible.
-    const bool must_walk    = opt.keep_going_requested;
-    if (must_walk) ++walked_frames;
+    if (walk_all) ++walked_frames;
     int extent_read_error = 0;
-    if (must_walk
+    if (walk_all
         && !gds_frame_extent_matches(fd, off, csz, hdr, (size_t)hgot, &extent_read_error)) {
       if (extent_read_error)
         die_io(gz_stage_name(opt) + ": cannot read frame block headers: "
@@ -59734,6 +59926,7 @@ static size_t gds_staged_frames_to_queue(FILE * in, TaskQueue & queue, Meter * m
 
     if (dsz > max_frame_decomp) max_frame_decomp = (size_t)dsz;
   }
+  if (past_gpu_batch || sizeless) return GDS_VERIFY_DEMOTE;
   const uint64_t meta_ns = now_ns() - prod_t0;   // metadata reads + checks only
   // Only now that nothing can demote: publish the totals and claim the path.
   if (m) {
@@ -59955,16 +60148,16 @@ static void decompress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m
   bool gpu_disabled_by_peek = false;  // oversize first frame → no GPU for this file
   std::vector<char> raw_data;  // populated by stream_frames_to_queue if it falls back
   int64_t first_frame_decomp = peek_first_frame_decomp_size(in);
-  if (first_frame_decomp > (int64_t)GPU_SUBCHUNK_MAX && device_count > 0) {
+  if (device_count > 0 && !gz_gpu_batch_takes(in, opt, first_frame_decomp)) {
     char sz[32]; human_bytes(double(first_frame_decomp), sz, sizeof(sz));
     // A warning where --gpu-only was asked for; a routing note (-v) otherwise.  It
-    // was V_NORMAL, shown under -q too, and every --ultra file has such frames: a
-    // plain `gzstd -q -d` of one printed three lines (v0.19.4, its suite cell).
+    // was V_NORMAL, shown under -q too: a plain `gzstd -q -d` of such a file printed
+    // three lines (v0.19.4, its suite cell).
     const int note_v = opt.gpu_only ? V_DEFAULT : V_VERBOSE;
     vlog(note_v, opt,
          std::string(opt.gpu_only ? "warning: " : "") + "first frame decompresses to " + sz
-         + " (GPU max: 16 MiB).\n"
-         "  This file was likely compressed with --ultra, --sliding-window or zstd.\n"
+         + ", " + gz_gpu_batch_limit_why(first_frame_decomp) + ".\n"
+         "  This file was likely compressed with --sliding-window, --chunk-size or zstd.\n"
          "  Falling back to CPU-only decompression.\n");
     if (opt.gpu_only)
       vlog(note_v, opt, "  (--gpu-only ignored for this file)\n");
@@ -60193,6 +60386,15 @@ static void decompress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m
     if (opt.to_stdout)
       die_usage("--gds-only decompress needs a real output file: GPUDirect Storage writes "
                 "by offset into a registered file handle, which a pipe cannot provide");
+    // A frame no GPU batch takes, by the table: only under --keep-going, since the
+    // preflight refuses it otherwise.  The staged reader checks the table and stands
+    // down by itself (past_gpu_batch), but this writer, once chosen, cannot.
+    if (g_input_geom_known.load(std::memory_order_relaxed) && decomp_frame > GPU_DECODE_FRAME_MAX) {
+      gds_only_refuse_input(opt, "a frame is past the 128 MiB a GPU batch takes");
+      vlog(V_NORMAL, opt, "warning: --gds-only cannot use peer-to-peer writes here: this archive's seek "
+                          "table reports a frame past 128 MiB; using the ordinary writer.\n");
+      goto gds_out_declined;
+    }
     // ALIGNMENT PREFLIGHT — decided here, before the output file is touched.
     //
     // Peer-to-peer writes are O_DIRECT: every frame must start on a 4 KiB
@@ -60818,10 +61020,9 @@ gds_out_declined:
   hp_skip = "no profile on this platform";
 #endif
   // -2 = the reader has not settled its path; -1 = legacy, `why` says why.
-  auto hprice_for_decode = [&](std::string & why, bool & as_measured) -> double {
-    as_measured = false;
+  auto hprice_for_decode = [&](std::string & why) -> GzPrice {
     const char * rd = g_hprice_reader.load(std::memory_order_acquire);
-    if (!rd) { why = "no calibrated price yet: the reader has not settled its path"; return -2.0; }
+    if (!rd) { why = "no calibrated price yet: the reader has not settled its path"; return GzPrice{ -2.0 }; }
     const bool test = opt.mode == Mode::TEST;
     const std::string key = hprice_key_decode(test ? 't' : 'd', rd,
         g_hprice_reader_n.load(std::memory_order_relaxed),
@@ -60832,11 +61033,11 @@ gds_out_declined:
       std::lock_guard<std::mutex> lk(g_hprice_key_mx);
       g_hprice_key = key;
     }
-    if (!hp_skip.empty()) { why = hp_skip + " (key " + key + ")"; return -1.0; }
+    if (!hp_skip.empty()) { why = hp_skip + " (key " + key + ")"; return GzPrice{}; }
     const auto it = hp_recs.find(key);
     if (it == hp_recs.end()) {
       why = "no calibrated price for " + key + ": " + (hp_none.empty() ? "none measured" : hp_none);
-      return -1.0;
+      return GzPrice{};
     }
     const HpriceRec & r = it->second;
     bool null_sink = test;
@@ -60854,14 +61055,14 @@ gds_out_declined:
                     ? "; this run writes elsewhere, so the legacy 4.0 s (a lower price applies to /dev/null only)"
                     : "");
     why = b;
-    as_measured = null_sink;
-    return null_sink ? r.price : std::max(r.price, GPU_INIT_GUARD_SEC);
+    if (null_sink) return GzPrice{ r.price, GzPriceKind::AsMeasured };
+    return GzPrice{ std::max(r.price, GPU_INIT_GUARD_SEC) };
   };
   // No loaded price means no lookup can succeed: a quiet run then keeps the legacy
   // sampler without building a key, locking its report slot or formatting a reason
   // (Codex review).  A calibration child still reports its key, and -vv still says
   // why a run missed, so a record can be planted under it.
-  std::function<double(std::string &, bool &)> decode_price;
+  std::function<GzPrice(std::string &)> decode_price;
   if (!hp_recs.empty() || hprice_child().mode || opt.verbosity >= V_DEBUG)
     decode_price = hprice_for_decode;
 
@@ -61639,6 +61840,10 @@ gds_out_declined:
              ? "warning: " + SF + " located frames from the archive's seek table, "
                "which this archive\n  gets wrong; the ordinary read path is used "
                "instead.\n"
+             : g_input_geom_known.load(std::memory_order_relaxed)
+               && g_input_max_frame.load(std::memory_order_relaxed) > GPU_DECODE_FRAME_MAX
+             ? "warning: " + SF + " cannot stage this archive: it has a frame past the 128 MiB "
+               "a GPU batch\n  takes; the ordinary read path is used instead.\n"
              : "warning: " + SF + " needs the archive's seek table to locate frames "
                "without reading them;\n  this archive has no usable table for staging, "
                "so the ordinary read path is used instead.\n");
@@ -64349,6 +64554,16 @@ static void calibrate_hprice(const Options & opt, const std::string & file, CalS
                              std::vector<std::pair<std::string, HpriceRec>> & out,
                              bool decode = false)
 {
+  // From GZ_LV_GATE_LEVEL up a compress has no price: its size decides, before any
+  // sampler runs (GPU_INIT_GUARD_SEC's table), so its children could report nothing.
+  const bool lv_own = !decode && opt.level > GZENC_MAX_LEVEL && gzlv_level_supported(opt.level);
+  if (lv_own && opt.level >= GZ_LV_GATE_LEVEL) {
+    scr.say("[CALIBRATE] hybrid price: none at -" + std::to_string(opt.level) + " -- from -"
+            + std::to_string(GZ_LV_GATE_LEVEL) + " up a hybrid compress starts its GPUs by its size\n");
+    return;
+  }
+  const std::string stays = lv_own ? "; -" + std::to_string(opt.level) + "'s own price stays\n"
+                                   : std::string("; the legacy 4.0 s stays\n");
   const bool hook = std::getenv("GZSTD_DEBUG_CALIBRATE_BYTES") != nullptr;
   int rounds = hook ? 1 : 3;
   if (const char * e = std::getenv("GZSTD_DEBUG_CALIBRATE_HPRICE_ROUNDS")) {
@@ -64536,7 +64751,7 @@ static void calibrate_hprice(const Options & opt, const std::string & file, CalS
     const std::string nm = cls.name;
     const std::string tag = std::string(what) + " (" + nm + ")";
     auto not_measured = [&](const std::string & why) {
-      scr.say("[CALIBRATE] " + tag + ": NOT MEASURED -- " + why + "; the legacy 4.0 s stays\n");
+      scr.say("[CALIBRATE] " + tag + ": NOT MEASURED -- " + why + stays);
     };
     Arm w0 = run_arm(cls, false, 0.0, tag + ": warm-up, declined");
     Arm w1 = run_arm(cls, true, 0.0, tag + ": warm-up, engaged");
@@ -64674,7 +64889,8 @@ static void calibrate_hprice(const Options & opt, const std::string & file, CalS
     }
     char p[400];
     std::snprintf(p, sizeof p, "[CALIBRATE] %s: start the GPUs above %.2f s of CPU work "
-                  "left (the legacy guard: 4.0 s) -- %s\n", tag.c_str(), f.price, f.how);
+                  "left (%s) -- %s\n", tag.c_str(), f.price,
+                  lv_own ? "in place of the level's own price" : "the legacy guard: 4.0 s", f.how);
     scr.say(p);
     scr.say(b);
     HpriceRec rec;
@@ -67999,13 +68215,12 @@ static int gzstd_main(int argc, char ** argv)
       peekable = m32 == 0xFD2FB528u || (m32 & 0xFFFFFFF0u) == 0x184D2A50u;
     }
     int64_t first_frame_decomp = peekable ? peek_first_frame_decomp_size(in) : -1;
-    // Under --gpu-only a first frame no GPU batch can take (over 16 MiB) streams
+    // Under --gpu-only a first frame no GPU batch can take (gz_gpu_batch_takes) streams
     // too: the stream decoder runs it on one card (GpuFrameStream, v0.19.9), where
     // the batch path would decode the whole file on the CPU, --gpu-only ignored.
     bool gpu_one_frame = false;
 #ifdef GZ_GPU_FRAME_STREAM
-    gpu_one_frame = opt.gpu_only
-                 && first_frame_decomp > (int64_t)GPU_SUBCHUNK_MAX;
+    gpu_one_frame = opt.gpu_only && !gz_gpu_batch_takes(in, opt, first_frame_decomp);
 #endif
     const bool needs_stream = needs_stream_decode(first_frame_decomp);
 #ifdef GZSTD_GPU
@@ -68015,11 +68230,11 @@ static int gzstd_main(int argc, char ** argv)
     // --keep-going asked for it; --direct-stage says so and the frame still decodes
     // on a card.  v0.19.9 did both silently.
     if (peekable && opt.region_staged()
-        && (needs_stream || first_frame_decomp > (int64_t)GPU_SUBCHUNK_MAX)) {
+        && (needs_stream || !gz_gpu_batch_takes(in, opt, first_frame_decomp))) {
       const std::string what = first_frame_decomp < 0
           ? std::string("its first frame does not declare a size")
           : "its first frame is " + std::to_string(first_frame_decomp / (int64_t)ONE_MIB)
-            + " MiB, past the 16 MiB a GPU batch takes";
+            + " MiB, " + gz_gpu_batch_limit_why(first_frame_decomp);
       if (!gds_archive_is_empty(in))
         vlog(gz_stage_notice_level(opt), opt, "warning: " + gz_stage_name(opt)
            + " cannot stage this archive: " + what + "; using the ordinary read path.\n");
@@ -70022,7 +70237,7 @@ static void apply_backend_defaults(Options & opt)
   // clock the CPU's own frames at the level asked for.  Since v0.19.4 the GPUs
   // compress at the level named (gzlv.cu), and the owner chose (2026-12-17) the
   // default -3 has, hybrid, which starts the GPUs only where they pay
-  // (gz_lv_size_call from -16): for -4 to -19 first, and the same day for --ultra
+  // (gz_lv_size_call, arm_lv_gate): for -4 to -19 first, and the same day for --ultra
   // -20 to -22, once the GPU parse took the level's own window as its frame
   // (v0.19.4 first kept --ultra here: its window outgrew a 16 MiB GPU frame, and
   // hybrid gave every frame to the cards, 5% larger).  MEASURED v0.19.4, 8-H100
@@ -70744,14 +70959,14 @@ static void apply_backend_defaults(Options & opt)
     }
   }
   // LEVELS 4-15 ON THE GPUS TAKE SIX STREAMS (v0.19.4): the cards parse them at
-  // 2-3 GB/s, and each frame takes the host ~40 ms to write (gzlv.cu), so a card
-  // needs ~10 frames writing at once to keep up -- and a stream holds a batch of 4
-  // (GZLV_BATCH_MAX).  At ~1.2 GiB of VRAM a stream.  MEASURED, 8-H100 server, a
-  // cached 4 GiB tar, --gpu-only, three rotated rounds, mean wall s, 4 / 6 streams:
-  // -6 one card 3.80 / 3.17, two 3.48 / 3.21; -9 one 3.83 / 3.33, two 3.35 / 3.46;
-  // -12 one 3.89 / 4.03 (one round 4.62), two 3.59 / 3.36.  Two streams, one card:
-  // -6 5.35.  (At 16-22 the parse is the cards' limit and two streams are as fast
-  // as four or faster: -16 on three cards 5.74 / 6.06, -19 on four 6.13 / 7.01.)
+  // 2-3 GB/s, and a frame the host writes takes it ~40 ms (gzlv.cu), so a card needs ~10
+  // such frames writing at once to keep up -- and a stream holds a batch of 4
+  // (GZLV_BATCH_MAX).  At ~1.2 GiB of VRAM a stream.  Then every frame was the host's;
+  // since v0.19.11 the cards write all but frames of regular records, and the six are for
+  // those.  MEASURED, 8-H100 server, --gpu-only -6, one card, 9.2 GB, wall s, 2 / 3 / 6
+  // streams: ordinary data the same within noise, regular records 8.1 / 7.4 / 4.3.
+  // (At 16-22 the parse is the cards' limit and two streams are as fast as four or
+  // faster: -16 on three cards 5.74 / 6.06, -19 on four 6.13 / 7.01.)
   // Set here, with the count every consumer sizes from (the watchdog's per-stream
   // slots, the throttle): a worker that took more than this wrote past the
   // watchdog's.  The one-GPU wide streams keep them all (gpu_worker's cut is for
@@ -71065,7 +71280,6 @@ static void apply_backend_defaults(Options & opt)
   // verdict — is the lever a future --adapt mode would steer this with.)
   opt.gpu_verify = false;
   std::string verify_auto_why = " [auto: PCIe Gen" + std::to_string(gen) + "]";
-  bool verify_demoted = false;   // GPU verify asked (or chosen), the frames too large for it
   if (opt.verify && opt.gpu_only && opt.mode == Mode::COMPRESS) {
     if      (opt.verify_engine == VERIFY_ENGINE_GPU) opt.gpu_verify = true;
     else if (opt.verify_engine == VERIFY_ENGINE_CPU) opt.gpu_verify = false;
@@ -71083,20 +71297,6 @@ static void apply_backend_defaults(Options & opt)
         verify_auto_why = " [auto: profile regime " + prior_dir.regime + "]";
       }
 #endif
-    }
-    // gzdec cannot verify a frame beyond its 16 MiB slot. Resolve that
-    // before probing a CUDA kernel the verify pool will never use.
-    const size_t frame = opt.chunk_user_set
-        ? std::min(opt.chunk_mib * ONE_MIB, gz_gpu_frame_cap(opt)) : gz_gpu_frame_cap(opt);
-    if (frame > GPU_SUBCHUNK_MAX && opt.verify_engine != VERIFY_ENGINE_CPU) {
-      opt.gpu_verify = false;
-      verify_demoted = true;
-      verify_auto_why = " [the GPU decoder takes 16 MiB frames at most; these are "
-                        + std::to_string(frame / ONE_MIB) + " MiB]";
-      if (opt.verify_engine == VERIFY_ENGINE_GPU)
-        vlog(V_ERROR, opt, "warning: --verify-engine=gpu: the GPU decoder takes 16 MiB frames at most, and -"
-             + std::to_string(opt.level) + "'s are " + std::to_string(frame / ONE_MIB)
-             + " MiB; using CPU verify\n");
     }
     // The byte-compare kernel (gpuverify.cu) only carries images for the
     // architectures this binary was built for, plus a JIT-able PTX fallback.
@@ -71132,8 +71332,7 @@ static void apply_backend_defaults(Options & opt)
       vlog(V_VERBOSE, opt, std::string("[VERIFY] engine: ")
            + (opt.gpu_verify ? "GPU (decompress + byte-compare in VRAM)"
                              : "CPU (background decompress-verify pool)")
-           + (opt.verify_engine == VERIFY_ENGINE_AUTO || verify_demoted
-                ? verify_auto_why : " [forced]") + "\n");
+           + (opt.verify_engine == VERIFY_ENGINE_AUTO ? verify_auto_why : " [forced]") + "\n");
   } else if (opt.verify && opt.verify_engine == VERIFY_ENGINE_GPU
              && opt.mode == Mode::COMPRESS) {
     // GPU verify only works in gpu-only mode (every frame goes through the GPU
@@ -71626,7 +71825,7 @@ static void apply_backend_defaults(Options & opt)
   }
   if (!opt.cpu_only) {
     const uint64_t one_batch = gpu_min_useful_bytes(opt);
-    // From -16, the gate's own question of the whole run (gz_lv_size_call).
+    // Above -3, the gate's own question of the whole run (gz_lv_size_call).
     const GzLvSizeCall lv_size = one_batch && all_known ? gz_lv_size_call(opt, known_work)
                                                         : GzLvSizeCall{};
     if (lv_size.gated)

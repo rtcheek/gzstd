@@ -1,11 +1,116 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.10
+**Covers:** v0.9.50 → v0.19.11
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
 - **Workstation 2 (from v0.18.36):** 61 GiB RAM, 16-core / 32-thread CPU, 1× NVIDIA RTX 5090 (32 GiB VRAM, PCIe Gen5), Gen4 NVMe ~5.9 GiB/s O_DIRECT read
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
+
+---
+
+## v0.19.11 — levels 4 to 22 written on the GPUs, and the last nvCOMP-era rules
+
+Through v0.19.10 the cards parsed a frame at -4 to -22 and libzstd wrote it on
+the host, entropy coding included: 4-5 core-seconds a GB, and under --gds-only
+the input copied back to the host for it.  Now the cards write the frame.
+
+- **The entropy stage is on the card, -4 to -22, in every mode** (gzlv_encode.h,
+  with gzenc's coder, moved to gzent.h).  It joins the parse's segments, cuts
+  blocks where zstd's pre-splitter does, resolves the repeat offsets and codes
+  the literals and sequences.  It uses no VRAM of its own.  Eight zstd
+  releases, 1.4.4 to 1.6.0, decode the frames (four inputs at nine levels and
+  shapes each).  MEASURED, one H100, a cached 4 GiB tar,
+  --gpu-only on 128 cores, v0.19.10 -> v0.19.11 (wall: median of 4 runs to -15,
+  one run at -16 and -19):
+
+  | level | wall, s | host CPU, s | size | --cpu-only's size |
+  |---|---|---|---|---|
+  | -4 | 3.26 -> 3.13 | 24.3 -> 8.2 | +0.006% | 5.3% larger |
+  | -6 | 3.34 -> 3.14 | 23.9 -> 8.1 | +0.017% | 2.8% larger |
+  | -9 | 3.51 -> 3.52 | 25.1 -> 8.3 | +0.016% | 1.7% larger |
+  | -12 | 4.17 -> 3.99 | 25.2 -> 8.7 | +0.018% | 1.6% larger |
+  | -15 | 4.53 -> 4.52 | 24.6 -> 8.2 | +0.018% | 1.3% larger |
+  | -16 | 8.89 -> 8.54 | 27.3 -> 8.7 | +0.014% | 0.4% larger |
+  | -19 | 12.46 -> 12.41 | 28.4 -> 9.0 | +0.047% | 0.3% smaller |
+
+  With 128 cores behind one card the old cost hardly showed in the wall clock.
+  With five such runs at once, a card each, on 9.2 GB (mean of 3) it does: -4
+  8.29 -> 6.23 s, -6 8.55 -> 6.66, -9 8.76 -> 7.27, -12 11.35 -> 9.58, -16
+  17.85 -> 14.56.  What is left of the host's time is reading, copying and
+  CUDA's start.
+- **Two kinds of frame are still finished on the host:** frames of fixed-size
+  records, where libzstd's writer tries several encodings of the cards' parse
+  and keeps the smallest, and frames under 64 KiB.  -v counts them.
+
+**The rules written for nvCOMP, measured again** (ROADMAP 52).  Changed, where
+they cost time (8-H100 server, a default compress, wall s, before -> after):
+
+- **Every level above -3 has its own start-up price.**  The hybrid's 4.0 s was
+  priced at -3 and kept runs on the CPUs that the cards finish in half the
+  time.  From -4 to -12 the price now comes from the level, the CPUs and the
+  cards, and the CPUs' pace is counted in frames, not in the bytes that end in
+  a 0.15 s window.  From -13 (it was -16) the cards start at once and the CPU
+  workers leave them the frames they would finish first.  -15, 1 GiB, 8 CPUs
+  15.4 -> 2.5; 4 GiB, 32 CPUs 7.7-8.4 -> 3.9-4.2; -12, 1 GiB, 8 CPUs 4.3 ->
+  2.5-2.6; -9, 4 CPUs 3.6 -> 2.4; -6, 4 GiB, 8 CPUs 4.7 -> 3.2.  No measured
+  case was slower beyond noise.  What it costs: at -13 to -15 data that packs
+  to almost nothing takes ~1.5 s where the CPUs took 0.2, as it already did
+  from -16.
+- **One GPU batch is no longer the least a compress above -3 starts a card
+  for.**  Below that size too, it asks whether the cards would finish first.
+- **A GPU batch decodes frames of up to 128 MiB** in an archive with a seek
+  table; it was 16.  gzstd's own --ultra archives have 32-128 MiB frames, and
+  --gpu-only decoded them one at a time on one card.  MEASURED, 16 GiB at -20,
+  one H100, 4 CPUs: --gpu-only 13.8 -> 2.4 s, the default 4.45 -> 2.56; -22
+  11.3 -> 3.2 and 4.74 -> 3.13.  --gds-only no longer refuses them, -d --tar
+  decodes them on the cards, and --verify of an --ultra compress runs on the
+  card.  An input with no seek table keeps the 16 MiB limit: stock zstd's
+  single frames stream through one card as before.
+- **Decoding small frames launches no empty rounds.**  Each batch ran the
+  rounds of kernels a 16 MiB frame needs: 19 for 1 MiB frames, 18 of them empty.
+  A batch of 1 MiB frames decodes 8-19% faster on the card.
+- **The host's writer threads start as the work asks**, where a thread per CPU
+  started and every batch woke them all.  Regular records, written there, cost
+  35% less CPU time for the same speed and bytes.
+
+Kept, with the measurement: the 4.0 s price at -3 and below (gzenc breaks even
+at 3.3-3.7 s); six streams at -4 to -15 (regular records take 8.1 s with two
+and 4.3 with six, other data ties); the planner's card counts; and almost-empty
+frames to the CPU on decode (sending them to the cards slowed a mixed archive
+by 15-25%: PCIe, not nvCOMP).
+
+- **Review fixes (Codex, gpt-6.2-sol at xhigh),** each reproduced first; v0.19.10
+  has all but the last too.  `-d --gds-only --overwrite` of an archive whose seek
+  table misstates a later frame's size exits 4 with the old output kept, where it
+  was lost.  `--gds-only --keep-going -d` of an archive with a frame too large for
+  a GPU batch decodes it the ordinary way, where it ended in exit 5.  A frame the
+  GPU verify rejects ends in exit 4 when the output is a pipe, as the CPU
+  verify's does, not 5, and the rebuild's message says so.  Where --keep-going
+  ignores a wrong seek table under --gds-only or --direct-stage, it ignores the
+  table's checksums too: one judged by another frame's ended in exit 4 with
+  nothing wrong in the data.  An archive with a frame no GPU batch takes goes to
+  the ordinary reader under --direct-stage, once its table is checked: such a
+  frame went to a rescue that refuses one past an eighth of memory (512 MiB under
+  a 2 GiB limit: exit 3).  Where every frame does fit, --direct-stage still ends in
+  exit 4, naming --keep-going, at a later frame that declares no size when the first
+  one does; with the larger limit that now includes first frames of 16-128 MiB,
+  which v0.19.10 did not stage.  And the decoder's new
+  round estimate no longer explodes when it is given the least workspace it
+  accepts, which gzstd itself never does.
+- `--calibrate FILE` at -13 and above says there is no start-up price to measure
+  there, since a run's size decides.  v0.19.10 ran its price pass from -16 too,
+  measured nothing and said the 4.0 s price stays.
+- Tests: two GPU cells are added (blocks that must be stored raw or as a run,
+  and the new prices), and the --ultra, size-rule and tar cells follow the new
+  limits.  MUTATION-TESTED: ten faults put into the new code each fail a cell;
+  an eleventh, the start-up price doubled, does not, since the cell can only
+  check the verdict against the figures the run prints.
+  The cell that checks NVML's ranking tries again when NVML gives no sample in
+  its 500 ms, and says so if it never does.  The cell that calibrates a hybrid
+  price does it at -12; at -15 there is no longer one.  Two --sliding-window
+  cells no longer fail on a zstd built without worker threads, which gzstd
+  rightly names.
 
 ---
 

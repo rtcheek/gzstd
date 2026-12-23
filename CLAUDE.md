@@ -11,7 +11,7 @@ cmake --build build -j$(nproc)
 ```
 
 Key CMake options:
-- `USE_GPU` (default: ON) — GPU backend: gzstd's own CUDA kernels (`gzenc.cu`, `gzdec.cu`, `gpuverify.cu`); auto-disables without the CUDA toolkit and nvcc. No nvCOMP since v0.19.0; the old name `USE_NVCOMP` still works, with a deprecation warning
+- `USE_GPU` (default: ON) — GPU backend: gzstd's own CUDA kernels (`gzenc.cu` to level 3, `gzlv.cu` 4-22, `gzdec.cu`, `gpuverify.cu`); auto-disables without the CUDA toolkit and nvcc. No nvCOMP since v0.19.0; the old name `USE_NVCOMP` still works, with a deprecation warning
 - `BUILD_STATIC` (default: OFF) — static linking for portable binaries
 
 To install the binary (nothing needs bundling beside it):
@@ -110,7 +110,7 @@ INPUT → [Reader] → [TaskQueue] → [CPU workers / GPU workers] → [ResultSt
 | Mode | Entry point | Workers |
 |------|-------------|---------|
 | CPU-only | `compress_cpu_mt` | N CPU threads, `ZSTD_compress2` per frame |
-| GPU | `compress_gpu` | batched GPU encoder (gzenc.cu) + optional CPU hybrid |
+| GPU | `compress_gpu` | batched GPU encoder (gzenc.cu; gzlv.cu from -4, which parses and writes the frames) + optional CPU hybrid |
 | Hybrid | same, `HybridSched` decides | adaptive CPU/GPU split per frame |
 
 ### Decompression paths

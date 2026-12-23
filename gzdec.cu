@@ -1,7 +1,7 @@
 // gzdec.cu -- gzstd's own batched GPU zstd decoder (v0.18.75), replacing nvCOMP's batched
 // decompressor on every GPU decode path.  Prototype D1 (gpu-zstd-encoder/decode): blocks entropy-decode
 // in parallel, and each frame's sequences execute across many CTAs in ordered 8 KiB pages.  Reads any
-// dictionary-free frame with a declared content size of at most 16 MiB; the caller verifies XXH64.
+// dictionary-free frame with a declared content size of at most 128 MiB (16 before v0.19.11); the caller verifies XXH64.
 
 // Batched, dictionary-free Zstandard decoder. See D1.md for the staging,
 // workspace bounds and verification procedure. No libzstd calls in this file.
@@ -20,7 +20,10 @@ namespace d1 {
 using u8 = uint8_t;
 using u32 = uint32_t;
 using u64 = uint64_t;
-constexpr u32 MaxFrame = 16u << 20, MaxBlock = 128u << 10;
+// 128 MiB: the largest frame gzstd's cards write (--ultra -22's window).  It was
+// 16 MiB, nvCOMP's cap, until v0.19.11, but nothing here needs that: a larger
+// frame takes more rounds, and its page directory 57 KiB more of workspace.
+constexpr u32 MaxFrame = 128u << 20, MaxBlock = 128u << 10;
 // Small batches can keep a whole typical frame's tuples and literals live.
 // Pool includes the frame directories. Never allocate on the submission path.
 constexpr u32 Slots = 1536, Arena = 16u << 20, Pool = 1280u << 20;
@@ -198,16 +201,30 @@ constexpr u32 MinArena = (MaxBlock / 3 + 1) * 8;
 HD constexpr u32 slotLimit(u32 arena) {
     return arena <= (5u << 20) ? 512 : arena <= (10u << 20) ? 1024 : Slots;
 }
-// If a byte-limited round stops early it used more than arena - MinArena.
-// A directory-limited round consumes slotLimit(arena) blocks.
-HD constexpr u32 rounds(u32 arena) {
-    u32 bytes = (MaxFrame / 3 + 1) * 8 + 7 * Slots;
-    u32 step = arena > MinArena ? arena - MinArena : 0;
+// The arena that holds a whole frame of `most` output bytes, in one round.
+HD constexpr u32 whole(u32 most) { return (most / 3 + 1) * 8 + 7 * Slots; }
+// The rounds to launch for a batch whose largest frame has `most` output bytes.
+// If a byte-limited round stops early it used more than arena - MinArena; a
+// directory-limited one consumed slotLimit(arena) blocks, counted as if they
+// averaged 4 KiB.  What is left after them (smaller blocks still, or a short
+// workspace) finish() decodes, so this bounds the work done in parallel and not
+// the result.  Until v0.19.11 every batch launched for 16 MiB frames: 19 rounds of
+// six kernels for a batch of 1 MiB frames, 18 of them empty.
+HD constexpr u32 rounds(u32 arena, u32 most) {
     constexpr u32 smallestFull = (Pool / 512 - sizeof(Frame)) & ~7u;
     static_assert(smallestFull > MinArena);
-    // Smaller workspaces come from short-output hints. Always retain the
-    // bounded single-block fallback if the caller supplies minimum scratch.
-    return arena >= smallestFull ? (bytes + step - 1) / step : 10;
+    // A short arena may pass MinArena by a few bytes only, and dividing by those would
+    // launch hundreds of thousands: 10 there, as before, and finish() does the rest.
+    u32 bytes = 1;
+    if (whole(most) > arena) {
+        if (arena < smallestFull) bytes = 10;
+        else {
+            u32 step = arena - MinArena;
+            bytes = (whole(most) + step - 1) / step;
+        }
+    }
+    u32 blocks = (most / 4096 + slotLimit(arena) - 1) / slotLimit(arena);
+    return bytes > blocks ? bytes : blocks;
 }
 // Stream: a streamed job's input ends after a whole block that is not the
 // frame's last; the next job continues the frame (v0.19.9).
@@ -1015,7 +1032,7 @@ extern "C" size_t gzdec_temp_bytes(size_t batch, size_t max_out_bytes, size_t to
     using namespace d1;
     if (!batch || batch > 512 || max_out_bytes > MaxFrame) return 0;
     (void)total_out_bytes; // static per-slot ownership, no cross-frame allocator
-    u32 bytes = (u32(max_out_bytes) / 3 + 1) * 8;
+    u32 bytes = whole(u32(max_out_bytes));
     bytes = bytes < MinArena ? MinArena : smaller(bytes, Arena);
     // The launcher aligns each frame's stride. Keep that rounding out of the
     // total bound so a partial batch can always reuse a full batch's workspace.
@@ -1037,7 +1054,7 @@ extern "C" int gzdec_decompress_reference(const void *input, size_t bytes, void 
     f.status = header(f, (const u8 *)input, bytes, out, capacity);
     Entropy e;
     Links s;
-    for (u32 i = 0; i < rounds(arena) && !f.status && !f.last; ++i) {
+    for (u32 i = 0; i < rounds(arena, capacity > MaxFrame ? MaxFrame : u32(capacity)) && !f.status && !f.last; ++i) {
         f.status = scan(f, arena, slotLimit(arena));
         if (f.status) break;
         for (u32 j = 0; j < f.count; ++j) entropy(f.blocks[j], f.window, scratch(f), e);
@@ -1234,16 +1251,16 @@ int d1_nev, d1_timing;
 extern "C" cudaError_t gzdec_decompress_async(const void *const *in, const size_t *bytes,
                                              const size_t *caps, size_t *sizes, size_t batch,
                                              void *temp, size_t temp_bytes, void *const *out,
-                                             int *statuses, cudaStream_t stream) {
+                                             int *statuses, size_t max_out, cudaStream_t stream) {
     using namespace d1;
     if (!batch || batch > 512 || !in || !bytes || !caps || !sizes || !out ||
-        !statuses || !temp || (uintptr_t(temp) & 7)) return cudaErrorInvalidValue;
+        !statuses || !temp || (uintptr_t(temp) & 7) || max_out > MaxFrame) return cudaErrorInvalidValue;
     u32 frames = u32(batch), arena = available(temp_bytes, frames);
     if (!arena) return cudaErrorInvalidValue;
     Batch b{in, bytes, caps, out, sizes, statuses, (u8 *)temp, arena};
     cudaError_t err;
     u32 workers = smaller(32, (1024 + frames - 1) / frames);
-    for (u32 r = 0; r < rounds(arena); ++r) {
+    for (u32 r = 0; r < rounds(arena, u32(max_out)); ++r) {
         MARK(r, 'b');
         k_scan<<<frames, 32, 0, stream>>>(b, !r);
         if ((err = cudaGetLastError()) != cudaSuccess) return err;
@@ -1281,7 +1298,7 @@ extern "C" cudaError_t gzdec_decompress_async(const void *const *in, const size_
 namespace d1 {
 // ---- One frame of any length, streamed as consecutive jobs (v0.19.9) ----
 // A single-frame file (stock zstd, `tar --zstd`, gzstd --sliding-window) is one
-// long chain of blocks: the batched decoder's 16 MiB frames never see it.  Here
+// long chain of blocks, of any length: the batched decoder takes 128 MiB at most.  Here
 // the HOST walks the block headers and submits JOBS of whole blocks, in order.
 // A job is one round of the same stages on a frame SLOT; what carries from job
 // to job lives in Persist: the table owners (after each scan), the repeat

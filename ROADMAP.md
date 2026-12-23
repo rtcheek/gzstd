@@ -1370,6 +1370,7 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     GPUs write -3's frames, keeps a named level on the CPUs.  At 4-15 hybrid's
     own bringup sample decides, -3's rules; from -16 the size rule of a default compress asks the gate's
     question of the whole job (gz_lv_size_call), and a pipe waits for its first frame before it starts a card.
+    (v0.19.11: the gate from -13, and below it the sampler weighs the level's own price; 52(c), (d).)
     (b) **A first run learns slowly at high levels.**  A step's timings take about three frames' time (eight
     copies before, then each again and a new worker's), ~15 s a step at level 19, so a 90 s first run ended with
     its last step still timing, and the next run finished the climb.  Shorter copies (a slice of a frame) would
@@ -1410,6 +1411,11 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     batch.  A card parses ~3 GB/s at -6 (and delivers it, with six streams), 0.5 at -16, 0.38 at -19, 0.29
     at -22: from -16 the cards' kernels are the limit (per 100 MB, -19: match finding 105 ms, DP passes 38 and
     111).  Levels 1, 2 and --fast=N still run gzenc's one policy (-3's ratio) -- see (v): they are next.
+    **The cards write the frames too since v0.19.11** (gzlv_encode.h): the host's 4-5 core-seconds a GB of
+    entropy coding are gone at every level, for at most 0.05% in size (CHANGELOG).  **Still the host's: frames of
+    regular records** (GZLV_FRAME_HOST), ~14 core-seconds a GiB.  libzstd's writer there tries several encodings of
+    the parse and keeps the smallest; on the card that needs blocks cut at the records' boundaries, and each
+    candidate encoded.  It is what keeps --gds-only from being wholly off the CPUs on such data.
     **What is left:** (i) ~~the default~~ DONE v0.19.4: -4 to -19 hybrid, 50(a) above; its priors (one core's
     rate a level, a card's, a card's start) are this server's H100s -- per-host pricing, as --adapt's, is
     open, and a slower card (the fleet's 2080 Ti and 1080 Ti) makes the size rule start cards a small input
@@ -1474,22 +1480,30 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     question every compress site asks; the frame is --ultra's window on every GPU path.  Still 16 MiB:
     -20..-22 in --chunk-size frames below the window, -1..-19's frames (a larger frame would raise their ratio
     too: measured on the CPUs, -19 in 128 MiB frames with a 16 MiB window 271,283,682 bytes against 16 MiB
-    frames' ~276.4M on 768 MiB of a tar -- untried on the cards), the GPU decoder (f) and the GPU verify.
+    frames' ~276.4M on 768 MiB of a tar -- untried on the cards).  The GPU decoder and the GPU verify take 128 MiB
+    since v0.19.11 (f).
     Open: a 2080 Ti / 1080 Ti run of the tiled path (only simulated here, with 9.3 GiB of an H100 free: -22 one
     stream, 7.4 s for 768 MiB); intermediate tiles (24, 48 MiB); a slot sized to a smaller input (a 40 MiB
     input at -22 still sizes 128 MiB slots).
     (b) **The fixed level (GZ_GPU_LEVEL_EQUIV, "the encoder's one policy", 10 sites)**: 50(a) was its child,
     reversed in v0.19.4.
-    (c) **The start-up price (GPU_INIT_GUARD_SEC, the legacy 4.0 s, 17 sites)**: priced on -3, where a frame is
+    (c) ~~**The start-up price (GPU_INIT_GUARD_SEC, the legacy 4.0 s, 17 sites)**~~ **DONE v0.19.11**: from -4 to
+    -12 the sampler asks gz_lv_engage_price, and counts frames; from -13 the CPU gate, armed only from -16 before.
+    Kept at -3 and below, where gzenc breaks even at 3.3-3.7 s of CPU time left (a guard of 2.0 loses 0.4-0.9 s at
+    12-32 CPUs).  Open: data that packs to almost nothing pays the cards' start from -13 up (~1.5 s for 0.2), since
+    the gate starts them before a frame has been compressed.  The original: priced on -3, where a frame is
     cheap for a core; at -12 on 8 CPUs it keeps hybrid on the CPUs for 3.8 s where --gpu-only takes 1.74.  A
     calibrated price exists (--calibrate, 42a); a per-level one does not.
-    (d) **One GPU batch, 128 MiB (gpu_min_useful_bytes, 22 sites) and one CPU wave (gz_input_one_cpu_wave)**:
-    -3's break-evens; from -16 v0.19.4 replaced them with the gate's question (gz_lv_size_call), 4-15 not yet.
+    (d) ~~**One GPU batch, 128 MiB (gpu_min_useful_bytes, 22 sites) and one CPU wave (gz_input_one_cpu_wave)**~~
+    **DONE v0.19.11**: -3's break-evens; every level above it now asks the gate's question (gz_lv_size_call) below
+    one batch, and from -13 at any size.
     (e) **Trivially compressed frames to the CPU (17 sites)**: a PCIe copy-back argument from nvCOMP's output
-    path; re-measure with gzenc and gzlv, whose frames stay on the host.
-    (f) **Decode takes frames of 16 MiB or less to the GPUs (5 sites)**: nvCOMP's decode cap; gzdec's own
-    limit is not measured.  Every --ultra file now has larger frames (the cards' and the CPUs'), so its decode
-    and the GPU verify are the CPUs'.
+    path.  **MEASURED AND KEPT, v0.19.11**: without it a mixed archive decodes 15-25% slower to a file.  The cost
+    is PCIe's.
+    (f) ~~**Decode takes frames of 16 MiB or less to the GPUs (5 sites)**~~ **DONE v0.19.11**: nvCOMP's decode cap;
+    gzdec needed only a longer page directory and more rounds.  128 MiB (GPU_DECODE_FRAME_MAX) with a seek table,
+    16 without one, where a run cannot know its frames' sizes (an archive joined from several, `cat a.zst b.zst`,
+    still streams its large frames one at a time under --gpu-only).
     (g) ~~**Highly regular data from -16 (found 2026-12-17; the owner wants the WHY found)**~~ **FIXED
     v0.19.5**: the parse lost its repeat offsets at every 4 KiB segment, and a local price cannot prefer a
     long run of small repeated matches; the record warps now recover alternating pairs and repeated field
@@ -4066,6 +4080,11 @@ CPU advantage may compress into the noise.
   Explorer, so an Explorer-made archive is an adversarial fixture the suite must read. Add one.
 
 ## FUTURE: the GPU as a SEQUENCE PRODUCER, not as a codec
+
+**OVERTAKEN.**  v0.19.4 took this split (the cards' parse, ZSTD_compressSequences on the host), and v0.19.11 moved
+the entropy coding to the cards as well: with every block of a batch coded at once it takes 4-8 ms per 64 MiB on
+an H100, where the host took 4-5 core-seconds a GB.  The table below, which calls it sequential, is wrong for a
+batch of thousands of blocks.  Kept as the record of the argument.
 
 **The one GPU idea in this arc whose shape matches what the measurements say is expensive.** The section
 above ("is GPU compress worth another round?") asks for a measurement that contradicts its table before

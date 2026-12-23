@@ -3,12 +3,14 @@
 #include <cuda_runtime_api.h>
 
 // gzlv: gzstd's GPU encoder for the zstd levels gzenc (one fixed, -3-class policy) does
-// not run.  The card finds the matches and parses each frame; the host writes the frame
-// with libzstd's ZSTD_compressSequences at the level asked for, so its entropy stage is
-// stock zstd's.  See gzlv.cu's opening comment.
+// not run.  The card finds the matches, parses each frame and writes it, entropy coding
+// included (v0.19.11); a frame it does not write the host does, with libzstd's
+// ZSTD_compressSequences at the level asked for.  See gzlv.cu's opening comment.
 //
 // One context per CUDA stream.  Its life:
 //   gzlv_parse_async  enqueues one batch on the caller's stream (frames already in VRAM);
+//   gzlv_encode_async enqueues the frames' writing behind it, into the caller's VRAM.  Frames
+//                     it reports as the host's (GZLV_FRAME_HOST) need the next two steps:
 //   gzlv_fetch        after that stream completes: the sequences and the frames to the host
 //                     (gzlv_fetch_host: the sequences only, where the caller kept the frames);
 //   gzlv_write_frame  each frame on any thread (distinct frames in parallel), into host memory.
@@ -35,8 +37,8 @@ size_t gzlv_frame_max(int level);
 //
 // Device bytes per context, in addition to the caller's input and output.
 size_t gzlv_device_bytes(int level, size_t batch, size_t max_chunk);
-// Estimated pinned bytes including gzlv_fetch's lazy input copy, before
-// registration rounding or growth of the sequence buffer.
+// Estimated pinned bytes once gzlv_fetch has run (its input copy and sequence buffer are
+// allocated then), before registration rounding or growth of the sequence buffer.
 size_t gzlv_host_bytes(int level, size_t batch, size_t max_chunk);
 // The largest frame gzlv_write_frame writes for `bytes` of input (ZSTD_compressBound).
 size_t gzlv_frame_bound(size_t bytes);
@@ -58,6 +60,16 @@ void gzlv_destroy(gzlv_ctx * ctx);
 // The work runs after everything already on `stream`, and `stream` waits for it.
 int gzlv_parse_async(gzlv_ctx * ctx, const void * d_in_base, size_t in_stride,
                      const size_t * h_sizes, size_t nb, cudaStream_t stream);
+
+// Write the batch just parsed, right after gzlv_parse_async, on the same thread and stream:
+// frame i into d_out_base + i * out_stride (at least gzlv_frame_bound of its size), its size
+// into d_sizes[i] and 0 into d_status[i] -- a zstd frame with its content size and without
+// the checksum, as gzenc's.  GZLV_FRAME_HOST in d_status[i] instead: that frame is the
+// host's to write (one under 64 KiB, or of regular records), by gzlv_fetch and
+// gzlv_write_frame, which serve any frame of the batch until the next parse.
+#define GZLV_FRAME_HOST 2
+int gzlv_encode_async(gzlv_ctx * ctx, void * d_out_base, size_t out_stride, size_t * d_sizes,
+                      int * d_status, cudaStream_t stream);
 
 // Waits for `stream`, then copies the batch's sequences and its frames to the host.
 int gzlv_fetch(gzlv_ctx * ctx, cudaStream_t stream);

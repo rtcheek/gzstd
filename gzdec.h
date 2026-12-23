@@ -15,9 +15,9 @@ enum {
     GZDEC_UNSUPPORTED = 3
 };
 
-// One standard frame with a known size <= 16 MiB and no dictionary per entry.
+// One standard frame with a known size <= 128 MiB and no dictionary per entry.
 // The checksum, if present, is consumed but MUST be verified by the caller.
-// Returns zero for invalid batch (outside 1..512) or max_out_bytes > 16 MiB.
+// Returns zero for invalid batch (outside 1..512) or max_out_bytes > 128 MiB.
 size_t gzdec_temp_bytes(size_t batch, size_t max_out_bytes, size_t total_out_bytes);
 
 #if defined(__CUDACC__) || !defined(GZDEC_HOST_REFERENCE)
@@ -26,14 +26,17 @@ size_t gzdec_temp_bytes(size_t batch, size_t max_out_bytes, size_t total_out_byt
 // disjoint from inputs, including across concurrent submissions. No padding.
 // The return value covers submission only. On frame error, size is zero and
 // the contents within that frame's output capacity are unspecified.
+// max_out_bytes: the largest output in the batch, which sets how many rounds of
+// kernels are launched. Too small a value costs speed, never correctness.
 cudaError_t gzdec_decompress_async(const void *const *d_in_ptrs, const size_t *d_in_sizes,
                                    const size_t *d_out_caps, size_t *d_out_sizes, size_t batch,
                                    void *d_temp, size_t temp_bytes,
-                                   void *const *d_out_ptrs, int *d_statuses, cudaStream_t stream);
+                                   void *const *d_out_ptrs, int *d_statuses,
+                                   size_t max_out_bytes, cudaStream_t stream);
 #endif
 
 // ---- One frame of any length, streamed (v0.19.9) ----
-// For a frame the batched decoder cannot take: larger than 16 MiB, or with no
+// For a frame the batched decoder cannot take: larger than 128 MiB, or with no
 // declared size.  The caller parses the frame header (no dictionary, window at
 // most 128 MiB), walks the block headers, and submits the frame's blocks in
 // order as JOBS of whole blocks, numbered from 0 within the frame:
