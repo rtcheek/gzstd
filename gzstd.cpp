@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.15";
+static constexpr const char * GZSTD_VERSION = "0.19.16";
 //
 // Architecture overview:
 //
@@ -2816,7 +2816,8 @@ static constexpr int GZENC_MAX_LEVEL = 3;
 // The device planner, the hybrid's CPU gate (HybridSched::arm_lv_gate) and the sampler's
 // price (gz_lv_engage_price) read it.  Kept in v0.19.11, whose cards also write the
 // frames: at 1 and 4 GiB, -6 to -19, the counts it picks are still the fastest or within
-// noise of it.
+// noise of it.  And in v0.19.16, whose parser from -16 takes 17-42% longer: at 1 and 4 GiB,
+// -16, -19 and -22, on one to four H100s, the same.
 static inline double gz_lv_card_gbs(int level)
 {
   return level <= 15 ? 2.0 : level == 16 ? 0.5 : level == 17 ? 0.4
@@ -5923,8 +5924,8 @@ static void print_help_long()
 "     The smallest output at any level from -4 (v0.19.14): with\n"
 "     --sliding-window on the GPUs, each chunk copies from the whole\n"
 "     window before it, where half is the default.  MEASURED, 4 GiB of\n"
-"     system files, one H100: 0.2% smaller to -19 and 0.3% at -22, in 2\n"
-"     to 10% more time, and 17% at -22.  It changes nothing in ordinary\n"
+"     system files, one H100: 0.4% smaller at -16 and -19 and 0.2% at\n"
+"     -22, in the same time to 4%.  It changes nothing in ordinary\n"
 "     frames, which copy from nothing before them, nor in what the CPUs\n"
 "     write.  In zstd it only unlocks -20 to -22, which gzstd runs\n"
 "     without it.\n"
@@ -5934,16 +5935,18 @@ static void print_help_long()
 "     sets the level itself, and needs nothing beside it:\n"
 "       gzstd --max FILE            writes FILE.zst\n"
 "       tar c DIR | gzstd --max > DIR.tar.zst\n"
-"     THIS IS NOT zstd's --max (v0.19.15).  The GPUs find every match\n"
-"     within 128 MiB, and the CPUs parse them seven times over, each time\n"
-"     at the prices the last parse led to, keeping up to 32 ways to reach\n"
-"     each byte.  The output is one frame (or, with --tar, 128 MiB frames)\n"
+"     THIS IS NOT zstd's --max (v0.19.15).  The GPUs search for matches\n"
+"     up to 128 MiB back. The CPUs start from two sets of prices and\n"
+"     make twelve passes, keeping up to 32 ways to reach each byte.\n"
+"     The output is one frame (or, with --tar, 128 MiB frames)\n"
 "     that any zstd decodes with no option, in 128 MiB of memory.\n"
 "     MEASURED against `zstd --max` (1.6.0), 8 MiB of each: a tar of\n"
 "     system files 5% smaller, programs 3.6%, text 2.8%, JSON 2%, source\n"
-"     code the same.  512 MiB of system files, part of them compressed\n"
-"     already: 0.6% smaller, in 58 s on 128 cores and two H100s, where\n"
-"     zstd took 389 s.\n"
+"     code the same; numeric columns and records, 4 MiB of each, from\n"
+"     4.5% smaller to 0.3% larger; lists of random words 0.9% larger.\n"
+"     512 MiB of system files, part of them compressed already: 0.6%\n"
+"     smaller, in about a minute on 128 cores and two H100s, where zstd\n"
+"     took 389 s.\n"
 "     It takes about 1 GiB of memory a thread, half of what is free at\n"
 "     most.  Every GPU option gives the same bytes: a frame is always the\n"
 "     work of both, so --hybrid means nothing more here.\n"
@@ -5980,22 +5983,23 @@ static void print_help_long()
 "Hybrid starts the cards only where they pay; from -13, an input the\n"
 "CPUs would finish first (a few frames on many cores: -v gives both\n"
 "estimates) stays on the CPUs.\n"
-"Measured (v0.19.12) on 128 cores and 8 H100s, 4 GiB tar, --cpu-only /\n"
-"--gpu-only / --hybrid, s: -6 1.8-2.9 / 3.7-4.0 / 1.9-2.8 (the GPUs'\n"
+"Measured on 128 cores, 4 GiB tar, --cpu-only / --gpu-only / --hybrid,\n"
+"s: with 8 H100s (v0.19.12) -6 1.8-2.9 / 3.7-4.0 / 1.9-2.8 (the GPUs'\n"
 "output 4.1% smaller, smaller than the CPUs' -12); -12 3.5-4.0 /\n"
-"3.7-4.0 / 3.8-4.4 (1.5% smaller); -16 9.6-10.1 / 4.7-6.5 / 4.9-5.2\n"
-"(0.6% smaller); -19 17.5-17.8 / 5.9-6.6 / 5.5-6.4 (0.2% larger).\n"
+"3.7-4.0 / 3.8-4.4 (1.5% smaller); with four (v0.19.16) -16 10.1-10.4 /\n"
+"5.5-5.7 / 5.4-5.5 (1.4% smaller); -19 17.9-18.1 / 7.3-7.5 / 7.2-7.6\n"
+"(0.4% smaller); -22 75 / 9.7 / 9.4 (0.5% smaller).\n"
 "--hybrid stayed on the CPUs at -6 and -12, where they are as fast.\n"
 "About 1.5-2 s of each GPU run is CUDA's own start-up, which a larger\n"
 "input repays; --gpu-only starts only the cards the input repays (-v\n"
 "names them).  --ultra (-20 to -22) runs on the GPUs in the level's\n"
 "own window, frames of 32-128 MiB; a card that cannot hold a whole\n"
-"frame's matches parses it in tiles, the same bytes, slower.  At -22,\n"
-"the 4 GiB tar: --cpu-only 84 s, --hybrid on five cards 6.9-7.5 s and\n"
-"0.2% larger.  Highly regular data (counters, numeric columns) mostly\n"
-"comes out much smaller on the cards; some still comes out larger (a\n"
-"CSV of timestamps by 15-50%, 16-byte structs by 22% at -19), and\n"
-"--cpu-only keeps the CPUs' ratio.\n"
+"frame's matches parses it in tiles, the same bytes, slower.  Highly\n"
+"regular data (counters, numeric columns, timestamps) mostly comes out\n"
+"smaller on the cards, some of it by 60 to 85%.  Some comes out larger:\n"
+"a CSV of counters by 3-25%, 16-byte structs by 43% at -22, and at -15\n"
+"genes by 35% and lists of random words by 11%.  --cpu-only keeps the\n"
+"CPUs' ratio.\n"
 "\n"
 "HYBRID DECIDES FOR ITSELF WHETHER THE GPUS ARE WORTH STARTING.  The\n"
 "CPU workers start at once.  A background thread measures how fast\n"
@@ -23411,7 +23415,9 @@ namespace xxh {
 // frames, whose blocks decode the same after any other blocks: the encoder at -3
 // and below (gzenc's E10) starts every block's repeat offsets as unknown and never
 // codes one it has not set inside the block, and a frame's first block defines its
-// own entropy tables; gzlv's, from -4, do the same (gzlv_set_one_frame).  So
+// own entropy tables.  From -4, gzlv also writes joinable segments
+// (gzlv_set_one_frame).  The host writer for --max and --long can use the
+// initial repeat offsets in the opening segment.  So
 // the one frame is: one header, every frame's blocks in order (its
 // header and checksum dropped, the last-block bit cleared), and an empty last
 // block with the checksum of the whole input.  A libzstd frame is NOT such a
@@ -50137,7 +50143,7 @@ static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & 
       if (!tl_cctx_owner.p) tl_cctx_owner.p = ZSTD_createCCtx();
       int how = 2;
       const size_t r = tl_cctx_owner.p
-          ? gzlv_write_frame(C.lv, i, C.lv_pinned + i * slot, slot, tl_cctx_owner.p, 0, &how) : 0;
+          ? gzlv_write_frame(C.lv, i, C.lv_pinned + i * slot, slot, tl_cctx_owner.p, 0, C.batch[i].seq == 0, &how) : 0;
       if (r) (how == 0 ? g_lv_frames_parsed : g_lv_frames_cpu).fetch_add(1, std::memory_order_relaxed);
       if (r && how == 1 && opt.max_deep && C.h_in_sizes[i] >= (64u << 10))
         vlog(V_DEFAULT, opt, "gzstd: warning: --max: chunk " + std::to_string(C.batch[i].seq)
@@ -50154,7 +50160,8 @@ static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & 
       static thread_local std::unique_ptr<char[]> mine;
       static thread_local size_t room = 0;
       if (room < slot) { room = 0; mine.reset(new char[slot]); room = slot; }
-      const size_t r = tl_cctx_owner.p ? gzlv_write_long(C.lv, i, mine.get(), slot, tl_cctx_owner.p) : 0;
+      const size_t r = tl_cctx_owner.p ? gzlv_write_long(C.lv, i, mine.get(), slot, tl_cctx_owner.p,
+                                                         C.batch[i].seq == 0) : 0;
       if (!r || (!C.h_stats[i] && r >= C.h_comp_sizes[i])) return;
       std::memcpy(C.lv_pinned + i * slot, mine.get(), r);
       C.h_comp_sizes[i] = r;
@@ -53573,8 +53580,8 @@ static void compress_gpu(FILE * in, FILE * out, const Options & given, Meter * m
   std::unique_ptr<OneFrameChain> one_frame_chain;   // staged: the card's checksum, which the join reads
   std::unique_ptr<OneFrameHistory> one_frame_history;
   std::unique_ptr<OneFrameJoin> one_frame;
-  // From -4 gzlv writes each frame as a segment (gzlv_set_one_frame): libzstd codes
-  // nothing against the repeat offsets a frame starts with.
+  // From -4 gzlv writes joinable segments (gzlv_set_one_frame).  The host writer
+  // for --max and --long uses the frame's initial repeat offsets only at seq 0.
   struct OneFrameScope {
     std::unique_ptr<OneFrameJoin> & j;
     std::unique_ptr<StreamVerifier> & sv;
@@ -74542,8 +74549,8 @@ static Options parse_args(int argc, char ** argv)
   // backend named with it is refused below, with the GPU encoder's reason.
   //
   // SINCE v0.19.15 THAT IS --max --cpu-only, and --max alone is gzstd's own hardest effort
-  // (gzdeep.h): the GPUs find every match within 128 MiB, and the CPUs parse them over and
-  // over at the prices the parse itself leads to.  Under every GPU flag alike: one frame, or
+  // (gzdeep.h): the GPUs search for matches up to 128 MiB back, and the CPUs refine the
+  // parse from two sets of starting prices.  Under every GPU flag alike: one frame, or
   // --tar's indexed ones.  zstd's own parameters beside it (--zstd=, --long) are zstd's to
   // follow, on the CPU, as are its other features.
   if (opt.max_flag && opt.mode == Mode::COMPRESS) {

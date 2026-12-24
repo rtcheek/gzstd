@@ -92,7 +92,7 @@ CPU threads, from `--stats-json`) and flags one that did not run as its label as
 
 ## Architecture
 
-**Single-file monolith**: All ~18,800 lines live in `gzstd.cpp`. Read the architecture comment at the top of the file first.
+**Single-file monolith**: the host side is ~74,900 lines in `gzstd.cpp`; the GPU code is in `gzenc.cu`, `gzlv.cu`, `gzdec.cu` and `gpuverify.cu`. Read the architecture comment at the top of the file first.
 
 ### Data flow
 

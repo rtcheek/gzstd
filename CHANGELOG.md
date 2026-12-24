@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.15
+**Covers:** v0.9.50 → v0.19.16
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,53 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.16 — the GPUs' -16 to -22 are 1 to 3% smaller, and below the CPUs'
+
+- **A new parser on the cards for -16 to -22 (gzlv.cu, k_parse).**  The old one was zstd's
+  own optimal parser, ported: it keeps one way to reach each byte, the cheapest.  This one
+  keeps up to eight that differ in the three distances zstd repeats cheaply, which is what
+  made --max smaller in v0.19.15.  It holds one state at -16, two at -17 and -18, four at -19
+  to -21, eight at -22.
+  MEASURED, one H100, --gpu-only, 1.4 GiB of the parts of a system tar that compress, bytes,
+  and the best wall time of three:
+
+  | level | v0.19.15 | v0.19.16 | | s |
+  |---|---|---|---|---|
+  | -16 | 311,158,409 | 303,803,681 | -2.4% | 4.3 -> 5.0 |
+  | -17 | 298,599,761 | 288,504,673 | -3.4% | 6.1 -> 7.9 |
+  | -18 | 288,017,153 | 284,593,881 | -1.2% | 4.7 -> 5.6 |
+  | -19 | 287,447,929 | 282,614,393 | -1.7% | 5.4 -> 6.9 |
+  | -20 | 275,388,629 | 270,555,989 | -1.8% | 5.5 -> 7.5 |
+  | -21 | 268,567,257 | 263,901,053 | -1.7% | 8.9 -> 10.7 |
+  | -22 | 263,684,702 | 257,902,609 | -2.2% | 6.3 -> 8.9 |
+
+  (The cards differ in speed: compare within a row.)  A whole 4 GiB tar, 128 cores, four
+  H100s:
+
+  | level | --cpu-only | v0.19.15 --gpu-only | v0.19.16 --gpu-only |
+  |---|---|---|---|
+  | -16 | 2,205,363,275 in 10.1 s | 2,192,946,124 in 5.6 s | 2,173,780,752 in 5.5 s |
+  | -19 | 2,140,461,279 in 17.9 s | 2,144,310,669 in 6.4 s | 2,132,916,223 in 7.3 s |
+  | -22 | 2,055,593,947 in 74.8 s | 2,059,866,971 in 7.5 s | 2,046,082,600 in 9.7 s |
+
+  - **Its prices start from two places, and each 256 KiB keeps those its sample cost least at.**
+    Prices and parse settle on each other, not always on the best pair: from the bytes' own
+    frequencies, the high bytes of a counter are nearly free as literals, so no match pays, so matches stay
+    dear.  A sample, 1 KiB in 16, is parsed four times from those and five from literals at
+    eight bits.  At -19 against zstd's, 4 MiB of each: 32-bit random walks 15% larger before,
+    0.7% smaller now; telemetry records 3.6% and 0.4% larger; ISO timestamps 38% larger, 75%
+    smaller; 16-byte structs of counters 30% larger, 8% smaller.
+  - The search on 8-byte keys looks at more neighbours (128 at -16, 1024 at -19, 4096 at -22),
+    0.3% on files and 2% on lists of words; the one on 4-byte keys gained nothing from it.
+  - A card short of memory still writes the same bytes, in tiles.
+  - Still larger than the CPUs' at -19: a CSV of counters (25%), 32-byte index records (2%),
+    lists of random words (4%), and C++ source (0.5%).
+- **--max is smaller on numeric data (gzdeep.h).**  Two starts for its prices too.  And the piece
+  that opens the frame may use the repeat offsets every frame starts with; it had been written
+  like the later ones, which cannot know them.  Against zstd --max: floats in runs 8.5% larger
+  before, 0.2% smaller now; 32-bit random walks 5.9% larger, 1.9% smaller.  A file of 146 MiB
+  that opens on such data: 44,343,309 bytes before, 37,099,229 now.
 
 ## v0.19.15 — --max is gzstd's own, and --long runs on the GPUs
 

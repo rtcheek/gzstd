@@ -17,12 +17,13 @@ struct Cand { u32 off, len; };
 // them, in this block or the next.
 struct Seq { u32 ll, ml, off; };
 struct Lists { const u32 * at; const Cand * c; };   // position i's candidates: c[at[i]..at[i+1]), by length
-// How many states a position keeps, pass by pass.  The first passes, at one, settle the
-// prices; each wider one finds offsets worth repeating that the last let go.
-constexpr int PLAN[] = { 1, 1, 1, 8, 8, 16, 32 };
+// How many states a position keeps, pass by pass, after the starts' own at one, which settle
+// the prices; each wider one finds offsets worth repeating that the last let go.
+constexpr int PLAN[] = { 8, 8, 16, 32 };
 struct Params {
   const int * plan = PLAN;
   int passes = (int)(sizeof PLAN / sizeof *PLAN);
+  int starts = 4;                                // passes from each of the two starts
   double blend = 0.1;                            // of the tile's average block, in each block's prices
   int slack = 28;                                // bits past the best state's that another may cost
   u32 nice = 256;                                // past this length a match is taken whole
@@ -77,6 +78,12 @@ inline double entropy(const double * c, int n, i32 * out, double extraCap = 1e9)
   }
   return b;
 }
+inline void extra_bits(Prices & r)
+{
+  for (int k = 0; k < 36; ++k) r.ll[k] += LLbits[k] * BIT;
+  for (int k = 0; k < 53; ++k) r.ml[k] += MLbits[k] * BIT;
+  for (int k = 0; k < 32; ++k) r.of[k] += k * BIT;
+}
 inline double block_bits(const Stats & s, u32 bytes)
 {
   double lits = 0, ns = 0, ex = 0; int used = 0, codes = 0;
@@ -122,6 +129,7 @@ struct Work {
   std::vector<u32> cutSeq, bestCutSeq;
   std::vector<Prices> pr;
   std::vector<Stats> atoms; std::vector<u32> atomEnd, atomSeq;
+  Stats all;                                     // the tile's
 };
 
 // HOW IT PARSES
@@ -287,7 +295,7 @@ static double blocks(const u8 * s, u32 n, const Params & P, double blend, u32 at
   for (size_t j = A; j; j = from[j]) ends.push_back((u32)j);
   std::reverse(ends.begin(), ends.end());
   w.cut.clear(); w.cutSeq.clear(); w.pr.clear();
-  Stats all; all.zero();
+  Stats & all = w.all; all.zero();
   for (const Stats & t : w.atoms) all.add(t);
   size_t i = 0;
   for (u32 e : ends) {
@@ -296,41 +304,65 @@ static double blocks(const u8 * s, u32 n, const Params & P, double blend, u32 at
     z.add(all, blend / (double)ends.size());
     Prices r;
     entropy(z.lit, 256, r.lit, 12); entropy(z.ll, 36, r.ll); entropy(z.ml, 53, r.ml); entropy(z.of, 32, r.of);
-    for (int k = 0; k < 36; ++k) r.ll[k] += LLbits[k] * BIT;
-    for (int k = 0; k < 53; ++k) r.ml[k] += MLbits[k] * BIT;
-    for (int k = 0; k < 32; ++k) r.of[k] += k * BIT;
+    extra_bits(r);
     w.pr.push_back(r); w.cut.push_back(w.atomEnd[e - 1]); w.cutSeq.push_back(w.atomSeq[e - 1]);
   }
   (void)n;
   return cost[A];
 }
 
+// Common codes made cheaper than they came out, and rare ones dearer: each count to the 1.3.
+inline void sharpen(const Stats & from, std::vector<Prices> & pr)
+{
+  Stats t = from;
+  const auto raise = [](double * c, int n) { for (int i = 0; i < n; ++i) if (c[i] > 0) c[i] = std::pow(c[i], 1.3); };
+  raise(t.ll, 36); raise(t.ml, 53); raise(t.of, 32);
+  Prices & r = pr[0];
+  entropy(t.ll, 36, r.ll); entropy(t.ml, 53, r.ml); entropy(t.of, 32, r.of);
+  extra_bits(r);
+}
+
 // Parse s[0..n), with `hist` bytes readable before it.  size() measures a parse as written.
 template<class Size>
 static size_t parse(const u8 * s, u32 n, size_t hist, u32 window, const Lists & L, const Params & P, Work & w, Size size, std::vector<size_t> * log = nullptr)
 {
-  Stats f; f.zero();
-  for (u32 i = 0; i < n; ++i) f.lit[s[i]] += 1;
-  Prices r;
-  entropy(f.lit, 256, r.lit, 12);
-  for (int k = 0; k < 36; ++k) r.ll[k] = (LLbits[k] + (k < 2 ? 3 : 5)) * BIT;
-  for (int k = 0; k < 53; ++k) r.ml[k] = (MLbits[k] * 2 + (k < 8 ? 7 : 11)) * BIT / 2;
-  for (int k = 0; k < 32; ++k) r.of[k] = (k * 2 + 9) * BIT / 2;
-  w.pr.assign(1, r); w.cut.assign(1, n);
   size_t best = ~(size_t)0;
-  for (int it = 0; it < P.passes; ++it) {
+  const auto run = [&](int states, u32 atom) {
     const std::vector<Prices> pr = w.pr; const std::vector<u32> cut = w.cut;
-    switch (P.plan[it]) {
+    switch (states) {
       case 1:  pass<1>(s, n, hist, window, L, P, pr, cut, w); break;
       case 8:  pass<8>(s, n, hist, window, L, P, pr, cut, w); break;
       case 16: pass<16>(s, n, hist, window, L, P, pr, cut, w); break;
       default: pass<32>(s, n, hist, window, L, P, pr, cut, w); break;
     }
-    blocks(s, n, P, P.blend, it + 1 < P.passes ? P.atom : P.atom / 2, w);
+    const double bits = blocks(s, n, P, P.blend, atom, w);
     const size_t z = size(w.seqs, w.cutSeq);
     if (log) log->push_back(z);
     if (z < best) { best = z; w.best = w.seqs; w.bestCut = w.cut; w.bestCutSeq = w.cutSeq; }
+    return bits;
+  };
+  // TWO STARTS (v0.19.16).  The cheapest estimated block cost seeds the wider passes.
+  // Prices and parse settle on each other, and from the bytes' own frequencies not always on
+  // the best pair.  See k_parse (gzlv.cu), whose sample does the same.  MEASURED, 4 MiB of
+  // 32-bit random walks, against zstd --max: 5.9% larger from one start, 1.9% smaller from the better of two.
+  Stats f; f.zero();
+  for (u32 i = 0; i < n; ++i) f.lit[s[i]] += 1;
+  std::vector<Prices> kept; std::vector<u32> keptCut; double low = 1e300;
+  for (const bool flat : { false, true }) {
+    Prices r;
+    if (flat) std::fill(r.lit, r.lit + 256, 8 * BIT); else entropy(f.lit, 256, r.lit, 12);
+    for (int k = 0; k < 36; ++k) r.ll[k] = (LLbits[k] + (k < 2 ? 3 : 5)) * BIT;
+    for (int k = 0; k < 53; ++k) r.ml[k] = (MLbits[k] * 2 + (k < 8 ? 7 : 11)) * BIT / 2;
+    for (int k = 0; k < 32; ++k) r.of[k] = (k * 2 + 9) * BIT / 2;
+    w.pr.assign(1, r); w.cut.assign(1, n);
+    for (int it = 0; it < P.starts; ++it) {
+      const double bits = run(1, P.atom);
+      if (bits < low) { low = bits; kept = w.pr; keptCut = w.cut; }
+      if (flat && it < 2) { w.pr.resize(1); w.cut.assign(1, n); sharpen(w.all, w.pr); }
+    }
   }
+  w.pr = kept; w.cut = keptCut;
+  for (int it = 0; it < P.passes; ++it) run(P.plan[it], it + 1 < P.passes ? P.atom : P.atom / 2);
   return best;
 }
 }  // namespace gzdeep

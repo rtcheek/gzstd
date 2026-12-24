@@ -1396,13 +1396,13 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     | 6, 7 | lazy | 21 | slog 3-4, tlen 4-8 | gzlv lazy family |
     | 8-12 | lazy2 | 21-22 | slog 4-6, tlen 16-32 | gzlv lazy family |
     | 13-15 | btlazy2 | 22 | slog 4-6 | gzlv lazy family |
-    | 16, 17 | btopt | 22-23 | tlen 48-64 | gzlv optimal family (E9) |
-    | 18 | btultra | 23 | tlen 64 | gzlv optimal family (E9) |
-    | 19-22 | btultra2 | 23-24 | slog 7-9, tlen 256-999 | gzlv optimal family (E9); 20-22 in 16 MiB frames |
+    | 16, 17 | btopt | 22-23 | tlen 48-64 | gzlv optimal family (k_parse since v0.19.16) |
+    | 18 | btultra | 23 | tlen 64 | gzlv optimal family |
+    | 19-22 | btultra2 | 23-24 | slog 7-9, tlen 256-999 | gzlv optimal family; 20-22 in 16 MiB frames |
     **DONE v0.19.4 (gzlv.cu), -4 to -22.**  The cards find the matches and parse each frame; the host writes
     it with ZSTD_compressSequences at the level named, so libzstd's own entropy stage and block splitting make
     the frame and every frame decodes with stock zstd.  Two families: the lazy (4-15; E3/E4's candidate walk
-    and segment parse) and the optimal (16-22; E9's k=8/k=4/k=3 match finders and a two-pass price DP).
+    and segment parse) and the optimal (16-22; E9's k=8/k=4/k=3 match finders and a two-pass price DP, which v0.19.16 replaced with k_parse).
     MEASURED, 8-H100 server, a cached 4 GiB tar, size against --cpu-only at the same level: -4 to -12 smaller
     (-6 6.8%, -12 2.8%), -16 0.5% smaller, -19 0.26% larger; time, --cpu-only / --gpu-only / --hybrid: -6
     1.3-1.4 / 3.3-3.4 / 1.1-1.3 s, -12 3.0-3.5 / 3.5-3.6 / 2.9-3.0, -16 7.8-8.1 / 5.4 / 5.2, -19 15.2-15.9 /
@@ -1419,8 +1419,8 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     **What is left:** (i) ~~the default~~ DONE v0.19.4: -4 to -19 hybrid, 50(a) above; its priors (one core's
     rate a level, a card's, a card's start) are this server's H100s -- per-host pricing, as --adapt's, is
     open, and a slower card (the fleet's 2080 Ti and 1080 Ti) makes the size rule start cards a small input
-    does not repay; (ii) the optimal family's kernels (DP pass 2 is 45% of -16's card
-    time, the three radix sorts most of the match finding's 38%); (iii) ~~--ultra in its own 32-128 MiB
+    does not repay; (ii) the optimal family's kernels (before v0.19.16, DP pass 2 was 45% of -16's card
+    time, the three radix sorts most of the match finding's 38%; the parse takes more since); (iii) ~~--ultra in its own 32-128 MiB
     frames~~ DONE v0.19.4 (52(a)): -22 4 GiB on four cards 6.3 s at +0.29% against 78 on 128 cores; (iv) CUDA's start-up, ~0.9 s of cuInit (two driver ioctls, measured) plus ~0.15-0.3 s a card,
     serialized in the driver -- the planner starts only the cards an input repays, and --hybrid hides it
     behind the CPUs; (v) ~~**the owner's directive (2026-12-17): the rest of the range, on the cards and
@@ -1453,12 +1453,18 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     (perhaps parameters on its policy; not tried), then greedy/lazy/lazy2 (5-12), then btlazy2 (13-15), then --ultra in
     16 MiB frames, then the 128 MiB question.  Each level lands with its ratio and speed against the CPUs in
     the CHANGELOG, slower or not.
-    **After --max (v0.19.15, gzdeep.h), open:** (i) several states a position in the cards' own optimal
-    parser, -16 to -22: it is what made --max smaller than zstd's (one state 0.6-2.8%, eight to 32 2-5%), and
-    two would double k_dpw's shared memory; (ii) --long on the GPUs at -3 and below, and in separate frames;
+    **After --max (v0.19.15, gzdeep.h), open:** (i) ~~several states a position in the cards' own optimal
+    parser, -16 to -22~~ DONE v0.19.16 (k_parse: 1 to 8 states, two starts for its prices): 1.2-3.4% smaller on
+    system files, below the CPUs' at -16, -19 and -22, in 17-42% more time on one card; (ii) --long on the GPUs at -3 and below, and in separate frames;
     (iii) the last tile's worth of --max: one 4 MiB tile is one thread for 20-30 s, so a run ends on few
     cores.  MEASURED and not worth it: a deeper search (0.004%), short repeats from past 128 MiB (0.004%),
-    a 2 GiB window on system files (0.03%, zstd's --max with and without).  Not measured, ruled out: a learned
+    a 2 GiB window on system files (0.03%, zstd's --max with and without).
+    **After v0.19.16, open:** (i) -13 to -15 on the cards (the lazy family) against zstd's btlazy2: genes 35% larger,
+    lists of random words 11%, a CSV of counters 9% -- k_parse at one state with a small search may serve them;
+    (ii) the pieces of one frame after the first, in what the host writes (--max, --long): oneframe::filter waits for
+    three distances before it repeats one, so a piece with one or two writes them all in full (2 bits a match) or as
+    literals; the cards' writer follows each slot and does not; (iii) a CSV of counters (25% larger at -19) and
+    16-byte structs (43% at -22), where zstd's prices, renewed at every sequence, still find a better parse.  Not measured, ruled out: a learned
     dictionary (one frame has its own history, and no decoder without the dictionary could read the file).
 
 52. **AUDIT THE nvCOMP-ERA RULES (the owner, 2026-12-17).**  "The nvCOMP usage may become a curse because we've

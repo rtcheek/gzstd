@@ -9,10 +9,10 @@
 //     the longest of D exact-prefix neighbours in the frame, and zstd's lazy/lazy2 rules
 //     over 4 KiB segments that may end a match up to 1 KiB into the next (E3/E4 in the
 //     encoder prototypes).  The window is the frame: a ratio at or above the CPU's.
-//   btopt, btultra, btultra2 (16-22): the optimal-parse family -- Pareto frontiers of
-//     candidates from 8-, 4- and 3-byte keys, and zstd_opt.c's price-driven dynamic
-//     program run twice over 8 KiB segments, the first pass's statistics seeding the
-//     second's prices (E5-E9).
+//   btopt, btultra, btultra2 (16-22): the optimal-parse family -- up to 8 candidates a
+//     position from 8-, 4- and 3-byte keys, each longer and further than the last, and
+//     the cheapest way through each 8 KiB segment, keeping up to 8 ways to reach a
+//     position (k_parse, v0.19.16; before it, a port of zstd_opt.c's program).
 // Both families also check for records with one literal column or a pair of
 // alternating repeat offsets.
 //
@@ -72,7 +72,7 @@ struct GzlvError { cudaError_t e; explicit GzlvError(cudaError_t x) : e(x) {} };
 }
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) throw GzlvError(e_); } while (0)
 
-// ============================================================ the optimal-parse family (E7)
+// ============================================================ the optimal-parse family
 namespace gzo {
 #define PAD 64
 #define FMAX 8               // frontier entries per position
@@ -80,56 +80,6 @@ namespace gzo {
 
 struct Match { u32 off, len; };
 struct Seq { u32 ll, ml, off; };
-struct St {
-  u32 lit[256], ll[36], ml[53], of[32];
-  u32 litSum, llSum, mlSum, ofSum;
-  u32 litBase, llBase, mlBase, ofBase;
-  int opt;
-};
-// 20 bytes, so pass 2 at LA=512 fits 16 warps an SM (24 held it to 13): when offsets and repcodes are < 2^24
-// (see launch_dp) and lengths < 2^16, a length's two bytes ride in
-// the top bytes of the four offset words.  w[0] = off | litlen lo, w[1] = rep0 | litlen hi, w[2] = rep1 | mlen lo,
-// w[3] = rep2 | mlen hi.
-struct Opt {
-  int price; u32 w[4];
-  __host__ __device__ __forceinline__ u32 off() const { return w[0] & 0xffffffu; }
-  __host__ __device__ __forceinline__ u32 litlen() const { return (w[0] >> 24) | (w[1] >> 24 << 8); }
-  __host__ __device__ __forceinline__ u32 mlen() const { return (w[2] >> 24) | (w[3] >> 24 << 8); }
-  __host__ __device__ __forceinline__ u32 rep(int i) const { return w[1 + i] & 0xffffffu; }
-  __host__ __device__ __forceinline__ void setOff(u32 v) { w[0] = (w[0] & 0xff000000u) | v; }
-  __host__ __device__ __forceinline__ void setLitlen(u32 v) { w[0] = (w[0] & 0xffffffu) | (v << 24); w[1] = (w[1] & 0xffffffu) | (v >> 8 << 24); }
-  __host__ __device__ __forceinline__ void setMlen(u32 v) { w[2] = (w[2] & 0xffffffu) | (v << 24); w[3] = (w[3] & 0xffffffu) | (v >> 8 << 24); }
-  __host__ __device__ __forceinline__ void setRep3(u32 a, u32 b, u32 c) { w[1] = (w[1] & 0xff000000u) | a; w[2] = (w[2] & 0xff000000u) | b; w[3] = (w[3] & 0xff000000u) | c; }
-  // a match ending here: its length and offset, no literals before it (the repcodes are set when the parse reaches it)
-  __host__ __device__ __forceinline__ void setMatch(u32 ml, u32 o) { w[0] = o; w[1] &= 0xffffffu; setMlen(ml); }
-};
-
-// A full distance fits in the same space. For an explicit offset, new_rep always
-// makes rep[0] = offBase - 3. Store that distance there even before relaxation
-// reaches the node (also covers a sufficient match that goes straight to backtracking).
-// For repcodes keep the original 1..3 instead: the eventual distance depends on
-// the preceding literals. Appending literals leaves both the tag and reps intact.
-struct WideOpt {
-  static constexpr u32 ML_MASK = (1u << 14) - 1;
-  int price;
-  u32 r[3], lengths;  // low to high: match length (14), repcode or 0 (2), literals (16)
-  __host__ __device__ __forceinline__ u32 off() const {
-    const u32 code = (lengths >> 14) & 3;
-    return code ? code : r[0] + 3;
-  }
-  __host__ __device__ __forceinline__ u32 litlen() const { return lengths >> 16; }
-  __host__ __device__ __forceinline__ u32 mlen() const { return lengths & ML_MASK; }
-  __host__ __device__ __forceinline__ u32 rep(int i) const { return r[i]; }
-  __host__ __device__ __forceinline__ void setLitlen(u32 v) { lengths = (lengths & 0xffffu) | (v << 16); }
-  __host__ __device__ __forceinline__ void setMlen(u32 v) { lengths = (lengths & ~ML_MASK) | v; }
-  __host__ __device__ __forceinline__ void setRep3(u32 a, u32 b, u32 c) { r[0] = a; r[1] = b; r[2] = c; }
-  __host__ __device__ __forceinline__ void setMatch(u32 ml, u32 o) {
-    r[0] = o > 3 ? o - 3 : 0;
-    lengths = ml | ((o > 3 ? 0 : o) << 14);
-  }
-};
-static_assert(sizeof(Opt) == 20 && sizeof(WideOpt) == sizeof(Opt));
-
 // ---------------------------------------------------------------- device helpers
 __host__ __device__ __forceinline__ u32 hb32(u32 v)
 {
@@ -716,19 +666,8 @@ __global__ void k_merge(u32 n, int Fk, const Match * __restrict__ a, const u8 * 
   for (u32 t = 0; t < keep; ++t) out[(size_t)p * FMAX + t] = r[rn - keep + t];
   co[p] = (u8)keep;
 }
-// E9: add up to NN single candidates (the nearest match of at least k bytes, one per key length) to the
-// merged frontier: each enters the Pareto set (distance up, length up) unless an entry dominates it
-__global__ void k_hist(const u8 * __restrict__ src, u32 n, u32 * __restrict__ hist)
-{
-  __shared__ u32 h[256];
-  for (u32 t = threadIdx.x; t < 256; t += blockDim.x) h[t] = 0;
-  __syncthreads();
-  for (u32 p = blockIdx.x * blockDim.x + threadIdx.x; p < n; p += gridDim.x * blockDim.x) atomicAdd(&h[src[p]], 1u);
-  __syncthreads();
-  for (u32 t = threadIdx.x; t < 256; t += blockDim.x) if (h[t]) atomicAdd(&hist[t], h[t]);
-}
 
-// ---------------------------------------------------------------- prices (zstd_opt.c, as E6)
+// ---------------------------------------------------------------- length codes and their extra bits
 __constant__ u8 c_LLbits[36] = { 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 1,1,1,1,2,2,3,3, 4,6,7,8,9,10,11,12, 13,14,15,16 };
 __constant__ u8 c_MLbits[53] = { 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
                                  1,1,1,1,2,2,3,3, 4,4,5,7,8,9,10,11, 12,13,14,15,16 };
@@ -740,594 +679,489 @@ __constant__ u8 c_MLcode[128] = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15, 16,17,1
   42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42, 42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42 };
 __device__ __forceinline__ u32 LLcode(u32 ll) { return ll > 63 ? hb32(ll) + 19 : c_LLcode[ll]; }
 __device__ __forceinline__ u32 MLcode(u32 mlb) { return mlb > 127 ? hb32(mlb) + 36 : c_MLcode[mlb]; }
-__host__ __device__ __forceinline__ u32 Wt(const St & s, u32 raw)
-{
-  const u32 st = raw + 1, h = hb32(st);
-  return s.opt ? h * 256 + ((st << 8) >> h) : h * 256;
-}
-__host__ __device__ __forceinline__ void set_base(St & s)
-{
-  s.litBase = Wt(s, s.litSum); s.llBase = Wt(s, s.llSum); s.mlBase = Wt(s, s.mlSum); s.ofBase = Wt(s, s.ofSum);
-}
-__device__ __forceinline__ int lit_price(const St & s, u8 b)
-{
-  const u32 mx = s.litBase - 256;
-  u32 w = Wt(s, s.lit[b]);
-  if (w > mx) w = mx;
-  return (int)(s.litBase - w);
-}
-__device__ __forceinline__ int ll_price(const St & s, u32 ll)
-{
-  u32 extra = 0;
-  if (ll >= (1u << 17)) { ll = (1u << 17) - 1; extra = 256; }
-  const u32 c = LLcode(ll);
-  return (int)(extra + c_LLbits[c] * 256 + s.llBase - Wt(s, s.ll[c]));
-}
-// Different lengths in the same warp index different constant-memory bytes.
-// Derive both fields directly. The first 32 codes are identity with no extra bits.
-template<bool Arithmetic = false>
-__device__ __forceinline__ int match_price(const St & s, u32 offBase, u32 ml)
-{
-  const u32 oc = hb32(offBase);
-  u32 p = oc * 256 + s.ofBase - Wt(s, s.of[oc]);
-  if (s.opt < 2 && oc >= 20) p += (oc - 19) * 2 * 256;
-  const u32 x = ml - 3;
-  u32 mc, bits;
-  if constexpr (Arithmetic) {
-    if (x < 32)       { mc = x; bits = 0; }
-    else if (x < 40)  { mc = 32 + ((x - 32) >> 1); bits = 1; }
-    else if (x < 48)  { mc = 36 + ((x - 40) >> 2); bits = 2; }
-    else if (x < 64)  { mc = 38 + ((x - 48) >> 3); bits = 3; }
-    else if (x < 96)  { mc = 40 + ((x - 64) >> 4); bits = 4; }
-    else if (x < 128) { mc = 42; bits = 5; }
-    else              { bits = hb32(x); mc = bits + 36; }
-  } else {
-    mc = MLcode(x); bits = c_MLbits[mc];
-  }
-  p += bits * 256 + s.mlBase - Wt(s, s.ml[mc]);
-  return (int)(p + 256 / 5);
-}
-__host__ __device__ u32 downscale(u32 * t, u32 last, u32 shift, int base1)
-{
-  u32 sum = 0;
-  for (u32 i = 0; i <= last; ++i) { const u32 b = base1 ? 1 : (t[i] > 0); t[i] = b + (t[i] >> shift); sum += t[i]; }
-  return sum;
-}
-__host__ __device__ u32 scale(u32 * t, u32 last, u32 logTarget)
-{
-  u32 sum = 0;
-  for (u32 i = 0; i <= last; ++i) sum += t[i];
-  const u32 f = sum >> logTarget;
-  return f <= 1 ? sum : downscale(t, last, hb32(f), 1);
-}
-__host__ __device__ void rescale(St & s)
-{
-  s.litSum = scale(s.lit, 255, 12); s.llSum = scale(s.ll, 35, 11);
-  s.mlSum = scale(s.ml, 52, 11); s.ofSum = scale(s.of, 31, 11);
-  set_base(s);
-}
-__device__ __forceinline__ void update_stats(St & s, u32 llen, const u8 * lits, u32 offBase, u32 mlen)
-{
-  for (u32 u = 0; u < llen; ++u) s.lit[lits[u]] += 2;
-  s.litSum += llen * 2;
-  { const u32 c = LLcode(llen); s.ll[c > 35 ? 35 : c]++; s.llSum++; }   // zstd's blocks keep llen < 2^17
-  s.of[hb32(offBase)]++; s.ofSum++;
-  s.ml[MLcode(mlen - 3)]++; s.mlSum++;
-}
-// rc is in 0..3. A variable array subscript can force the three reps into local memory.
-__device__ __forceinline__ u32 scalar_distance(const u32 rep[3], u32 rc)
-{
-  return rc == 0 ? rep[0] : rc == 1 ? rep[1] : rc == 2 ? rep[2] : rep[0] - 1;
-}
-template<bool Scalar = false>
-__device__ __forceinline__ void new_rep(u32 out[3], const u32 rep[3], u32 offBase, u32 ll0)
-{
-  out[0] = rep[0]; out[1] = rep[1]; out[2] = rep[2];
-  if (offBase > 3) { out[2] = out[1]; out[1] = out[0]; out[0] = offBase - 3; return; }
-  const u32 rc = offBase - 1 + ll0;
-  if (rc > 0) {
-    const u32 cur = Scalar ? scalar_distance(rep, rc) : (rc == 3 ? rep[0] - 1 : rep[rc]);
-    out[2] = rc >= 2 ? rep[1] : rep[2]; out[1] = rep[0]; out[0] = cur;
-  }
-}
-template<bool Scalar, class Entry>
-__device__ __forceinline__ void new_rep_from_opt(u32 out[3], const Entry & o, u32 offBase, u32 ll0)
-{
-  const u32 r[3] = { o.rep(0), o.rep(1), o.rep(2) }; new_rep<Scalar>(out, r, offBase, ll0);
-}
-template<bool Scalar = false>
-__device__ __forceinline__ u32 offbase_to_dist(const u32 rep[3], u32 offBase, u32 ll0)
-{
-  if (offBase > 3) return offBase - 3;
-  const u32 rc = offBase - 1 + ll0;
-  return Scalar ? scalar_distance(rep, rc) : (rc == 3 ? rep[0] - 1 : rep[rc]);
-}
 
-// ---------------------------------------------------------------- the DP (E6's dp_segment)
-struct DpArgs {
+// ---------------------------------------------------------------- the parse, one warp a segment
+// A SHORTEST PATH WITH SEVERAL STATES A POSITION (v0.19.16).  At each position the warp holds
+// the K cheapest ways to have got there, no two with the same three repeat offsets, and takes
+// each on by a literal, by its repeat offsets, and (the cheapest) by the candidates.  zstd's
+// optimal parser keeps one: it drops a path half a bit dearer whose repeat offsets would have
+// paid for it many times over in the next lines of a table, a log or a program.
+//
+// THE PASSES (parse_regions).  Prices are fixed for a pass and a region of 256 KiB; each pass's
+// parse gives the next one's.  First a sample, 1 KiB in 16, nine times: then all of it, at the
+// best prices found, for each region's statistics, where each segment ends and the repeat
+// offsets it ends on; then the states the level asks for, each segment starting where the pass
+// before ended the last one and ending where it ended this one.
+//
+// TWO STARTS, AND THE BEST KEPT.  Prices and parse settle on each other, and not always on the
+// best pair: from the bytes' own frequencies, the high bytes of 32-bit counters cost next to
+// nothing as literals, so no match is worth its price, so matches stay rare and dear.  zstd
+// reprices after every sequence and falls out of it.  Here the sample is parsed four times from
+// those frequencies and five from literals at eight bits each, with the common codes made
+// cheaper than they came out after the first two of those.  Each region goes on with the prices
+// of the pass that parsed its sample in the fewest bits a byte, as estimated from its counts.  MEASURED at -19, 4 MiB of each,
+// against one pass from the frequencies: 32-bit random walks 20% smaller, floats in runs 1.8%,
+// telemetry records 4%, small integers 2%, text, programs and JSON 0.1 to 0.4%; for 12% more time.
+//
+// MEASURED against zstd_opt.c's program in two passes, which this replaced: one H100, the
+// pieces of a tar of system files that compress, 1.4 GiB, bytes and the whole run's wall:
+//   -16  1 state   -2.4%  4.3 -> 5.0 s     -20  4 states  -1.8%  5.5 -> 7.5 s
+//   -17  2         -3.4%  6.1 -> 7.9       -21  4         -1.7%  8.9 -> 10.7
+//   -18  2         -1.2%  4.7 -> 5.6       -22  8         -2.2%  6.3 -> 8.9
+//   -19  4         -1.7%  5.4 -> 6.9       (rows ran on cards of different speeds)
+// Tried and dropped: the second state's candidates (larger, slower), 256 positions of
+// arrivals (0.06% smaller, 1.4 times the parse), prices blended with the frame's (0.03% larger,
+// and a tile would need the whole frame's).
+#define FULL 0xffffffffu
+
+// What each thing costs, in 1/256 bit, extra bits included: a literal; one literal more behind
+// so many (dll); a match by its length, the short ones (ml); an offset by its code; and by
+// their own codes, literal runs and the long matches.  Short of 128 bits, all of them.
+struct Price { int16_t lit[256], dll[64], ml[128], of[32], ll[36], mlc[53], pad; };
+static_assert(sizeof(Price) % 4 == 0);
+
+constexpr int STATS = 256 + 36 + 53 + 32 + 1;   // a region's counters: literals, LL, ML and offset codes; the bytes parsed
+
+struct ParseArgs {
   const u64 * src; const size_t * at;      // each frame's first word (frames searched together share one)
   const Match * list; const u8 * cnt;      // whole frames or one tile of candidate rows
-  const Match * h3;                        // per frame fpos positions (len 0 = none)
+  const Match * h3;                        // per frame fpos positions (len 0 = none), or null
   const size_t * row;                      // each frame's first row in the lists (null: the only frame's)
-  const u32 * nh;                          // each frame's history: its segments, and the lists' rows, begin there
-  u32 firstSeg = 0, listBase = 0, listEnd = 0xffffffffu;
-  const u32 * nf;                          // each frame's length (null: every frame is n long)
-  const St * seeds;                        // per frame
-  u32 * collect;                           // per frame 377 counters (pass 1) or null
-  Seq * seqs; u32 * counts;                // per segment maxPer (last pass) or null
-  u32 n, S, H, nsegPerFrame, nseg, maxPer;
-  u32 window, minMatch, sufficient, adapt;
-  unsigned long long * edges;
-  u32 segPerRegion, nregPerFrame;          // seeds and statistics per region of segPerRegion segments
-  const u32 * start; const u32 * initrep;  // handoff (pass 2): where each segment starts, its first repcodes
-  u32 * endOut; u32 * repOut;              // every pass: where each segment's parse ended, its last repcodes
-  u32 p1stride = 1;                        // pass 1 (warp kernel): parse every p1stride-th segment of a region only
-  long long * segt = nullptr;              // E7_SEGT: per segment, the warp's cycles (warp kernel)
-  const u32 * segmap = nullptr;            // p1s: block -> segment (the kept segments only; grid = their count)
+  const u32 * nh; const u32 * nf;          // each frame's history: its segments, and the lists' rows, begin there; its length
+  u32 listBase;                            // the first position the lists hold, past the history
+  u32 S, H, segPerFrame, nseg, maxPer, window;
+  u32 part;                                // how much of each segment to parse: S, or the sample's
+  u32 segPerRegion, regPerFrame;
+  const Price * prices;                    // per region
+  u32 first;                               // the launch's first segment, a multiple of stride
+  u32 * trace;                             // per block (S + H + 1) * K words: the way back
+  u32 * collect;                           // per region STATS counters, or null
+  u32 stride;                              // parse one segment in so many: 1, or the sample's
+  u32 * end; u32 * rep; u32 * lits;        // where each segment ends, on which repeat offsets, behind how many
+                                           // literals: the pass before the last writes them, the last reads them
+  u32 * start; Seq * seqs; u32 * counts;   // the last pass's: the parse (null before)
 };
-static int g_occ = 0;                      // E7_SEGT: the last warp-kernel launch's resident blocks per SM
-static u32 g_p1occ = 0, g_p2occ = 0;        // E7_P1OCC / E7_P2OCC: cap resident warps with shared-memory padding
-static int g_carve = -1;                   // E7_CARVE=N: preferred shared-memory carve-out, percent
 
-// ---------------------------------------------------------------- the DP, one WARP per segment
-// The same algorithm as k_dp (and E6), reorganized for a warp: the lookahead (opt), the price statistics
-// and the match list live in shared memory; a position's edge relaxation -- the heavy step, one edge
-// per match length -- is spread over the lanes (distinct lengths never write the same position); the
-// repcode checks run one per lane; the serial steps run on lane 0 and are broadcast.
-#define FULL 0xffffffffu
-__device__ __forceinline__ u32 bcast(u32 v) { return __shfl_sync(FULL, v, 0); }
-
-// the candidates of WIN consecutive positions, staged in shared memory (one coalesced load per WIN positions)
-#ifndef WIN
-#define WIN 16
-#endif
+constexpr u32 WIN = 16;                    // positions whose candidates are staged in shared memory at once
 struct Win { Match list[WIN * FMAX]; Match h3[WIN]; u8 cnt[WIN]; };
 
-// All lanes call. The result count is uniform and the list is in mt[] (shared).
-template<bool Fast, int Tune>
-__device__ u32 wget_matches(const DpArgs & a, const u8 * src, const Match * list, const u8 * cnt, const Match * h3,
-                            Match * mt, u32 p, u32 iend, const u32 rep[3], u32 ll0, u32 lengthToBeat, u32 lane,
-                            Win * win, u32 & wb)
+// A step: how a state was reached.  Bits 0-15 the match's length, or the literals so far;
+// 16-19 what; 20-22 which state it came from, at p - length.
+enum : u32 { LITERALS = 0, REPEAT = 1, CAND = 5, THREE = CAND + FMAX, START = 15 };
+//           REPEAT + 0..2 a repeat offset, + 3 the first less 1; CAND + i: the list's i-th
+constexpr u32 RING = 128;                  // positions ahead a match may reach.  256: 0.06% smaller, 1.4 times as long
+constexpr int SLACK = 28 * 256;            // a state dearer than the best by this goes no further
+
+template<int K> struct Smem {
+  Price pr;
+  __align__(16) int cost[K]; u32 step[K], hash[K], ro[3 * K];                   // the states here, and the offsets each may repeat
+  __align__(16) int acost[RING][K]; u32 astep[RING][K], arep[RING][K];          // arrivals ahead, cheapest first: hash (16 bits),
+                                                                                // from (4), what (4), length (8); the first repeat offset
+  u32 rep[RING * K * 3];                     // repeat offsets of the states still reachable from an arrival
+  __align__(16) Win win;
+
+  __device__ __forceinline__ u32 * repeats(u32 p, u32 k) { return rep + ((p & (RING - 1)) * K + k) * 3; }
+};
+template<int K, class T> __device__ __forceinline__ void load_k(T (&o)[K], const T * a)
 {
-  const u64 * w = (const u64 *)src;
-  const u32 mm = a.minMatch;
-  const u32 maxOff = p < a.window ? p : a.window;
-  // Probe the first word with one lane per repcode. Only an exact word hit
-  // recruits the rest of its eight-lane group to extend by 64 bytes at a time.
-  const u32 grp = lane >> 3, sub = lane & 7;
-  u32 ro = 0;
-  bool act = false;
-  if (grp < 3) {
-    const u32 rc = ll0 + grp;
-    ro = (Tune & 1) ? scalar_distance(rep, rc) : (rc == 3 ? rep[0] - 1 : rep[rc]);
-    act = ro - 1 < maxOff;
-#ifdef ABL_NOREP
-    act = false;
-#endif
-  }
-  const u32 lim = iend - p;
-  u32 len = 0;
-  if (act && sub == 0) {
-    // Both DP callers stop lookahead at iend - 8 or earlier.
-    const u64 x = ld64a(w, p) ^ ld64a(w, p - ro);
-    len = x ? ((u32)__ffsll((long long)x) - 1) / 8 : 8;
-  }
-  const u32 extend = __ballot_sync(FULL, len == 8 && lim > 8);
-  if (extend) {
-    act = (extend >> (grp * 8)) & 1u;
-    for (u32 n0 = 8; ; n0 += 64) {
-      bool mis = false; u32 here = 0;
-      if (act) {
-        const u32 o = n0 + sub * 8;
-        if (o < lim) {
-          u64 x = ld64a(w, p + o) ^ ld64a(w, p - ro + o);
-          const u32 rem = lim - o;
-          if (rem < 8) x |= ~0ull << (8 * rem);
-          if (x) { mis = true; here = o + ((u32)__ffsll((long long)x) - 1) / 8; }
-        } else { mis = true; here = lim; }
-      }
-      const u32 bm = __ballot_sync(FULL, mis);
-      const u32 gm = (bm >> (grp * 8)) & 0xffu;
-      const u32 got = __shfl_sync(FULL, here, (grp * 8 + (gm ? __ffs(gm) - 1 : 0)) & 31);
-      if (act && gm) { len = got; act = false; }
-      if (!__any_sync(FULL, act)) break;
-    }
-  }
-  const u32 rl = len >= mm ? len : 0;
-  const u32 r0 = __shfl_sync(FULL, rl, 0), r1 = __shfl_sync(FULL, rl, 8), r2 = __shfl_sync(FULL, rl, 16);
-  u32 mnum = 0, best = lengthToBeat - 1;
-  const u32 rls[3] = { r0, r1, r2 };
-  for (u32 r = 0; r < 3; ++r) {
-    const u32 len = rls[r];
-    if (len > best) {
-      best = len;
-      if (lane == 0) { mt[mnum].off = r + 1; mt[mnum].len = len; }
-      ++mnum;
-      if (len > a.sufficient || p + len == iend) { __syncwarp(); return mnum; }
-    }
-  }
-  // A sufficient repcode returns above without touching the frontier. On a
-  // window miss, fetch only the pairs of entries the counts say can be read.
-  if (p - wb >= WIN) {
-    wb = p;
-    const u32 q = p + lane;
-    if (lane < WIN) {
-      // Match starts stop before mstop, even with a halo. Only prefetch
-      // lanes can reach the next tile. HC3 stays frame-wide.
-      const u32 row = q - a.listBase;
-      const u32 c = q < iend && q < a.listEnd ? cnt[row] : 0;
-      win->cnt[lane] = c;
-      if (c) {
-        const uint4 * sl = (const uint4 *)(list + (size_t)row * FMAX);
-        uint4 * dl = (uint4 *)(win->list + lane * FMAX);
-#pragma unroll
-        for (int j = 0; j < FMAX / 2; ++j) if (2 * j < c) dl[j] = __ldg(sl + j);
-      }
-      if (mm == 3 && q < iend) win->h3[lane] = h3[q];
-    }
-    __syncwarp();
-  }
-  const u32 wi = p - wb;
-  if (mm == 3 && best < 3) {
-    const Match e = win->h3[wi];
-    if (e.len) {
-      u32 l = e.len;
-      if (l > iend - p) l = iend - p;
-      if (l >= 3) {
-        best = l;
-        if (lane == 0) { mt[0].off = e.off + 3; mt[0].len = l; }
-        mnum = 1;
-        if (l > a.sufficient || p + l == iend) { __syncwarp(); return 1; }
-      }
-    }
-  }
-  const u32 c = win->cnt[wi];
-  Match mine; mine.off = 0; mine.len = 0;
-  if (lane < c) mine = win->list[wi * FMAX + lane];
-  const u32 lim2 = iend - p;
-  const u32 flen = mine.len < lim2 ? mine.len : lim2;
-  bool kept;
-  if constexpr (Fast) {
-    // Merged offsets and lengths are nondecreasing. Out-of-window entries form a
-    // suffix. Clipping preserves length order, so only the first tie at iend can win.
-    const u32 prev = __shfl_up_sync(FULL, flen, 1);
-    kept = lane < c && mine.off <= maxOff && flen >= mm && flen > best && (!lane || flen > prev);
+  if constexpr (K == 8) { const uint4 v = *(const uint4 *)a, w = *(const uint4 *)(a + 4); o[0] = v.x; o[1] = v.y; o[2] = v.z; o[3] = v.w; o[4] = w.x; o[5] = w.y; o[6] = w.z; o[7] = w.w; }
+  else if constexpr (K == 4) { const uint4 v = *(const uint4 *)a; o[0] = v.x; o[1] = v.y; o[2] = v.z; o[3] = v.w; }
+  else { static_assert(K == 2); const uint2 v = *(const uint2 *)a; o[0] = v.x; o[1] = v.y; }
+}
+// Two states whose hashes meet by chance cost one of them, and no more.
+__device__ __forceinline__ u32 rep_hash(u32 a, u32 b, u32 c) { return ((a * 0x9E3779B1u) ^ (b * 0x85EBCA77u) ^ (c * 0xC2B2AE3Du)) >> 16; }
+// the repeat offsets after taking r[which], or r[0] - 1 (3)
+__device__ __forceinline__ void take_rep(u32 out[3], const u32 r[3], u32 which)
+{
+  const u32 a = r[0], b = r[1], c = r[2];
+  out[0] = which == 0 ? a : which == 1 ? b : which == 2 ? c : a - 1;
+  out[1] = which == 0 ? b : a;
+  out[2] = which >= 2 ? b : c;
+}
+// No literals before the next sequence: zstd then counts its repeat offsets from the second.
+__device__ __forceinline__ u32 no_literals(u32 step)
+{
+  const u32 what = (step >> 16) & 15;
+  return what != LITERALS && !(what == START && (step & 0xffff));
+}
+// An arrival at q.  Lanes that arrive in the same round do so at different positions.
+template<int K>
+__device__ __forceinline__ void arrive(Smem<K> * sm, u32 q, int cost, u32 step, u32 rep0)
+{
+  q &= RING - 1;
+  int * C = sm->acost[q]; u32 * X = sm->astep[q], * A = sm->arep[q];
+  if constexpr (K == 1) {
+    if (cost < C[0]) { C[0] = cost; X[0] = step; A[0] = rep0; }
   } else {
-    // General prefix maximum, stopping at the first offset past the window and the first hit at iend.
-    const u32 far = __ballot_sync(FULL, lane < c && mine.off > maxOff);
-    const u32 alive = lane < c && (!far || lane < (u32)__ffs(far) - 1);
-    const u32 e = alive && flen >= mm;
-    u32 v = e ? flen : 0;
+    int c[K]; u32 x[K];
+    load_k<K>(c, C);
+    if (cost >= c[K - 1]) return;
+    load_k<K>(x, X);
+    int at = K - 1, gone = K - 1; bool dup = false;      // where it goes, and which it puts out
 #pragma unroll
-    for (int d = 1; d < FMAX; d <<= 1) { const u32 t = __shfl_up_sync(FULL, v, d); if (lane >= (u32)d && t > v) v = t; }
-    u32 before = __shfl_up_sync(FULL, v, 1);
-    if (lane == 0) before = 0;
-    if (best > before) before = best;
-    kept = e && flen > before;
-    const u32 stop = __ballot_sync(FULL, kept && flen == lim2);
-    if (stop) kept = kept && lane <= (u32)__ffs(stop) - 1;
+    for (int i = K - 2; i >= 0; --i) if (c[i] > cost) at = i;
+#pragma unroll
+    for (int i = K - 1; i >= 0; --i) if (c[i] < MAX_PRICE && (x[i] >> 16) == (step >> 16)) { gone = i; dup |= c[i] <= cost; }
+    if (dup) return;
+#pragma unroll
+    for (int j = K - 1; j > 0; --j) if (j <= gone && j > at) { C[j] = c[j - 1]; X[j] = x[j - 1]; A[j] = A[j - 1]; }
+    C[at] = cost; X[at] = step; A[at] = rep0;
   }
-  const u32 km = __ballot_sync(FULL, kept);
-  if (kept) { const u32 r = mnum + __popc(km & ((1u << lane) - 1)); mt[r].off = mine.off + 3; mt[r].len = flen; }
-  mnum += __popc(km);
-  __syncwarp();
-  return mnum;
 }
 
-#ifdef DPW_PROF
-__device__ unsigned long long g_prof[8];
-#define PT(i) do { if (lane == 0) { const long long t_ = clock64(); prof[i] += t_ - tlast; tlast = t_; } } while (0)
-#else
-#define PT(i) do {} while (0)
-#endif
-template<int LA, bool Fast, int Tune, class Entry>
-// 24 warps an SM asked for: 80 registers, no spills (e7-ptxas.txt); with the 20-byte Opt pass 1 then fits
-// 21 (shared memory), pass 2 stays at 16, and both run faster (e7-minb.txt).  -DDPW_MINB=0: no cap (119).
-// Not 1: a stated minimum of 1 lets ptxas use 152-154 registers (12 warps).
-#ifndef DPW_MINB
-#define DPW_MINB 24
-#endif
-// Turing and the 8.6/8.7 parts hold at most 16 blocks an SM: ptxas drops a larger minimum, and its
-// register cap with it (the programming guide's own __CUDA_ARCH__ pattern for launch bounds).
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 870) && DPW_MINB > 16
-#define DPW_MINB_ARCH 16
-#else
-#define DPW_MINB_ARCH DPW_MINB
-#endif
-#if DPW_MINB > 0
-__global__ void __launch_bounds__(32, DPW_MINB_ARCH) k_dpw(DpArgs a)
-#else
-__global__ void __launch_bounds__(32) k_dpw(DpArgs a)
-#endif
+template<int K>
+__global__ void __launch_bounds__(32) k_parse(ParseArgs a)
 {
-  constexpr bool Scalar = (Tune & 1) != 0, Arithmetic = (Tune & 2) != 0;
-#ifdef DPW_PROF
-  long long prof[8] = { 0 }, tlast = clock64();
-#endif
+  constexpr u32 M = RING - 1, NICE = RING - 1;   // a longer match is taken whole, whatever else there is
   extern __shared__ __align__(16) u8 smem[];
-  Entry * opt = (Entry *)smem;
-  St * stp = (St *)(opt + LA + 16);
-  Match * mt = (Match *)(stp + 1);
-  Win * win = (Win *)(((uintptr_t)(mt + 32) + 15) & ~(uintptr_t)15);
-  St * colp = (St *)(win + 1);              // pass 1 only: the launch gives pass 2 no room for it
-  u32 wb = 0xffffffffu - WIN;               // no window yet (p - wb >= WIN for every p)
+  Smem<K> * const sm = (Smem<K> *)smem;
+  const Price & P = sm->pr;
   const u32 lane = threadIdx.x;
-  const u32 g = a.segmap ? a.segmap[blockIdx.x] : a.firstSeg + blockIdx.x;
+  const u32 perFrame = (a.segPerFrame + a.stride - 1) / a.stride, nth = a.first / a.stride + blockIdx.x;
+  const u32 g = nth / perFrame * a.segPerFrame + nth % perFrame * a.stride;
   if (g >= a.nseg) return;
-  const u32 f = g / a.nsegPerFrame, sg = g % a.nsegPerFrame;
-  const u8 * src = (const u8 *)(a.src + a.at[f]);
-  const u32 h = a.nh[f];                    // rows are asked for by frame position, never below h
-  const ptrdiff_t row = (ptrdiff_t)(a.row ? a.row[f] : 0) - (ptrdiff_t)h;
+  const bool last = a.seqs != nullptr;
+  const u32 f = g / a.segPerFrame, sg = g % a.segPerFrame;
+  const u64 * w = a.src + a.at[f];
+  const u8 * src = (const u8 *)w;
+  const u32 h = a.nh[f];                         // rows are asked for by frame position, never below h
+  const u32 n = a.nf[f], c0 = h + sg * a.S;
+  if (c0 >= n) {                                 // past a shorter frame's end: empty, a plain end where it starts
+    if (lane == 0) {
+      if (last) { a.counts[g] = 0; a.start[g] = n; }
+      else if (a.end) { a.end[g] = n; a.rep[3 * g] = 1; a.rep[3 * g + 1] = 4; a.rep[3 * g + 2] = 8; a.lits[g] = 0; }
+    }
+    return;
+  }
+  const size_t row = a.row ? a.row[f] : 0;
+  const u32 listStart = h + a.listBase;
   const Match * list = a.list + row * FMAX;
   const u8 * cnt = a.cnt + row;
   const Match * h3 = a.h3 ? a.h3 + row : nullptr;
-  const u32 n = a.nf ? a.nf[f] : a.n, c0 = h + sg * a.S;
-  if (c0 >= n) {   // gzstd: past a shorter frame's end, an empty segment, a plain end where it starts
-    if (lane == 0) {
-      if (a.counts) a.counts[g] = 0;
-      if (a.endOut) { a.endOut[g] = n; a.repOut[3 * g] = 1; a.repOut[3 * g + 1] = 4; a.repOut[3 * g + 2] = 8; }
-    }
-    return;
-  }
-  const u32 mstop = c0 + a.S < n ? c0 + a.S : n, iend = n - mstop < a.H ? n : mstop + a.H;
-  const u32 s0 = a.start ? a.start[g] : c0;
-  const u32 reg = f * a.nregPerFrame + sg / a.segPerRegion;
-  const bool collect = a.collect != nullptr;
-  if (collect && a.p1stride > 1 && (sg % a.segPerRegion) % a.p1stride != 0) {
-    // p1s: a segment pass 1 skips adds nothing to its region's statistics, and hands its SUCCESSOR a plain start
-    // (default repcodes, no halo end); its own pass-2 start still comes from the sampled segment before it
-    if (lane == 0 && a.endOut) { a.endOut[g] = c0; a.repOut[3 * g] = 1; a.repOut[3 * g + 1] = 4; a.repOut[3 * g + 2] = 8; }
-    return;
-  }
-  // the packed Opt's setters read the words they keep (Codex turn 8): every node starts defined
-  for (u32 t = lane; t < LA + 16; t += 32) opt[t] = Entry{};
+  // A segment's matches start before `stop` (the writing asks it: gzlv_encode.h's k_tidy), and
+  // may end up to H past it.  The pass before the last runs on to E, on literals and repeat
+  // offsets, to weigh those that do.
+  const u32 stop = c0 + a.part < n ? c0 + a.part : n;
+  const u32 s0 = last && sg ? a.end[g - 1] : c0;
+  const u32 E = last ? a.end[g] : n - stop < a.H ? n : stop + a.H;
+  u32 rep[3] = { 1, 4, 8 }, before = 0;
+  if (last && sg) { rep[0] = a.rep[3 * (g - 1)]; rep[1] = a.rep[3 * (g - 1) + 1]; rep[2] = a.rep[3 * (g - 1) + 2]; before = a.lits[g - 1]; }
+  const u32 reg = f * a.regPerFrame + sg / a.segPerRegion;
+  u32 * const trace = a.trace + (size_t)blockIdx.x * (a.S + a.H + 1) * K;
+  for (u32 i = lane; i < sizeof(Price) / 4; i += 32) ((u32 *)&sm->pr)[i] = ((const u32 *)(a.prices + reg))[i];
+  for (u32 i = lane; i < RING * K; i += 32) sm->acost[i / K][i % K] = MAX_PRICE;
+  if (lane < 3 * K) sm->ro[lane] = 0;
   __syncwarp();
-  // Holding the optional timer across the parse costs a spill with scalar reps.
-  // Lane zero can use the existing alignment gap immediately before Win instead.
-  static_assert(((LA + 16) * sizeof(Entry) + sizeof(St) + 32 * sizeof(Match)) % 16 == 8);
-  volatile long long *timer = (volatile long long *)(mt + 32);
-  const long long tseg0 = Scalar ? 0 : clock64();
-  if constexpr (Scalar) {
-    if (lane == 0 && a.segt) *timer = clock64();
-  }
-  {
-    const u32 * sw = (const u32 *)&a.seeds[reg];
-    u32 * dw = (u32 *)stp, * cw = (u32 *)colp;
-    for (u32 i = lane; i < sizeof(St) / 4; i += 32) { dw[i] = sw[i]; if (collect) cw[i] = 0; }
+  // A state's repeat offsets, in the order the probes use them.
+  const auto offer = [&](u32 k, u32 r0, u32 r1, u32 r2, u32 none) {
+    u32 * o = sm->ro + 3 * k;
+    o[0] = none ? r1 : r0; o[1] = none ? r2 : r1; o[2] = none ? r0 - 1 : r2;
+  };
+  if (lane == 0) {
+    u32 * r = sm->repeats(s0, 0); r[0] = rep[0]; r[1] = rep[1]; r[2] = rep[2];
+    sm->cost[0] = 0; sm->step[0] = START << 16 | before; sm->hash[0] = rep_hash(rep[0], rep[1], rep[2]);
+    offer(0, rep[0], rep[1], rep[2], !before);
   }
   __syncwarp();
-  St & st = *stp;
-  Seq * out = a.seqs ? a.seqs + (size_t)g * a.maxPer : nullptr;
-  u32 rep[3] = { 1, 4, 8 };
-  if (a.initrep && sg > 0) { rep[0] = a.initrep[3 * g]; rep[1] = a.initrep[3 * g + 1]; rep[2] = a.initrep[3 * g + 2]; }
-  u32 ip = s0 + (s0 == 0), anchor = s0, ns = 0;
-  unsigned long long edges = 0;
-  const u32 ilimit0 = iend >= 8 ? iend - 8 : 0;
-  const u32 ilimit = ilimit0 < mstop ? ilimit0 : (mstop ? mstop - 1 : 0);
-  u32 nextRescale = (s0 / (128u << 10) + 1) * (128u << 10);
-  const u32 sufficient = a.sufficient, mm = a.minMatch;
-  while (ip < ilimit) {
-    if (a.adapt && ip >= nextRescale) { if (lane == 0) rescale(st); __syncwarp(); nextRescale += 128u << 10; }
-    u32 cur, last_pos = 0;
-    Entry lastStretch{};
-    {
-      const u32 litlen = ip - anchor, ll0 = !litlen;
-      PT(5);
-      const u32 nb = wget_matches<Fast, Tune>(a, src, list, cnt, h3, mt, ip, iend, rep, ll0, mm, lane, win, wb);
-      PT(0);
-#ifdef DPW_PROF
-      if (lane == 0) prof[7]++;
-#endif
-      if (!nb) { ++ip; continue; }
-      const int p0 = ll_price(st, litlen);
+  u32 p = s0, have = 1;                          // the position, and its states
+  u32 reach = s0;                                // the furthest arrival
+  u32 wb = 0xffffffffu - WIN;                    // the staged window: none yet (p - wb >= WIN for every p)
+  while (s0 < E) {
+    if (lane < have) trace[(size_t)(p - s0) * K + lane] = sm->step[lane];
+    if (p >= E) break;
+    const u32 lim = E - p, maxOff = p < a.window ? p : a.window;
+    const u64 here = ld64a(w, p);
+    // A position a match reaches past for no more than it costs to be here is not searched
+    // (zstd's own rule below btultra).  MEASURED, -19: 0.07% larger, in 0.72 of the time.
+    // Lane 0 asks, for all of them: it clears that arrival further down, and a lane that came
+    // to look after that would part from the others for good.
+    const int skip = lane == 0 && lim > 8 && sm->acost[(p + 1) & M][0] <= sm->cost[0];
+    if (lim >= 3 && (p < stop || !last) && !__shfl_sync(FULL, skip, 0)) {
+      // the repeat offsets of every state, a lane each; then those that match eight bytes, all lanes together
+      u32 ro = 0, len = 0;
+      if (lane < 3 * have) {
+        ro = sm->ro[lane];
+        if (ro - 1 < maxOff) { const u64 x = here ^ ld64a(w, p - ro); len = x ? ((u32)__ffsll((long long)x) - 1) >> 3 : 8; if (len > lim) len = lim; }
+      }
+      __syncwarp();
+      u32 more = lim > 8 ? __ballot_sync(FULL, len == 8) : 0;
+      while (more) {
+        const u32 o = __shfl_sync(FULL, ro, __ffs(more) - 1);
+        u32 got = 0;
+        for (u32 n0 = 8; ; n0 += 256) {
+          const u32 b = n0 + lane * 8;
+          bool differ = true; u32 at = lim;
+          if (b < lim) {
+            u64 x = ld64a(w, p + b) ^ ld64a(w, p - o + b);
+            if (lim - b < 8) x |= ~0ull << (8 * (lim - b));
+            differ = x != 0;
+            if (differ) at = b + (((u32)__ffsll((long long)x) - 1) >> 3);
+          }
+          const u32 bm = __ballot_sync(FULL, differ);
+          if (bm) { got = __shfl_sync(FULL, at, __ffs(bm) - 1); break; }
+        }
+        const bool same = len == 8 && ro == o;
+        more &= ~__ballot_sync(FULL, same);
+        if (same) len = got;
+      }
+      // the candidates of WIN consecutive positions, one coalesced load each
+      if (p - wb >= WIN) {
+        wb = p;
+        if (lane < WIN) {
+          const u32 q = p + lane, c = q < stop ? cnt[q - listStart] : 0;
+          sm->win.cnt[lane] = c;
+          if (c) {
+            const uint4 * from = (const uint4 *)(list + (size_t)(q - listStart) * FMAX); uint4 * to = (uint4 *)(sm->win.list + lane * FMAX);
+#pragma unroll
+            for (int j = 0; j < FMAX / 2; ++j) if (2 * j < c) to[j] = __ldg(from + j);
+          }
+          sm->win.h3[lane] = h3 && q < stop ? h3[q - h] : Match{ 0, 0 };
+        }
+        __syncwarp();
+      }
+      const u32 wi = p - wb;
+      const Match * const mine = sm->win.list + wi * FMAX;    // offsets and lengths ascend
+      u32 nb = sm->win.cnt[wi];
+      if (nb && (mine[nb - 1].off > maxOff || mine[nb - 1].len > lim)) {   // near the window's end, or the segment's
+        const bool kept = lane < nb && mine[lane].off <= maxOff && (!lane || mine[lane - 1].len < lim);
+        nb = __popc(__ballot_sync(FULL, kept));
+      }
+      Match three = sm->win.h3[wi];                       // a match of 3 or so nearer than any of them
+      if (three.len > lim) three.len = lim;
+      if (three.len < 3 || three.off > maxOff || (nb && three.off >= mine[0].off)) three.len = 0;
+      const u32 longest = nb ? min(mine[nb - 1].len, lim) : three.len;
+      const int plain = P.ll[0];
+      const u32 k = lane / 3;                             // the state this lane's repeat offset is of
+      if (__any_sync(FULL, len > NICE) || longest > NICE) {
+        u32 l = len;
+#pragma unroll
+        for (int d = 16; d; d >>= 1) { const u32 t = __shfl_xor_sync(FULL, l, d); if (t > l) l = t; }
+        l = __shfl_sync(FULL, l, 0);                      // the same on every lane, and now provably (scripts/check-warp-sync.py)
+        const bool again = l >= longest;
+        if (!again) l = longest;
+        const u32 repeat = __ffs(__ballot_sync(FULL, len == l));
+        const u32 who = again ? repeat : nb;
+        if (lane == (who ? who - 1 : 0)) {
+          int c; u32 step, nr[3];
+          if (again) {
+            const u32 which = lane - 3 * k + no_literals(sm->step[k]);
+            take_rep(nr, sm->repeats(p, k), which);
+            c = sm->cost[k] + P.of[hb32(lane - 3 * k + 1)]; step = k << 20 | (REPEAT + which) << 16;
+          } else {
+            const u32 * r = sm->repeats(p, 0);
+            nr[0] = who ? mine[lane].off : three.off; nr[1] = r[0]; nr[2] = r[1];
+            c = sm->cost[0] + P.of[hb32(nr[0] + 3)]; step = (who ? CAND + lane : THREE) << 16;
+          }
+          sm->cost[0] = c + plain + P.mlc[MLcode(l - 3)]; sm->step[0] = step | l; sm->hash[0] = rep_hash(nr[0], nr[1], nr[2]);
+          u32 * o = sm->repeats(p + l, 0); o[0] = nr[0]; o[1] = nr[1]; o[2] = nr[2];
+          offer(0, nr[0], nr[1], nr[2], 1);
+        }
+        for (u32 t = p + 1 + lane; t <= reach; t += 32)
+#pragma unroll
+          for (int i = 0; i < K; ++i) sm->acost[t & M][i] = MAX_PRICE;
+        __syncwarp();
+        have = 1; p += l; reach = p;
+        continue;
+      }
+      u32 hits = __ballot_sync(FULL, len >= 3);
+      if (hits) {
+        u32 which = 0, hash = 0x10000;                    // 0x10000: no hash
+        if (len >= 3) {
+          which = lane - 3 * k + no_literals(sm->step[k]);
+          u32 nr[3]; take_rep(nr, sm->repeats(p, k), which);
+          hash = rep_hash(nr[0], nr[1], nr[2]);
+        }
+        while (hits) {
+          const u32 i = __ffs(hits) - 1, from = i / 3, l = __shfl_sync(FULL, len, i), hh = __shfl_sync(FULL, hash, i);
+          const u32 o = __shfl_sync(FULL, ro, i), step = hh << 16 | from << 12 | (REPEAT + __shfl_sync(FULL, which, i)) << 8;
+          const int base = sm->cost[from] + plain + P.of[hb32(i - 3 * from + 1)];
+          for (u32 m = 3 + lane; m <= l; m += 32) arrive<K>(sm, p + m, base + P.ml[m], step | m, o);
+          __syncwarp();
+          if (p + l > reach) reach = p + l;
+          hits &= ~__ballot_sync(FULL, hash == hh);       // a dearer state with these offsets: no better anywhere
+        }
+      }
+      if (longest >= 3) {
+        const u32 * r = sm->repeats(p, 0);
+        const u32 r0 = r[0], r1 = r[1], r2 = r[2];
+        const int base = sm->cost[0] + plain;
+        const bool lits = !no_literals(sm->step[0]);
+        u32 off[FMAX], end[FMAX];
+#pragma unroll
+        for (int i = 0; i < FMAX; i += 2) { const uint4 v = *(const uint4 *)(mine + i); off[i] = v.x; end[i] = v.y; off[i + 1] = v.z; end[i + 1] = v.w; }
+        for (u32 m = 3 + lane; m <= longest; m += 32) {   // every length, from the nearest candidate that has it
+          u32 o = off[0], what = CAND;
+#pragma unroll
+          for (u32 i = 1; i < FMAX; ++i) if (i < nb && end[i - 1] < m) { o = off[i]; what = CAND + i; }
+          if (m <= three.len) { o = three.off; what = THREE; }
+          if (o == r1 || o == r2 || (lits && o == r0)) continue;           // a repeat offset: done, for less
+          arrive<K>(sm, p + m, base + P.of[hb32(o + 3)] + P.ml[m], rep_hash(o, r0, r1) << 16 | what << 8 | m, o);
+        }
+        __syncwarp();
+        if (p + longest > reach) reach = p + longest;
+      }
+    }
+    // to the next position: what arrived there, and the states here with one literal more
+    const u32 q = p + 1;
+    int cost = MAX_PRICE; u32 step = 0, hash = 0, r0 = 0, r1 = 0, r2 = 0;
+    const auto arrived = [&](u32 i) {
+      const u32 x = sm->astep[q & M][i], ml = x & 255, what = (x >> 8) & 15, from = (x >> 12) & 7;
+      const u32 * s = sm->repeats(q - ml, from);
+      hash = x >> 16; r0 = sm->arep[q & M][i];
+      r1 = what != REPEAT ? s[0] : s[1];
+      r2 = what >= REPEAT + 2 ? s[1] : s[2];
+      step = from << 20 | what << 16 | ml;
+    };
+    const auto literal = [&](u32 j) {
+      const u32 t = sm->step[j], what = (t >> 16) & 15;
+      const bool run = what == LITERALS || what == START;
+      const u32 ll = run ? t & 0xffff : 0;
+      step = run ? t + (ll < 0xffff) : j << 20 | LITERALS << 16 | 1;
+      return sm->cost[j] + P.lit[here & 255] + (ll < 64 ? P.dll[ll] : ll & (ll + 1) ? 0 : P.ll[LLcode(ll + 1)] - P.ll[LLcode(ll)]);
+    };
+    const auto stay = [&](u32 j) { hash = sm->hash[j]; const u32 * s = sm->repeats(p, j); r0 = s[0]; r1 = s[1]; r2 = s[2]; };
+    const auto keep = [&](u32 k) {
+      sm->cost[k] = cost; sm->step[k] = step; sm->hash[k] = hash;
+      u32 * o = sm->repeats(q, k); o[0] = r0; o[1] = r1; o[2] = r2;
+      offer(k, r0, r1, r2, no_literals(step));
+    };
+    if constexpr (K == 1) {
       if (lane == 0) {
-        opt[0].setMlen(0); opt[0].setLitlen(litlen); opt[0].price = p0;
-        opt[0].setRep3(rep[0], rep[1], rep[2]);
+        const int c = sm->acost[q & M][0];
+        cost = literal(0);
+        if (c <= cost) { cost = c; arrived(0); } else stay(0);
+        sm->acost[q & M][0] = MAX_PRICE;
+        keep(0);
       }
-      const u32 maxML = mt[nb - 1].len;
-      if (maxML > sufficient) {
-        lastStretch.setMatch(maxML, mt[nb - 1].off);
-        cur = 0; last_pos = maxML;
-        __syncwarp();
-        goto shortest;
-      }
-      const int ll0p = ll_price(st, 0);
-      for (u32 pos = 1 + lane; pos <= maxML; pos += 32) {
-        if (pos < mm) { opt[pos].price = MAX_PRICE; opt[pos].setMlen(0); opt[pos].setLitlen(litlen + pos); continue; }
-        u32 k = 0; for (u32 j = 0; j + 1 < nb; ++j) k += mt[j].len < pos;
-        opt[pos].setMatch(pos, mt[k].off);
-        opt[pos].price = p0 + match_price<Arithmetic>(st, mt[k].off, pos) + ll0p;
-        ++edges;
-      }
-      last_pos = maxML;
-      if (lane == 0) opt[maxML + 1].price = MAX_PRICE;
+    } else {
+      if (lane < K) {
+        cost = sm->acost[q & M][lane];
+        if (cost < MAX_PRICE) { arrived(lane); sm->acost[q & M][lane] = MAX_PRICE; }
+      } else if (lane < K + have) { cost = literal(lane - K); stay(lane - K); }
       __syncwarp();
-      PT(3);
+      u32 better = 0; bool dup = false;                   // lanes with a cheaper way; one of them with these offsets
+#pragma unroll
+      for (u32 d = 1; d < 2 * K; ++d) {
+        const int c = __shfl_xor_sync(FULL, cost, d); const u32 x = __shfl_xor_sync(FULL, hash, d);
+        if (c < cost || (c == cost && (lane ^ d) < lane)) { better |= 1u << (lane ^ d); dup |= x == hash; }
+      }
+      bool ok = cost < MAX_PRICE && lane < 2 * K && !dup;
+      const u32 rank = __popc(better & __ballot_sync(FULL, ok));
+      const u32 first = __ballot_sync(FULL, ok && rank == 0);
+      const int best = __shfl_sync(FULL, cost, (__ffs(first) - 1) & 31);
+      ok = ok && rank < K && cost <= best + SLACK;
+      have = __popc(__ballot_sync(FULL, ok));
+      if (ok) keep(rank);
     }
-    for (cur = 1; cur <= last_pos; ++cur) {
-      const u32 inr = ip + cur;
-#ifdef DPW_PROF
-      if (lane == 0) prof[6]++;
-#endif
-      if (lane == 0) {
-        const u32 litlen = opt[cur - 1].litlen() + 1;
-        const int price = opt[cur - 1].price + lit_price(st, src[ip + cur - 1]) + ll_price(st, litlen) - ll_price(st, litlen - 1);
-        if (price <= opt[cur].price) {
-          const Entry prevMatch = opt[cur];
-          opt[cur] = opt[cur - 1]; opt[cur].setLitlen(litlen); opt[cur].price = price;
-          if (st.opt >= 1 && prevMatch.litlen() == 0 && (ll_price(st, 1) - ll_price(st, 0)) < 0 && ip + cur < iend) {
-            const int with1 = prevMatch.price + lit_price(st, src[ip + cur]) + ll_price(st, 1) - ll_price(st, 0);
-            const int withMore = price + lit_price(st, src[ip + cur]) + ll_price(st, litlen + 1) - ll_price(st, litlen);
-            if (with1 < withMore && with1 < opt[cur + 1].price) {
-              const u32 prev = cur - prevMatch.mlen();
-              u32 nr[3]; new_rep_from_opt<Scalar>(nr, opt[prev], prevMatch.off(), opt[prev].litlen() == 0);
-              opt[cur + 1] = prevMatch; opt[cur + 1].setRep3(nr[0], nr[1], nr[2]);
-              opt[cur + 1].setLitlen(1); opt[cur + 1].price = with1;
-              if (last_pos < cur + 1) last_pos = cur + 1;
-            }
-          }
-        }
-        if (opt[cur].litlen() == 0) {
-          const u32 prev = cur - opt[cur].mlen();
-          u32 nr[3]; new_rep_from_opt<Scalar>(nr, opt[prev], opt[cur].off(), opt[prev].litlen() == 0);
-          opt[cur].setRep3(nr[0], nr[1], nr[2]);
-        }
-      }
-      last_pos = bcast(last_pos);
-      __syncwarp();
-      PT(1);
-      if (inr > ilimit) continue;
-      if (cur == last_pos) break;
-      if (st.opt == 0 && opt[cur + 1].price <= opt[cur].price + 128) continue;
-      {
-        const u32 ll0 = opt[cur].litlen() == 0;
-        const int basePrice = opt[cur].price + ll_price(st, 0);
-        const u32 crep[3] = { opt[cur].rep(0), opt[cur].rep(1), opt[cur].rep(2) };
-        const u32 nb = wget_matches<Fast, Tune>(a, src, list, cnt, h3, mt, inr, iend, crep, ll0, mm, lane, win, wb);
-        PT(2);
-        if (!nb) continue;
-        const u32 longest = mt[nb - 1].len;
-        if (longest > sufficient || cur + longest >= LA || inr + longest >= iend) {
-          lastStretch.setMatch(longest, mt[nb - 1].off);
-          last_pos = cur + longest;
-          goto shortest;
-        }
-        const u32 newLast = cur + longest > last_pos ? cur + longest : last_pos;
-        for (u32 pos = last_pos + 1 + lane; pos <= newLast; pos += 32) { opt[pos].price = MAX_PRICE; opt[pos].setLitlen(1); }
-        __syncwarp();
-        if (st.opt >= 1) {
-          for (u32 ml = mm + lane; ml <= longest; ml += 32) {
-            u32 k = 0; for (u32 j = 0; j + 1 < nb; ++j) k += mt[j].len < ml;
-            const u32 pos = cur + ml;
-            const int price = basePrice + match_price<Arithmetic>(st, mt[k].off, ml);
-            ++edges;
-            if (price < opt[pos].price) { opt[pos].setMatch(ml, mt[k].off); opt[pos].price = price; }
-          }
-        } else {
-          // optLevel 0: within one match's lengths (descending), zstd stops at the first that does not improve.
-          // Chunks of 32 from the top: lane i holds ml = top - i; a length is priced only if every longer length of
-          // its match improved, and applied if it improves too.  (brk, brkk): match brkk already stopped above.
-          bool brk = false; u32 brkk = 0xffffffffu;
-          for (int top = (int)longest; top >= (int)mm; top -= 32) {
-            const int mli = top - (int)lane;
-            const bool live = mli >= (int)mm;
-            const u32 ml = live ? (u32)mli : mm;
-            u32 k = 0; for (u32 j = 0; j + 1 < nb; ++j) k += mt[j].len < ml;
-            const u32 pos = cur + ml;
-            const int price = live ? basePrice + match_price<Arithmetic>(st, mt[k].off, ml) : 0;
-            const bool imp = live && price < opt[pos].price;
-            const u32 failm = __ballot_sync(FULL, live && !imp);
-            u32 samek = 0;                                          // lanes holding a length of my match
-#if __CUDA_ARCH__ >= 700   // gzstd: __match_any_sync is Volta's; Pascal (6.1) takes the shuffles
-            if constexpr (Fast) samek = __match_any_sync(FULL, k);
-            else
-#endif
-            for (int d = 0; d < 32; ++d) { const u32 kd = __shfl_sync(FULL, k, d); samek |= (u32)(kd == k) << d; }
-            const u32 above = samek & ((1u << lane) - 1);           // its longer lengths in this chunk
-            const bool priced = live && !(failm & above) && !(brk && k == brkk);
-            if (priced) ++edges;
-            if (priced && imp) { opt[pos].setMatch(ml, mt[k].off); opt[pos].price = price; }
-            // the match at the chunk's bottom may continue below: has it stopped (here, or above)?
-            const int lastLane = top - (int)mm < 31 ? top - (int)mm : 31;
-            const u32 botk = __shfl_sync(FULL, k, lastLane);
-            const u32 botMask = __shfl_sync(FULL, samek & (lastLane == 31 ? 0xffffffffu : ((2u << lastLane) - 1)), lastLane);
-            brk = ((failm & botMask) != 0) || (brk && brkk == botk);
-            brkk = botk;
-            __syncwarp();
-          }
-        }
-        last_pos = newLast;
-        __syncwarp();
-      }
-      if (lane == 0) opt[last_pos + 1].price = MAX_PRICE;
-      __syncwarp();
-      PT(3);
-    }
-    lastStretch = opt[last_pos];
-    cur = last_pos - lastStretch.mlen();
-  shortest:
     __syncwarp();
-    if (lane == 0) {
-      if (lastStretch.mlen() == 0) { ip += last_pos; }
-      else {
-        if (lastStretch.litlen() == 0) {
-          u32 nr[3]; new_rep_from_opt<Scalar>(nr, opt[cur], lastStretch.off(), opt[cur].litlen() == 0);
-          rep[0] = nr[0]; rep[1] = nr[1]; rep[2] = nr[2];
-        } else {
-          rep[0] = lastStretch.rep(0); rep[1] = lastStretch.rep(1); rep[2] = lastStretch.rep(2);
-          cur -= lastStretch.litlen();
-        }
-        const u32 storeEnd = cur + 2;
-        u32 storeStart = storeEnd, stretchPos = cur;
-        opt[storeEnd] = lastStretch;
-        for (;;) {
-          const Entry next = opt[stretchPos];
-          opt[storeStart].setLitlen(next.litlen());
-          if (next.mlen() == 0) break;
-          --storeStart;
-          opt[storeStart] = next;
-          stretchPos -= next.litlen() + next.mlen();
-        }
-        u32 hist[3] = { opt[0].rep(0), opt[0].rep(1), opt[0].rep(2) };
-        for (u32 sp = storeStart; sp <= storeEnd; ++sp) {
-          const u32 llen = opt[sp].litlen(), mlen = opt[sp].mlen(), offBase = opt[sp].off();
-          if (mlen == 0) { ip = anchor + llen; continue; }
-          const u32 dist = offbase_to_dist<Scalar>(hist, offBase, llen == 0);
-          u32 nr[3]; new_rep<Scalar>(nr, hist, offBase, llen == 0); hist[0] = nr[0]; hist[1] = nr[1]; hist[2] = nr[2];
-          if (a.adapt) update_stats(st, llen, src + anchor, offBase, mlen);
-          if (collect) update_stats(*colp, llen, src + anchor, offBase, mlen);
-          if (out && ns < a.maxPer) out[ns] = Seq{ llen, mlen, dist };
-          ++ns;
-          anchor += llen + mlen;
-          ip = anchor;
-        }
-        if (a.adapt) set_base(st);
+    p = q;
+    if (reach < p) reach = p;
+  }
+  // The way back from the end's cheapest state, turned round in place; then forward, the
+  // offsets resolved.  A step read is a position or more past where it is written.
+  u32 * const tally = sm->rep;                   // the repeat ring is dead after the forward walk
+  static_assert(sizeof sm->rep >= STATS * sizeof *tally);
+  if (a.collect) for (u32 i = lane; i < STATS; i += 32) tally[i] = 0;
+  __syncwarp();
+  if (lane == 0) {
+    u32 ns = 0, pos = s0, lits = 0, from = s0;            // `lits` literals so far, from `from` on
+    if (s0 < E) {
+      u32 t = E, k = 0, steps = 0;
+      for (;;) {
+        const u32 v = trace[(size_t)(t - s0) * K + k];
+        if (((v >> 16) & 15) == START) break;
+        trace[(size_t)(E - s0 - steps) * K] = v; ++steps;
+        k = (v >> 20) & 7; t -= v & 0xffff;
       }
+      pos = t; lits = t - s0;
+      Seq * const out = last ? a.seqs + (size_t)g * a.maxPer : nullptr;
+      u32 off = 0;
+      for (u32 i = steps; i-- > 0 && (last || pos < stop);) {
+        const u32 v = trace[(size_t)(E - s0 - i) * K], what = (v >> 16) & 15, l = v & 0xffff;
+        if (what == LITERALS) { lits += l; pos += l; continue; }
+        u32 nr[3];
+        if (what < CAND) take_rep(nr, rep, what - REPEAT);
+        else { nr[0] = what == THREE ? h3[pos - h].off : list[(size_t)(pos - listStart) * FMAX + what - CAND].off; nr[1] = rep[0]; nr[2] = rep[1]; }
+        if (a.collect) {
+          for (u32 u = 0; u < lits; ++u) ++tally[src[from + u]];
+          ++tally[256 + LLcode(lits)]; ++tally[292 + MLcode(l - 3)];
+          ++tally[345 + hb32(what >= CAND ? nr[0] + 3 : what - REPEAT + (lits != 0))];
+        }
+        if (out) {
+          if (ns && !lits && nr[0] == off) out[ns - 1].ml += l;            // one long match, taken in pieces
+          else { if (ns < a.maxPer) out[ns] = Seq{ lits, l, nr[0] }; ++ns; }
+        }
+        off = nr[0]; rep[0] = nr[0]; rep[1] = nr[1]; rep[2] = nr[2];
+        lits = 0; pos += l; from = pos;
+      }
+      if (!last && pos > stop && lits) { pos = max(from, stop); lits = pos - from; }   // literals only to the end
+      if (a.collect) for (u32 u = 0; u < lits; ++u) ++tally[src[from + u]];
     }
-    ip = bcast(ip); anchor = bcast(anchor); ns = bcast(ns);
-    rep[0] = bcast(rep[0]); rep[1] = bcast(rep[1]); rep[2] = bcast(rep[2]);
-    __syncwarp();
-    PT(4);
+    if (a.collect) tally[STATS - 1] = pos - s0;
+    if (last) { a.counts[g] = ns; a.start[g] = s0; }
+    else if (a.end) { a.end[g] = pos; a.rep[3 * g] = rep[0]; a.rep[3 * g + 1] = rep[1]; a.rep[3 * g + 2] = rep[2]; a.lits[g] = lits; }
   }
-#ifdef DPW_PROF
-  if (lane == 0) for (int i = 0; i < 8; ++i) atomicAdd(&g_prof[i], (unsigned long long)prof[i]);
-#endif
-  if (lane == 0 && a.counts) a.counts[g] = ns;
-  if (lane == 0 && a.segt) {
-    if constexpr (Scalar) a.segt[g] = clock64() - *timer;
-    else a.segt[g] = clock64() - tseg0;
-  }
-  if (lane == 0 && a.endOut) { a.endOut[g] = anchor; a.repOut[3 * g] = rep[0]; a.repOut[3 * g + 1] = rep[1]; a.repOut[3 * g + 2] = rep[2]; }
-  if (collect) {
-    u32 * c = a.collect + (size_t)reg * 377;
-    for (u32 i = lane; i < 256; i += 32) if (colp->lit[i]) atomicAdd(&c[i], colp->lit[i]);
-    for (u32 i = lane; i < 36; i += 32) if (colp->ll[i]) atomicAdd(&c[256 + i], colp->ll[i]);
-    for (u32 i = lane; i < 53; i += 32) if (colp->ml[i]) atomicAdd(&c[292 + i], colp->ml[i]);
-    for (u32 i = lane; i < 32; i += 32) if (colp->of[i]) atomicAdd(&c[345 + i], colp->of[i]);
-  }
-  if (a.edges) {
-    for (int o = 16; o; o >>= 1) edges += __shfl_down_sync(FULL, edges, o);
-    if (lane == 0) atomicAdd(a.edges, edges);
-  }
+  __syncwarp();
+  if (a.collect) { u32 * c = a.collect + (size_t)reg * STATS; for (u32 i = lane; i < STATS; i += 32) if (tally[i]) atomicAdd(&c[i], tally[i]); }
 }
-template<int LA, class Entry> static size_t dpw_smem(bool collect) { return (LA + 16) * sizeof(Entry) + sizeof(St) + 32 * sizeof(Match) + 16 + sizeof(Win) + (collect ? sizeof(St) : 0); }
 
-// handoff: one thread per frame scans its segments -- a segment starts where pass 1's parse of the segments
-// before it ended (prefix max), with the repcodes the segment before it ended on
-__global__ void k_handoff(u32 nframes, u32 segPerFrame, u32 S, const u32 * __restrict__ nh, const u32 * __restrict__ endv, const u32 * __restrict__ repv,
-                          u32 * __restrict__ start, u32 * __restrict__ initrep, u32 firstSeg = 0)
+// One table's prices, in 1/256 bit, extra bits included, from n counts, each raised to
+// `power`.  Returns what the counts themselves come to in bits.
+template<class T, class E>
+__device__ __forceinline__ float price_table(const u32 * c, int n, float most, float power, T * out, E extra)
 {
-  const u32 f = blockIdx.x * blockDim.x + threadIdx.x;
-  if (f >= nframes) return;
-  // A tile is one frame's [firstSeg,segPerFrame) slice. Earlier segments
-  // than the preceding one cannot reach its start (halo <= segment).
-  u32 pm = firstSeg ? endv[firstSeg - 1] : 0;
-  for (u32 sg = firstSeg; sg < segPerFrame; ++sg) {
-    const u32 g = f * segPerFrame + sg, c0 = nh[f] + sg * S;
-    start[g] = pm > c0 ? pm : c0;
-    if (sg > 0) { initrep[3 * g] = repv[3 * (g - 1)]; initrep[3 * g + 1] = repv[3 * (g - 1) + 1]; initrep[3 * g + 2] = repv[3 * (g - 1) + 2]; }
-    if (endv[g] > pm) pm = endv[g];
+  const auto weight = [&](int i) { return power == 1 || !c[i] ? (float)c[i] : powf((float)c[i], power); };
+  float sum = 0, bits = 0;
+  for (int i = 0; i < n; ++i) sum += weight(i);
+  const float all = log2f(sum + 1e-6f);
+  for (int i = 0; i < n; ++i) {
+    const float b = all - log2f(c[i] ? weight(i) : 0.5f);
+    if (c[i]) bits += c[i] * (b + extra(i));
+    out[i] = (T)((int)(fminf(fmaxf(b, 0.02f), most) * 256 + 0.5f) + extra(i) * 256);
   }
+  return bits;
+}
+__device__ __forceinline__ void by_length(Price & o)
+{
+  for (u32 l = 0; l < 64; ++l) o.dll[l] = o.ll[LLcode(l + 1)] - o.ll[LLcode(l)];
+  for (u32 m = 3; m < 128; ++m) o.ml[m] = o.mlc[MLcode(m - 3)];
+}
+// A region's prices before anything is known of its matches.  Its literals at their own
+// frequencies, or all at eight bits (flat), which asks for a match wherever there is one.
+__global__ void k_start(u32 nreg, bool flat, const u32 * __restrict__ hist, Price * __restrict__ out)
+{
+  const u32 r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= nreg) return;
+  Price & o = out[r];
+  if (flat) for (int k = 0; k < 256; ++k) o.lit[k] = 8 * 256;
+  else price_table(hist + (size_t)r * 256, 256, 12, 1, o.lit, [](int) { return 0; });
+  for (int k = 0; k < 36; ++k) o.ll[k] = (c_LLbits[k] + (k < 2 ? 3 : 5)) * 256;
+  for (int k = 0; k < 53; ++k) o.mlc[k] = (c_MLbits[k] * 2 + (k < 8 ? 7 : 11)) * 128;
+  for (int k = 0; k < 32; ++k) o.of[k] = (k * 2 + 9) * 128;
+  by_length(o);
+}
+// Its prices from what a pass counted there, for the next one.  The best so far are kept
+// (best, low): those of the pass that wrote it in the fewest bits a byte.  power > 1 makes the
+// common codes cheaper and the rare ones dearer than they came out, in `out` alone.
+__global__ void k_prices(u32 nreg, float power, const u32 * __restrict__ col, Price * __restrict__ out,
+                         Price * __restrict__ best, float * __restrict__ low)
+{
+  const u32 r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= nreg) return;
+  const u32 * c = col + (size_t)r * STATS;
+  Price & o = out[r];
+  const auto codes = [&](float pw) {
+    const float bits = price_table(c + 256, 36, 32, pw, o.ll, [](int i) { return (int)c_LLbits[i]; })
+                     + price_table(c + 292, 53, 32, pw, o.mlc, [](int i) { return (int)c_MLbits[i]; })
+                     + price_table(c + 345, 32, 32, pw, o.of, [](int i) { return i; });
+    by_length(o);
+    return bits;
+  };
+  const float bits = price_table(c, 256, 32, 1, o.lit, [](int) { return 0; }) + codes(1);
+  if (!best) return;
+  const float each = bits / fmaxf((float)c[STATS - 1], 1);
+  if (each < low[r]) { low[r] = each; best[r] = o; }
+  if (power != 1) codes(power);
 }
 __global__ void k_hist_reg(const u8 * __restrict__ src, u32 n, u32 R, u32 * __restrict__ hist)
 {
@@ -1340,62 +1174,6 @@ __global__ void k_hist_reg(const u8 * __restrict__ src, u32 n, u32 R, u32 * __re
   for (u32 t = threadIdx.x; t < 256; t += blockDim.x) if (h[t]) atomicAdd(&hist[r * 256 + t], h[t]);
 }
 
-// seed from a byte histogram (zstd's first-block init), or from pass-1 statistics (E6's 2p reduction)
-// THE SEED IS BUILT IN SHARED MEMORY, NOT ON THE STACK (v0.19.4).  As a local St
-// (1,544 bytes) it took a 2,568-byte stack frame, past the context's 1 KiB default, so
-// its first launch grew every context's local memory to 2.5 KiB a resident thread --
-// ~400-660 MiB on an H100, allocated at that launch and counted by no VRAM estimate.
-// Where another process had taken that memory the launch failed out of memory, and
-// launch_one's cudaFuncSetAttribute then cleared the error: the DP priced with seeds
-// never written, and wrote frames 18-25% larger without a word (MEASURED: two --ultra
-// -22 runs tiled on one 94 GB card with 74 GiB held, one of the two every time).  A
-// thread's St in a 16-thread block's shared memory (24.7 KB, under the 48 KB a block
-// takes without opting in) is the same arithmetic, the same seeds.
-constexpr u32 KSEED_T = 16;
-__constant__ u32 c_seedLL[36] = { 4,2,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1 };
-__constant__ u32 c_seedOF[32] = { 6,2,1,1,2,3,4,4, 4,3,2,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1 };
-__global__ void __launch_bounds__(KSEED_T) k_seed(u32 nframes, const u32 * __restrict__ hist,
-                                                  const u32 * __restrict__ collect, St * seeds, int optLevel)
-{
-  __shared__ St sh[KSEED_T];
-  const u32 f = blockIdx.x * blockDim.x + threadIdx.x;
-  if (f >= nframes) return;
-  St & s = sh[threadIdx.x];
-  memset(&s, 0, sizeof s); s.opt = optLevel;
-  if (!collect) {
-    const u32 * baseLL = c_seedLL;
-    const u32 * baseOF = c_seedOF;
-    for (int i = 0; i < 256; ++i) s.lit[i] = hist[f * 256 + i];
-    s.litSum = downscale(s.lit, 255, 8, 0);
-    s.llSum = 0; for (int i = 0; i < 36; ++i) { s.ll[i] = baseLL[i]; s.llSum += baseLL[i]; }
-    for (int i = 0; i < 53; ++i) s.ml[i] = 1;
-    s.mlSum = 53;
-    s.ofSum = 0; for (int i = 0; i < 32; ++i) { s.of[i] = baseOF[i]; s.ofSum += baseOF[i]; }
-    set_base(s);
-  } else {
-    const u32 * c = collect + (size_t)f * 377;
-    const St & old = seeds[f];
-    for (int i = 0; i < 256; ++i) s.lit[i] = (old.lit[i] > 0) + c[i];
-    for (int i = 0; i < 36; ++i) s.ll[i] = 1 + c[256 + i];
-    for (int i = 0; i < 53; ++i) s.ml[i] = 1 + c[292 + i];
-    for (int i = 0; i < 32; ++i) s.of[i] = 1 + c[345 + i];
-    s.litSum = s.llSum = s.mlSum = s.ofSum = 0;
-    for (int i = 0; i < 256; ++i) s.litSum += s.lit[i];
-    for (int i = 0; i < 36; ++i) s.llSum += s.ll[i];
-    for (int i = 0; i < 53; ++i) s.mlSum += s.ml[i];
-    for (int i = 0; i < 32; ++i) s.ofSum += s.of[i];
-    rescale(s);
-  }
-  seeds[f] = s;
-}
-
-// ---------------------------------------------------------------- host
-__global__ void k_plainends(u32 nseg, u32 segPerFrame, u32 S, const u32 * __restrict__ nh, u32 * __restrict__ endOut, u32 * __restrict__ repOut)
-{
-  const u32 g = blockIdx.x * blockDim.x + threadIdx.x;
-  if (g >= nseg) return;
-  endOut[g] = nh[g / segPerFrame] + (g % segPerFrame) * S; repOut[3 * g] = 1; repOut[3 * g + 1] = 4; repOut[3 * g + 2] = 8;
-}
 // --max (gzdeep.h parses on the host): a tile's candidates, each position's after the last's,
 // with the nearest 3-byte match before them where none of them is as near.
 __device__ __forceinline__ u32 deep_h3(const Match * list, u32 c, const Match * h3)
@@ -1421,54 +1199,42 @@ __global__ void k_deep_pack(u32 count, const Match * __restrict__ list, const u8
   if (deep_h3(l, c, h3 ? h3 + r : nullptr)) *o++ = Match{ h3[r].off, 3 };
   for (u32 i = 0; i < c; ++i) o[i] = l[i];
 }
-template<int LA, bool Fast, int Tune, class Entry> static void launch_one(bool warp, const DpArgs & a, u32 DG, u32 nblocks)
+template<int K> static void launch_parse(const ParseArgs & a, u32 blocks)
 {
-  if (warp) {
-    size_t sm = dpw_smem<LA, Entry>(a.collect != nullptr);
-    const u32 occ = a.collect ? g_p1occ : g_p2occ;
-    if (occ) sm = std::max(sm, (size_t)(233472 / occ - 1024) & ~(size_t)127);   // 228 KiB an SM, 1 KiB a block
-    // A SUCCESSFUL cudaFuncSetAttribute RESETS THE THREAD'S LAST ERROR (MEASURED, CUDA
-    // 12.8, driver 595): a launch that failed before it -- k_seed, the walks -- was erased
-    // here, and the parse went on with buffers that launch never wrote.  Collect it first.
-    CK(cudaGetLastError());
-    CK(cudaFuncSetAttribute(k_dpw<LA, Fast, Tune, Entry>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)std::max(sm, dpw_smem<LA, Entry>(true))));   // per device
-    if (g_carve >= 0) CK(cudaFuncSetAttribute(k_dpw<LA, Fast, Tune, Entry>, cudaFuncAttributePreferredSharedMemoryCarveout, g_carve));
-    if (a.segt) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&g_occ, k_dpw<LA, Fast, Tune, Entry>, 32, sm));
-    k_dpw<LA, Fast, Tune, Entry><<<nblocks ? nblocks : a.nseg, 32, sm>>>(a);
+  // A SUCCESSFUL cudaFuncSetAttribute RESETS THE THREAD'S LAST ERROR (MEASURED, CUDA
+  // 12.8, driver 595): a launch that failed before it -- a walk -- was erased here, and
+  // the parse went on with buffers that launch never wrote.  Collect it first.
+  CK(cudaGetLastError());
+  CK(cudaFuncSetAttribute(k_parse<K>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(Smem<K>)));   // per device
+  k_parse<K><<<blocks, 32, sizeof(Smem<K>)>>>(a);
+}
+// `count` segments, as many at once as the trace has room for
+static void parse_pass(int K, ParseArgs a, u32 count, u32 room)
+{
+  const u32 first = a.first;
+  for (u32 done = 0; done < count; done += room) {
+    a.first = first + done * a.stride;
+    const u32 blocks = std::min(room, count - done);
+    switch (K) {
+      case 1: launch_parse<1>(a, blocks); break;
+      case 2: launch_parse<2>(a, blocks); break;
+      case 4: launch_parse<4>(a, blocks); break;
+      default: launch_parse<8>(a, blocks); break;
+    }
   }
 }
-// fastdp=4 (scalar repcodes and arithmetic match codes), the warp kernel, at the look-aheads the levels use
-template<class Entry> static void launch_dp_as(int LA, const DpArgs & a, u32 nblocks)
+// The two searches: 8-byte keys, by the walk that reads its neighbours' fingerprints first;
+// 4-byte keys, merged with what it found.  D neighbours each.
+static void launch_walk8(u32 D, const u64 *w, u32 n, u32 window, u32 cap, const u32 *key, const u32 *pos, const u64 *pfx,
+                         Match *a, u8 *ca, const u32 *fp, const u32 *seg, u32 from, u32 piece)
 {
-  switch (LA) {
-    case 256: launch_one<256, true, 3, Entry>(true, a, 0, nblocks); break;
-    case 512: launch_one<512, true, 3, Entry>(true, a, 0, nblocks); break;
-    default: launch_one<1024, true, 3, Entry>(true, a, 0, nblocks); break;
-  }
+  k_walk8bm<FMAX, true><<<(n + 255) / 256, 256>>>(w, n, D, window, cap, key, pos, pfx, a, ca, 0xffffffffu, fp, seg, 11, from, piece);
 }
-static void launch_dp(int LA, const DpArgs & a, u32 nblocks = 0)
+static void launch_walk4(u32 D, const u64 *w, u32 n, u32 window, u32 cap, const u32 *key, const u32 *pos, const u64 *pfx,
+                         Match *out, u8 *cnt, u32 from, u32 piece)
 {
-  // Both passes probe at most through n - 8. Even a 16 MiB frame with wlog 24
-  // fits the original Opt, including the +3 on explicit offsets.
-  const size_t maxDist = std::min<size_t>(a.window, a.n - 8);
-  if (maxDist + 3 < (1u << 24)) launch_dp_as<Opt>(LA, a, nblocks);
-  else launch_dp_as<WideOpt>(LA, a, nblocks);
-}
-struct Cfg { size_t fpos = 0; int L = 19, S = 8192, H = 1024, LA = 512, D4 = 64, D8 = 32, F = 8, h3 = 1, R = 262144, handoff = 1, cap = 0, LA1 = 0, split = 0, stop = 0, near = 0, k4x = 0, p2 = 0, p1o = -1, fuse = 0, tb = 0, pipe = 0, fp = 0, ds = 0, coal = 0, p1s = 1, p1map = 1, bm = 0, sa = 0, sab = 256, fastdp = 0; };
-// Shared by the timing harness and the pipeline. Keep the control and each alternative in separate kernels.
-static bool partial_bm(int mode) { return mode == 11 || mode == 19 || mode == 27 || mode == 35; }
-static void launch_bm8(const Cfg & c, const u64 *w, u32 n, u32 window, u32 cap, u32 stop, const u32 *key,
-                       const u32 *pos, const u64 *pfx, Match *a, u8 *ca, const u32 *fp, const u32 *seg, u32 from, u32 piece)
-{
-  const u32 G = (n + 255) / 256;   // bm=11: the partial bit-mask walk (the levels' only mode)
-  k_walk8bm<FMAX, true><<<G, 256>>>(w, n, c.D8, window, cap, key, pos, pfx, a, ca, stop, fp, seg, c.bm, from, piece);
-}
-static void launch_fused4(const Cfg & c, const u64 *w, u32 n, u32 window, u32 cap, u32 stop, const u32 *key,
-                          const u32 *pos, const u64 *pfx, Match *out, u8 *cnt, u32 from, u32 piece)
-{
-  const u32 G = (n + 255) / 256;   // k4x=2: the fused k=4 walk with its four short records in scalars
-  k_walk<FMAX, false, false, true><<<G, 256>>>(w, n, 4, c.D4, window, 0xffffffffu, cap, key, pos, pfx,
-                                                out, cnt, stop, nullptr, nullptr, nullptr, 0, 0, from, piece);
+  k_walk<FMAX, false, false, true><<<(n + 255) / 256, 256>>>(w, n, 4, D, window, 0xffffffffu, cap, key, pos, pfx,
+                                                             out, cnt, 0xffffffffu, nullptr, nullptr, nullptr, 0, 0, from, piece);
 }
 }  // namespace gzo
 
@@ -2045,9 +1811,15 @@ static const u32 BLK = 128u << 10;
 static constexpr size_t VIEW = 2 * sizeof(size_t) + 2 * sizeof(u32);   // a frame's dat, drow, dnf, dnh
 static const size_t MIN_GPU_FRAME = 64u << 10;   // below: stock ZSTD_compress2 (the card's setup outweighs it)
 
+// The optimal family's segments: their bytes, and how far past one its last match may end.
+static constexpr u32 OPT_SEGMENT = 8192, OPT_HALO = 256;
+// The sample its prices settle on: so many bytes in every so many.  It is parsed nine times,
+// at two states where the level keeps as many: a pass takes 1/16 of one over everything.
+static constexpr u32 OPT_SAMPLE = 1024, OPT_EVERY = 16384;
+
 // What each level runs.  The lazy family's depth D (neighbours walked) and rule follow the
 // prototypes' sweeps against stock zstd at each level (E2, 16 MiB frames, text and binary);
-// the optimal family's depths are E9's per-level table (k4 = k8 = 64 at -16, 256 above).
+// the optimal family's are its depth (as many neighbours by 8 bytes as by 4) and its states.
 struct Plan {
   Family fam = FAM_NONE;
   // lazy
@@ -2057,7 +1829,8 @@ struct Plan {
   // 0.01% at 4 and 0.06% at 2.
   u32 D = 0, lazy = 0, mml = 4, S = 4096, halo = 1024;
   // optimal
-  int k = 0, LA = 512;
+  int k8 = 0, k4 = 0;      // neighbours walked in the search on 8 bytes, and on 4
+  int states = 1;          // ways kept at a position (k_parse)
   bool deep = false;       // --max: the host parses, from everything a deep search finds
   ZSTD_compressionParameters cp{};
 };
@@ -2090,9 +1863,11 @@ static bool plan_for(int level, size_t maxChunk, Plan & p)
     p.mml = p.cp.minMatch < 4 ? 4 : p.cp.minMatch > 6 ? 6 : p.cp.minMatch;
   } else {
     p.fam = FAM_OPT;
-    p.k = level == 16 ? 64 : 256;
-    p.LA = level >= 21 ? 1024 : 512;
-    if (level == 22 && g_deep.load(std::memory_order_relaxed)) { p.deep = true; p.k = DEEP_K; }
+    static const int k8[] = { 128, 256, 512, 1024, 1024, 2048, 4096 }, k4[] = { 64, 256, 256, 256, 256, 256, 1024 };
+    static const int states[] = { 1, 2, 2, 4, 4, 4, 8 };
+    p.k8 = k8[level - 16]; p.k4 = k4[level - 16]; p.states = states[level - 16];
+    p.S = level == 16 ? OPT_SEGMENT / 2 : OPT_SEGMENT;     // MEASURED: 0.86 of the time at one state, no less at two
+    if (level == 22 && g_deep.load(std::memory_order_relaxed)) { p.deep = true; p.k8 = p.k4 = DEEP_K; }
   }
   return true;
 #endif
@@ -2113,9 +1888,11 @@ struct Sizes {
   u32 S = 0, segMax = 0, nsegMax = 0, maxPer = 0;
   bool fixedBlocks = false;   // libzstd < 1.5.4 permits only 128 KiB blocks before the tail
   // optimal family
-  u32 R = 262144, segPerRegion = 0, nreg = 0, keptPerFrame = 0;
+  u32 R = 262144, segPerRegion = 0, nreg = 0;
   u32 tile = 0;  // zero: the ordinary batch parse. Otherwise one frame at a time.
   size_t listBytes = 0, countBytes = 0, h3Bytes = 0;
+  u32 traceSegs = 0; size_t traceBytes = 0;     // segments a launch parses; their way back, if it has its own room
+  bool traceInPack = false;                     // or in dpack; or else in the sort buffers
   size_t deepBytes = 0, deepScan = 0;   // --max: a tile's candidates packed, their offsets; the scan's room
   size_t sortBytes = 0, scanBytes = 0, scanTBytes = 0;
   size_t device = 0, pinned = 0;
@@ -2124,11 +1901,6 @@ struct Sizes {
   gzle::RegularRoom regular;
   size_t spanBytes = 0;
 };
-static const int P1S = 4;   // pass 1 parses every 4th segment of a region (E9: +22% a card, -0.07%)
-static constexpr u32 OPT_SEGMENT = 8192, OPT_HALO = 1024;
-// Even a rep match extended past the walk's length cap stops at the halo end.
-static_assert(OPT_SEGMENT + OPT_HALO <= gzo::WideOpt::ML_MASK);
-static_assert(OPT_HALO <= OPT_SEGMENT);
 
 static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_t tileBytes = 0, size_t hist = 0, size_t window = 0)
 {
@@ -2146,7 +1918,7 @@ static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_
     z.group = (u32)std::max<size_t>(1, std::min(B, ((size_t)64 << 20) / z.fpos));
   z.spos = hist + z.group * z.fpos;
   z.fstride = z.fpos + PAD;
-  z.S = p.fam == FAM_LAZY ? p.S : OPT_SEGMENT;
+  z.S = p.S;
   z.segMax = (u32)((z.fpos + z.S - 1) / z.S);
   z.nsegMax = (u32)(B * z.segMax);
   const size_t F = z.fpos, A = z.spos;
@@ -2162,12 +1934,9 @@ static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_
     d += A * 8;                                    // prefixes
     d += B * F * 4;                                // candidates
   } else {
-    z.maxPer = (z.S + 2) / 3 + 4;
+    z.maxPer = (z.S + OPT_HALO + 2) / 3 + 4;      // every sequence covers 3 bytes or more
     z.segPerRegion = z.R / z.S;
     z.nreg = (z.segMax + z.segPerRegion - 1) / z.segPerRegion;
-    u32 kept = 0;
-    for (u32 sg = 0; sg < z.segMax; ++sg) if ((sg % z.segPerRegion) % P1S == 0) ++kept;
-    z.keptPerFrame = kept;
     z.countBytes = z.tile ? z.tile : B * F;
     z.listBytes = z.countBytes * FMAX * sizeof(gzo::Match);
     if (z.tile) {
@@ -2179,9 +1948,21 @@ static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_
     }
     if (p.cp.minMatch == 3) z.h3Bytes = (z.tile ? 1 : B) * F * sizeof(gzo::Match);
     d += z.listBytes + z.countBytes + z.h3Bytes;
-    d += (size_t)B * z.nreg * (256 * 4 + 377 * 4 + sizeof(gzo::St));   // histograms, statistics, seeds
-    d += (size_t)z.nsegMax * (4 + 12 + 4 + 12);                // ends, repcodes, starts, first repcodes
-    d += (size_t)B * kept * 4;                                 // pass 1's segment map
+    d += (size_t)B * z.nreg * (256 * 4 + gzo::STATS * 4 + 2 * sizeof(gzo::Price) + 4);   // histograms, statistics, prices, the best
+    d += (size_t)z.nsegMax * (4 + 12 + 4 + 4);                 // ends, their repeat offsets and literals, starts
+    if (!p.deep) {
+      // The parse's way back: a word a state a position, for the segments of one launch.  It
+      // goes where the sorts were, or where the sequences are packed after it, if either holds
+      // segments enough to keep a card busy.  MEASURED, an H100, 1.4 GiB at -19 (four states):
+      // 4096 a launch 5.1 s, 8192 5.5, 1985 6.0, 1024 7.3.  In tiles the sorts' positions are
+      // in use, and the card is short of memory before it is short of work.
+      const size_t each = (size_t)(z.S + OPT_HALO + 1) * p.states * 4, all = z.tile ? z.tile / z.S : z.nsegMax;
+      const size_t enough = std::min<size_t>(all, z.tile ? 1024 : 4096);
+      const size_t sorts = z.tile ? 0 : 16 * A / each, packed = (size_t)z.nsegMax * z.maxPer * sizeof(gzo::Seq) / each;
+      if (sorts >= enough) z.traceSegs = (u32)std::min(all, sorts);
+      else if (packed >= enough) { z.traceSegs = (u32)std::min(all, packed); z.traceInPack = true; }
+      else { z.traceSegs = (u32)enough; z.traceBytes = enough * each; d += z.traceBytes; }
+    }
   }
   // CUB scans counts for the entire batch into u32 sequence offsets. At 128 MiB
   // even 96 frames can exceed that range, though the segment count fits in int.
@@ -2244,8 +2025,7 @@ static void cub_sizes(const Plan & p, Sizes & z)
 struct gzlv_ctx {
   int dev = 0, level = 0;
   Plan p; Sizes z;
-  gzo::Cfg c;                 // the optimal family's knobs (E9's final control)
-  u32 window = 0, minMatch = 4, sufficient = 0, sufficient1 = 0, optLevel = 0, lencap = 0, wlog = 0;
+  u32 window = 0, minMatch = 4, lencap = 0, wlog = 0;
   int splitLevel = 0;         // ZSTD_splitBlock's level for this strategy (zstd's splitLevels[])
   // device
   u64 * dsrc = nullptr;
@@ -2260,8 +2040,8 @@ struct gzlv_ctx {
   u32 * dcand = nullptr;                                                   // lazy
   gzo::Match * dlist = nullptr, * dh3 = nullptr;   // optimal
   u8 * dcnt = nullptr;
-  u32 * dhist = nullptr, * dcol = nullptr; gzo::St * dseeds = nullptr;
-  u32 * dend = nullptr, * drep = nullptr, * dstart = nullptr, * dinitrep = nullptr, * dp1map = nullptr;
+  u32 * dhist = nullptr, * dcol = nullptr; gzo::Price * dprices = nullptr, * dbest = nullptr; float * dlow = nullptr;
+  u32 * dend = nullptr, * drep = nullptr, * dstart = nullptr, * dlits = nullptr, * dtrace = nullptr;
   u32 * dfp = nullptr;
   gzo::Seq * dseqs = nullptr, * dpack = nullptr; u32 * dcounts = nullptr, * doffs = nullptr;
   gzle::Span * dspans = nullptr;
@@ -2373,49 +2153,47 @@ static int split_level_for(int strategy)
   return strategy >= 1 && strategy <= 9 ? levels[strategy] : 0;
 }
 
-// Run both passes on a batch, or on whole price regions of a single frame.
+// Run the passes on a batch, or on whole price regions of a single frame.
 // Segment numbers, match distances, repcodes and the source stay frame-relative.
 // In tiled mode only the final sequences, counts and starts survive to the next
 // frame, so index those three outputs at the frame's original batch offset.
+// Candidate rows stay within the tile. The source and the preceding segment's handoff
+// remain available across tile boundaries.
 static void parse_regions(gzlv_ctx & x, u32 nb, u32 fi, u32 first, u32 end)
 {
   using namespace gzo;
-  const Cfg & c = x.c;
   const Sizes & z = x.z;
-  const u32 seg0 = first / z.S, seg1 = (end + z.S - 1) / z.S;
+  const u32 seg0 = first / z.S, segs = (end - first + z.S - 1) / z.S;
   const u32 reg0 = first / z.R, nreg = nb * ((end + z.R - 1) / z.R - reg0);
   const size_t base = (size_t)fi * z.segMax;
-  if (!first) {
-    // The tile loop only visits nonempty segments. Initialize all plain
-    // handoffs once so a later tile can read its predecessor's pass-1 state.
-    const u32 total = nb * z.segMax;
-    k_plainends<<<(total + 255) / 256, 256>>>(total, z.segMax, z.S, x.dnh + fi, x.dend, x.drep);
+  const u32 K = (u32)x.p.states, room = z.traceSegs * K;   // of the trace, in segments of one state
+  ParseArgs a{};
+  a.src = x.dsrc; a.at = x.dat + fi; a.nf = x.dnf + fi; a.nh = x.dnh + fi;
+  a.list = x.dlist; a.cnt = x.dcnt; a.h3 = x.dh3; a.row = z.tile ? nullptr : x.drow + fi; a.listBase = first;
+  a.S = z.S; a.H = OPT_HALO; a.segPerFrame = z.segMax; a.nseg = nb * z.segMax; a.maxPer = z.maxPer; a.window = x.window;
+  a.segPerRegion = z.segPerRegion; a.regPerFrame = z.nreg; a.prices = x.dprices;
+  a.trace = x.dtrace ? x.dtrace : z.traceInPack ? (u32 *)x.dpack : x.dkey;   // the sorts are done; k_pack comes after
+  a.collect = x.dcol;
+  const u32 G = (nreg + 31) / 32;
+  const auto pass = [&](u32 k, u32 count) {
+    CK(cudaMemsetAsync(x.dcol + (size_t)reg0 * STATS, 0, (size_t)nreg * STATS * 4, cudaStreamPerThread));
+    parse_pass((int)k, a, count, room / k);
+  };
+  CK(cudaMemsetAsync(x.dlow + reg0, 0x7f, (size_t)nreg * 4, cudaStreamPerThread));   // 3e38
+  a.first = seg0; a.part = OPT_SAMPLE; a.stride = OPT_EVERY / z.S;
+  for (const bool flat : { false, true }) {
+    k_start<<<G, 32>>>(nreg, flat, x.dhist + (size_t)reg0 * 256, x.dprices + reg0);
+    for (int i = 0; i < (flat ? 5 : 4); ++i) {
+      pass(std::min(K, 2u), nb * ((segs + a.stride - 1) / a.stride));
+      k_prices<<<G, 32>>>(nreg, flat && i < 2 ? 1.3f : 1.f, x.dcol + (size_t)reg0 * STATS, x.dprices + reg0, x.dbest + reg0, x.dlow + reg0);
+    }
   }
-  k_seed<<<(nreg + KSEED_T - 1) / KSEED_T, KSEED_T>>>(nreg, x.dhist + reg0 * 256, nullptr, x.dseeds + reg0, (int)x.optLevel);
-  CK(cudaMemsetAsync(x.dcol + reg0 * 377, 0, (size_t)nreg * 377 * 4, cudaStreamPerThread));
-  DpArgs a;
-  a.src = x.dsrc; a.at = x.dat + fi;
-  a.list = x.dlist; a.cnt = x.dcnt; a.h3 = x.dh3; a.seeds = x.dseeds;
-  a.row = z.tile ? nullptr : x.drow + fi; a.nf = x.dnf + fi; a.nh = x.dnh + fi;
-  a.firstSeg = seg0;
-  if (z.tile) { a.listBase = first; a.listEnd = x.hnh[fi] + end; }
-  a.n = (u32)z.spos; a.S = z.S; a.H = (u32)c.H; a.nsegPerFrame = z.segMax; a.nseg = nb * z.segMax; a.maxPer = z.maxPer;
-  a.window = x.window; a.minMatch = x.minMatch; a.adapt = 1; a.edges = nullptr;
-  a.segPerRegion = z.segPerRegion; a.nregPerFrame = z.nreg;
-  a.start = nullptr; a.initrep = nullptr; a.endOut = x.dend; a.repOut = x.drep;
-  a.collect = x.dcol; a.seqs = nullptr; a.counts = nullptr; a.sufficient = x.sufficient1; a.p1stride = (u32)c.p1s;
-  // The pass-1 map starts afresh in each region, including the short tail.
-  const u32 keptPerRegion = (z.segPerRegion + P1S - 1) / P1S;
-  a.segmap = x.dp1map + reg0 * keptPerRegion;
-  const u32 kept = z.tile ? (seg1 - seg0 + P1S - 1) / P1S : nb * z.keptPerFrame;
-  launch_dp(c.LA1, a, kept);
-  a.segmap = nullptr; a.p1stride = 1;
-  k_seed<<<(nreg + KSEED_T - 1) / KSEED_T, KSEED_T>>>(nreg, nullptr, x.dcol + reg0 * 377, x.dseeds + reg0, (int)x.optLevel);
-  k_handoff<<<(nb + 31) / 32, 32>>>(nb, seg1, z.S, x.dnh + fi, x.dend, x.drep, x.dstart + base, x.dinitrep, seg0);
-  a.start = x.dstart + base; a.initrep = x.dinitrep;
-  a.collect = nullptr; a.seqs = x.dseqs + base * z.maxPer; a.counts = x.dcounts + base;
-  a.endOut = nullptr; a.sufficient = x.sufficient;
-  launch_dp(c.LA, a, nb * (seg1 - seg0));
+  a.prices = x.dbest; a.part = z.S; a.stride = 1; a.end = x.dend; a.rep = x.drep; a.lits = x.dlits;
+  pass(K >= 4 ? 2 : 1, nb * segs);
+  k_prices<<<G, 32>>>(nreg, 1.f, x.dcol + (size_t)reg0 * STATS, x.dprices + reg0, nullptr, nullptr);
+  a.prices = x.dprices;
+  a.collect = nullptr; a.start = x.dstart + base; a.seqs = x.dseqs + base * z.maxPer; a.counts = x.dcounts + base;
+  parse_pass((int)K, a, nb * segs, room / K);
   CK(cudaGetLastError());
 }
 
@@ -2507,9 +2285,9 @@ static void parse_tiled(gzlv_ctx & x, u32 nb)
       const u32 count = std::min(step, n - h - first), G = (count + 255) / 256;
       // The plain k=8 walk examines the same neighbours as bm=11 without its
       // fingerprint rejection. Both walks keep the full frame's source limit.
-      k_walk<FMAX, false, false, false, true><<<G, 256>>>(w, n, 8, x.c.D8, x.window, 0xffffffffu, x.lencap,
+      k_walk<FMAX, false, false, false, true><<<G, 256>>>(w, n, 8, (u32)x.p.k8, x.window, 0xffffffffu, x.lencap,
           nullptr, o8.pos, nullptr, x.dlist, x.dcnt, 0xffffffffu, nullptr, nullptr, o8.rank, h + first, count);
-      k_walk<FMAX, false, false, true, true><<<G, 256>>>(w, n, 4, x.c.D4, x.window, 0xffffffffu, x.lencap,
+      k_walk<FMAX, false, false, true, true><<<G, 256>>>(w, n, 4, (u32)x.p.k4, x.window, 0xffffffffu, x.lencap,
           nullptr, o4.pos, nullptr, x.dlist, x.dcnt, 0xffffffffu, nullptr, nullptr, o4.rank, h + first, count);
       if (x.p.deep) deep_tile(x, fi, first, count);
       else parse_regions(x, 1, fi, first, first + count);
@@ -2531,11 +2309,10 @@ static Search search_of(const gzlv_ctx & x, size_t gi)
   return q;
 }
 
-// The optimal family's batch, E9's slot_gpu with gzstd's shapes: frames of their own lengths.
+// The optimal family's batch: the searches, a group of frames at a time, then the parse of them all.
 static void parse_opt(gzlv_ctx & x, u32 nb)
 {
   using namespace gzo;
-  const Cfg & c = x.c;
   const Sizes & z = x.z;
   const u32 nreg = z.nreg;
   CK(cudaMemsetAsync(x.dhist, 0, (size_t)nb * nreg * 256 * 4, cudaStreamPerThread));
@@ -2549,21 +2326,21 @@ static void parse_opt(gzlv_ctx & x, u32 nb)
     k_keys<<<G, 256>>>(w, n, 8, x.dkey, x.dpos);
     CK(cudaGetLastError());
     CK(cub::DeviceRadixSort::SortPairs(x.dtemp, x.z.sortBytes, x.dkey, x.dkey2, x.dpos, x.dpos2, (int)n));
-    // bm=11: the partial bit-mask k=8 walk
-    k_gather<<<G, 256>>>(w, n, x.dpos2, x.dpfx, nullptr, x.dfp, partial_bm(c.bm));   // bm & 2: its fingerprint here
+    // the k=8 walk, its neighbours' fingerprints first
+    k_gather<<<G, 256>>>(w, n, x.dpos2, x.dpfx, nullptr, x.dfp, true);   // its fingerprint here
     // The sorted keys/positions are in the second pair. The inputs are dead
     // until k=4 regenerates them, after the walk on this same stream.
     k_segflag<<<G, 256>>>(n, x.dkey2, x.dpfx, x.dkey);
     size_t st = z.scanTBytes;
     CK(cudaGetLastError());
     CK(cub::DeviceScan::InclusiveScan(x.dscant, st, x.dkey, x.dpos, MaxU32(), (int)n));
-    launch_bm8(c, w, n, x.window, x.lencap, 0xffffffffu, x.dkey2, x.dpos2, x.dpfx, list, cnt, x.dfp, x.dpos, h, q.piece);
+    launch_walk8(x.p.k8, w, n, x.window, x.lencap, x.dkey2, x.dpos2, x.dpfx, list, cnt, x.dfp, x.dpos, h, q.piece);
     k_keys<<<G, 256>>>(w, n, 4, x.dkey, x.dpos);
     size_t sb = z.sortBytes;
     CK(cudaGetLastError());
     CK(cub::DeviceRadixSort::SortPairs(x.dtemp, sb, x.dkey, x.dkey2, x.dpos, x.dpos2, (int)n));
     k_gather<<<G, 256>>>(w, n, x.dpos2, x.dpfx);
-    launch_fused4(c, w, n, x.window, x.lencap, 0xffffffffu, x.dkey2, x.dpos2, x.dpfx, list, cnt, h, q.piece);
+    launch_walk4(x.p.k4, w, n, x.window, x.lencap, x.dkey2, x.dpos2, x.dpfx, list, cnt, h, q.piece);
     if (x.minMatch == 3) {   // h3=3: the 24-bit sort
       k_keys<<<G, 256>>>(w, n, 3, x.dkey, x.dpos);
       size_t tmp = z.sortBytes;
@@ -2577,7 +2354,7 @@ static void parse_opt(gzlv_ctx & x, u32 nb)
         k_hist_reg<<<dim3(8, nreg), 256>>>((const u8 *)w + x.hnh[f], x.hnf[f] - x.hnh[f], z.R, x.dhist + (size_t)f * nreg * 256);
   }
   CK(cudaMemsetAsync(x.dcounts + (size_t)nb * z.segMax, 0, 4, cudaStreamPerThread));
-  parse_regions(x, nb, 0, 0, (u32)z.fpos);
+  parse_regions(x, nb, 0, 0, z.segMax * z.S);
 }
 
 static void parse_lazy(gzlv_ctx & x, u32 nb)
@@ -2633,7 +2410,8 @@ static inline u64 ld64u(const u8 * p) { u64 v; memcpy(&v, p, 8); return v; }
 // the last frame's, under one header.  libzstd writes a frame from the repeat offsets
 // {1, 4, 8} and codes an offset equal to one as a repcode -- in the joined frame those
 // slots hold the previous segment's offsets instead, and the copy goes wrong.  So in a
-// segment no sequence may be coded against a starting value:
+// segment no sequence may be coded against a starting value (but in the one that opens the
+// output, where the slots do hold them: write_view's `first`):
 //   filter  turns the opening sequences that could be coded against any repeat value
 //           into literals until three are kept: each kept one is then coded in full,
 //           and after three the offsets are the three kept -- if the blocks through
@@ -3165,15 +2943,19 @@ static void deep_part(gzlv_ctx & x, size_t i, size_t part, ZSTD_CCtx * cc)
   t.at.reset(); t.c.reset();
 }
 
-// The frame at s, n bytes with h before them that it may copy from, from sequences with block
-// ends.  Checked by decoding it whole behind what comes before it: no other check knows its
-// history.  0: not to be had.
+// Write n bytes at s from sequences with block ends, using up to h bytes before s as history.
+// Decode the result with its history and the repeat offsets appropriate to its position.
+// Returns 0 on failure.
 static size_t write_view(ZSTD_CCtx * cc, int level, int wlog, const std::vector<ZSTD_Sequence> & v,
-                         const u8 * s, size_t h, u32 n, void * dst, size_t cap)
+                         const u8 * s, size_t h, u32 n, void * dst, size_t cap, bool first)
 {
-  const bool one = g_one_frame.load(std::memory_order_relaxed) != 0;
-  // libzstd checks no offset here (writer_params), and the proof below decodes with a window of
-  // 2 GiB behind a primer: what the frame's own decoder can reach is checked first.
+  // The segment that opens the output's frame needs no filter: the repeat offsets a frame
+  // starts with are there.  MEASURED: 4 MiB of floats, each written eight times, have matches
+  // at one distance alone, 4, which the filter lets no segment repeat: --max 527,886 bytes,
+  // 485,298 without it (zstd --max 486,374).
+  const bool one = g_one_frame.load(std::memory_order_relaxed) != 0 && !first;
+  // libzstd checks no offset here (writer_params). Check the frame's own limits before
+  // verifying, since safe_behind decodes with a 2 GiB window behind a primer.
   size_t at = 0;
   for (const ZSTD_Sequence & q : v) {
     at += q.litLength;
@@ -3225,7 +3007,7 @@ static size_t write_view(ZSTD_CCtx * cc, int level, int wlog, const std::vector<
 }
 
 // Frame i from its tiles' parses.  0: not to be had, the caller's to write otherwise.
-static size_t deep_frame(gzlv_ctx & x, size_t i, void * dst, size_t cap, ZSTD_CCtx * cc)
+static size_t deep_frame(gzlv_ctx & x, size_t i, void * dst, size_t cap, ZSTD_CCtx * cc, bool first)
 {
   if (i >= x.deep.size() || !x.deep[i].at.s) return 0;
   gzlv_ctx::Deep & D = x.deep[i];
@@ -3240,7 +3022,7 @@ static size_t deep_frame(gzlv_ctx & x, size_t i, void * dst, size_t cap, ZSTD_CC
     at += t.count;
   }
   if (at != n) return 0;
-  return write_view(cc, x.level, D.at.wlog, v, s, h, n, dst, cap);
+  return write_view(cc, x.level, D.at.wlog, v, s, h, n, dst, cap, first && !h);
 }
 
 // The fetched parse of frame i, match by match: emit(start, end, distance).  `before`: the bytes
@@ -3257,7 +3039,7 @@ template<class F> static bool card_matches(const gzlv_ctx & x, size_t i, const u
   u32 covered = 0;
   for (u32 sg = 0; sg < nsegs; ++sg) {
     const u32 g = (u32)i * z.segMax + sg, cnt = x.hoffs[g + 1] - x.hoffs[g];
-    u32 parsed = opt ? x.hstart[g] - x.hnh[i] : sg * z.S;   // the card's count from the frame's history on (k_handoff)
+    u32 parsed = opt ? x.hstart[g] - x.hnh[i] : sg * z.S;   // the segment's start, relative to the frame's payload
     const gzo::Seq * q = x.hseqs + x.hoffs[g];
     for (u32 k = 0; k < cnt; ++k, ++q) {
       const u32 start = parsed + q->ll;
@@ -3288,7 +3070,7 @@ template<class F> static bool card_matches(const gzlv_ctx & x, size_t i, const u
 
 // --long.  Frame i again from the card's parse, with its matches from further back (gzlv_far)
 // where one costs less than what the card has there.
-static size_t long_frame(gzlv_ctx & x, size_t i, void * dst, size_t cap, ZSTD_CCtx * cc)
+static size_t long_frame(gzlv_ctx & x, size_t i, void * dst, size_t cap, ZSTD_CCtx * cc, bool first)
 {
   struct M { u32 a, e, off; };
   static thread_local std::vector<M> card, keep, all;
@@ -3345,7 +3127,7 @@ static size_t long_frame(gzlv_ctx & x, size_t i, void * dst, size_t cap, ZSTD_CC
   for (const M & m : all) bc.match(m.a, m.e, m.off);
   bc.finish();
   v.resize(bc.n);
-  return write_view(cc, x.level, f.wlog, v, f.s, f.before, n, dst, cap);
+  return write_view(cc, x.level, f.wlog, v, f.s, f.before, n, dst, cap, first && !f.before);
 }
 #endif
 
@@ -3419,22 +3201,15 @@ extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chun
       x->window = (u32)F;
       x->wlog = std::max<u32>(10, ceil_log2(F));
     } else {
-      gzo::Cfg & c = x->c;   // E9's final control: S=8192,H=1024,R=262144,cap=1024,LA1=256,split=1,
-      c.fpos = F;            // k4x=2,fuse=1,coal=1,p1s=4,bm=11,fastdp=4,h3=3, depth by level
-      c.L = level; c.S = z.S; c.H = OPT_HALO; c.R = 262144; c.cap = 1024; c.LA1 = 256; c.LA = p.LA;
-      c.D4 = c.D8 = p.k; c.k4x = 2; c.fuse = 1; c.coal = 1; c.p1s = P1S; c.bm = 11; c.fastdp = 4; c.h3 = 3; c.F = 8;
       x->wlog = p.cp.windowLog;
       x->window = 1u << p.cp.windowLog;
       x->minMatch = p.cp.minMatch == 3 ? 3 : 4;
-      x->sufficient = std::min<u32>(p.cp.targetLength, (u32)c.LA - 1);
-      x->sufficient1 = std::min<u32>(p.cp.targetLength, (u32)c.LA1 - 1);
-      x->optLevel = p.cp.strategy >= ZSTD_btultra ? 2 : 0;
-      x->lencap = (u32)c.cap < z.S + (u32)c.H ? (u32)c.cap : z.S + (u32)c.H;
+      x->lencap = 1024;
     }
     if (history) {
       // The one frame's window: every frame's header says it, and no offset passes it.  Just
       // short of 16 MiB where that is the window: an offset, and it plus 3, then fit the 24
-      // bits a lazy candidate and the optimal parser's small node (launch_dp) have for them.
+      // bits used by the lazy parser's candidates.
       constexpr size_t Small = ((size_t)1 << 24) - 4;
       x->wlog = ceil_log2(window);
       x->window = (u32)(p.fam == FAM_LAZY || window <= Small + 4 ? std::min(window, Small) : window);
@@ -3456,15 +3231,12 @@ extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chun
         dmalloc(*x, x->dcscan, z.deepScan);
       }
       if (z.h3Bytes) dmalloc(*x, x->dh3, z.h3Bytes);
-      dmalloc(*x, x->dhist, B * z.nreg * 256 * 4); dmalloc(*x, x->dcol, B * z.nreg * 377 * 4);
-      dmalloc(*x, x->dseeds, B * z.nreg * sizeof(gzo::St));
+      dmalloc(*x, x->dhist, B * z.nreg * 256 * 4); dmalloc(*x, x->dcol, B * z.nreg * gzo::STATS * 4);
+      dmalloc(*x, x->dprices, B * z.nreg * sizeof(gzo::Price)); dmalloc(*x, x->dbest, B * z.nreg * sizeof(gzo::Price));
+      dmalloc(*x, x->dlow, B * z.nreg * 4);
+      if (z.traceBytes) dmalloc(*x, x->dtrace, z.traceBytes);
       dmalloc(*x, x->dend, (size_t)z.nsegMax * 4); dmalloc(*x, x->drep, (size_t)z.nsegMax * 12);
-      dmalloc(*x, x->dstart, (size_t)z.nsegMax * 4); dmalloc(*x, x->dinitrep, (size_t)z.nsegMax * 12);
-      std::vector<u32> map;   // a shorter batch uses a prefix: the list runs frame by frame
-      for (u32 f = 0; f < B; ++f)
-        for (u32 sg = 0; sg < z.segMax; ++sg) if ((sg % z.segPerRegion) % P1S == 0) map.push_back(f * z.segMax + sg);
-      dmalloc(*x, x->dp1map, map.size() * 4);
-      CK(cudaMemcpy(x->dp1map, map.data(), map.size() * 4, cudaMemcpyHostToDevice));
+      dmalloc(*x, x->dstart, (size_t)z.nsegMax * 4); dmalloc(*x, x->dlits, (size_t)z.nsegMax * 4);
       if (!z.tile) {
         dmalloc(*x, x->dfp, A * 4);   // launch_bm8 instantiates Partial=true
         dmalloc(*x, x->dscant, z.scanTBytes);
@@ -3591,8 +3363,8 @@ extern "C" int gzlv_parse_after_async(gzlv_ctx * x, const void * d_in_base, size
     // releasing VRAM, and CUB's CubDebug returns a stale last error even from a call
     // that succeeded -- its CurrentDevice() then reads the device as -1, and every
     // retry failed "invalid device ordinal" (MEASURED: two --ultra -22 runs sharing a
-    // card with 74 GiB held, the loser's k_seed out of memory growing the context's
-    // stack, see k_seed; 2 of 3 rounds it rebuilt 384 MiB on the CPUs, 63-70 s where
+    // card with 74 GiB held, the loser's launch out of memory growing the context's
+    // stack; 2 of 3 rounds it rebuilt 384 MiB on the CPUs, 63-70 s where
     // the cards take 5).
     (void)cudaGetLastError();
     return (int)e.e;
@@ -3784,12 +3556,12 @@ extern "C" int gzlv_far(gzlv_ctx * x, size_t i, const void * at, size_t before, 
   } catch (const std::bad_alloc &) { x->far.clear(); return 0; }
   return 1;
 }
-extern "C" size_t gzlv_write_long(gzlv_ctx * x, size_t i, void * dst, size_t cap, void * zstd_cctx)
+extern "C" size_t gzlv_write_long(gzlv_ctx * x, size_t i, void * dst, size_t cap, void * zstd_cctx, int first)
 {
 #if GZLV_HAVE_SEQUENCES
   if (!x || !x->fetched || i >= x->nb || i >= x->looks.size() || !dst || !zstd_cctx || x->p.deep
       || !x->looks[i].s || x->looks[i].m.empty() || x->bad[i] || x->hlen[i] < MIN_GPU_FRAME) return 0;
-  try { return long_frame(*x, i, dst, cap, (ZSTD_CCtx *)zstd_cctx); }
+  try { return long_frame(*x, i, dst, cap, (ZSTD_CCtx *)zstd_cctx, first != 0); }
   catch (const std::bad_alloc &) { return 0; }
 #else
   (void)x; (void)i; (void)dst; (void)cap; (void)zstd_cctx;
@@ -3818,7 +3590,7 @@ extern "C" void gzlv_set_one_frame(int) {}
 extern "C" unsigned long long gzlv_one_frame_guarded(void) { return 0; }
 #endif
 extern "C" size_t gzlv_write_frame(gzlv_ctx * x, size_t i, void * dst, size_t cap,
-                                   void * zstd_cctx, int verify, int * how)
+                                   void * zstd_cctx, int verify, int first, int * how)
 {
   if (how) *how = 2;
   if (!x || !x->fetched || i >= x->nb || !dst || !zstd_cctx) return 0;
@@ -3829,7 +3601,7 @@ extern "C" size_t gzlv_write_frame(gzlv_ctx * x, size_t i, void * dst, size_t ca
   size_t r = 0;
   int path = 0;
 #if GZLV_HAVE_SEQUENCES
-  if (x->p.deep && n >= MIN_GPU_FRAME && (r = deep_frame(*x, i, dst, cap, cc))) {
+  if (x->p.deep && n >= MIN_GPU_FRAME && (r = deep_frame(*x, i, dst, cap, cc, first != 0))) {
     if (how) *how = 0;
     return r;
   }
