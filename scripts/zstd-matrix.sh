@@ -17,6 +17,9 @@
 # cells compare against the same release), then a CPU-only gzstd against the
 # library with CMake (USE_GPU=OFF, GZSTD_ZSTD_EXPLICIT), checks that --version
 # reports that library, and runs gzstd-test.sh with that zstd first on PATH.
+# Where nvcc is found it also compiles the GPU build against the library, and no more:
+# the GPU code calls libzstd too, and from v0.19.9 to v0.19.14 it did not compile
+# against 1.5.0 or 1.5.1 (RHEL 9), which a CPU-only build cannot show.
 # Everything runs from a snapshot of the tracked files taken at the start, so the
 # repo can be edited while it runs (bash reads a running gzstd-test.sh as it goes).
 #
@@ -27,6 +30,7 @@
 #   --cli=path      use the zstd on PATH beside every build, not the release's own
 #                   (the byte-identity cells then skip: a CLI of another version)
 #   --build-only    build and check --version; run no suite
+#   --no-gpu        do not compile the GPU build
 #   -j N            suites run at once (default 1: the suite has timing cells)
 #   --dir DIR       work directory (default ${XDG_CACHE_HOME:-~/.cache}/gzstd/zstd-matrix);
 #                   tarballs and zstd builds are kept there and reused
@@ -40,7 +44,7 @@ set -uo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 DIR=${XDG_CACHE_HOME:-$HOME/.cache}/gzstd/zstd-matrix
-EXT=""; CLI=own; BUILD_ONLY=false; JOBS=1; VERSIONS=()
+EXT=""; CLI=own; BUILD_ONLY=false; GPU=auto; JOBS=1; VERSIONS=()
 
 # Each pin is the release's own .sha256 (github.com/facebook/zstd/releases).
 declare -A SHA256=(
@@ -64,6 +68,7 @@ while [[ $# -gt 0 ]]; do
     --cli=path) CLI=path ;;
     --cli=own) CLI=own ;;
     --build-only) BUILD_ONLY=true ;;
+    --no-gpu) GPU=no ;;
     -j) [[ $# -ge 2 && $2 =~ ^[1-9][0-9]*$ ]] || die "-j needs a count"; JOBS=$2; shift ;;
     -j[1-9]*) JOBS=${1#-j}; [[ $JOBS =~ ^[1-9][0-9]*$ ]] || die "-j needs a count" ;;
     --dir) [[ $# -ge 2 ]] || die "--dir needs a directory"; DIR=$2; shift ;;
@@ -81,6 +86,7 @@ for t in "${VERSIONS[@]}"; do
 done
 for c in curl sha256sum make cmake git; do command -v "$c" >/dev/null || die "needs $c"; done
 
+if [[ $GPU == auto ]]; then command -v nvcc >/dev/null && GPU=yes || GPU=no; fi
 NPROC=$(nproc 2>/dev/null || echo 4)
 mkdir -p "$DIR/dl" "$DIR/zstd" "$DIR/build" "$DIR/logs" || die "cannot create $DIR"
 DIR=$(cd "$DIR" && pwd)
@@ -158,6 +164,18 @@ build_gzstd() {   # build_gzstd TAG -> $DIR/build/TAG/gzstd
     || { echo "gzstd against zstd $t failed to build (see $b.configure.log, $b.build.log)"; return 1; }
 }
 
+# The GPU build against that library: compiled and linked, never run.
+build_gpu() {   # build_gpu TAG -> $DIR/build/TAG-gpu/gzstd
+  local t=$1 z="$DIR/zstd/$1" b="$DIR/build/$1-gpu" got
+  [[ $GPU == yes ]] || return 0
+  rm -f "$b/gzstd"
+  clean_env cmake -S "$TREE" -B "$b" -DUSE_GPU=ON -DGZSTD_ZSTD_EXPLICIT=ON \
+      -DZSTD_INCLUDE_DIR="$z/include" -DZSTD_LIBRARY="$z/src/lib/libzstd.so" > "$b.configure.log" 2>&1 \
+    && clean_env cmake --build "$b" -j"$NPROC" > "$b.build.log" 2>&1 && [[ -x $b/gzstd ]] \
+    && got=$("$b/gzstd" --version 2>/dev/null) && [[ $got == *"(MT-CPU + GPU"* ]] \
+    || { echo "the GPU build of gzstd against zstd $t failed (see $b.configure.log, $b.build.log)"; return 1; }
+}
+
 # --version names the library loaded at run time: a build that found another one
 # (a system libzstd through a missing rpath) is caught here, not by the suite.
 check_gzstd() {   # check_gzstd TAG
@@ -171,7 +189,7 @@ check_gzstd() {   # check_gzstd TAG
 # 1.4.4-st share one); then each tag's library and gzstd.  Every step is in
 # parallel across what it builds, and a tag's failure is reported with its log.
 declare -A STATE=() VOK=() CLIOK=()
-echo "zstd-matrix: building ${VERSIONS[*]} in $DIR"
+echo "zstd-matrix: building ${VERSIONS[*]} in $DIR$([[ $GPU == yes ]] && echo ", the GPU build too" || echo "; no GPU build ($(command -v nvcc >/dev/null && echo --no-gpu || echo no nvcc))")"
 UNIQ=($(printf '%s\n' "${VERSIONS[@]%-st}" | awk '!seen[$0]++'))
 for v in "${UNIQ[@]}"; do
   if out=$(fetch "$v" 2>&1); then VOK[$v]=1; else echo "  $out"; fi
@@ -191,7 +209,7 @@ for t in "${VERSIONS[@]}"; do
   v=${t%-st}
   if [[ -z ${VOK[$v]:-} ]]; then STATE[$t]="download failed"; continue; fi
   if [[ $CLI == own && -z ${CLIOK[$v]:-} ]]; then STATE[$t]="CLI build failed"; continue; fi
-  { build_lib "$t" && build_gzstd "$t" && check_gzstd "$t"; } > "$DIR/logs/$t.prepare" 2>&1 & pids+=($!); pv+=("$t")
+  { build_lib "$t" && build_gzstd "$t" && check_gzstd "$t" && build_gpu "$t"; } > "$DIR/logs/$t.prepare" 2>&1 & pids+=($!); pv+=("$t")
 done
 for i in "${!pv[@]}"; do
   t=${pv[$i]}

@@ -98,7 +98,7 @@ was true of the common path and false of roughly thirty options.
 | ~~Bare `-M N` = bytes~~ | DONE v0.18.8 | the owner's ruling: zstd's meaning wins; a bare value under 1 MiB prints a note for old gzstd spellings |
 | ~~`--format=gzip\|xz\|lzma\|lz4`~~ | DECIDED AGAINST | refused when compressing since v0.18.20; a foreign input's error names its tool; see Phase 8 |
 | `-b#`/`-e#`/`-i#` benchmark mode | Medium | Overlaps `--calibrate`; decide whether to map or keep separate |
-| ~~`--max` (zstd 1.5.7+)~~ | DONE v0.18.72 | zstd's setMaxCompression at its position; implies `--sliding-window` (and so `--cpu-only`); byte-identical to `zstd --max` from a file; `--tar` and GPU backends refused; the one-frame pool is capped by memory (its LDM table alone is 8 GiB) |
+| ~~`--max` (zstd 1.5.7+)~~ | DONE v0.18.72 | zstd's setMaxCompression at its position; implies `--sliding-window` (and so `--cpu-only`); byte-identical to `zstd --max` from a file; `--tar` and GPU backends refused; the one-frame pool is capped by memory (its LDM table alone is 8 GiB).  **Since v0.19.15 that is `--max --cpu-only`; `--max` alone is gzstd's own parse, on the GPUs and CPUs, and smaller** |
 | ~~Frame-mode `-D` is not zstd's bytes~~ | DECIDED: kept (v0.18.21) | The frame workers share one CDict per level, built from the level alone; zstd loads the dictionary into its context.  A one-frame file can differ from zstd's bytes at levels 5 and 7, and past about 128 KB at most levels -- but each route wins at some levels (60 KB JSON, level 7: 2,520 bytes against zstd's 2,917; 200 KB, level 9: 9,381 against 8,544; level 16: 8,092 against 11,073), and zstd's bytes would need a CDict per worker (up to 80 MiB each at level 19).  The owner kept gzstd's route; CHANGELOG v0.18.21 has the table.  `--sliding-window -D` matches zstd on named files and pipes of at least 4 MiB without `--stream-size=` since v0.18.21 |
 | ~~`--sliding-window` from stdin records the size~~ | DECIDED: kept (v0.18.21) | stdin redirected from a file, and a pipe under 4 MiB, give a frame with its content size and a window fitted to it, which zstd never writes for stdin.  The owner kept it as a feature; the help says so |
 
@@ -1453,6 +1453,13 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     (perhaps parameters on its policy; not tried), then greedy/lazy/lazy2 (5-12), then btlazy2 (13-15), then --ultra in
     16 MiB frames, then the 128 MiB question.  Each level lands with its ratio and speed against the CPUs in
     the CHANGELOG, slower or not.
+    **After --max (v0.19.15, gzdeep.h), open:** (i) several states a position in the cards' own optimal
+    parser, -16 to -22: it is what made --max smaller than zstd's (one state 0.6-2.8%, eight to 32 2-5%), and
+    two would double k_dpw's shared memory; (ii) --long on the GPUs at -3 and below, and in separate frames;
+    (iii) the last tile's worth of --max: one 4 MiB tile is one thread for 20-30 s, so a run ends on few
+    cores.  MEASURED and not worth it: a deeper search (0.004%), short repeats from past 128 MiB (0.004%),
+    a 2 GiB window on system files (0.03%, zstd's --max with and without).  Not measured, ruled out: a learned
+    dictionary (one frame has its own history, and no decoder without the dictionary could read the file).
 
 52. **AUDIT THE nvCOMP-ERA RULES (the owner, 2026-12-17).**  "The nvCOMP usage may become a curse because we've
     written so many rules around it, it's defined our culture, and suddenly we've been liberated, and now have to

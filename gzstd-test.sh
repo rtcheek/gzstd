@@ -689,8 +689,8 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=657
-$EXTENSIVE && EXPECTED_TESTS=1061
+EXPECTED_TESTS=660
+$EXTENSIVE && EXPECTED_TESTS=1065
 # v0.19.14: +1 GPU cell in both modes: one frame's chunks copy from the one before.  DERIVED.
 # v0.19.11: +2 GPU cells in both modes (levels 4-22 written on the cards: raw, run and mixed
 # blocks; the cards' start priced at the level from -4 to -12): 653 -> 655, -e 1056 -> 1058,
@@ -1213,8 +1213,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=213   # + one v0.19.14 (one frame's history); + one v0.19.12 (the short last block); + two v0.19.11 (the hard blocks, the -4 price); - 32 moved to -e in v0.19.10; + two v0.19.10 (one frame, staged); + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=335   # + one v0.19.12; + two v0.19.11; + two v0.19.10; + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=216   # + three v0.19.15 (--max, --long on the GPUs, a fault on a quiet pipe); + one v0.19.14 (one frame's history); + one v0.19.12 (the short last block); + two v0.19.11 (the hard blocks, the -4 price); - 32 moved to -e in v0.19.10; + two v0.19.10 (one frame, staged); + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=339   # + four v0.19.15; + one v0.19.12; + two v0.19.11; + two v0.19.10; + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -20239,6 +20239,160 @@ PYEOF
   [[ -z "$sw_why" ]] && pass "$sw_name" || fail "$sw_name" "$sw_why"
   rm -f "$TMPDIR"/sw-r.bin "$TMPDIR"/sw-h.bin "$TMPDIR"/sw-h.zst "$TMPDIR"/sw-h1.zst "$TMPDIR"/sw-h.err
 
+  # --max (v0.19.15): THE GPUS FIND THE MATCHES AND THE CPUS PARSE THEM (gzdeep.h).  One
+  # frame that plain zstd decodes, smaller than -22's and than zstd's own --max; 4 KiB of
+  # random bytes over and over, which has one distance, must not come out stored (the one
+  # frame's opening-sequence filter waits for three: 20 MiB of it took 20 MiB).
+  # MUTATION-TESTED: the parse at one state a position, and the filter's output taken as it
+  # is, each fail here.
+  dm_name="--max on the GPUs: smaller than -22's frame and zstd's --max, and plain zstd decodes it"
+  if gz_lib_at_least 1.5.4; then
+    t0=$(now_ms); dm_why=""
+    head -c 1000000 "$GZSTD" > "$TMPDIR/dm.bin"          # a program: zstd's --max leaves the most there
+    head -c 4096 /dev/urandom > "$TMPDIR/dm-r.bin"
+    for _ in $(seq 200); do cat "$TMPDIR/dm-r.bin"; done > "$TMPDIR/dm-p.bin"
+    dm_one() {   # its flags, the input: dm.zst, checked
+      local rc=0 f=$2
+      timeout -k 5 200 "$GZSTD" -v -f $1 "$f" -o "$TMPDIR/dm.zst" 2>"$TMPDIR/dm.err" || rc=$?
+      [[ $rc -eq 0 ]] || { dm_why+=" [$1: exit $rc: $(grep -a ERROR "$TMPDIR/dm.err" | head -c 160)]"; return 0; }
+      grep -aqE '[1-9][0-9]* by libzstd from the cards' "$TMPDIR/dm.err" || dm_why+=" [$1: no frame of the GPUs' matches]"
+      zstd -d -q -c "$TMPDIR/dm.zst" 2>/dev/null | cmp -s - "$f" || dm_why+=" [$1: zstd -d differs]"
+    }
+    dm_one "--max" "$TMPDIR/dm.bin"
+    dm_n=$(stat -c %s "$TMPDIR/dm.zst"); cp "$TMPDIR/dm.zst" "$TMPDIR/dm-1.zst"
+    [[ $(zstd -l "$TMPDIR/dm.zst" 2>/dev/null | awk 'NR==2{print $1}') == 1 ]] || dm_why+=" [not one frame]"
+    "$GZSTD" -q -f --ultra -22 --sliding-window --gpu-only "$TMPDIR/dm.bin" -o "$TMPDIR/dm.zst" 2>/dev/null
+    dm_22=$(stat -c %s "$TMPDIR/dm.zst")
+    (( dm_n * 1000 < dm_22 * 985 )) || dm_why+=" [$dm_n bytes, -22 $dm_22]"
+    if (( $(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo) >= 24 )); then
+      "$GZSTD" -q -f --max --cpu-only "$TMPDIR/dm.bin" -o "$TMPDIR/dm.zst" 2>/dev/null
+      (( dm_n * 1000 < $(stat -c %s "$TMPDIR/dm.zst") * 995 )) || dm_why+=" [$dm_n bytes, zstd --max $(stat -c %s "$TMPDIR/dm.zst")]"
+    fi
+    dm_one "--max" "$TMPDIR/dm-p.bin"
+    (( $(stat -c %s "$TMPDIR/dm.zst") < 8192 )) || dm_why+=" [one distance: $(stat -c %s "$TMPDIR/dm.zst") bytes]"
+    rc=0; cat "$TMPDIR/dm.bin" | "$GZSTD" -q --max --verify 2>/dev/null | zstd -d -q -c 2>/dev/null | cmp -s - "$TMPDIR/dm.bin" || rc=$?
+    [[ $rc -eq 0 ]] || dm_why+=" [through pipes: differs]"
+    rm -rf "$TMPDIR/dm-x"; mkdir "$TMPDIR/dm-x"
+    rc=0; ( cd "$TMPDIR" && "$GZSTD" -q -f --max --tar -o dm.tzst dm.bin dm-r.bin ) 2>/dev/null || rc=$?
+    zstd -d -q -c "$TMPDIR/dm.tzst" 2>/dev/null | tar xf - -C "$TMPDIR/dm-x" 2>/dev/null
+    { [[ $rc -eq 0 ]] && cmp -s "$TMPDIR/dm-x/dm.bin" "$TMPDIR/dm.bin" && cmp -s "$TMPDIR/dm-x/dm-r.bin" "$TMPDIR/dm-r.bin"; } \
+      || dm_why+=" [--tar: exit $rc or differs]"
+    # Without a GPU, zstd's own (it was refused: --max --tar runs as --gpu-only does).
+    rc=0; ( cd "$TMPDIR" && CUDA_VISIBLE_DEVICES='' "$GZSTD" -q -f --max --tar -T1 -o dm.tzst dm-r.bin ) 2>/dev/null || rc=$?
+    { [[ $rc -eq 0 ]] && zstd -d -q -c "$TMPDIR/dm.tzst" 2>/dev/null | tar xOf - 2>/dev/null | cmp -s - "$TMPDIR/dm-r.bin"; } \
+      || dm_why+=" [--tar with no GPU: exit $rc or differs]"
+    if $EXTENSIVE; then
+      { cat "$TMPDIR/dm.bin" "$TMPDIR/dm.bin"; head -c 97165 "$TMPDIR/dm.bin"; } > "$TMPDIR/dm-m.bin"   # 13 bytes past 2 MiB
+      dm_one "--max --chunk-size=1 --gpu-streams=1" "$TMPDIR/dm-m.bin"; cp "$TMPDIR/dm.zst" "$TMPDIR/dm-m1.zst"
+      dm_one "--max --chunk-size=1 --gpu-streams=2 -T2" "$TMPDIR/dm-m.bin"
+      cmp -s "$TMPDIR/dm.zst" "$TMPDIR/dm-m1.zst" || dm_why+=" [the bytes depend on the streams or the threads]"
+      for dm_f in "--max --gpu-only" "--max --hybrid" "--max --direct-stage" "--max -T2"; do
+        dm_one "$dm_f" "$TMPDIR/dm.bin"
+        cmp -s "$TMPDIR/dm.zst" "$TMPDIR/dm-1.zst" || dm_why+=" [$dm_f: other bytes than --max]"
+      done
+    fi
+    LAST_TEST_MS=$(( $(now_ms) - t0 ))
+    [[ -z "$dm_why" ]] && pass "$dm_name" || fail "$dm_name" "$dm_why"
+    rm -rf "$TMPDIR"/dm*
+  else
+    skip "$dm_name" "needs libzstd 1.5.4 or later"
+  fi
+
+  # --long WITH A GPU FLAG (v0.19.15, gzfar.h): the host finds the repeats from further back
+  # than the card looks, and the frame takes those that pay.  The two copies of the text are
+  # 40 MiB apart, past every window here, so without them the second costs as much as the
+  # first.  Each 16 MiB piece opens on 8-byte counters: matches at 8, a repeat offset every
+  # zstd frame starts with, which the pieces written here must not use.  MUTATION-TESTED: no
+  # far matches, the optimal levels' segment starts read from the wrong end, and the pieces
+  # written without the filter and the proof each fail.
+  fl_name="--long with a GPU flag, from -4: repeats from past the card's window, one frame; refused where it cannot be"
+  if command -v python3 >/dev/null 2>&1; then
+    t0=$(now_ms); fl_why=""
+    python3 - "$TMPDIR/fl.bin" "${BASH_SOURCE[0]}" <<'PYEOF'
+import random, struct, sys
+random.seed(15)
+M = 1 << 20
+text = open(sys.argv[2], 'rb').read(M)
+edit = bytearray(text)
+for _ in range(20): edit[random.randrange(len(edit))] ^= 1
+count = lambda k: b''.join(struct.pack('<Q', 10**12 + 10**6 * k + 3 * i) for i in range(4096))   # each piece its own
+out = bytearray(count(0) + text)
+for at in (16 * M, 32 * M):
+    out += random.randbytes(at - len(out)) + count(at) + random.randbytes(9 * M) + (edit if at == 32 * M else text[:M // 2])
+open(sys.argv[1], 'wb').write(out)
+PYEOF
+    for fl_l in -4 -9 -19; do
+      "$GZSTD" -q -f $fl_l --gpu-only --sliding-window "$TMPDIR/fl.bin" -o "$TMPDIR/fl.zst" 2>/dev/null
+      fl_n=$(stat -c %s "$TMPDIR/fl.zst" 2>/dev/null)
+      rc=0; "$GZSTD" -v -f $fl_l --gpu-only --long "$TMPDIR/fl.bin" -o "$TMPDIR/fl.zst" 2>"$TMPDIR/fl.err" || rc=$?
+      [[ $rc -eq 0 ]] || { fl_why+=" [$fl_l: exit $rc: $(grep -a ERROR "$TMPDIR/fl.err" | head -c 160)]"; continue; }
+      (( fl_n - $(stat -c %s "$TMPDIR/fl.zst") > 100000 )) || fl_why+=" [$fl_l: $(stat -c %s "$TMPDIR/fl.zst") bytes, $fl_n without]"
+      [[ $(zstd -l "$TMPDIR/fl.zst" 2>/dev/null | awk 'NR==2{print $1}') == 1 ]] || fl_why+=" [$fl_l: not one frame]"
+      zstd -d -q -c --long=31 "$TMPDIR/fl.zst" 2>/dev/null | cmp -s - "$TMPDIR/fl.bin" || fl_why+=" [$fl_l: zstd -d differs]"
+    done
+    # A chunk that is no power of two: its window is the next one up (the card refused 3 MiB).
+    for fl_a in "" "--long"; do
+      rc=0; "$GZSTD" -v -f -9 --gpu-only --sliding-window --chunk-size=3 $fl_a "$TMPDIR/fl.bin" -o "$TMPDIR/fl.zst" 2>"$TMPDIR/fl.err" || rc=$?
+      { [[ $rc -eq 0 ]] && ! grep -aq 'rebuilding CPU-only' "$TMPDIR/fl.err" \
+          && zstd -d -q -c --long=31 "$TMPDIR/fl.zst" 2>/dev/null | cmp -s - "$TMPDIR/fl.bin"; } || fl_why+=" [--chunk-size=3 $fl_a: exit $rc, not the GPUs, or differs]"
+    done
+    for fl_a in "-3 --gpu-only --long" "-9 --gpu-only --long=26" "-9 --hybrid --long" "-9 --gpu-only --long --tar"; do
+      rc=0; "$GZSTD" -q -f $fl_a -o "$TMPDIR/fl.no" "$TMPDIR/small.txt" 2>"$TMPDIR/fl.err" || rc=$?
+      { [[ $rc -eq 2 ]] && grep -q -- '--long is incompatible with' "$TMPDIR/fl.err"; } || fl_why+=" [$fl_a: exit $rc]"
+    done
+    LAST_TEST_MS=$(( $(now_ms) - t0 ))
+    [[ -z "$fl_why" ]] && pass "$fl_name" || fail "$fl_name" "$fl_why"
+    rm -f "$TMPDIR"/fl.*
+  else
+    skip "$fl_name" "no python3"
+  fi
+
+  # A GPU FAULT WHOSE PIPE HAS GONE QUIET (v0.19.15): nothing can rebuild the output, and the
+  # run said so only once the sender wrote or left, as the pass waited for its reader.  The
+  # sender here stays 40 s.  MUTATION-TESTED: without gz_compress_fault_now it takes them.
+  iq_name="a GPU fault while the input pipe is quiet: reported at once, exit 5"
+  t0=$(now_ms); iq_why=""
+  head -c 8388608 /dev/urandom > "$TMPDIR/iq.bin"
+  for iq_a in "-3 --gpu-only" "-9 --gpu-only --sliding-window"; do
+    rm -f "$TMPDIR/iq.fifo"; mkfifo "$TMPDIR/iq.fifo"
+    ( for _ in $(seq 32); do cat "$TMPDIR/iq.bin"; done; exec sleep 40 ) > "$TMPDIR/iq.fifo" 2>/dev/null &
+    iq_pid=$!
+    iq_t=$(now_ms); rc=0
+    GZSTD_DEBUG_FAIL_GPU_AFTER=0 "$GZSTD" $iq_a --gpu-batch 1 < "$TMPDIR/iq.fifo" > /dev/null 2>"$TMPDIR/iq.err" || rc=$?
+    iq_t=$(( $(now_ms) - iq_t ))
+    kill "$iq_pid" 2>/dev/null; wait "$iq_pid" 2>/dev/null
+    [[ $rc -eq 5 ]] || iq_why+=" [$iq_a: exit $rc]"
+    grep -q 'input is a pipe/stream' "$TMPDIR/iq.err" || iq_why+=" [$iq_a: $(head -c 160 "$TMPDIR/iq.err")]"
+    (( iq_t < 30000 )) || iq_why+=" [$iq_a: after $iq_t ms]"
+  done
+  LAST_TEST_MS=$(( $(now_ms) - t0 ))
+  [[ -z "$iq_why" ]] && pass "$iq_name" || fail "$iq_name" "$iq_why"
+  rm -f "$TMPDIR"/iq.*
+
+  if $EXTENSIVE; then
+    # --max --long=28: the copy is 150 MiB back, past the 128 MiB of --max alone, and the
+    # frame's window is what a decoder must be told of.
+    lm_name="--max --long=28 on the GPUs: a repeat from 150 MiB back, and zstd -d needs --long for it"
+    if gz_lib_at_least 1.5.4; then
+      t0=$(now_ms); lm_why=""
+      head -c 1000000 "${BASH_SOURCE[0]}" > "$TMPDIR/lm-t.bin"
+      { cat "$TMPDIR/lm-t.bin"; head -c 157286400 /dev/urandom; cat "$TMPDIR/lm-t.bin"; } > "$TMPDIR/lm.bin"
+      for lm_a in "--max" "--max --long=28"; do
+        rc=0; timeout -k 5 400 "$GZSTD" -q -f $lm_a "$TMPDIR/lm.bin" -o "$TMPDIR/lm.zst" 2>"$TMPDIR/lm.err" || rc=$?
+        [[ $rc -eq 0 ]] || lm_why+=" [$lm_a: exit $rc: $(head -c 160 "$TMPDIR/lm.err")]"
+        zstd -d -q -c --long=31 "$TMPDIR/lm.zst" 2>/dev/null | cmp -s - "$TMPDIR/lm.bin" || lm_why+=" [$lm_a: differs]"
+        [[ "$lm_a" == "--max" ]] && lm_n=$(stat -c %s "$TMPDIR/lm.zst")
+      done
+      (( lm_n - $(stat -c %s "$TMPDIR/lm.zst") > 100000 )) || lm_why+=" [$(stat -c %s "$TMPDIR/lm.zst") bytes, $lm_n without]"
+      zstd -d -q -c "$TMPDIR/lm.zst" >/dev/null 2>&1 && lm_why+=" [zstd -d took it without --long]"
+      LAST_TEST_MS=$(( $(now_ms) - t0 ))
+      [[ -z "$lm_why" ]] && pass "$lm_name" || fail "$lm_name" "$lm_why"
+      rm -f "$TMPDIR"/lm*
+    else
+      skip "$lm_name" "needs libzstd 1.5.4 or later"
+    fi
+  fi
+
   # --sliding-window under the staged flags (v0.19.10): the card makes the one
   # frame's checksum, batch after batch and across cards, and under --gds-only it
   # joins the frames in VRAM.  The input ends 13 bytes past a frame, so the last
@@ -23572,22 +23726,26 @@ expect_exit 2 "$GZSTD" -dx "$TMPDIR/bf.zst" \
   && pass "-vv still maps to debug (repeat flag not bundled)" || fail "-vv still maps to debug"
 rm -f "$TMPDIR/bf.bin" "$TMPDIR/bf.zst" "$TMPDIR/bf" "$TMPDIR/bf.out"
 
-# --max (zstd 1.5.7's, v0.18.72; refused as unknown until then): every search
-# parameter at its limit, --ultra and --long, ONE frame -- so --sliding-window and
-# the CPUs.  Its long-distance table is 8 GiB whatever the input (zstd's own --max
-# of a few MiB takes 8.5 GB), so the runs are held to a host with 16 GiB to spare;
-# the refusals run anywhere.
+# --max --cpu-only (zstd 1.5.7's --max, v0.18.72): every search parameter at its limit,
+# --ultra and --long, ONE frame.  Without --cpu-only it is gzstd's own since v0.19.15, on
+# the GPUs, unless one of zstd's parameters is beside it.  Its long-distance table is 8 GiB
+# whatever the input (zstd's own --max of a few MiB takes 8.5 GB), so the runs are held to a
+# host with 16 GiB to spare; --tar, which has none of it, and the refusal run anywhere.
 t0=$(now_ms); mx_why=""
-"$GZSTD" -q -f --max --tar -o "$TMPDIR/mx.tzst" "$TMPDIR/small.txt" 2> "$TMPDIR/mx.err"; rc=$?
-[[ $rc -eq 2 ]] && grep -q -- '--max is incompatible with --tar' "$TMPDIR/mx.err" || mx_why+=" [--tar: exit $rc]"
+"$GZSTD" -q -f --max --tar --cpu-only -T2 -o "$TMPDIR/mx.tzst" "$TMPDIR/small.txt" 2> "$TMPDIR/mx.err"; rc=$?
+[[ $rc -eq 0 ]] && zstd -d -q -c "$TMPDIR/mx.tzst" 2>/dev/null | tar xOf - 2>/dev/null | cmp -s - "$TMPDIR/small.txt" || mx_why+=" [--tar: exit $rc or differs]"
+seq 1 400000 > "$TMPDIR/mx.bin"      # 2.7 MB: past the 1 MiB window asked for
+"$GZSTD" -q -f --max --zstd=windowLog=20 --tar --cpu-only -T2 -o "$TMPDIR/mx.tzst" "$TMPDIR/mx.bin" 2> "$TMPDIR/mx.err"; rc=$?
+mx_w=$(zstd -lv "$TMPDIR/mx.tzst" 2>/dev/null | sed -n 's/^Window Size:.*(\([0-9]*\) B).*/\1/p' | head -1)
+[[ $rc -eq 0 && "$mx_w" == 1048576 ]] || mx_why+=" [--tar --zstd=windowLog=20: exit $rc, a window of $mx_w]"
 if has_gpu_build; then
-  "$GZSTD" -q -f --max --gpu-only -o "$TMPDIR/mx.zst" "$TMPDIR/small.txt" 2> "$TMPDIR/mx.err"; rc=$?
-  [[ $rc -eq 2 ]] && grep -q -- '--max is incompatible with --gpu-only' "$TMPDIR/mx.err" || mx_why+=" [--gpu-only: exit $rc]"
+  "$GZSTD" -q -f --max --long=20 --gpu-only -o "$TMPDIR/mx.zst" "$TMPDIR/small.txt" 2> "$TMPDIR/mx.err"; rc=$?
+  [[ $rc -eq 2 ]] && grep -q -- '--max is incompatible with --gpu-only' "$TMPDIR/mx.err" || mx_why+=" [--long=20 --gpu-only: exit $rc]"
 fi
 mx_avail=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo 2>/dev/null)
 if [[ -n "$mx_avail" ]] && (( mx_avail >= 24 )); then
   head -c 262144 "$TMPDIR/medium.txt" > "$TMPDIR/mx.bin"
-  rc=0; "$GZSTD" -q -f --max -T1 -o "$TMPDIR/mx.zst" "$TMPDIR/mx.bin" 2> "$TMPDIR/mx.err" || rc=$?
+  rc=0; "$GZSTD" -q -f --max --cpu-only -T1 -o "$TMPDIR/mx.zst" "$TMPDIR/mx.bin" 2> "$TMPDIR/mx.err" || rc=$?
   [[ $rc -eq 0 ]] || mx_why+=" [compress: exit $rc]"
   "$GZSTD" -q -d -c "$TMPDIR/mx.zst" 2>/dev/null | cmp -s - "$TMPDIR/mx.bin" || mx_why+=" [round trip]"
   ! command -v zstd &>/dev/null || [[ "$(zstd -l "$TMPDIR/mx.zst" 2>/dev/null | awk 'NR==2 {print $1}')" == 1 ]] \
@@ -23597,7 +23755,7 @@ if [[ -n "$mx_avail" ]] && (( mx_avail >= 24 )); then
   if same_zstd_lib_mt && zstd_cli_at_least 1.5.7; then
     for mx_args in "--max" "--max --zstd=strategy=3" "--max --long=27"; do
       zstd -q -f $mx_args -T1 -o "$TMPDIR/mx-z.zst" "$TMPDIR/mx.bin" 2>/dev/null
-      "$GZSTD" -q -f $mx_args -T1 -o "$TMPDIR/mx-g.zst" "$TMPDIR/mx.bin" 2>/dev/null
+      "$GZSTD" -q -f $mx_args --cpu-only -T1 -o "$TMPDIR/mx-g.zst" "$TMPDIR/mx.bin" 2>/dev/null
       cmp -s "$TMPDIR/mx-z.zst" "$TMPDIR/mx-g.zst" || mx_why+=" [$mx_args: not zstd's bytes]"
     done
     # A small file's window is cut to its size, which hides --long=27 shrinking
@@ -23623,11 +23781,11 @@ if [[ -n "$mx_avail" ]] && (( mx_avail >= 24 )); then
   # available (the hook), one worker of eight.  With no workers (a libzstd without
   # them) nothing is capped, but at 4 GiB the stream's ~8 GiB is said.
   if [[ $("$GZSTD" --version 2>/dev/null) == *", multithreaded]"* ]]; then
-    GZSTD_DEBUG_SW_MEM_AVAIL_MIB=10240 "$GZSTD" -vv --max -T8 -c "$TMPDIR/mx.bin" > /dev/null 2> "$TMPDIR/mx.err"
+    GZSTD_DEBUG_SW_MEM_AVAIL_MIB=10240 "$GZSTD" -vv --max --cpu-only -T8 -c "$TMPDIR/mx.bin" > /dev/null 2> "$TMPDIR/mx.err"
     grep -q '\[SLIDING-WINDOW\] memory: 1 of 8 zstd worker threads fit' "$TMPDIR/mx.err" \
       || mx_why+=" [10 GiB: $(grep -o '\[SLIDING-WINDOW\] memory: .*' "$TMPDIR/mx.err" || echo 'not capped')]"
   else
-    GZSTD_DEBUG_SW_MEM_AVAIL_MIB=4096 "$GZSTD" -vv --max -c "$TMPDIR/mx.bin" > /dev/null 2> "$TMPDIR/mx.err"
+    GZSTD_DEBUG_SW_MEM_AVAIL_MIB=4096 "$GZSTD" -vv --max --cpu-only -c "$TMPDIR/mx.bin" > /dev/null 2> "$TMPDIR/mx.err"
     grep -q "warning: this frame's compression needs about 8\.[0-9]* GiB with no worker threads" "$TMPDIR/mx.err" \
       || mx_why+=" [4 GiB, no workers: $(grep -ao "warning: this frame[^,]*" "$TMPDIR/mx.err" || echo 'no warning')]"
   fi
@@ -23653,12 +23811,12 @@ if [[ -n "$mx_avail" ]] && (( mx_avail >= 24 )); then
   grep -q 'the limit set with --zstd=windowLog=20 is 1 MiB' "$TMPDIR/mx.err" \
     || mx_why+=" [the refusal names: $(grep -o 'the limit set with [^.]*' "$TMPDIR/mx.err")]"
   LAST_TEST_MS=$(( $(now_ms) - t0 ))
-  [[ -z "$mx_why" ]] && pass "--max is zstd's one frame at every limit; refused with --tar and GPU backends" \
-    || fail "--max is zstd's one frame at every limit; refused with --tar and GPU backends" "$mx_why"
+  [[ -z "$mx_why" ]] && pass "--max --cpu-only is zstd's one frame at every limit; --max --tar extracts" \
+    || fail "--max --cpu-only is zstd's one frame at every limit; --max --tar extracts" "$mx_why"
 elif [[ -n "$mx_why" ]]; then
-  fail "--max is zstd's one frame at every limit; refused with --tar and GPU backends" "$mx_why"
+  fail "--max --cpu-only is zstd's one frame at every limit; --max --tar extracts" "$mx_why"
 else
-  skip_host "--max is zstd's one frame at every limit; refused with --tar and GPU backends" \
+  skip_host "--max --cpu-only is zstd's one frame at every limit; --max --tar extracts" \
     "${mx_avail:-?} GiB available; --max's long-distance table alone is 8 GiB"
 fi
 rm -f "$TMPDIR"/mx*

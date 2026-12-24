@@ -111,6 +111,27 @@ int gzlv_fetch_host(gzlv_ctx * ctx, cudaStream_t stream, const void * h_src, siz
 size_t gzlv_write_frame(gzlv_ctx * ctx, size_t i, void * dst, size_t cap,
                         void * zstd_cctx, int verify, int * how);
 
+// --max (v0.19.15): while on, a context of level 22 only finds matches, all a deep search
+// has, and brings them to the host, which parses there (gzdeep.h).  Process-wide; set before
+// the first size query of a run, cleared after its last write.  gzlv_parse_async then returns
+// when the lists are on the host, and every frame is the host's (GZLV_FRAME_HOST).  Before
+// gzlv_write_frame(i), run gzlv_deep_part for each of frame i's gzlv_deep_parts, on any
+// threads, each with a ZSTD_CCtx of its own.  gzlv_deep_supported: libzstd 1.5.4 or later.
+int gzlv_deep_supported(void);
+void gzlv_set_deep(int on);
+size_t gzlv_deep_parts(gzlv_ctx * ctx, size_t i);
+void gzlv_deep_part(gzlv_ctx * ctx, size_t i, size_t part, void * zstd_cctx);
+// --long (v0.19.15).  For frame i of the next parse: its bytes at `at` on the host, with the
+// `before` bytes ahead of it in the input just below them, both to stay until its frame is
+// written; it may copy from up to 1 << wlog back, and m holds `count` matches from there
+// (position in the frame, length, distance; by position), beside those the card finds.
+// gzlv_write_frame takes them in with --max.  Otherwise gzlv_write_long, after the fetch,
+// writes the frame again with those that pay: its size, or 0 (none does, or it cannot be
+// had) and the frame there was stands.  0 from gzlv_far: refused.
+int gzlv_far(gzlv_ctx * ctx, size_t i, const void * at, size_t before, int wlog,
+             const unsigned (*m)[3], size_t count);
+size_t gzlv_write_long(gzlv_ctx * ctx, size_t i, void * dst, size_t cap, void * zstd_cctx);
+
 // --sliding-window (v0.19.9): while on, every frame written is a SEGMENT -- it decodes the
 // same after any other zstd blocks, so frames can be joined under one header: no sequence
 // is coded against the repeat offsets a frame starts with.  Process-wide; set before the

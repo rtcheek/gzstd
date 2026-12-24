@@ -169,8 +169,12 @@ one-frame writer (`--sliding-window`, `--patch-from`, `--max`), run the matrix b
 ```bash
 scripts/zstd-matrix.sh                 # default suite, 8 releases, each beside its own zstd CLI
 scripts/zstd-matrix.sh -e 1.4.4 1.5.5  # -e on chosen releases
-scripts/zstd-matrix.sh --build-only    # builds and --version checks only, about a minute
+scripts/zstd-matrix.sh --build-only    # builds and --version checks only, a few minutes
 ```
+
+Where nvcc is found it compiles the GPU build against each release too, without running it. A change
+to `gzlv.cu` or `gzdeep.h` that calls libzstd needs at least `--build-only`: from v0.19.9 to v0.19.14
+the GPU build did not compile against 1.5.0 or 1.5.1, and the CPU-only suites could not show it.
 
 The default versions are the distributions' own (RHEL 8 1.4.4, built without worker threads, as
 `1.4.4-st`; Ubuntu 22.04 1.4.8; RHEL 9 1.5.1; Debian 12 1.5.4; Ubuntu 24.04 1.5.5; Debian 13

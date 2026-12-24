@@ -36,6 +36,7 @@ defects, including four versions where it did not compile at all.
 ./gzstd-test.sh ./build-cpu/gzstd     # CPU-only build (USE_GPU=OFF) — cheap, ~2-3 min
 ./gzstd-test.sh -e ./build/gzstd      # OPT-IN, see below
 scripts/zstd-matrix.sh                # older zstd releases, 1.4.4-1.5.7 (RELEASING 4c)
+scripts/zstd-matrix.sh --build-only   # no suite: compiles both builds against each, ~3 min
 ```
 
 **ASK BEFORE STARTING A SUITE. It is not a reflex before commits, and never was worth what it

@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.14";
+static constexpr const char * GZSTD_VERSION = "0.19.15";
 //
 // Architecture overview:
 //
@@ -200,6 +200,7 @@ static int gz_try_pool(std::vector<std::thread> & v, int n, F && start)
  #include "gzenc.h"      // gzstd's own GPU zstd encoder (gzenc.cu, v0.18.74)
  #include "gzdec.h"      // gzstd's own GPU zstd decoder (gzdec.cu, v0.18.75)
  #include "gzlv.h"       // the GPUs' levels 4-22: the card parses, libzstd writes (gzlv.cu, v0.19.4)
+#include "gzfar.h"
 
 /*======================================================================
  THE OLDEST GPU THIS BUILD RUNS ON (v0.17.77; Pascal 6.1 since v0.19.0)
@@ -3021,6 +3022,12 @@ struct Options {
   bool level_cpu_only = false;   // the level requires the CPUs: no backend speed verdict
   std::string wlog_from;   // the option that last set zparams[0], zstd's windowLog: --long=N, --max, --zstd=windowLog=N
   bool max_flag = false;   // --max (v0.18.72): zstd's every-search-parameter-at-its-limit
+  bool max_deep = false;   // ...answered with gzstd's own hardest parse (v0.19.15, gzdeep.h): the
+                           // GPUs find the matches and the CPUs choose among them
+  bool max_tar_auto = false;   // --max --tar with no GPU flag: gpu_only is set, and no GPU is no error
+  bool zparam_named = false;   // a --zstd= beside it: zstd's own frame, then
+  int  long_named = 0;         // the --long=N beside it: its window
+  int  far_wlog = 0;           // the one frame copies from up to 1 << far_wlog back (gzfar.h)
   bool ultra = false;             // the level's own large window: --ultra, or a level from -20
   bool ultra_named = false;       // --ultra (or --max) on the command line: all of the window as
                                   // history in the GPUs' one frame, where half is the default (v0.19.14)
@@ -4858,8 +4865,9 @@ static void print_help()
 "  --best              alias for -19\n"
 "  --ultra             smallest output at the level: with --sliding-window\n"
 "                      on the GPUs, search the whole window, not half\n"
-"  --max               zstd's maximum: every parameter at its limit, one\n"
-"                      frame (--sliding-window, CPU only); slow, 8+ GiB\n"
+"  --max               the smallest file, whatever the time: the GPUs find\n"
+"                      the matches, the CPUs parse them over and over; one\n"
+"                      frame.  With --cpu-only, zstd's own --max\n"
 "\n"
 "Backend (auto is RUNTIME-DEPENDENT: small inputs and warm regular-file\n"
 "decompress go cpu-only, otherwise hybrid, --fast and --ultra too.\n"
@@ -5921,20 +5929,41 @@ static void print_help_long()
 "     write.  In zstd it only unlocks -20 to -22, which gzstd runs\n"
 "     without it.\n"
 "\n"
-"  --max (v0.18.72; zstd 1.5.7's)\n"
-"     Maximum compression, as zstd's: every search parameter at its\n"
-"     limit (a 2 GiB window, btultra2), long-distance matching and\n"
-"     --ultra, in ONE frame -- so it implies --sliding-window and\n"
-"     --cpu-only, and a GPU backend or --tar is refused.  From a file\n"
-"     its output is byte-identical to `zstd --max`.  Very slow (well\n"
-"     under 1 MB/s a worker) and large: its long-distance table alone\n"
-"     is 8 GiB, whatever the input, and a worker on a large input holds\n"
-"     about 10 GiB more, so the workers are capped to what the memory\n"
-"     holds.  A later --zstd= changes one parameter (--zstd=wlog=0 gives\n"
-"     long-distance matching's own 128 MiB window); a later --long=N\n"
-"     keeps the 2 GiB one, as zstd does.  Decoding a frame whose window\n"
-"     is past 128 MiB needs --max or --long=31 (zstd's decoder needs the\n"
-"     same).\n"
+"  --max\n"
+"     The smallest file gzstd can write, whatever the time it takes.  It\n"
+"     sets the level itself, and needs nothing beside it:\n"
+"       gzstd --max FILE            writes FILE.zst\n"
+"       tar c DIR | gzstd --max > DIR.tar.zst\n"
+"     THIS IS NOT zstd's --max (v0.19.15).  The GPUs find every match\n"
+"     within 128 MiB, and the CPUs parse them seven times over, each time\n"
+"     at the prices the last parse led to, keeping up to 32 ways to reach\n"
+"     each byte.  The output is one frame (or, with --tar, 128 MiB frames)\n"
+"     that any zstd decodes with no option, in 128 MiB of memory.\n"
+"     MEASURED against `zstd --max` (1.6.0), 8 MiB of each: a tar of\n"
+"     system files 5% smaller, programs 3.6%, text 2.8%, JSON 2%, source\n"
+"     code the same.  512 MiB of system files, part of them compressed\n"
+"     already: 0.6% smaller, in 58 s on 128 cores and two H100s, where\n"
+"     zstd took 389 s.\n"
+"     It takes about 1 GiB of memory a thread, half of what is free at\n"
+"     most.  Every GPU option gives the same bytes: a frame is always the\n"
+"     work of both, so --hybrid means nothing more here.\n"
+"       --max --long=N     N = 28 to 31: also copies long repeats from up\n"
+"                          to 2^N bytes back.  Worth it where the input\n"
+"                          repeats itself more than 128 MiB apart;\n"
+"                          decoding then needs --long=N, in zstd too.\n"
+"       --max --cpu-only   zstd's own --max, byte for byte from a file:\n"
+"                          every search parameter at its limit, a 2 GiB\n"
+"                          window, long-distance matching.  Well under\n"
+"                          1 MB/s a worker, and 8 GiB of memory plus 10 a\n"
+"                          worker; the workers are capped to what fits.\n"
+"                          Decoding a frame whose window is past 128 MiB\n"
+"                          needs --max or --long=31.\n"
+"     zstd's own --max is also what you get with no usable GPU (under\n"
+"     1 MiB of input, without its long-distance matching), under 64 KiB\n"
+"     of input, with a libzstd before 1.5.4, and beside an option only\n"
+"     zstd has: --zstd=, --long=N under 27, -D, --patch-from,\n"
+"     --rsyncable, --single-thread.  There a later --zstd= changes one\n"
+"     parameter, and a later --long=N keeps the 2 GiB window, as in zstd.\n"
 "\n"
 "============================================================\n"
 " BACKEND SELECTION\n"
@@ -6353,8 +6382,8 @@ static void print_help_long()
 "     frame (-4) to the same size (-20 to -22).  A card without the VRAM\n"
 "     for it takes less (-v says how much).  The default writes on the GPUs\n"
 "     for a named input of at least one GPU batch, and zstd's frame on the\n"
-"     CPU otherwise: a pipe, a smaller input, or any of zstd's own\n"
-"     settings (--long, --zstd=, --max, -D, --patch-from, --rsyncable,\n"
+"     CPU otherwise: a pipe, a smaller input, --long with no GPU option,\n"
+"     or any of zstd's own settings (--zstd=, -D, --patch-from, --rsyncable,\n"
 "     -B#, --[no-]compress-literals, --[no-]row-match-finder,\n"
 "     --size-hint, --target-compressed-block-size), which only the CPU\n"
 "     has.  One side writes the whole frame: --hybrid and a --cpu-share\n"
@@ -6853,6 +6882,10 @@ static void print_help_long()
 "  -20 .. -22 run without --ultra, with a note.  zstd warns and writes -19.\n"
 "  --ultra also asks for the smallest output from -4 up, with\n"
 "     --sliding-window on the GPUs.  In zstd it only unlocks -20 to -22.\n"
+"  --max is gzstd's own, on the GPUs and CPUs together, and smaller than\n"
+"     zstd's.  --max --cpu-only is zstd's, byte for byte.\n"
+"  --long with a GPU option (--gpu-only, --direct-stage, --gds-only) writes\n"
+"     one frame on the GPUs.  Alone it is zstd's matching, on the CPUs.\n"
 "  LEVELS past -22 are refused; zstd takes the highest it allows.\n"
 "  THREADS.  gzstd uses every core, up to 96, and the GPUs where they pay;\n"
 "     zstd uses at most 4 threads unless -T says otherwise.\n"
@@ -6925,14 +6958,23 @@ static void print_help_long()
 "\n"
 "  --long[=N] (v0.18.8; was accepted and ignored), N = 10..31, default 27:\n"
 "     compress: long-distance matching with a 2^N-byte window, as zstd's.\n"
-"                  Implies --cpu-only (the GPU encoder has none; --gpu-only and\n"
-"                  the other GPU backends are refused), and frames grow to the\n"
+"                  Runs on the CPUs unless a GPU option is named (below), and\n"
+"                  frames grow to the\n"
 "                  window unless --chunk-size is given -- as --ultra's do --\n"
 "                  so a match can reach as far back as in zstd; fewer, larger\n"
 "                  frames mean less parallelism on small inputs.\n"
 "                  --sliding-window --long=N is byte-identical to zstd's.\n"
 "                  As with zstd's own output, a window past 128 MiB needs\n"
 "                  `zstd -d --long=N` to decode.\n"
+"                  ON THE GPUS (v0.19.15), with --gpu-only, --direct-stage or\n"
+"                  --gds-only, from -4 and for N = 27 to 31: the cards\n"
+"                  compress at the level, and the host finds the repeats\n"
+"                  from further back.  One frame (--sliding-window), since\n"
+"                  no match leaves its frame; not zstd's bytes.  MEASURED,\n"
+"                  512 MiB of system files, --long=31, two H100s against 128\n"
+"                  cores of zstd: -19 7 s and 339.7 MB, zstd 29 s and 339.4;\n"
+"                  -9 6 s and 344.1 MB, zstd 2.4 s and 348.2.\n"
+"                  --hybrid and --tar refuse it.\n"
 "     decompress / test: a frame may need a window of at most 2^N bytes,\n"
 "                  as zstd reads it; -M wins when both are given, and a\n"
 "                  --zstd=windowLog= or --max given first keeps its own\n"
@@ -12408,6 +12450,7 @@ static uint64_t gpu_gate_frame_bytes(const Options & opt)
 }
 static uint64_t gpu_min_useful_bytes(const Options & opt)
 {
+  if (opt.max_deep) return 0;   // --max: the bytes, not the time
   if (const char * e = std::getenv("GZSTD_DEBUG_GPU_MIN_BYTES")) {
     char * end = nullptr;
     const unsigned long long v = std::strtoull(e, &end, 10);
@@ -12464,7 +12507,7 @@ static GzLvSizeCall gz_lv_size_call(const Options & opt, uint64_t work, bool fra
 {
   GzLvSizeCall c;
   if (opt.mode != Mode::COMPRESS || opt.level <= GZENC_MAX_LEVEL || opt.level > 22
-      || !gzlv_level_supported(opt.level)) return c;
+      || opt.max_deep || !gzlv_level_supported(opt.level)) return c;   // --max: the bytes, not the time
   if (opt.level < GZ_LV_GATE_LEVEL && work >= gpu_min_useful_bytes(opt)) return c;
   c.gated = true;
   const uint64_t frame = gpu_gate_frame_bytes(opt);
@@ -14580,6 +14623,26 @@ static bool gz_input_rewindable(FILE * in)
   return true;
 #endif
 }
+// A compression whose output a fault spoiled, and that cannot be run again.
+[[noreturn]] static void gz_die_not_rebuilt(const std::string & cause, int code)
+{
+  die(cause + " — the partial output cannot be discarded and\n"
+      "  rebuilt on the CPU.\n"
+      "  Any bytes already sent downstream are INCOMPLETE/CORRUPT; do not use them.\n"
+      "  Re-run with --cpu-only, or compress to/from regular files so a GPU\n"
+      "  fault or staged input failure can be recovered automatically.", code);
+  std::abort();                    // die() does not return
+}
+
+// The same for one whose --verify failed: `why`, what cannot be read or written again.
+[[noreturn]] static void gz_die_unverified(const char * why)
+{
+  die(std::string("--verify: a frame failed to verify and the ") + why
+      + ", so the output cannot be discarded and rebuilt.\n"
+      "  The compressed bytes are CORRUPT; do not use them.  Re-run with\n"
+      "  regular files for input and output so --verify can recover.", EXIT_DATA);
+  std::abort();                    // die() does not return
+}
 
 static FILE * open_input(const std::string & path)
 {
@@ -16490,6 +16553,42 @@ static int compute_throttle_budget(size_t frame_bytes,
 // --long[=N] on COMPRESSION (v0.18.8): long-distance matching with a 2^N window,
 // as zstd's.  Global for the reason the dictionary is: the per-frame compressor
 // takes no Options.  Set once in gzstd_main, for compress runs only; 0 = off.
+// zstd's setMaxCompression (its --max): every search parameter at its limit, one window of
+// the most a frame may have, long-distance matching.
+static void gz_zstd_max(Options & opt)
+{
+  opt.zparams[0] = ZSTD_WINDOWLOG_MAX;
+  opt.wlog_from = "--max";
+  opt.zparams[1] = ZSTD_CHAINLOG_MAX;
+  opt.zparams[2] = ZSTD_HASHLOG_MAX;
+  opt.zparams[3] = ZSTD_SEARCHLOG_MAX;
+  opt.zparams[4] = ZSTD_MINMATCH_MIN;
+  opt.zparams[5] = ZSTD_TARGETLENGTH_MAX;
+  opt.zparams[6] = ZSTD_STRATEGY_MAX;
+  opt.zparams[7] = ZSTD_OVERLAPLOG_MAX;
+  opt.zparams[8] = ZSTD_LDM_HASHLOG_MAX;
+  opt.zparams[9] = 16;                           // zstd's heuristic
+  opt.zparams[10] = ZSTD_LDM_BUCKETSIZELOG_MAX;
+  opt.zparams[11] = 0;                           // derived, as zstd leaves it
+  opt.zparams_set = true;
+  // Long-distance matching, zstd's ldmFlag; the window is the windowLog above
+  // (see --long for how the two combine).
+  opt.long_wlog = 27;
+}
+// --max --tar on the CPUs: frames of 128 MiB, each at zstd's limits.  What --max asks past
+// those -- a 2 GiB window, tables for it, long-distance matching with 8 GiB of its own a worker --
+// goes; what a --zstd= after it asked stays.
+static void gz_zstd_max_tar(Options & opt)
+{
+  Options max;
+  gz_zstd_max(max);
+  const int frames[12] = { 0, 28, 28, max.zparams[3], max.zparams[4], max.zparams[5], max.zparams[6], 0, 0, 0, 0, 0 };
+  for (int k = 0; k < 12; ++k)
+    if (!opt.zparam_named || opt.zparams[k] == max.zparams[k]) opt.zparams[k] = frames[k];
+  opt.zparams_set = true;
+  opt.long_wlog = 0;
+  if (!opt.zparams[0]) opt.wlog_from.clear();
+}
 static int g_long_wlog = 0;
 // --zstd=... (v0.18.8): the parameters, in Options::zparams order, for the same
 // reason.  Its windowLog beats --long's, as in zstd.
@@ -17891,6 +17990,17 @@ static std::atomic<uint64_t> g_gpu_verify_ns{0};
 // g_verify_failed_seq records the first failing frame's sequence number for the
 // per-attempt log (a seq that repeats across rebuilds = a deterministic fault).
 static std::atomic<bool>    g_verify_failed{false};
+// THE THREAD THAT SEES A GPU FAULT, OR A FRAME FAIL --verify, REPORTS IT, where the input cannot be read again
+// (v0.19.15).  The driver does once the pass ends, and a pass ends when its reader does: with
+// a pipe whose sender had gone quiet, a dead run said nothing until the sender wrote or left.
+static std::atomic<bool> g_compress_input_once{false};
+static void gz_compress_fault_now()
+{
+  if (!g_compress_input_once.load(std::memory_order_relaxed)) return;
+  if (g_verify_failed.load(std::memory_order_relaxed)) gz_die_unverified("input is a pipe/stream");
+  if (!g_stage_read_failed.load(std::memory_order_relaxed))
+    gz_die_not_rebuilt("a GPU faulted during compression and the input is a pipe/stream", EXIT_GPU_FAIL);
+}
 static std::atomic<int64_t> g_verify_failed_seq{-1};
 
 // Test-only fault injection (read once from $GZSTD_DEBUG_FAIL_GPU_AFTER): make a
@@ -20043,6 +20153,7 @@ private:
     g_verify_failed_seq.compare_exchange_strong(expected, (int64_t)seq);  // record first
     g_verify_failed.store(true, std::memory_order_relaxed);
     g_gpu_failed_restart.store(true);   // reuse the driver's discard-and-rebuild path
+    gz_compress_fault_now();
     not_empty_.notify_all();
     not_full_.notify_all();
   }
@@ -21991,6 +22102,7 @@ static void writer_run(FILE * out, ResultStore & results,
           if (!part) {
             vlog(V_DEFAULT, opt, "warning: --sliding-window: invalid GPU segment "
                  + std::to_string(batch_start_seq + k) + "; rebuilding on the CPU\n");
+            gz_compress_fault_now();
             g_gpu_failed_restart.store(true);
             discard_segments = true;
             break;
@@ -23362,7 +23474,7 @@ struct OneFrameJoin {
   // frame passed the per-frame check -- a fault only the one frame's decode sees.
   long long flip_seg = -1;
 
-  OneFrameJoin(uint64_t chunk, uint64_t content, bool with_checksum,
+  OneFrameJoin(uint64_t reaches, uint64_t content, bool with_checksum,
                std::function<void(const void *, size_t)> in_tap = nullptr,
                std::function<void(const FrameBuf &)> out_tap = nullptr,
                std::function<xxh::State()> from_device = nullptr)
@@ -23370,12 +23482,12 @@ struct OneFrameJoin {
         device_state(std::move(from_device)) {
     hashing = !device_state && (checksum || on_input);
     if (const char * e = std::getenv("GZSTD_DEBUG_SW_SEGMENT_FLIP")) flip_seg = std::strtoll(e, nullptr, 10);
-    // The smaller of the chunk and the input, when its size is known: a small
+    // The smaller of how far a match reaches and the input, when its size is known: a small
     // input then asks no more of a decoder's memory than it holds, as zstd's
     // own frame of it does not.
-    const uint64_t reach = content != UINT64_MAX && content < chunk ? content : chunk;
+    const uint64_t reach = content != UINT64_MAX && content < reaches ? content : reaches;
     unsigned wlog = 10;
-    while (wlog < 30 && ((uint64_t)1 << wlog) < reach) ++wlog;
+    while (wlog < 31 && ((uint64_t)1 << wlog) < reach) ++wlog;
     window = (uint64_t)1 << wlog;
     pledged = content;
     // As zstd writes a frame that is not single-segment: the content size in
@@ -31565,6 +31677,10 @@ private:
       size_t r = ZSTD_decompressStream(dctx_, &zout, &zin);
       last_ret_ = r;
       if (ZSTD_isError(r)) {
+        if (g_compress_input_once.load(std::memory_order_relaxed)) {
+          g_verify_failed.store(true, std::memory_order_relaxed);
+          gz_compress_fault_now();
+        }
         { std::lock_guard<std::mutex> lk(m_); failed_.store(true, std::memory_order_relaxed); }
         not_full_.notify_all();
         return false;
@@ -32597,8 +32713,31 @@ static unsigned gz_sw_fit_workers(const Options & opt, unsigned n, uint64_t tota
   return w;
 }
 
-static void compress_cpu_sliding_window(FILE * in, FILE * out, const Options & opt, Meter * m)
+static void compress_cpu_sliding_window(FILE * in, FILE * out, const Options & given, Meter * m)
 {
+  // --max where the GPUs do not write it (none usable, a tiny input, a run rebuilt): zstd's.
+  Options zstds;
+  if (given.max_deep || given.far_wlog) {
+    zstds = given;
+    zstds.max_deep = false;
+    zstds.far_wlog = 0;
+    if (given.max_deep) gz_zstd_max(zstds);
+    // An input too small for the GPUs has no long distances, and the table for them is 8 GiB
+    // and six seconds whatever the input: a directory of small files, each.
+    struct stat small {};
+    const bool tiny = given.max_deep && !given.far_wlog && in && ::fstat(::fileno(in), &small) == 0
+                      && S_ISREG(small.st_mode) && small.st_size < (1 << 20);
+    if (tiny) {
+      zstds.long_wlog = 0;
+      for (int k = 8; k < 12; ++k) zstds.zparams[k] = 0;
+    }
+    if (given.far_wlog) { zstds.long_wlog = zstds.zparams[0] = given.far_wlog; zstds.zparams_set = given.max_deep; }
+    g_long_wlog = zstds.long_wlog;
+    for (int k = 0; k < 12; ++k) g_zparams[k] = zstds.zparams[k];
+    vlog(V_VERBOSE, given, std::string(given.max_deep ? "[MAX] zstd's own --max" : "[GPU] --long: zstd's own")
+         + " frame, on the CPU\n");
+  }
+  const Options & opt = given.max_deep || given.far_wlog ? zstds : given;
   // v0.18.18: GzSwPlacement (above) usually replaces this count with fewer
   // workers, placed; this is still its "as before" and the count for levels 13+.
   // DEFAULT = PHYSICAL CORES (v0.17.91), as `zstd -T0` does.  It used to be
@@ -45571,12 +45710,22 @@ static const char * gz_gpu_batch_limit_why(int64_t ff)
 // whether the GPU is worth starting, and the walk is the expensive part on a
 // many-file tree — handing it over keeps a fall back to this function from
 // re-walking the whole source.
-static void compress_cpu_mt(FILE * in, FILE * out, const Options & opt, Meter * m
+static void compress_cpu_mt(FILE * in, FILE * out, const Options & given, Meter * m
 #ifndef _WIN32
                             , const tarx::TarLayout * prebuilt_layout = nullptr
 #endif
                             )
 {
+  // --max --tar whose frames the GPUs were to help parse, and could not: zstd's hardest.
+  Options zstds;
+  if (given.max_deep) {
+    zstds = given;
+    zstds.max_deep = false;
+    gz_zstd_max_tar(zstds);
+    for (int k = 0; k < 12; ++k) g_zparams[k] = zstds.zparams[k];
+    vlog(V_VERBOSE, given, "[MAX] zstd's own --max frames, on the CPUs\n");
+  }
+  const Options & opt = given.max_deep ? zstds : given;
   // ---- Performance instrumentation (active at -vvv) ----
   PerfCounters perf_local;
   if (opt.verbosity >= V_TRACE) { g_perf = &perf_local; g_phase_on.store(true); }
@@ -48058,6 +48207,18 @@ struct StreamCtx {
   // that writer reads it there rather than copying it back from the card.
   gzlv_ctx *        lv = nullptr;
   void *            d_before = nullptr;   // the history ahead of the batch's first piece (OneFrameHistory)
+  // --long: each piece in the host's history, held there until its frame is written, and
+  // its matches from further back than the card reaches (OneFrameHistory::look_back).
+  struct FarPiece {
+    gzfar::History * held = nullptr;
+    uint64_t start = 0; uint8_t * at = nullptr; size_t before = 0;
+    std::vector<gzfar::Match> m;
+    FarPiece() = default;
+    FarPiece(FarPiece && o) noexcept : held(std::exchange(o.held, nullptr)), start(o.start), at(o.at), before(o.before), m(std::move(o.m)) {}
+    FarPiece & operator=(FarPiece &&) = delete;
+    ~FarPiece() { if (held) held->done(start); }
+  };
+  std::vector<FarPiece> lv_far;
   size_t            lv_tile = 0;      // the parse's tile, 0 the whole frame (gz_lv_next_tile)
   size_t            lv_history = 0;   // the most of the input before a piece it copies from
   char *            lv_pinned = nullptr;
@@ -48347,6 +48508,8 @@ struct OneFrameHistory {
   size_t held = 0;                 // the bytes the last batch left
   char * slot[2] = { nullptr, nullptr };
   std::shared_ptr<Ev> prev;
+  bool deep = false;               // --max, one frame a batch
+  std::unique_ptr<gzfar::History> far;   // --long: the input's last 1 << far_wlog bytes, indexed
 
   explicit OneFrameHistory(size_t n) : bytes(n) {}
   ~OneFrameHistory() {
@@ -48397,6 +48560,7 @@ struct OneFrameHistory {
     auto ev = std::make_shared<Ev>();
     checkCuda(cudaEventCreateWithFlags(&ev->e, cudaEventDisableTiming), "cudaEventCreate(one-frame history)");
     checkCuda(cudaEventRecord(ev->e, C.stream), "cudaEventRecord(one-frame history)");
+    if (far) look_back(C, !deep ? ONE_MIB : next ? before : C.gpu_chunk);
     lk.lock();
     prev.swap(ev);                 // the old one is destroyed after the unlock
     held = keep;
@@ -48406,7 +48570,27 @@ struct OneFrameHistory {
     cv.notify_all();
     return before;
   }
-  void wake() { { std::lock_guard<std::mutex> lk(m); } cv.notify_all(); }
+  // The batch's pieces, in turn: each into the host's history, and its matches from further
+  // back than the card's.  From the card, which has the piece in every mode.
+  // `near`: how far back the card found every match there is (--max), or 1 MiB: a level's own
+  // search, or window, may miss a long repeat, and one it has too costs nothing.
+  void look_back(StreamCtx & C, size_t near) {
+    C.lv_far.clear();
+    for (size_t i = 0; i < C.filled; ++i) {
+      C.lv_far.emplace_back();
+      StreamCtx::FarPiece & p = C.lv_far.back();
+      const size_t n = C.h_in_sizes[i];
+      if (!far->take(n, p.start, p.at, p.before, [] { return g_gpu_aborted.load(); })) throw GzOneFrameAborted();
+      p.held = far.get();
+      checkCuda(cudaMemcpyAsync(p.at, static_cast<char *>(C.d_in_base) + i * C.gpu_chunk, n, cudaMemcpyDeviceToHost, C.stream),
+                "cudaMemcpyAsync(D2H --long)");
+      checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(--long)");
+      p.m = far->add(p.start, p.at, n, near, 16);
+      for (const gzfar::Match & x : p.m) far_bytes += x.len;
+    }
+  }
+  std::atomic<uint64_t> far_bytes{0};
+  void wake() { { std::lock_guard<std::mutex> lk(m); } cv.notify_all(); if (far) far->wake(); }
 };
 static std::mutex g_one_frame_chain_m;       // for the abort's wake only
 static OneFrameChain * g_one_frame_chain = nullptr;
@@ -49602,6 +49786,8 @@ static void watchdog_loop(std::atomic<bool> * done, int timeout_secs) {
 // Decompression needs none of this: a wedged decompress batch is reclaimed and
 // finished on the CPU (GzDecompInflight).
 static constexpr int GPU_STALL_SECS = 600;
+static std::atomic<uint64_t> g_lv_frames_long{0};   // --long: pieces written again with matches from further back
+static std::atomic<uint64_t> g_lv_deep_parts{0};   // --max: tiles the CPUs have parsed
 static int gpu_stall_secs()
 {
   static const int v = [] {
@@ -49623,7 +49809,7 @@ static void gpu_stall_loop(std::atomic<bool> * done, int secs)
   const auto tick = std::chrono::milliseconds(1000);
   const uint64_t missed_tick_ns = (uint64_t)
       std::chrono::duration_cast<std::chrono::nanoseconds>(tick * 3).count();
-  uint64_t last_sample = now_ns();
+  uint64_t last_sample = now_ns(), deep_parts = 0;
   while (!done->load(std::memory_order_relaxed)) {
     if (gz_periodic_wait(*done, tick)) break;
     if (done->load(std::memory_order_relaxed)) break;
@@ -49636,6 +49822,12 @@ static void gpu_stall_loop(std::atomic<bool> * done, int secs)
       std::fill(dsince.begin(), dsince.end(), now);
     }
     last_sample = now;
+    // --max parses a batch on the CPUs, for minutes: not the cards' silence.
+    if (const uint64_t parts = g_lv_deep_parts.load(std::memory_order_relaxed); parts != deep_parts) {
+      deep_parts = parts;
+      std::fill(since.begin(), since.end(), now);
+      std::fill(dsince.begin(), dsince.end(), now);
+    }
     for (size_t w = 0; w < n; ++w) {
       WdWorker & k = d->wk((int)w);
       const uint64_t h  = k.heartbeat.load(std::memory_order_relaxed);
@@ -49799,6 +49991,41 @@ private:
   std::condition_variable cv_;
   std::deque<std::shared_ptr<Job>> q_;
 };
+// --max: how many tiles the CPUs parse at once, and how many frames are in flight for that.
+// A tile being parsed holds up to 1 GiB (gzdeep::Work: 32 states of 8 bytes for each of 4 Mi
+// positions; MEASURED, 0.5-0.8 on four kinds of data), and a frame about 4 GiB, its matches
+// and itself with the window before it.  Half the memory there is, at most.
+struct GzDeepShape { int threads = 1, frames = 1; };
+static const GzDeepShape & gz_deep_shape(const Options & opt)
+{
+  static const GzDeepShape shape = [&] {
+    constexpr uint64_t G = 1ull << 30, Frame = 4 * G;
+    GzDeepShape s;
+    // The cores, as zstd's one frame (compress_cpu_sliding_window): -T0 for every thread.
+    int cpus = opt.cpu_threads > 0 ? opt.cpu_threads : std::max(1, (int)gz_cpu_allowance().allowed());
+    if (const unsigned pc = gz_physical_cores_allowed(); pc && !opt.cpu_threads) cpus = std::min(cpus, (int)pc);
+    const GzMemHeadroom cg = gz_cgroup_mem_headroom();
+    uint64_t room = gz_host_mem_available();
+    if (!cg.file.empty()) room = room ? std::min(room, cg.headroom) : cg.headroom;
+    if (opt.mem_limit_bytes) room = room ? std::min<uint64_t>(room, opt.mem_limit_bytes) : opt.mem_limit_bytes;
+    room = room ? room / 2 : 16 * G;
+    // --long: the history and its index; the proof (gzlv.cu, safe_behind) reads them in place.
+    if (opt.far_wlog) {
+      const uint64_t far = gzfar::History::bytes((size_t)1 << opt.far_wlog, 128 << 20, 8);
+      room = room > far + Frame + G ? room - far : Frame + G;
+    }
+    s.threads = std::min(cpus, 256);
+    s.frames = std::min(16, s.threads / 32 + 1);      // 32 tiles a frame, and one frame ahead
+    while (s.frames > 1 && s.frames * Frame + s.threads * G > room) {
+      if ((uint64_t)s.threads * G > room / 2 && s.threads > 1) s.threads -= (s.threads + 7) / 8;
+      s.frames = std::min(s.frames, s.threads / 32 + 1);
+      if ((uint64_t)s.threads * G <= room / 2) --s.frames;
+    }
+    while (s.threads > 1 && Frame + s.threads * G > room) --s.threads;
+    return s;
+  }();
+  return shape;
+}
 static GzlvWriters & gzlv_writers(const Options & opt)
 {
   static GzlvWriters * pool = nullptr;
@@ -49806,7 +50033,8 @@ static GzlvWriters & gzlv_writers(const Options & opt)
   std::call_once(once, [&] {
     // The CPUs the run may use; -T N is the user's.  A posted batch holds a thread
     // while its parse runs, and the writes take the rest.
-    const int n = opt.cpu_threads > 0 ? opt.cpu_threads
+    const int n = opt.max_deep ? gz_deep_shape(opt).threads    // each parses, or writes and proves a whole frame
+                : opt.cpu_threads > 0 ? opt.cpu_threads
                                       : std::max(1, (int)gz_cpu_allowance().allowed());
     pool = new GzlvWriters(std::max(1, std::min(n, 256)));
   });
@@ -49847,6 +50075,7 @@ static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & 
   checkCuda(cudaMemcpyAsync(C.h_comp_sizes.data(), C.d_comp_sizes, sizeof(size_t) * C.filled, cudaMemcpyDeviceToHost, C.stream),
             "cudaMemcpyAsync(D2H gzlv sizes)");
   checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(gzlv frames)");
+  struct FarDone { StreamCtx & C; ~FarDone() { C.lv_far.clear(); } } far_done{C};   // written, or never to be
   std::vector<size_t> host;
   std::vector<unsigned> again;     // regular data: the card tries other encodings of it
   std::vector<int> want;
@@ -49871,8 +50100,12 @@ static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & 
     g_lv_frames_again.fetch_add(again.size(), std::memory_order_relaxed);
     g_lv_frames_smaller.fetch_add(smaller, std::memory_order_relaxed);
   }
+  // --long: the pieces with matches from further back, written once more with them.
+  std::vector<size_t> looks;
+  if (!opt.max_deep)
+    for (size_t i = 0; i < C.lv_far.size(); ++i) if (!C.lv_far[i].m.empty()) looks.push_back(i);
   g_lv_frames_card.fetch_add(C.filled - host.size(), std::memory_order_relaxed);
-  if (!host.empty()) {
+  if (!host.empty() || !looks.empty()) {
     checkCuda(static_cast<cudaError_t>(C.lv_src_host
                   ? gzlv_fetch_host(C.lv, C.stream, C.h2d_pinned_base, C.h_io_slot_bytes)
                   : gzlv_fetch(C.lv, C.stream)),
@@ -49884,16 +50117,55 @@ static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & 
       checkCuda(cudaHostAlloc(reinterpret_cast<void **>(&C.lv_pinned), C.per_stream_batch * slot,
                               cudaHostAllocPortable),
                 "cudaHostAlloc(gzlv frames)");
-    writers.run(host.size(), [&C, &host, slot](size_t k) {
+    // --max: the frames' tiles first, all of them side by side (gzdeep.h).
+    if (opt.max_deep) {
+      std::vector<std::pair<size_t, size_t>> parts;
+      for (size_t i : host)
+        for (size_t p = 0, n = gzlv_deep_parts(C.lv, i); p < n; ++p) parts.emplace_back(i, p);
+      std::atomic<size_t> next{0};
+      writers.run(std::min(parts.size(), (size_t)gz_deep_shape(opt).threads), [&](size_t) {
+        for (size_t k; (k = next.fetch_add(1)) < parts.size();) {
+          if (g_gpu_aborted.load(std::memory_order_relaxed)) return;
+          if (!tl_cctx_owner.p) tl_cctx_owner.p = ZSTD_createCCtx();
+          if (tl_cctx_owner.p) gzlv_deep_part(C.lv, parts[k].first, parts[k].second, tl_cctx_owner.p);
+          g_lv_deep_parts.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+    }
+    writers.run(host.size(), [&C, &host, &opt, slot](size_t k) {
       const size_t i = host[k];
       if (!tl_cctx_owner.p) tl_cctx_owner.p = ZSTD_createCCtx();
       int how = 2;
       const size_t r = tl_cctx_owner.p
           ? gzlv_write_frame(C.lv, i, C.lv_pinned + i * slot, slot, tl_cctx_owner.p, 0, &how) : 0;
       if (r) (how == 0 ? g_lv_frames_parsed : g_lv_frames_cpu).fetch_add(1, std::memory_order_relaxed);
+      if (r && how == 1 && opt.max_deep && C.h_in_sizes[i] >= (64u << 10))
+        vlog(V_DEFAULT, opt, "gzstd: warning: --max: chunk " + std::to_string(C.batch[i].seq)
+             + " could not be parsed the long way (memory, or a card's wrong answer); the output is valid, and larger\n");
       C.h_comp_sizes[i] = r;
       C.h_stats[i] = r ? 0 : 1;
     });
+    // The host's own above first: this takes its place in lv_pinned only where it is smaller.
+    std::vector<char> took(looks.size(), 0);
+    writers.run(looks.size(), [&C, &looks, &took, slot](size_t k) {
+      const size_t i = looks[k];
+      if (g_gpu_aborted.load(std::memory_order_relaxed)) return;
+      if (!tl_cctx_owner.p) tl_cctx_owner.p = ZSTD_createCCtx();
+      static thread_local std::unique_ptr<char[]> mine;
+      static thread_local size_t room = 0;
+      if (room < slot) { room = 0; mine.reset(new char[slot]); room = slot; }
+      const size_t r = tl_cctx_owner.p ? gzlv_write_long(C.lv, i, mine.get(), slot, tl_cctx_owner.p) : 0;
+      if (!r || (!C.h_stats[i] && r >= C.h_comp_sizes[i])) return;
+      std::memcpy(C.lv_pinned + i * slot, mine.get(), r);
+      C.h_comp_sizes[i] = r;
+      C.h_stats[i] = 0;
+      took[k] = 1;
+    });
+    for (size_t k = 0; k < looks.size(); ++k)
+      if (took[k]) {
+        g_lv_frames_long.fetch_add(1, std::memory_order_relaxed);
+        if (std::find(host.begin(), host.end(), looks[k]) == host.end()) host.push_back(looks[k]);
+      }
     for (size_t i : host)
       if (C.h_comp_sizes[i])
         checkCuda(cudaMemcpyAsync(static_cast<char*>(C.d_out_base) + i * slot, C.lv_pinned + i * slot,
@@ -51060,6 +51332,8 @@ static void gpu_worker(
       } catch (const std::exception & e) {
         // Abort protocol (mirrors the worker's catch, idempotent): discard
         // the run, stop the producer, wake every blocked thread.
+        vlog(V_VERBOSE, opt, "[GPU" + std::to_string(device_id) + "] drain: " + e.what() + "\n");
+        gz_compress_fault_now();
         // The cause BEFORE the abort: a worker the abort wakes reports it.
         {
           std::lock_guard<std::mutex> lk(idle_m);
@@ -51842,6 +52116,10 @@ static void gpu_worker(
           // A gzlv level: the card parses the batch and writes its frames; the ones it
           // leaves to the host follow in the batch's finish (gzlv_finish_batch).
           if (C.lv) {
+            for (size_t i = 0; i < C.lv_far.size(); ++i)
+              if (!gzlv_far(C.lv, i, C.lv_far[i].at, C.lv_far[i].before, opt.far_wlog,
+                            reinterpret_cast<const unsigned (*)[3]>(C.lv_far[i].m.data()), C.lv_far[i].m.size()))
+                throw std::bad_alloc();
             const int e = gzlv_parse_after_async(C.lv, C.d_in_base, C.gpu_chunk, C.h_in_sizes.data(), C.filled,
                                                  C.d_before, before, C.stream);
             if (e || gz_debug_lv_host()) {
@@ -52136,6 +52414,10 @@ static void gpu_worker(
     // g_gpu_aborted (the producer stops reading, CPU/GPU workers exit, the writer
     // bails its in-order wait without finalizing), recycle inputs, and free the
     // GPU.  See g_gpu_aborted.
+    if (!dynamic_cast<const GzOneFrameAborted *>(&e)) {
+      vlog(V_VERBOSE, opt, "[GPU" + std::to_string(device_id) + "] " + e.what() + "\n");
+      gz_compress_fault_now();
+    }
     *any_gpu_failed = true;
     g_gpu_failed_restart.store(true);
     g_gpu_aborted.store(true);
@@ -52823,10 +53105,34 @@ static void dstage_read_plain(TaskQueue & queue, GdsStagePool & pool, int fd,
 }
 #endif
 
-static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
+static void compress_gpu(FILE * in, FILE * out, const Options & given, Meter * m)
 {
+  // --max: a card searches a frame in seconds and the CPUs parse it for minutes of their
+  // time, so one frame a batch, and frames in flight for the CPUs, not for the cards.
+  Options deep;
+  if (given.max_deep) {
+    deep = given;
+    const int frames = gz_deep_shape(given).frames;
+    if (!given.gpu_batch_user_set) { deep.gpu_batch_cap = 1; deep.gpu_batch_user_set = true; }
+    if (!given.gpu_streams_user_set) { deep.gpu_streams = frames > 1 ? 2 : 1; deep.gpu_streams_user_set = true; }
+    vlog(V_VERBOSE, given, "[MAX] the GPUs find the matches, the CPUs parse them: " + std::to_string(frames)
+         + " frame(s) in flight, " + std::to_string(gz_deep_shape(given).threads) + " parsing thread(s)\n");
+  }
+  // --long: every piece is looked up in the host's history in turn, about 1 GB/s of it, and
+  // pieces in flight stay in that history: half a GiB of them, on two cards.
+  if (given.far_wlog && !given.max_deep) {
+    deep = given;
+    const size_t mib = std::max<size_t>(given.chunk_mib, given.chunk_user_set ? 1 : ultra_min_chunk_mib(given.level, true));
+    if (!given.gpu_streams_user_set) { deep.gpu_streams = 2; deep.gpu_streams_user_set = true; }
+    if (!given.gpu_devices) deep.gpu_devices = 2;
+    if (!given.gpu_batch_user_set) { deep.gpu_batch_cap = std::max<size_t>(1, 128 / mib); deep.gpu_batch_user_set = true; }
+  }
+  const Options & opt = given.max_deep || given.far_wlog ? deep : given;
   g_compress_pass_stats = CompressPassStats{};
   FrameMem::get().set_draining(false);   // until this run's last read (gz_last_read)
+  // --max: before the encoder is asked for any size (gzlv_set_deep).
+  struct DeepScope { ~DeepScope() { gzlv_set_deep(0); } } deep_scope;
+  gzlv_set_deep(opt.max_deep ? 1 : 0);
   // Before ANY task is queued -- see the function's own note for why the order
   // is the point rather than a detail.
   // GPU initialization on this thread (cuFile's driver starts CUDA): timed in a
@@ -52962,7 +53268,7 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
   // threaded through the archive writer.
   const bool defer_detect = opt.hybrid && !opt.cpu_only && !opt.gpu_only
                             && opt.cpu_share < 0.0;
-  const bool require_gpu = opt.gpu_only && (!opt.sliding_window || opt.sw_gpu);
+  const bool require_gpu = opt.gpu_only && !opt.max_tar_auto && (!opt.sliding_window || opt.sw_gpu);
   int device_count = 0;
   int total_hw_devices = 0;
   if (!defer_detect) {
@@ -53027,6 +53333,13 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
   // trims the provisional sizing figure — the real limit is applied against the
   // real count in the bringup, which is also where the message belongs (the
   // count here is a guess, and saying "N of 8" about a guess would be a lie).
+  // --max: as few cards as keep the CPUs in frames, two or three to a card.
+  if (given.max_deep && !given.gpu_streams_user_set) {
+    const int frames = gz_deep_shape(given).frames;
+    const int cards = given.gpu_devices > 0 ? std::min(given.gpu_devices, device_count) : std::min(device_count, (frames + 1) / 2);
+    deep.gpu_streams = (size_t)std::clamp((frames + cards - 1) / cards, 1, 4);
+    if (!given.gpu_devices) deep.gpu_devices = cards;
+  }
   if (opt.gpu_devices > 0 && opt.gpu_devices < device_count) {
     if (!defer_detect)
       vlog(V_VERBOSE, opt, "[GPU] limiting to " + std::to_string(opt.gpu_devices)
@@ -53045,6 +53358,7 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
   g_lv_frames_card.store(0, std::memory_order_relaxed);
   g_lv_frames_parsed.store(0, std::memory_order_relaxed);
   g_lv_frames_cpu.store(0, std::memory_order_relaxed);
+  g_lv_frames_long.store(0, std::memory_order_relaxed);
   g_lv_frames_again.store(0, std::memory_order_relaxed);
   g_lv_frames_smaller.store(0, std::memory_order_relaxed);
   if (opt.verbosity >= V_VERBOSE && opt.level_user_set) {
@@ -53117,7 +53431,8 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
   // below), or every worker of a pool pinned by -T N / -T0.  Count that pool
   // under --gpu-only too: a failed GPU bringup can start CPU rescue in place.
   int cpu_threads_est = opt.cpu_only ? 0 : resolve_cpu_threads(opt.cpu_threads);
-  chosen_mib = check_ram_budget(opt.cpu_threads != 0 ? cpu_threads_est : 1, chosen_mib, opt);
+  if (!opt.max_deep)               // its memory is gz_deep_shape's to plan, by threads and not by chunk
+    chosen_mib = check_ram_budget(opt.cpu_threads != 0 ? cpu_threads_est : 1, chosen_mib, opt);
   const size_t host_chunk = std::max<size_t>(1, chosen_mib) * ONE_MIB;
   // Ask after resolving the geometry, as the hybrid CPU-pool cap does below.
   // For eligible default adaptive runs detection above is deferred: no CUDA
@@ -53300,7 +53615,9 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
       if (!one_frame_chain) in_tap = [sv](const void * p, size_t n) { sv->note_input(p, n); };
       out_tap = [sv](const FrameBuf & f) { sv->note_output(f); };
     }
-    one_frame = std::make_unique<OneFrameJoin>((uint64_t)host_chunk, total_in > 0 ? total_in : UINT64_MAX,
+    const size_t far_pieces = (size_t)std::max(1, device_count) * std::max<size_t>(1, opt.gpu_streams) * std::max<size_t>(1, opt.gpu_batch_cap);
+    const uint64_t far_window = opt.far_wlog && (total_in == 0 || total_in > host_chunk) ? 1ull << opt.far_wlog : 0;
+    one_frame = std::make_unique<OneFrameJoin>(std::max<uint64_t>(host_chunk, far_window), total_in > 0 ? total_in : UINT64_MAX,
                                                !g_no_check, std::move(in_tap), std::move(out_tap),
                                                std::move(from_device));
     g_one_frame = one_frame.get();
@@ -53310,13 +53627,25 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
       // H100), against none: half is 1.1 to 2.0% smaller to -19 in 7 to 10% more time, all
       // 1.3 to 2.2% in 9 to 20%; at -22, 0.7% in 10% and 1.0% in 28%.  With none the one
       // frame is no smaller than separate ones.
-      size_t history = opt.ultra_named ? one_frame->window : one_frame->window / 2;
+      // A window is a power of two, a --chunk-size any number of MiB.
+      uint64_t window = 1024;
+      while (window < host_chunk && window < one_frame->window) window <<= 1;
+      size_t history = opt.ultra_named ? window : window / 2;
       if (const char * e = std::getenv("GZSTD_DEBUG_SW_HISTORY_MIB")) history = std::strtoull(e, nullptr, 10) << 20;
-      if ((history = std::min<size_t>(history, one_frame->window))) {
+      if ((history = std::min<size_t>(history, window))) {
         g_lv_history.store(history, std::memory_order_relaxed);
-        g_lv_window.store(one_frame->window, std::memory_order_relaxed);
+        g_lv_window.store(window, std::memory_order_relaxed);
         one_frame->refers = true;
         one_frame_history = std::make_unique<OneFrameHistory>(history);
+        one_frame_history->deep = opt.max_deep;
+        if (far_window)
+          try {
+            one_frame_history->far = std::make_unique<gzfar::History>(std::min(far_window, one_frame->window), host_chunk,
+                                                                      far_pieces + 1);
+          } catch (const std::bad_alloc &) {
+            vlog(V_DEFAULT, opt, "gzstd: warning: no memory to look further back than "
+                 + std::to_string(host_chunk >> 20) + " MiB (--long); the output is valid, and may be larger\n");
+          }
         std::lock_guard<std::mutex> lk(g_one_frame_chain_m);
         g_one_frame_history = one_frame_history.get();
       }
@@ -53325,6 +53654,8 @@ static void compress_gpu(FILE * in, FILE * out, const Options & opt, Meter * m)
          + std::to_string(one_frame->window >> 20) + " MiB window"
          + (g_one_frame_history ? "; each frame copies from up to " + std::to_string(g_lv_history.load() >> 20)
                                   + " MiB before it" : std::string())
+         + (one_frame_history && one_frame_history->far ? ", and repeats from up to "
+              + std::to_string(one_frame_history->far->window() >> 20) + " MiB" : std::string())
          + (one_frame_chain ? "; its checksum on the GPU" : "") + "\n");
   }
   // Each device tuner's first proposal (see tune_default_start).  --gds-only
@@ -55390,9 +55721,14 @@ gds_cout_declined:
   if (writer_thr.joinable()) writer_thr.join();
   // The frames gzlv's segment writer (gzlv.cu, compress_seqs) could not prove with
   // repcodes, written with every offset in full instead (or stored).  Correct either way.
-  if (opt.sliding_window && opt.level > 3)
+  if (opt.sliding_window && opt.level > 3) {
+    if (one_frame_history && one_frame_history->far)
+      vlog(V_VERBOSE, opt, "[GPU] --long: " + std::to_string(one_frame_history->far_bytes.load() >> 10)
+           + " KiB repeat what is further back than the GPUs look"
+           + (opt.max_deep ? "" : "; " + std::to_string(g_lv_frames_long.load()) + " frame(s) smaller with them") + "\n");
     vlog(V_VERBOSE, opt, "[GPU] --sliding-window: " + std::to_string(gzlv_one_frame_guarded() - one_frame_guarded0)
          + " frame(s) written with repcode resolution off\n");
+  }
   // --verify: the one frame's round trip, decided as the CPU's one-frame writer
   // decides it (compress_cpu_sliding_window): a mismatch raises the flags the
   // driver rebuilds on.  The hasher and the writer have both finished.  A pass
@@ -66719,7 +67055,7 @@ static int gzstd_main(int argc, char ** argv)
   // entirely.  Refuse an all-old host here for --gpu-only, before that CPU
   // shortcut (and before cuFile preflight) can turn a no-device request into
   // a successful CPU run.  Calibrate and list have their own dispatch paths.
-  if (opt.gpu_only && !opt.calibrate && !opt.list_mode)
+  if (opt.gpu_only && !opt.max_tar_auto && !opt.calibrate && !opt.list_mode)
     gz_refuse_all_old_before_cuda(opt);
 #endif
 
@@ -68010,6 +68346,9 @@ static int gzstd_main(int argc, char ** argv)
           struct stat sst{};
           const bool sized = in && ::fstat(::fileno(in), &sst) == 0 && S_ISREG(sst.st_mode);
           gpu = sized && (uint64_t)sst.st_size >= bound;
+          // --max is after the bytes, not the time: the CPU's own frame only where the cards
+          // would not take the input at all (64 KiB: MIN_GPU_FRAME, gzlv.cu).
+          if (po.max_deep) gpu = !sized || sst.st_size >= 65536;
           vlog(V_VERBOSE, opt, gpu ? std::string("[GPU] --sliding-window: one frame from the GPUs\n")
                : std::string("[GPU] --sliding-window: ") + (sized ? "this input is smaller than one GPU batch"
                  : "this input's size is unknown") + "; zstd's frame, on the CPU\n");
@@ -68143,6 +68482,9 @@ static int gzstd_main(int argc, char ** argv)
       //   * queue depth — sized to available RAM so it can buffer the GPU's bursty
       //     delivery instead of back-pressuring the writer (see
       //     compute_verify_queue_depth); shallow on limited-RAM boxes, deep on big.
+      // Each input's own answer (a file after stdin on one command line can be read again), and
+      // before the verify pool: its threads may fail as they start.
+      g_compress_input_once.store(!pass_opt.tar_mode && in && (in == stdin || !gz_input_rewindable(in)), std::memory_order_relaxed);
       std::unique_ptr<VerifyPool> vpool = build_pass_verify_pool(PassOpt{pass_opt});
       if (vpool) g_verify_pool = vpool.get();
 
@@ -68199,11 +68541,7 @@ static int gzstd_main(int argc, char ** argv)
       if (!in_rebuildable || !out_rebuildable) {
         // Unrecoverable over a pipe: die loudly so a pipeline fails.
         if (verify_trigger) {
-          die(std::string("--verify: a frame failed to verify and the ")
-              + (!in_rebuildable ? "input is a pipe/stream" : "output is a pipe, stream or device")
-              + ", so the output cannot be discarded and rebuilt.\n"
-              "  The compressed bytes are CORRUPT; do not use them.  Re-run with\n"
-              "  regular files for input and output so --verify can recover.", EXIT_DATA);
+          gz_die_unverified(!in_rebuildable ? "input is a pipe/stream" : "output is a pipe, stream or device");
         }
         const bool stage_io = stage_input_changed
                            || g_stage_read_failed.load(std::memory_order_relaxed);
@@ -68213,14 +68551,8 @@ static int gzstd_main(int argc, char ** argv)
                          + gz_stage_read_reason() + ") and the "
             : g_one_frame_rebuild.load() ? "no GPU could take the one frame of --sliding-window and the "
                        : "a GPU faulted during compression and the ";
-        die(cause
-            + (!in_rebuildable ? "input is a pipe/stream" : "output is a pipe, stream or device")
-            + " — the partial output cannot be discarded and\n"
-            "  rebuilt on the CPU.\n"
-            "  Any bytes already sent downstream are INCOMPLETE/CORRUPT; do not use them.\n"
-            "  Re-run with --cpu-only, or compress to/from regular files so a GPU\n"
-            "  fault or staged input failure can be recovered automatically.",
-            stage_io ? EXIT_IO : EXIT_GPU_FAIL);
+        gz_die_not_rebuilt(cause + (!in_rebuildable ? "input is a pipe/stream" : "output is a pipe, stream or device"),
+                           stage_io ? EXIT_IO : EXIT_GPU_FAIL);
       }
 
       ++rebuild_attempt;
@@ -72586,6 +72918,7 @@ static void parse_zstd_params(const std::string & spec, Options & opt)
     }
     opt.zparams[k] = v;
     opt.zparams_set = true;
+    opt.zparam_named = true;
     if (k == 0) opt.wlog_from = v ? "--zstd=windowLog=" + val : std::string();
     i = end == spec.size() ? end : end + 1;
     if (end != spec.size() && i == spec.size())
@@ -73539,23 +73872,7 @@ static Options parse_args(int argc, char ** argv)
       if (sizeof(void *) == 4) die_usage("--max is incompatible with 32-bit mode");
       opt.max_flag = true;
       opt.ultra = opt.ultra_named = true;
-      opt.zparams[0] = ZSTD_WINDOWLOG_MAX;
-      opt.wlog_from = "--max";
-      opt.zparams[1] = ZSTD_CHAINLOG_MAX;
-      opt.zparams[2] = ZSTD_HASHLOG_MAX;
-      opt.zparams[3] = ZSTD_SEARCHLOG_MAX;
-      opt.zparams[4] = ZSTD_MINMATCH_MIN;
-      opt.zparams[5] = ZSTD_TARGETLENGTH_MAX;
-      opt.zparams[6] = ZSTD_STRATEGY_MAX;
-      opt.zparams[7] = ZSTD_OVERLAPLOG_MAX;
-      opt.zparams[8] = ZSTD_LDM_HASHLOG_MAX;
-      opt.zparams[9] = 16;                           // zstd's heuristic
-      opt.zparams[10] = ZSTD_LDM_BUCKETSIZELOG_MAX;
-      opt.zparams[11] = 0;                           // derived, as zstd leaves it
-      opt.zparams_set = true;
-      // Long-distance matching, zstd's ldmFlag; the window is the windowLog above
-      // (see --long for how the two combine).
-      opt.long_wlog = 27;
+      gz_zstd_max(opt);
     }
     else if (a == "--cpu-only") { opt.cpu_only = true; opt.backend_user_set = true; }
     else if (a == "--sliding-window") opt.sliding_window = true;
@@ -73823,6 +74140,7 @@ static Options parse_args(int argc, char ** argv)
       // --zstd=wlog=0 is 2^27, --max --zstd=wlog=0 --long=23 is 2^23.  long_wlog
       // is the long-distance switch; the window is zparams[0].
       opt.long_wlog = wl;
+      opt.long_named = wl;
       if (opt.zparams[0] == 0) { opt.zparams[0] = wl; opt.wlog_from = "--long=" + std::to_string(wl); }
     }
     // --patch-from=OLD / --patch-from OLD, zstd's spellings.  Recorded here;
@@ -74222,12 +74540,50 @@ static Options parse_args(int argc, char ** argv)
   // --max (v0.18.72) is ONE zstd frame at every parameter's limit, as zstd's:
   // --sliding-window's writer, the one that takes zstd's parameters.  A GPU
   // backend named with it is refused below, with the GPU encoder's reason.
+  //
+  // SINCE v0.19.15 THAT IS --max --cpu-only, and --max alone is gzstd's own hardest effort
+  // (gzdeep.h): the GPUs find every match within 128 MiB, and the CPUs parse them over and
+  // over at the prices the parse itself leads to.  Under every GPU flag alike: one frame, or
+  // --tar's indexed ones.  zstd's own parameters beside it (--zstd=, --long) are zstd's to
+  // follow, on the CPU, as are its other features.
   if (opt.max_flag && opt.mode == Mode::COMPRESS) {
-    if (opt.tar_mode)
-      die_usage("--max is incompatible with --tar: --max writes one zstd frame, and a "
-                "--tar archive is indexed frames");
-    if (!(opt.gpu_only || opt.hybrid || opt.gds_only || opt.direct_stage))
+#ifdef GZSTD_GPU
+    // --long=N: the same with a window of 1 << N, for N past 27; zstd's for a smaller one.
+    opt.max_deep = !opt.cpu_only && !(opt.cpu_share >= 1.0) && !opt.zparam_named && gzlv_deep_supported()
+                   && (!opt.long_named || opt.long_named >= 27)
+                   && opt.dict_path.empty() && opt.patch_from.empty() && !opt.rsyncable && !opt.single_thread
+                   && !opt.train_block_size && opt.zstd_literal_mode == GZ_ZSTD_AUTO
+                   && opt.zstd_row_match == GZ_ZSTD_AUTO && !opt.zstd_src_hint_seen && !opt.zstd_target_cblock_seen;
+#endif
+    if (opt.max_deep || opt.tar_mode) {
+      opt.level = 22;
+      opt.level_user_set = true;
+    }
+    if (opt.max_deep) {
+      for (auto & z : opt.zparams) z = 0;
+      opt.zparams_set = false;
+      opt.wlog_from.clear();
+      opt.long_wlog = 0;
+      opt.max_tar_auto = opt.tar_mode && !(opt.gpu_only || opt.hybrid || opt.gds_only || opt.direct_stage);
+      opt.far_wlog = opt.long_named > 27 && !opt.tar_mode ? opt.long_named : 0;
+      if (opt.long_named > 27 && opt.tar_mode)
+        vlog(V_DEFAULT, opt, "gzstd: note: --long=" + std::to_string(opt.long_named) + " adds nothing to --max --tar: "
+             "its frames are 128 MiB, and no match leaves one\n");
+      if (opt.hybrid) {           // every frame has both already
+        opt.hybrid = false;
+        opt.gpu_only = true;
+      }
+      if (opt.tar_mode) {
+        if (!opt.gds_only && !opt.direct_stage) opt.gpu_only = true;
+        opt.backend_user_set = true;
+      } else {
+        opt.sliding_window = true;
+      }
+    } else if (opt.tar_mode) {
+      gz_zstd_max_tar(opt);
+    } else if (!(opt.gpu_only || opt.hybrid || opt.gds_only || opt.direct_stage)) {
       opt.sliding_window = true;
+    }
   }
   const bool sliding_share_gpu =
 #ifdef GZSTD_GPU
@@ -74439,10 +74795,26 @@ static Options parse_args(int argc, char ** argv)
   // encoder has neither long-distance matching nor zstd's parameters, and a frame
   // from it would silently lack what was asked for.  On decompression --long only
   // sets the window limit, and --zstd= means nothing (zstd ignores it there too).
+  // SINCE v0.19.15 A GPU FLAG BESIDE --long, FROM -4, WRITES ONE FRAME ON THE GPUS: they
+  // parse as at the level, and the host finds the repeats from up to 1 << N back (gzfar.h).
+  // One frame, since a match reaches no further than its own.  Without a GPU flag --long is
+  // zstd's, on the CPU, as before.
+#ifdef GZSTD_GPU
+  if (opt.long_named >= 27 && !opt.max_flag && !opt.zparam_named && opt.mode == Mode::COMPRESS && opt.gpu_only
+      && !opt.cpu_only && !opt.tar_mode && opt.level > GZENC_MAX_LEVEL && gzlv_level_supported(opt.level)) {
+    opt.far_wlog = opt.long_named;
+    opt.long_wlog = 0;
+    opt.zparams[0] = 0;
+    opt.wlog_from.clear();
+    opt.sliding_window = true;
+  }
+#endif
   if ((opt.long_wlog || opt.zparams_set) && opt.mode == Mode::COMPRESS) {
     const std::string flag = opt.max_flag ? "--max" : opt.long_wlog ? "--long" : "--zstd=";
     const std::string why = opt.long_wlog && !opt.max_flag
-                          ? " (the GPU encoder has no long-distance matching)"
+                          ? opt.hybrid ? ": the GPUs take it with --gpu-only, from -4 (one frame cannot mix them and the CPU)"
+                          : opt.tar_mode ? " with --tar (its frames are 16 to 128 MiB, and no match leaves one)"
+                                         : " here (the GPUs take --long=27 to 31, from -4)"
                           : " (the GPU encoder takes none of zstd's parameters)";
     if (opt.gds_only)     die_usage(flag + " is incompatible with --gds-only" + why);
     if (opt.direct_stage) die_usage(flag + " is incompatible with --direct-stage" + why);

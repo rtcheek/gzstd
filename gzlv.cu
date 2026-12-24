@@ -1396,6 +1396,31 @@ __global__ void k_plainends(u32 nseg, u32 segPerFrame, u32 S, const u32 * __rest
   if (g >= nseg) return;
   endOut[g] = nh[g / segPerFrame] + (g % segPerFrame) * S; repOut[3 * g] = 1; repOut[3 * g + 1] = 4; repOut[3 * g + 2] = 8;
 }
+// --max (gzdeep.h parses on the host): a tile's candidates, each position's after the last's,
+// with the nearest 3-byte match before them where none of them is as near.
+__device__ __forceinline__ u32 deep_h3(const Match * list, u32 c, const Match * h3)
+{
+  return h3 && h3->len >= 3 && h3->off && (!c || h3->off < list->off) ? 1u : 0u;
+}
+__global__ void k_deep_count(u32 count, const Match * __restrict__ list, const u8 * __restrict__ cnt,
+                             const Match * __restrict__ h3, u32 * __restrict__ out)
+{
+  const u32 r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r > count) return;
+  const u32 c = r < count ? cnt[r] & 15u : 0;
+  out[r] = r < count ? c + deep_h3(list + (size_t)r * FMAX, c, h3 ? h3 + r : nullptr) : 0;
+}
+__global__ void k_deep_pack(u32 count, const Match * __restrict__ list, const u8 * __restrict__ cnt,
+                            const Match * __restrict__ h3, const u32 * __restrict__ at, Match * __restrict__ out)
+{
+  const u32 r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= count) return;
+  const Match * l = list + (size_t)r * FMAX;
+  const u32 c = cnt[r] & 15u;
+  Match * o = out + at[r];
+  if (deep_h3(l, c, h3 ? h3 + r : nullptr)) *o++ = Match{ h3[r].off, 3 };
+  for (u32 i = 0; i < c; ++i) o[i] = l[i];
+}
 template<int LA, bool Fast, int Tune, class Entry> static void launch_one(bool warp, const DpArgs & a, u32 DG, u32 nblocks)
 {
   if (warp) {
@@ -2007,6 +2032,8 @@ static size_t split_block(const u8 * p, size_t blockSize, int level, Work & w)
 }
 }  // namespace gzps
 
+#include "gzdeep.h"
+#include "gzfar.h"
 #include "gzlv_encode.h"
 #include "gzlv_regular.h"
 
@@ -2031,8 +2058,21 @@ struct Plan {
   u32 D = 0, lazy = 0, mml = 4, S = 4096, halo = 1024;
   // optimal
   int k = 0, LA = 512;
+  bool deep = false;       // --max: the host parses, from everything a deep search finds
   ZSTD_compressionParameters cp{};
 };
+// --max.  How deep the cards look: MEASURED, 8 MiB of a tar, text, executables and JSON, the
+// frames' size at 256, 2048 and 8192 candidates against 65536: +0.1-1.6%, +0.01-0.6% and at
+// most +0.16%.  A tile is what one host thread parses, and one launch searches: a sixteenth
+// of the frame, 512 KiB to DEEP_TILE.
+static std::atomic<int> g_deep{0};
+static constexpr int DEEP_K = 8192;
+static constexpr size_t DEEP_TILE = (size_t)4 << 20;
+static size_t deep_tile_for(size_t frame)
+{
+  constexpr size_t R = 256u << 10;                 // whole price regions (Sizes::R)
+  return std::min(DEEP_TILE, std::max(2 * R, (frame / 16 + R - 1) / R * R));
+}
 static bool plan_for(int level, size_t maxChunk, Plan & p)
 {
 #if !GZLV_HAVE_SEQUENCES
@@ -2052,6 +2092,7 @@ static bool plan_for(int level, size_t maxChunk, Plan & p)
     p.fam = FAM_OPT;
     p.k = level == 16 ? 64 : 256;
     p.LA = level >= 21 ? 1024 : 512;
+    if (level == 22 && g_deep.load(std::memory_order_relaxed)) { p.deep = true; p.k = DEEP_K; }
   }
   return true;
 #endif
@@ -2075,6 +2116,7 @@ struct Sizes {
   u32 R = 262144, segPerRegion = 0, nreg = 0, keptPerFrame = 0;
   u32 tile = 0;  // zero: the ordinary batch parse. Otherwise one frame at a time.
   size_t listBytes = 0, countBytes = 0, h3Bytes = 0;
+  size_t deepBytes = 0, deepScan = 0;   // --max: a tile's candidates packed, their offsets; the scan's room
   size_t sortBytes = 0, scanBytes = 0, scanTBytes = 0;
   size_t device = 0, pinned = 0;
   // the frames' writing on the card (gzlv_encode.h), in the parse's buffers
@@ -2092,6 +2134,10 @@ static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_
 {
   if (!B || B > 4096 || hist > ((size_t)128 << 20) || hist % 8) return false;
   z = Sizes{};
+  if (p.deep) {
+    const size_t t = deep_tile_for(maxChunk);
+    tileBytes = tileBytes ? std::min(tileBytes, t) : t;
+  }
   z.B = B; z.maxChunk = maxChunk;
   z.fixedBlocks = ZSTD_versionNumber() < 10504;
   z.fpos = (maxChunk + 7) & ~(size_t)7;
@@ -2140,6 +2186,11 @@ static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_
   // CUB scans counts for the entire batch into u32 sequence offsets. At 128 MiB
   // even 96 frames can exceed that range, though the segment count fits in int.
   if (z.nsegMax > UINT32_MAX / z.maxPer) return false;
+  if (p.deep) {   // no parse on the card, and no sequences of it
+    z.maxPer = 0;
+    z.deepBytes = (size_t)z.tile * (FMAX + 1) * sizeof(gzo::Match) + ((size_t)z.tile + 1) * 4;
+    d += z.deepBytes;
+  }
   d += 2 * (size_t)z.nsegMax * z.maxPer * sizeof(gzo::Seq);   // per-segment sequences, packed
   const size_t offsets = ((size_t)z.nsegMax + 1) * 4;
   d += offsets + offset_bytes(z.nsegMax);      // counts, offsets and runs
@@ -2184,6 +2235,8 @@ static void cub_sizes(const Plan & p, Sizes & z)
   CK(cub::DeviceScan::ExclusiveSum(nullptr, z.scanBytes, (u32 *)nullptr, (u32 *)nullptr, (int)(z.nsegMax + 1)));
   if (p.fam == FAM_OPT && !z.tile)
     CK(cub::DeviceScan::InclusiveScan(nullptr, z.scanTBytes, (u32 *)nullptr, (u32 *)nullptr, gzo::MaxU32(), (int)z.spos));
+  if (p.deep)
+    CK(cub::DeviceScan::ExclusiveSum(nullptr, z.deepScan, (u32 *)nullptr, (u32 *)nullptr, (int)(z.tile + 1)));
 }
 
 }  // namespace
@@ -2226,6 +2279,20 @@ struct gzlv_ctx {
   size_t batch = 0;           // the most frames a parse takes (gzlv_create's)
   std::vector<u8> bad;        // per frame: write it on the CPU (a segment past its slots)
   bool fetched = false;
+  // --max: each frame on the host, its history before it, and its tiles' candidates
+  struct Tile {
+    u32 first = 0, count = 0;
+    std::unique_ptr<u32[]> at; std::unique_ptr<gzdeep::Cand[]> c;
+    std::vector<gzdeep::Seq> seqs; std::vector<u32> cuts;   // the parse, and where in it its blocks end
+    bool done = false;
+  };
+  // The frame at s, with `before` bytes it may copy from ahead of it: `view`, or the caller's
+  // (gzlv_far), whose matches from further back than the card reached come with it.
+  struct Far { const u8 * s = nullptr; size_t before = 0; u32 window = 0; int wlog = 0; std::vector<gzfar::Match> m; };
+  struct Deep { std::unique_ptr<u8[]> view; std::vector<Tile> tiles; Far at; };
+  std::vector<Far> far, looks;     // the next parse's (gzlv_far), and this one's
+  std::vector<Deep> deep;
+  gzo::Match * dpackc = nullptr; u32 * dcofs = nullptr; void * dcscan = nullptr;
 };
 
 namespace {
@@ -2380,10 +2447,50 @@ static Order tile_order(gzlv_ctx & x, const u64 *w, u32 n, u32 h, int k, u32 *a,
   return { pos.Current(), pos.Alternate() };
 }
 
+// --max: the tile's candidates to the host, packed.  The host has no use for the card's parse.
+static void deep_tile(gzlv_ctx & x, u32 fi, u32 first, u32 count)
+{
+  using namespace gzo;
+  static_assert(sizeof(Match) == sizeof(gzdeep::Cand));
+  const u32 G = (count + 256) / 256;
+  const Match * h3 = x.dh3 ? x.dh3 + first : nullptr;
+  k_deep_count<<<G, 256>>>(count, x.dlist, x.dcnt, h3, x.dcofs);
+  CK(cudaGetLastError());
+  size_t sb = x.z.deepScan;
+  CK(cub::DeviceScan::ExclusiveSum(x.dcscan, sb, x.dcofs, x.dcofs, (int)(count + 1)));
+  k_deep_pack<<<G, 256>>>(count, x.dlist, x.dcnt, h3, x.dcofs, x.dpackc);
+  CK(cudaGetLastError());
+  gzlv_ctx::Deep & D = x.deep[fi];
+  D.tiles.emplace_back();
+  gzlv_ctx::Tile & t = D.tiles.back();
+  t.first = first; t.count = count;
+  t.at.reset(new u32[(size_t)count + 1]);
+  CK(cudaMemcpyAsync(t.at.get(), x.dcofs, ((size_t)count + 1) * 4, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+  CK(cudaStreamSynchronize(cudaStreamPerThread));
+  const size_t total = t.at[count];
+  if (total > (size_t)count * (FMAX + 1)) throw GzlvError(cudaErrorUnknown);
+  t.c.reset(new gzdeep::Cand[total + 1]);
+  if (total) CK(cudaMemcpyAsync(t.c.get(), x.dpackc, total * sizeof(Match), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+  CK(cudaStreamSynchronize(cudaStreamPerThread));
+}
+
 static void parse_tiled(gzlv_ctx & x, u32 nb)
 {
   using namespace gzo;
   const Sizes & z = x.z;
+  if (x.p.deep) {
+    x.deep.clear(); x.deep.resize(nb);
+    for (u32 fi = 0; fi < nb; ++fi) {
+      if (!x.hnf[fi]) continue;
+      gzlv_ctx::Far & at = x.deep[fi].at;
+      if (fi < x.looks.size() && x.looks[fi].s) { at = std::move(x.looks[fi]); continue; }
+      x.deep[fi].view.reset(new u8[(size_t)x.hnf[fi] + 16]);
+      CK(cudaMemcpyAsync(x.deep[fi].view.get(), x.dsrc + x.hat[fi], x.hnf[fi], cudaMemcpyDeviceToHost, cudaStreamPerThread));
+      at.s = x.deep[fi].view.get() + x.hnh[fi]; at.before = x.hnh[fi];
+      at.window = (u32)x.window; at.wlog = (int)x.wlog;
+    }
+    CK(cudaStreamSynchronize(cudaStreamPerThread));
+  }
   // Short frames and unused slots still participate in the batch-wide pack.
   CK(cudaMemsetAsync(x.dcounts, 0, ((size_t)nb * z.segMax + 1) * 4, cudaStreamPerThread));
   for (u32 fi = 0; fi < nb; ++fi) {
@@ -2395,15 +2502,17 @@ static void parse_tiled(gzlv_ctx & x, u32 nb)
     const Order o4 = tile_order(x, w, n, h, 4, x.dpos2, x.dkey2);
     CK(cudaMemsetAsync(x.dhist, 0, (size_t)z.nreg * 256 * 4, cudaStreamPerThread));
     k_hist_reg<<<dim3(8, z.nreg), 256>>>((const u8 *)w + h, n - h, z.R, x.dhist);
-    for (u32 first = 0; first < n - h; first += z.tile) {
-      const u32 count = std::min(z.tile, n - h - first), G = (count + 255) / 256;
+    const u32 step = x.p.deep ? (u32)std::min<size_t>(z.tile, deep_tile_for(n - h)) : z.tile;
+    for (u32 first = 0; first < n - h; first += step) {
+      const u32 count = std::min(step, n - h - first), G = (count + 255) / 256;
       // The plain k=8 walk examines the same neighbours as bm=11 without its
       // fingerprint rejection. Both walks keep the full frame's source limit.
       k_walk<FMAX, false, false, false, true><<<G, 256>>>(w, n, 8, x.c.D8, x.window, 0xffffffffu, x.lencap,
           nullptr, o8.pos, nullptr, x.dlist, x.dcnt, 0xffffffffu, nullptr, nullptr, o8.rank, h + first, count);
       k_walk<FMAX, false, false, true, true><<<G, 256>>>(w, n, 4, x.c.D4, x.window, 0xffffffffu, x.lencap,
           nullptr, o4.pos, nullptr, x.dlist, x.dcnt, 0xffffffffu, nullptr, nullptr, o4.rank, h + first, count);
-      parse_regions(x, 1, fi, first, first + count);
+      if (x.p.deep) deep_tile(x, fi, first, count);
+      else parse_regions(x, 1, fi, first, first + count);
     }
   }
 }
@@ -2777,6 +2886,49 @@ static size_t stored(const u8 * src, size_t n, void * dst, size_t cap)
   }
   return at;
 }
+// Frame z decodes to view[h..h+n) with view[0..h) before it, as one frame, behind the primer.
+static bool safe_behind(const void * z, size_t zl, const u8 * view, size_t h, size_t n)
+{
+  const Primer & p = primer();
+  const u8 * f = (const u8 *)z;
+  const size_t hs = ZSTD_frameHeaderSize(f, zl);
+  if (!p.ok || ZSTD_isError(hs) || zl < hs) return false;
+  static thread_local std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dc(nullptr, ZSTD_freeDCtx);
+  if (!dc) dc.reset(ZSTD_createDCtx());
+  if (!dc) return false;
+  // The history, up to 2 GiB of it, stays where it is: after the primer's blocks the decoder
+  // takes it as the output so far (ZSTD_insertBlock), and decodes the frame's behind it.
+  static thread_local std::unique_ptr<u8[]> out;
+  static thread_local size_t room = 0;
+  if (room < n + 1) {
+    room = 0;
+    out.reset(new (std::nothrow) u8[n + 1]);
+    if (!out) return false;
+    room = n + 1;
+  }
+  u8 first[4096 + 1];
+  u8 * to = first;
+  size_t left = sizeof first;
+  auto blocks = [&](const u8 * q, size_t len) {
+    for (size_t m; len; q += m, len -= m) {
+      m = ZSTD_nextSrcSizeToDecompress(dc.get());
+      if (!m || m > len) return false;
+      const size_t r = ZSTD_decompressContinue(dc.get(), to, left, q, m);
+      if (ZSTD_isError(r)) return false;
+      to += r; left -= r;
+    }
+    return true;
+  };
+  ZSTD_DCtx_reset(dc.get(), ZSTD_reset_session_and_parameters);
+  if (ZSTD_isError(ZSTD_DCtx_setParameter(dc.get(), ZSTD_d_windowLogMax, 31))
+      || ZSTD_isError(ZSTD_decompressBegin(dc.get()))) return false;
+  const u8 head[6] = {0x28, 0xB5, 0x2F, 0xFD, 0x00, (u8)((31 - 10) << 3)};
+  if (!blocks(head, 6) || !blocks(p.block.data(), p.block.size()) || left != 1) return false;
+  if (h && ZSTD_isError(ZSTD_insertBlock(dc.get(), view, h))) return false;
+  to = out.get(); left = n + 1;
+  return blocks(f + hs, zl - hs) && ZSTD_nextSrcSizeToDecompress(dc.get()) == 0
+         && left == 1 && memcmp(out.get(), view + h, n) == 0;
+}
 }  // namespace oneframe
 
 // libzstd's sequence writer, or in a segment of one frame the filtered, guarded one.
@@ -2858,6 +3010,44 @@ static size_t compress_seqs(ZSTD_CCtx * cc, void * dst, size_t cap, const ZSTD_S
 
 #endif
 
+#if GZLV_HAVE_SEQUENCES
+// The settings ZSTD_compressSequences writes --max's frames by.  Its own check of the offsets
+// is off: it knows nothing of what comes before the frame.  False: this libzstd cannot be told to
+// write every offset in full (it came with ZSTD_c_searchForExternalRepcodes).
+static bool writer_params(ZSTD_CCtx * cc, int level, int wlog, bool everyOffset)
+{
+  ZSTD_CCtx_reset(cc, ZSTD_reset_session_and_parameters);
+  ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, level);
+  ZSTD_CCtx_setParameter(cc, ZSTD_c_checksumFlag, 0);
+  ZSTD_CCtx_setParameter(cc, ZSTD_c_minMatch, 3);
+  ZSTD_CCtx_setParameter(cc, ZSTD_c_windowLog, wlog);
+  ZSTD_CCtx_setParameter(cc, ZSTD_c_hashLog, ZSTD_HASHLOG_MIN);
+  ZSTD_CCtx_setParameter(cc, ZSTD_c_chainLog, ZSTD_CHAINLOG_MIN);
+  ZSTD_CCtx_setParameter(cc, ZSTD_c_blockDelimiters, ZSTD_sf_explicitBlockDelimiters);
+#if defined(ZSTD_c_repcodeResolution)
+  return !ZSTD_isError(ZSTD_CCtx_setParameter(cc, ZSTD_c_repcodeResolution, everyOffset ? ZSTD_ps_disable : ZSTD_ps_enable));
+#elif defined(ZSTD_c_searchForExternalRepcodes)
+  return !ZSTD_isError(ZSTD_CCtx_setParameter(cc, ZSTD_c_searchForExternalRepcodes, everyOffset ? ZSTD_ps_disable : ZSTD_ps_enable));
+#else
+  return !everyOffset;
+#endif
+}
+static void deep_sequences(std::vector<ZSTD_Sequence> & z, const std::vector<gzdeep::Seq> & q, const std::vector<u32> & cuts)
+{
+  size_t i = 0;
+  for (u32 e : cuts) {
+    u32 left = 0;
+    for (; i < e; ++i) {
+      left += q[i].ll;
+      if (q[i].ml) { z.push_back(ZSTD_Sequence{ q[i].off, left, q[i].ml, 0 }); left = 0; }
+    }
+    z.push_back(ZSTD_Sequence{ 0, left, 0, 0 });
+  }
+}
+#endif
+
+// ZSTD_sequenceBound, which 1.5.0 and 1.5.1 lack: a match of 3 at every place, a delimiter a KiB.
+static size_t sequence_bound(size_t n) { return n / 3 + 1 + n / 1024 + 1; }
 static size_t cpu_frame(ZSTD_CCtx * cc, int level, const u8 * src, size_t n, void * dst, size_t cap)
 {
 #if GZLV_HAVE_SEQUENCES   // (without, no level reaches the cards: gzlv_level_supported)
@@ -2868,7 +3058,7 @@ static size_t cpu_frame(ZSTD_CCtx * cc, int level, const u8 * src, size_t n, voi
     static thread_local std::vector<ZSTD_Sequence> seqs;
     size_t r = 0;
     if (n && n <= 0xFFFFFFFFu) {
-      try { seqs.resize(ZSTD_sequenceBound(n)); } catch (const std::bad_alloc &) { seqs.clear(); }
+      try { seqs.resize(sequence_bound(n)); } catch (const std::bad_alloc &) { seqs.clear(); }
       ZSTD_CCtx_reset(cc, ZSTD_reset_session_and_parameters);
       ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, level);
       ZSTD_CCtx_setParameter(cc, ZSTD_c_checksumFlag, 0);
@@ -2910,6 +3100,255 @@ static bool verify_frame(const u8 * src, size_t n, const void * z, size_t zl)
   return !ZSTD_isError(r) && r == n && memcmp(buf.data(), src, n) == 0;
 }
 
+#if GZLV_HAVE_SEQUENCES
+// The matches from further back, among a tile's candidates: at every position one covers and
+// is the longest at, the rest of it.
+static void far_lists(gzlv_ctx::Tile & t, const std::vector<gzfar::Match> & m)
+{
+  const u32 end = t.first + t.count;
+  size_t a = (size_t)(std::partition_point(m.begin(), m.end(), [&](const gzfar::Match & x) { return x.pos + x.len <= t.first; }) - m.begin());
+  const size_t e = (size_t)(std::partition_point(m.begin(), m.end(), [&](const gzfar::Match & x) { return x.pos < end; }) - m.begin());
+  if (a >= e) return;
+  size_t more = 0;
+  for (size_t k = a; k < e; ++k) more += std::min(end, m[k].pos + m[k].len) - std::max(t.first, m[k].pos);
+  std::unique_ptr<u32[]> at(new u32[(size_t)t.count + 1]);
+  std::unique_ptr<gzdeep::Cand[]> c(new gzdeep::Cand[t.at[t.count] + more + 1]);
+  u32 to = 0;
+  for (u32 p = 0; p < t.count; ++p) {
+    at[p] = to;
+    for (u32 k = t.at[p]; k < t.at[p + 1]; ++k) c[to++] = t.c[k];
+    const u32 q = t.first + p;
+    while (a < e && m[a].pos + m[a].len <= q) ++a;
+    gzdeep::Cand best{0, to > at[p] ? std::max(3u, c[to - 1].len) : 3u};
+    for (size_t k = a; k < e && m[k].pos <= q; ++k) {   // all of them reach past q: gzfar orders ends too
+      const u32 l = m[k].pos + m[k].len - q;
+      if (l > best.len) best = gzdeep::Cand{ m[k].off, l };
+    }
+    if (best.off) c[to++] = best;
+  }
+  at[t.count] = to;
+  t.at = std::move(at); t.c = std::move(c);
+}
+
+// --max.  One tile of frame i: its candidates in, its parse out.  `cc` measures each pass as
+// libzstd writes it.
+static void deep_part(gzlv_ctx & x, size_t i, size_t part, ZSTD_CCtx * cc)
+{
+  gzlv_ctx::Deep & D = x.deep[i];
+  gzlv_ctx::Tile & t = D.tiles[part];
+  const size_t before = D.at.before + t.first;
+  const u8 * s = D.at.s + t.first;
+  // The parse follows a candidate's distance without asking: none may lead out of the data,
+  // whatever a card made of it.  (A wrong one within it fails the frame's proof.)
+  for (u32 p = 0; p < t.count; ++p) {
+    if (t.at[p] > t.at[p + 1] || t.at[p + 1] > t.at[t.count]) return;
+    for (u32 k = t.at[p]; k < t.at[p + 1]; ++k)
+      if (!t.c[k].off || t.c[k].off > D.at.window || t.c[k].off > before + p) return;
+  }
+  far_lists(t, D.at.m);
+  static thread_local std::vector<ZSTD_Sequence> z;
+  static thread_local std::vector<u8> out;
+  out.resize(ZSTD_compressBound(t.count));
+  auto size = [&](const std::vector<gzdeep::Seq> & q, const std::vector<u32> & cuts) -> size_t {
+    z.clear();
+    deep_sequences(z, q, cuts);
+    if (!writer_params(cc, x.level, D.at.wlog, false)) return ~(size_t)0;
+    const size_t r = ZSTD_compressSequences(cc, out.data(), out.size(), z.data(), z.size(), s, t.count);
+    return ZSTD_isError(r) ? ~(size_t)0 : r;
+  };
+  gzdeep::Params P;
+  gzdeep::Work w;
+  if (gzdeep::parse(s, t.count, before, D.at.window, gzdeep::Lists{ t.at.get(), t.c.get() }, P, w, size) != ~(size_t)0) {
+    t.seqs = std::move(w.best); t.cuts = std::move(w.bestCutSeq);
+    t.done = true;
+  }
+  t.at.reset(); t.c.reset();
+}
+
+// The frame at s, n bytes with h before them that it may copy from, from sequences with block
+// ends.  Checked by decoding it whole behind what comes before it: no other check knows its
+// history.  0: not to be had.
+static size_t write_view(ZSTD_CCtx * cc, int level, int wlog, const std::vector<ZSTD_Sequence> & v,
+                         const u8 * s, size_t h, u32 n, void * dst, size_t cap)
+{
+  const bool one = g_one_frame.load(std::memory_order_relaxed) != 0;
+  // libzstd checks no offset here (writer_params), and the proof below decodes with a window of
+  // 2 GiB behind a primer: what the frame's own decoder can reach is checked first.
+  size_t at = 0;
+  for (const ZSTD_Sequence & q : v) {
+    at += q.litLength;
+    if (at > n || q.matchLength > n - at || (q.matchLength && (!q.offset || q.offset > (size_t)1 << wlog || q.offset > h + at))) return 0;
+    at += q.matchLength;
+  }
+  if (at != n) return 0;
+  size_t r = 0;
+  std::vector<bool> plain;
+  std::vector<ZSTD_Sequence> fv;
+  for (int pass = 0; pass < 4; ++pass) {          // as compress_seqs: until the blocks are as modelled
+    const bool resolve = pass < 3;                // the last time every offset in full
+    const ZSTD_Sequence * q = v.data(); size_t count = v.size();
+    oneframe::Filtered f;
+    if (one && resolve) {
+      f = oneframe::filter(v.data(), v.size(), fv, n, pass ? &plain : nullptr);
+      if (f.reach == (size_t)-1) { pass = 2; continue; }
+      if (!fv.empty()) { q = fv.data(); count = fv.size(); }
+    }
+    if (!writer_params(cc, level, wlog, !resolve)) return 0;
+    r = ZSTD_compressSequences(cc, dst, cap, q, count, s, n);
+    if (ZSTD_isError(r)) return 0;
+    if (one && resolve) {
+      std::vector<bool> wrote = oneframe::plain_blocks(dst, r);
+      if (wrote.size() != f.blocks) { pass = 2; continue; }
+      bool held = true;
+      for (size_t b = 0; b <= f.last && b < wrote.size(); ++b)
+        if (wrote[b] != (pass && b < plain.size() && plain[b])) { held = false; break; }
+      plain.swap(wrote);
+      if (!held) continue;
+    }
+    const bool good = one || h ? oneframe::safe_behind(dst, r, s - h, h, n) : verify_frame(s, n, dst, r);
+    // Data of one distance or two never has the three the filter waits for, and its matches
+    // became literals: every offset in full may be far smaller.
+    if (good && f.dropped > 256) {
+      std::unique_ptr<u8[]> full(new (std::nothrow) u8[r]);
+      if (!full) return r;
+      if (!writer_params(cc, level, wlog, true)) return r;
+      const size_t t = ZSTD_compressSequences(cc, full.get(), r, v.data(), v.size(), s, n);
+      if (ZSTD_isError(t) || t >= r || !oneframe::safe_behind(full.get(), t, s - h, h, n)) return r;
+      memcpy(dst, full.get(), t);
+      return t;
+    }
+    if (good) return r;
+    if (!one) return 0;
+    if (resolve) pass = 2;
+  }
+  return 0;
+}
+
+// Frame i from its tiles' parses.  0: not to be had, the caller's to write otherwise.
+static size_t deep_frame(gzlv_ctx & x, size_t i, void * dst, size_t cap, ZSTD_CCtx * cc)
+{
+  if (i >= x.deep.size() || !x.deep[i].at.s) return 0;
+  gzlv_ctx::Deep & D = x.deep[i];
+  const size_t h = D.at.before;
+  const u32 n = x.hlen[i];
+  const u8 * s = D.at.s;
+  std::vector<ZSTD_Sequence> v;
+  u32 at = 0;
+  for (const gzlv_ctx::Tile & t : D.tiles) {
+    if (!t.done || t.first != at) return 0;
+    deep_sequences(v, t.seqs, t.cuts);
+    at += t.count;
+  }
+  if (at != n) return 0;
+  return write_view(cc, x.level, D.at.wlog, v, s, h, n, dst, cap);
+}
+
+// The fetched parse of frame i, match by match: emit(start, end, distance).  `before`: the bytes
+// ahead of src that it may copy from.  False: past its bounds.
+template<class F> static bool card_matches(const gzlv_ctx & x, size_t i, const u8 * src, size_t before, F emit)
+{
+  const Sizes & z = x.z;
+  const u32 n = x.hlen[i], nsegs = (n + z.S - 1) / z.S;
+  const bool opt = x.p.fam == FAM_OPT;
+  const u32 minKeep = opt ? 3 : 4;
+  // the pending match [pms, pme) at distance poff, emitted when the next does not continue it
+  u32 pms = 0, pme = 0, poff = 0;
+  bool pend = false;
+  u32 covered = 0;
+  for (u32 sg = 0; sg < nsegs; ++sg) {
+    const u32 g = (u32)i * z.segMax + sg, cnt = x.hoffs[g + 1] - x.hoffs[g];
+    u32 parsed = opt ? x.hstart[g] - x.hnh[i] : sg * z.S;   // the card's count from the frame's history on (k_handoff)
+    const gzo::Seq * q = x.hseqs + x.hoffs[g];
+    for (u32 k = 0; k < cnt; ++k, ++q) {
+      const u32 start = parsed + q->ll;
+      parsed = start + q->ml;
+      const u32 trim = start < covered ? covered : start;
+      if (parsed <= trim || parsed - trim < minKeep) continue;
+      if (parsed > n || q->off == 0 || q->off > trim + before) return false;
+      const u32 len = parsed - trim;
+      // a match that starts where the last ended and that the last one's distance also copies continues
+      // it: one sequence (a run of zeros parses into back-to-back matches at many distances, and a block
+      // of fewer than 4 sequences is the one libzstd checks for a single repeated byte).  Eight bytes
+      // first: most such pairs differ there.
+      if (pend && trim == pme &&
+          (q->off == poff ||
+           (poff <= trim + before && (len < 8 || ld64u(src + trim) == ld64u(src + trim - poff))
+            && memcmp(src + trim, src + trim - poff, len) == 0))) {
+        pme = parsed;
+      } else {
+        if (pend) emit(pms, pme, poff);
+        pms = trim; pme = parsed; poff = q->off; pend = true;
+      }
+      covered = parsed;
+    }
+  }
+  if (pend) emit(pms, pme, poff);
+  return true;
+}
+
+// --long.  Frame i again from the card's parse, with its matches from further back (gzlv_far)
+// where one costs less than what the card has there.
+static size_t long_frame(gzlv_ctx & x, size_t i, void * dst, size_t cap, ZSTD_CCtx * cc)
+{
+  struct M { u32 a, e, off; };
+  static thread_local std::vector<M> card, keep, all;
+  static thread_local std::vector<ZSTD_Sequence> v;
+  static thread_local std::vector<u32> ends;
+  static thread_local gzps::Work wk;
+  const gzlv_ctx::Far & f = x.looks[i];
+  const u32 n = x.hlen[i];
+  card.clear(); keep.clear(); all.clear();
+  if (!card_matches(x, i, f.s, f.before, [&](u32 a, u32 e, u32 off) { card.push_back(M{ a, e, off }); })) return 0;
+  // In bits: a sequence's three codes about 12, with its distance's own; a literal 5.5.
+  auto bits = [](u32 off) { return 12.0 + gzdeep::hb(off); };
+  size_t j = 0;
+  u32 last = 0;
+  for (const gzfar::Match & m : f.m) {
+    const u32 a = std::max(m.pos, last), e = m.pos + m.len;
+    if (e > n || e < a + gzfar::History::UNIT) continue;
+    while (j < card.size() && card[j].e <= a) ++j;
+    double was = 0;
+    u32 bare = e - a;
+    for (size_t k = j; k < card.size() && card[k].a < e; ++k) {
+      if (card[k].a >= a && card[k].e <= e) was += bits(card[k].off);
+      bare -= std::min(e, card[k].e) - std::max(a, card[k].a);
+    }
+    if (was + 5.5 * bare <= bits(m.off) + 8) continue;
+    keep.push_back(M{ a, e, m.off });
+    last = e;
+  }
+  if (keep.empty()) return 0;
+  j = 0;
+  u32 from = 0;
+  auto rest = [&](const M & c, u32 to) {
+    const u32 a = std::max(c.a, from), e = std::min(c.e, to);
+    if (e >= a + 4 || (a == c.a && e == c.e)) all.push_back(M{ a, e, c.off });
+  };
+  for (const M & k : keep) {
+    for (; j < card.size() && card[j].a < k.a; ++j) {
+      rest(card[j], k.a);
+      if (card[j].e > k.a) break;
+    }
+    all.push_back(k);
+    from = k.e;
+    while (j < card.size() && card[j].e <= from) ++j;
+  }
+  for (; j < card.size(); ++j) rest(card[j], n);
+  ends.clear();
+  for (u32 pos = 0; pos < n;) {                  // as gzlv_write_frame
+    u32 bs = std::min(n - pos, (u32)BLK);
+    if (n - pos >= BLK && pos > 0 && !x.z.fixedBlocks) bs = (u32)gzps::split_block(f.s + pos, BLK, x.splitLevel, wk);
+    pos += bs; ends.push_back(pos);
+  }
+  v.resize(all.size() + 2 * ends.size() + 1);
+  BlockCutter bc{ v.data(), 0, ends.data(), ends.size() };
+  for (const M & m : all) bc.match(m.a, m.e, m.off);
+  bc.finish();
+  v.resize(bc.n);
+  return write_view(cc, x.level, f.wlog, v, f.s, f.before, n, dst, cap);
+}
+#endif
+
 }  // namespace
 
 // ============================================================ the C API
@@ -2941,7 +3380,7 @@ extern "C" size_t gzlv_device_bytes_tiled(int level, size_t batch, size_t max_ch
   Plan p; Sizes z;
   if (!plan_for(level, max_chunk, p) || !size_for(p, batch, max_chunk, z, tile_bytes, history, window)) return 0;
   try { cub_sizes(p, z); } catch (const GzlvError &) { (void)cudaGetLastError(); return 0; }
-  return z.device + z.sortBytes + z.scanBytes + z.scanTBytes + 4096;
+  return z.device + z.sortBytes + z.scanBytes + z.scanTBytes + z.deepScan + 4096;
 }
 
 extern "C" size_t gzlv_host_bytes(int level, size_t batch, size_t max_chunk)
@@ -3011,6 +3450,11 @@ extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chun
       dmalloc(*x, x->dcand, B * F * 4);
     } else {
       dmalloc(*x, x->dlist, z.listBytes); dmalloc(*x, x->dcnt, z.countBytes);
+      if (p.deep) {
+        dmalloc(*x, x->dpackc, z.deepBytes);
+        x->dcofs = (u32 *)(x->dpackc + (size_t)z.tile * (FMAX + 1));
+        dmalloc(*x, x->dcscan, z.deepScan);
+      }
       if (z.h3Bytes) dmalloc(*x, x->dh3, z.h3Bytes);
       dmalloc(*x, x->dhist, B * z.nreg * 256 * 4); dmalloc(*x, x->dcol, B * z.nreg * 377 * 4);
       dmalloc(*x, x->dseeds, B * z.nreg * sizeof(gzo::St));
@@ -3075,6 +3519,8 @@ extern "C" int gzlv_parse_after_async(gzlv_ctx * x, const void * d_in_base, size
   // read (MEASURED) -- and a runtime call returned that failure to its own caller.
   // The launches below report only through that slot, and CUB's CubDebug reads it.
   (void)cudaGetLastError();
+  x->looks.swap(x->far);
+  x->far.clear();
   try {
     CK(cudaSetDevice(x->dev));
     const Sizes & z = x->z;
@@ -3126,6 +3572,7 @@ extern "C" int gzlv_parse_after_async(gzlv_ctx * x, const void * d_in_base, size
     if (z.tile) parse_tiled(*x, (u32)nb);
     else if (x->p.fam == FAM_OPT) parse_opt(*x, (u32)nb);
     else parse_lazy(*x, (u32)nb);
+    if (x->p.deep) { x->fetched = true; return 0; }   // all of it is on the host already
     const u32 nseg = (u32)nb * z.segMax;
     size_t sb = z.scanBytes;
     CK(cub::DeviceScan::ExclusiveSum(x->dscan, sb, x->dcounts, x->doffs, (int)(nseg + 1)));
@@ -3149,6 +3596,10 @@ extern "C" int gzlv_parse_after_async(gzlv_ctx * x, const void * d_in_base, size
     // the cards take 5).
     (void)cudaGetLastError();
     return (int)e.e;
+  } catch (const std::bad_alloc &) {   // --max's candidates
+    if (on_parse_stream) (void)cudaStreamSynchronize(cudaStreamPerThread);
+    (void)cudaGetLastError();
+    return (int)cudaErrorMemoryAllocation;
   }
 }
 
@@ -3186,7 +3637,7 @@ extern "C" int gzlv_encode_async(gzlv_ctx * x, void * d_out_base, size_t out_str
     CK(cudaEventRecord(x->evIn, stream));
     CK(cudaStreamWaitEvent(cudaStreamPerThread, x->evIn, 0));
     on_parse_stream = true;
-    if (!z.room.waveFrames) {
+    if (!z.room.waveFrames || x->p.deep) {
       gzle::k_none<<<(x->nb + 255) / 256, 256>>>(x->nb, d_sizes, d_status);
     } else {
       gzle::Args a = writer_args(*x);
@@ -3254,14 +3705,17 @@ static int fetch(gzlv_ctx * x, cudaStream_t stream, const void * h_src, size_t h
     const Sizes & z = x->z;
     const u32 nseg = x->nb * z.segMax;
     if (!h_src && !x->hsrc) hmalloc(*x, x->hsrc, (size_t)x->batch * z.maxChunk);
-    CK(cudaMemcpyAsync(x->hoffs, x->doffs, ((size_t)nseg + 1) * 4, cudaMemcpyDeviceToHost, stream));
-    reading = true;
-    if (x->p.fam == FAM_OPT)
-      CK(cudaMemcpyAsync(x->hstart, x->dstart, (size_t)nseg * 4, cudaMemcpyDeviceToHost, stream));
+    if (!x->p.deep) {                            // --max has no parse of the card's to bring
+      CK(cudaMemcpyAsync(x->hoffs, x->doffs, ((size_t)nseg + 1) * 4, cudaMemcpyDeviceToHost, stream));
+      reading = true;
+      if (x->p.fam == FAM_OPT)
+        CK(cudaMemcpyAsync(x->hstart, x->dstart, (size_t)nseg * 4, cudaMemcpyDeviceToHost, stream));
+    }
     // the frames, for the writer, where the caller has no host copy of them: one strided copy
     if (h_src) {
       x->src = (const u8 *)h_src; x->srcStride = h_stride;
     } else {
+      reading = true;
       if (!x->hist)
         CK(cudaMemcpy2DAsync(x->hsrc, z.maxChunk, x->dsrc, z.fstride, z.maxChunk, x->nb, cudaMemcpyDeviceToHost, stream));
       else for (u32 i = 0; i < x->nb; ++i)
@@ -3270,6 +3724,7 @@ static int fetch(gzlv_ctx * x, cudaStream_t stream, const void * h_src, size_t h
       x->src = x->hsrc; x->srcStride = z.maxChunk;
     }
     CK(cudaStreamSynchronize(stream));
+    if (x->p.deep) return 0;
     const size_t cap = (size_t)z.nsegMax * z.maxPer;
     const size_t total = x->hoffs[nseg];
     if (x->hoffs[0] != 0 || total > cap) {   // the packing gave up: every frame on the CPU
@@ -3306,6 +3761,55 @@ extern "C" int gzlv_fetch_host(gzlv_ctx * x, cudaStream_t stream, const void * h
   return h_src ? fetch(x, stream, h_src, h_stride) : (int)cudaErrorInvalidValue;
 }
 
+extern "C" int gzlv_deep_supported(void)
+{
+#if GZLV_HAVE_SEQUENCES
+  return ZSTD_versionNumber() >= 10504 ? 1 : 0;   // blocks of any size (Sizes::fixedBlocks)
+#else
+  return 0;
+#endif
+}
+extern "C" void gzlv_set_deep(int on) { g_deep.store(on, std::memory_order_relaxed); }
+extern "C" int gzlv_far(gzlv_ctx * x, size_t i, const void * at, size_t before, int wlog,
+                        const unsigned (*m)[3], size_t count)
+{
+  if (!x || !at || wlog < 10 || wlog > 31 || before > ((size_t)1 << wlog)) return 0;
+  static_assert(sizeof(gzfar::Match) == sizeof *m, "gzlv_far's matches are gzfar's");
+  try {
+    if (x->far.size() <= i) x->far.resize(i + 1);
+    gzlv_ctx::Far & f = x->far[i];
+    f.s = (const u8 *)at; f.before = before; f.wlog = wlog; f.window = (u32)1 << wlog;
+    f.m.resize(count);
+    if (count) memcpy(f.m.data(), m, count * sizeof *m);
+  } catch (const std::bad_alloc &) { x->far.clear(); return 0; }
+  return 1;
+}
+extern "C" size_t gzlv_write_long(gzlv_ctx * x, size_t i, void * dst, size_t cap, void * zstd_cctx)
+{
+#if GZLV_HAVE_SEQUENCES
+  if (!x || !x->fetched || i >= x->nb || i >= x->looks.size() || !dst || !zstd_cctx || x->p.deep
+      || !x->looks[i].s || x->looks[i].m.empty() || x->bad[i] || x->hlen[i] < MIN_GPU_FRAME) return 0;
+  try { return long_frame(*x, i, dst, cap, (ZSTD_CCtx *)zstd_cctx); }
+  catch (const std::bad_alloc &) { return 0; }
+#else
+  (void)x; (void)i; (void)dst; (void)cap; (void)zstd_cctx;
+  return 0;
+#endif
+}
+extern "C" size_t gzlv_deep_parts(gzlv_ctx * x, size_t i)
+{
+  return x && x->p.deep && i < x->deep.size() ? x->deep[i].tiles.size() : 0;
+}
+extern "C" void gzlv_deep_part(gzlv_ctx * x, size_t i, size_t part, void * zstd_cctx)
+{
+#if GZLV_HAVE_SEQUENCES
+  if (!zstd_cctx || part >= gzlv_deep_parts(x, i)) return;
+  try { deep_part(*x, i, part, (ZSTD_CCtx *)zstd_cctx); }
+  catch (const std::bad_alloc &) {}   // not done: its frame is written without it (gzlv_write_frame)
+#else
+  (void)x; (void)i; (void)part; (void)zstd_cctx;
+#endif
+}
 #if GZLV_HAVE_SEQUENCES
 extern "C" void gzlv_set_one_frame(int on) { g_one_frame.store(on, std::memory_order_relaxed); }
 extern "C" unsigned long long gzlv_one_frame_guarded(void) { return g_one_frame_guarded.load(std::memory_order_relaxed); }
@@ -3324,8 +3828,15 @@ extern "C" size_t gzlv_write_frame(gzlv_ctx * x, size_t i, void * dst, size_t ca
   const u8 * src = x->src + i * x->srcStride;
   size_t r = 0;
   int path = 0;
-  // (A frame parsed behind history: libzstd would need that history too.)
-  if (n < MIN_GPU_FRAME || x->bad[i] || x->hnh[i]) {
+#if GZLV_HAVE_SEQUENCES
+  if (x->p.deep && n >= MIN_GPU_FRAME && (r = deep_frame(*x, i, dst, cap, cc))) {
+    if (how) *how = 0;
+    return r;
+  }
+#endif
+  // (A frame parsed behind history: libzstd would need that history too.  --max's own parse is
+  // the only one there is of its frames.)
+  if (x->p.deep || n < MIN_GPU_FRAME || x->bad[i] || x->hnh[i]) {
     path = 1;
     r = cpu_frame(cc, x->level, src, n, dst, cap);
   } else {
@@ -3335,8 +3846,6 @@ extern "C" size_t gzlv_write_frame(gzlv_ctx * x, size_t i, void * dst, size_t ca
     static thread_local gzps::Work wk;
     std::vector<ZSTD_Sequence> & zb = tl_zb;
     std::vector<u32> & ends = tl_ends;
-    const bool opt = x->p.fam == FAM_OPT;
-    const u32 minKeep = opt ? 3 : 4;
     ZSTD_CCtx_reset(cc, ZSTD_reset_session_and_parameters);
     ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, x->level);
     ZSTD_CCtx_setParameter(cc, ZSTD_c_checksumFlag, 0);
@@ -3368,38 +3877,7 @@ extern "C" size_t gzlv_write_frame(gzlv_ctx * x, size_t i, void * dst, size_t ca
     const size_t total = x->hoffs[(size_t)i * z.segMax + nsegs] - x->hoffs[(size_t)i * z.segMax];
     if (zb.size() < total + 2 * ends.size() + 1) zb.resize(total + 2 * ends.size() + 1);
     BlockCutter bc{ zb.data(), 0, ends.data(), ends.size() };
-    // the pending match [pms, pme) at distance poff, emitted when the next does not continue it
-    u32 pms = 0, pme = 0, poff = 0;
-    bool pend = false;
-    u32 covered = 0;
-    for (u32 sg = 0; sg < nsegs; ++sg) {
-      const u32 g = (u32)i * z.segMax + sg, cnt = x->hoffs[g + 1] - x->hoffs[g];
-      u32 parsed = opt ? x->hstart[g] : sg * z.S;
-      const gzo::Seq * q = x->hseqs + x->hoffs[g];
-      for (u32 k = 0; k < cnt; ++k, ++q) {
-        const u32 start = parsed + q->ll;
-        parsed = start + q->ml;
-        const u32 trim = start < covered ? covered : start;
-        if (parsed <= trim || parsed - trim < minKeep) continue;
-        if (parsed > n || q->off == 0 || q->off > trim) goto bad_parse;
-        const u32 len = parsed - trim;
-        // a match that starts where the last ended and that the last one's distance also copies continues
-        // it: one sequence (a run of zeros parses into back-to-back matches at many distances, and a block
-        // of fewer than 4 sequences is the one libzstd checks for a single repeated byte).  Eight bytes
-        // first: most such pairs differ there.
-        if (pend && trim == pme &&
-            (q->off == poff ||
-             (poff <= trim && (len < 8 || ld64u(src + trim) == ld64u(src + trim - poff))
-              && memcmp(src + trim, src + trim - poff, len) == 0))) {
-          pme = parsed;
-        } else {
-          if (pend) bc.match(pms, pme, poff);
-          pms = trim; pme = parsed; poff = q->off; pend = true;
-        }
-        covered = parsed;
-      }
-    }
-    if (pend) bc.match(pms, pme, poff);
+    if (!card_matches(*x, i, src, 0, [&](u32 a, u32 e, u32 off) { bc.match(a, e, off); })) goto bad_parse;
     bc.finish();
     ZSTD_CCtx_reset(cc, ZSTD_reset_session_only);
     r = compress_seqs(cc, dst, cap, zb.data(), bc.n, src, n);

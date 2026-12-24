@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.14
+**Covers:** v0.9.50 → v0.19.15
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,49 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.15 — --max is gzstd's own, and --long runs on the GPUs
+
+- **`--max` alone writes the smallest file gzstd can, whatever the time (gzdeep.h).**  Until
+  now it was zstd's `--max`, on the CPUs only; that is `--max --cpu-only` now, byte for byte.
+  The GPUs find every match within 128 MiB, eight lengths to a position and 8192 neighbours
+  deep, and the CPUs parse them: seven passes over tiles of up to 4 MiB, each at the prices
+  the last one's blocks came out at.  The best pass, as libzstd writes it, is kept.  One frame
+  that any zstd decodes with no option, in 128 MiB.
+  MEASURED against `zstd --max` 1.6.0, bytes:
+
+  | input | zstd --max | gzstd --max | |
+  |---|---|---|---|
+  | tar of system files, 8 MiB | 608,801 | 578,365 | -5.0% |
+  | programs, 8 MiB | 2,511,486 | 2,420,681 | -3.6% |
+  | text, 8 MiB | 882,921 | 858,164 | -2.8% |
+  | JSON, 8 MiB | 1,163,050 | 1,139,782 | -2.0% |
+  | gzstd.cpp, 4 MB | 963,786 | 962,768 | -0.1% |
+  | system files, 512 MiB, part of them compressed already | 338,929,462 in 389 s | 336,915,453 in 58 s | -0.6% |
+
+  (The last on 128 cores and two H100s; zstd with -T0 and its 2 GiB window.)
+  - **What wins is keeping several ways to reach a byte**, up to 32, that differ in the three
+    distances zstd repeats cheaply; zstd's own parser keeps the cheapest alone.  With one, the
+    same passes gave 0.6 to 2.8%.  Searching 16 times deeper gave 0.004%.
+  - It is the same with every GPU option, --hybrid included, and with `--tar` (128 MiB frames).
+    `--tar --max` was refused; with --cpu-only its frames take zstd's limits.
+  - `--max --long=N`, N = 28 to 31, copies long repeats from up to 2^N back too.
+  - It takes up to 1 GiB of memory a thread, half of what is free at most.
+  - zstd's own frame is still what comes without a usable GPU, under 64 KiB, with a libzstd
+    before 1.5.4, and beside --zstd=, --long under 27, -D, --patch-from, --rsyncable or
+    --single-thread.
+- **`--long=27` to `31` with --gpu-only, --direct-stage or --gds-only, from -4** (they were
+  refused): the cards compress at the level, and the host finds the repeats further back than
+  they look (gzfar.h: the last 2^N bytes and an index of every 32nd position) and writes a
+  chunk again where they make it smaller.  One frame.  MEASURED, 512 MiB of system files,
+  --long=31, two H100s against zstd on 128 cores: -19 339,703,702 bytes in 7 s, zstd
+  339,368,695 in 29; -9 344,114,843 in 6 s, zstd 348,178,477 in 2.4.  Without a GPU option
+  --long is zstd's, on the CPUs, as before.
+- **The GPU build compiles against zstd 1.5.0 and 1.5.1 again** (RHEL 9 has 1.5.1).  It had not
+  since v0.19.9.  scripts/zstd-matrix.sh now compiles it against every release it tests.
+- **A GPU fault, or a frame that fails --verify, is reported at once with the input pipe gone
+  quiet**, exit 5 or 4.  Every GPU compression from a pipe waited for the sender's next byte,
+  or its end, first.
 
 ## v0.19.14 — the GPUs' one frame copies across its chunks; --ultra asks for all of it
 
