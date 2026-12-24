@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.13
+**Covers:** v0.9.50 → v0.19.14
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,46 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.14 — the GPUs' one frame copies across its chunks; --ultra asks for all of it
+
+- **`--sliding-window` on the GPUs, from -4: a chunk copies from what comes before it.**
+  Each chunk (16 MiB to -19, 32-128 MiB from -20) was compressed with nothing to copy from,
+  so the one frame was no smaller than separate frames and 1-2% larger than zstd's at the
+  high levels.  Now it copies from half the window before it, or with --ultra all of it, as
+  zstd's own workers have their overlap.  A batch leaves its end in host memory for the next,
+  on any card.  Up to 64 MiB of chunks share one sort of it.
+  MEASURED, 4 GiB of system files, one H100, --gpu-only, bytes:
+
+  | level | v0.19.13 | v0.19.14 | with --ultra | --ultra against zstd's |
+  |---|---|---|---|---|
+  | -4 | 2,529,153,017 | 2,500,946,379 | 2,495,408,588 | -4.73% |
+  | -9 | 2,502,186,277 | 2,472,305,595 | 2,466,554,639 | -2.54% |
+  | -12 | 2,497,955,754 | 2,467,731,707 | 2,461,928,601 | -2.49% |
+  | -16 | 2,493,976,482 | 2,444,583,645 | 2,439,051,765 | -2.30% |
+  | -19 | 2,457,724,924 | 2,420,957,404 | 2,415,404,581 | -0.86% |
+  | -20 | 2,428,326,207 | 2,398,648,263 | 2,386,180,268 | -0.04% |
+  | -21 | 2,401,367,041 | 2,374,616,119 | 2,373,273,535 | +0.01% |
+  | -22 | 2,385,874,735 | 2,368,156,977 | 2,360,984,173 | +0.04% |
+
+  Time, wall with ~1 s of start-up: about 10% more by default; with --ultra 9-20% to -21
+  and 28% at -22.
+  - The bytes do not depend on the batch size or the number of cards.
+  - It takes more VRAM: with --ultra 5.3 -> 7.6 GiB a stream at -16, four chunks a batch.  A
+    card without that takes a smaller tile (from -16), then half the history, to none; -v
+    says so.
+  - Ordinary frames, -3 and below, and `--cpu-only` (zstd's own frame) are byte for byte
+    as before.
+  - --verify decodes the one frame as it is written, on the CPU, whatever --verify-engine
+    says: such a chunk does not decode alone.
+- **--ultra means something at every level from -4**: all of the window, above.  It still
+  changes nothing in ordinary frames or in what the CPUs write.
+- **-20 to -22 run without --ultra**, with a note of the memory decoding takes.  gzstd wrote
+  -19 with a warning, as zstd does.
+- **--help has a section on where gzstd differs from zstd.**
+- **`--sliding-window --gpu-only` with no VRAM on any card** ended in an internal error, exit
+  1, since v0.19.9.  Now the CPU writes the frame, or from a pipe the run says why it cannot
+  (exit 5).
 
 ## v0.19.13 — corrupt GPU frames on Pascal cards, fixed
 

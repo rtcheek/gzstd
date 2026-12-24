@@ -116,7 +116,9 @@ static_assert(Step / Slot * 4 * StreamSlot * 4 >= Bins * 2);
 
 struct Args {
   // the batch, as parsed
-  const u64 * src; size_t fwords; const u32 * nf; u32 nframes;
+  // (nf: each frame's length, with the nh bytes of history ahead of what is written.  Every
+  // position is the frame's, from its history's start; a segment, step or block index is not.)
+  const u64 * src; const size_t * word; const u32 * nf, * nh; u32 nframes;
   const u32 * counts, * offs, * starts; const void * runs;
   Seq * hits;
   u32 S, segMax, maxPer, window, minKeep;
@@ -130,7 +132,11 @@ struct Args {
   // spans are the wave's, not the batch's.
   const u32 * list; u32 total, again, own;
 
-  __device__ const u64 * frame(u32 f) const { return src + f * fwords; }
+  __device__ const u64 * frame(u32 f) const { return src + word[f]; }
+  __device__ u32 base(u32 f, u32 k) const { return nh[f] + k * S; }      // where segment k begins
+  __device__ u32 fresh(u32 f) const { return nf[f] - nh[f]; }            // the bytes to write
+  // The frame header leaves the window out where it is the frame's own bytes.
+  __device__ bool single(u32 f) const { return !nh[f] && nf[f] <= 1u << wlog; }
   // i: the frame's place in the wave
   __device__ u32 at(u32 i) const { return list ? list[first + i] : first + i; }
   __device__ Seq * hit0(u32 i) const { return hits + (size_t)(own ? i : at(i)) * segMax * maxPer; }
@@ -156,7 +162,7 @@ __global__ void k_tidy(Args a)
   const u32 g = blockIdx.x * blockDim.x + threadIdx.x;
   if (g >= a.nframes * a.segMax) return;
   // (a.first is 0, and no list: every frame of the batch)
-  const u32 f = g / a.segMax, k = g % a.segMax, base = k * a.S, n = a.nf[f], c = a.counts[g];
+  const u32 f = g / a.segMax, k = g % a.segMax, base = a.base(f, k), n = a.nf[f], c = a.counts[g];
   Span & sp = a.span(f)[k];
   sp.count = 0;
   if (base >= n || !c) return;
@@ -198,10 +204,9 @@ struct Chain { u32 off, end; };
 struct Join { u32 idx, reach; };           // hits taken; reach 0: not known
 // strict: only a hit at the chain's own distance joins it (gzlv_regular.h).
 template<bool Ask, class Load>
-__device__ __forceinline__ bool join_segment(const Args & a, const u64 * w, u32 k, u32 count, const Load & load,
+__device__ __forceinline__ bool join_segment(const Args & a, const u64 * w, u32 base, u32 count, const Load & load,
                                              Chain & c, Join & j, Span & out, bool strict)
 {
-  const u32 base = k * a.S;
   u32 start = 0;
   while (j.idx < count) {
     const Seq h = load(j.idx);
@@ -235,18 +240,18 @@ __global__ void k_join(Args a, u32 nseg)
   if (g >= nseg) return;
   const u32 i = g / a.segMax, k = g % a.segMax;
   const u32 f = a.at(i);
-  if (a.bad[f] || k * a.S >= a.nf[f]) return;
+  if (a.bad[f] || a.base(f, k) >= a.nf[f]) return;
   Span & sp = a.span(i)[k];
   const Seq * h = a.hit0(i) + (size_t)k * a.maxPer;
   Chain c{};
   if (k)
     if (const u32 before = a.span(i)[k - 1].count) {
       const Seq l = h[(int)before - 1 - (int)a.maxPer];
-      c = { l.off, (k - 1) * a.S + hit_end(l) };
+      c = { l.off, a.base(f, k - 1) + hit_end(l) };
     }
   Join j{};
   Span out;
-  join_segment<false>(a, a.frame(f), k, sp.count, [&](u32 i) { return h[i]; }, c, j, out, a.own);
+  join_segment<false>(a, a.frame(f), a.base(f, k), sp.count, [&](u32 i) { return h[i]; }, c, j, out, a.own);
   // `count` is what the neighbour reads: this leaves it as it was.
   sp.skip = out.skip; sp.start = out.start; sp.off = out.off; sp.end = out.end;
 }
@@ -265,7 +270,7 @@ __global__ void k_stitch(Args a)
   const u32 f = a.at(i), n = a.nf[f];
   if (!n || a.bad[f]) return;
   const u64 * w = a.frame(f);
-  const u32 nseg = ceilDiv(n, a.S);
+  const u32 nseg = ceilDiv(a.fresh(f), a.S);
   const Seq * hits = a.hit0(i);
   const RecordRun * runs = a.again ? nullptr : (const RecordRun *)a.runs + (size_t)f * a.segMax;
   Span * all = a.span(i);
@@ -277,7 +282,7 @@ __global__ void k_stitch(Args a)
     if (t < m) {
       span[t + 1] = all[k];
       if (runs) {
-        const u32 bytes = smaller(a.S, n - k * a.S);
+        const u32 bytes = smaller(a.S, n - a.base(f, k));
         if (runs[k].off) atomicAdd(&singles, bytes);
         if (runs[k].pair.off) atomicAdd(&pairs, bytes);
       }
@@ -318,9 +323,9 @@ __global__ void k_stitch(Args a)
             Chain c = chain;
             Join take = join;
             Span out;
-            const bool done = join_segment<true>(a, w, g, count, load, c, take, out, a.own);
+            const bool done = join_segment<true>(a, w, a.base(f, g), count, load, c, take, out, a.own);
             chain = c; join = take;
-            if (!done) { stop = g * a.S + hit_end(load(count - 1)); break; }
+            if (!done) { stop = a.base(f, g) + hit_end(load(count - 1)); break; }
             span[at + 1] = out;
             join.reach = 0;
             ++at;
@@ -344,7 +349,7 @@ __global__ void k_stitch(Args a)
         __syncthreads();
         // Its hits, one after another, that end by there: take them up to the first that
         // does not follow on.
-        const u32 reach = stop, base = (first + at) * a.S;
+        const u32 reach = stop, base = a.base(f, first + at);
         const Seq * h = hits + (size_t)(first + at) * a.maxPer;
         __syncthreads();
         if (!t) stop = count;
@@ -373,11 +378,11 @@ __global__ void k_stitch(Args a)
   Span end = { 0, 0, 0, span[0].off, span[0].end };
   if (span[0].skip < span[0].count) {
     const Seq l = hits[(size_t)(nseg - 1) * a.maxPer + span[0].count - 1];
-    end.off = l.off; end.end = (nseg - 1) * a.S + hit_end(l);
+    end.off = l.off; end.end = a.base(f, nseg - 1) + hit_end(l);
   }
   all[nseg] = end;
   // Regular records: the frame is written as any other, and then again from its runs.
-  if (!a.again) a.more[f] = (2 * (u64)singles >= n ? MORE_SINGLES : 0) | (2 * (u64)pairs >= n ? MORE_PAIRS : 0);
+  if (!a.again) a.more[f] = (2 * (u64)singles >= a.fresh(f) ? MORE_SINGLES : 0) | (2 * (u64)pairs >= a.fresh(f) ? MORE_PAIRS : 0);
 }
 
 // ---------------------------------------------------------------- zstd's pre-splitter (gzps, by_chunks)
@@ -392,12 +397,12 @@ __host__ __device__ __forceinline__ Split split_plan(int level)
 __global__ void k_prints(Args a)
 {
   __shared__ u32 bin[Bins];
-  const u32 i = blockIdx.y, f = a.at(i), c = blockIdx.x, n = a.nf[f];
+  const u32 i = blockIdx.y, f = a.at(i), c = blockIdx.x, n = a.fresh(f);
   if (a.bad[f] || n < Step || c * Step > n - Step) return;
   const Split p = split_plan(a.splitLevel);
   for (u32 j = threadIdx.x; j < Bins; j += blockDim.x) bin[j] = 0;
   __syncthreads();
-  const u8 * s = (const u8 *)a.frame(f) + c * Step;
+  const u8 * s = (const u8 *)a.frame(f) + a.nh[f] + c * Step;
   for (u32 j = threadIdx.x * p.rate; j < Step - 1; j += blockDim.x * p.rate)
     atomicAdd(&bin[p.log == 8 ? s[j] : (s[j] | (u32)s[j + 1] << 8) * 0x9e3779b9u >> (32 - p.log)], 1u);
   __syncthreads();
@@ -409,7 +414,7 @@ __global__ void k_prints(Args a)
 __global__ void k_nexts(Args a)
 {
   __shared__ u32 past[Bins], sum[BlockSteps];
-  const u32 i = blockIdx.y, f = a.at(i), c = blockIdx.x, n = a.nf[f], t = threadIdx.x;
+  const u32 i = blockIdx.y, f = a.at(i), c = blockIdx.x, n = a.fresh(f), t = threadIdx.x;
   if (a.bad[f] || n < Block || c * Step > n - Block) return;
   const Split p = split_plan(a.splitLevel);
   const u32 bins = 1u << p.log;
@@ -441,8 +446,8 @@ __global__ void k_cuts(Args a)
   if (a.first + i >= a.total || i >= a.room.waveFrames) return;
   const u32 f = a.at(i);
   a.nblk[f] = 0;
-  const u32 n = a.nf[f];
-  if (!n || a.bad[f]) return;
+  if (!a.nf[f] || a.bad[f]) return;
+  const u32 n = a.fresh(f);
   const u32 * next = a.nexts(i);
   Coded * blk = a.blocks(i);
   const u32 seq0 = a.offs[(size_t)f * a.segMax];
@@ -450,7 +455,8 @@ __global__ void k_cuts(Args a)
   for (u32 pos = 0; pos < n; ++nb) {
     const u32 left = n - pos;
     const u32 size = left < Block ? left : pos ? (next[pos / Step] * Step - pos) : Block;
-    blk[nb].begin = blk[nb].litAt = pos;
+    blk[nb].begin = a.nh[f] + pos;
+    blk[nb].litAt = pos;
     blk[nb].size = size;
     blk[nb].slot = slot;
     slot += slots_for(size);
@@ -479,9 +485,9 @@ struct Gather {
 };
 // Thread 0's: which hits the block sends, and with what ends.  The pre-splitter's blocks
 // begin where a segment does; those of gzlv_regular.h begin anywhere.
-__device__ void plan_block(const Args & a, const Seq * hits, u32 b0, u32 b1, u32 n, Gather & s)
+__device__ void plan_block(const Args & a, const Seq * hits, u32 h0, u32 b0, u32 b1, u32 n, Gather & s)
 {
-  const u32 g0 = b0 / a.S, segs = ceilDiv(b1, a.S) - g0;
+  const u32 g0 = (b0 - h0) / a.S, segs = ceilDiv(b1 - h0, a.S) - g0;      // h0: where segment 0 begins
   u32 done = b0, matched = 0, nseq = 0;
   // A piece [from, to) of a match, inside the block, and with a literal before it where it
   // is the block's first (opens: it needs none).  False: too short, its bytes are literals.
@@ -509,7 +515,7 @@ __device__ void plan_block(const Args & a, const Seq * hits, u32 b0, u32 b1, u32
     Run & r = s.run[k];
     r.num = 0;
     if (sp.skip == sp.count) continue;
-    const u32 base = (g0 + k) * a.S;
+    const u32 base = h0 + (g0 + k) * a.S;
     const Seq * h = hits + (size_t)(g0 + k) * a.maxPer;
     auto load = [&](u32 i) { return i == 0 ? s.head[k] : i + 1 == sp.count ? s.tail[k] : h[i]; };
     auto start = [&](u32 i, const Seq & q) { return i == sp.skip ? sp.start : base + hit_pos(q); };
@@ -585,7 +591,7 @@ __global__ void k_gather(Args a)
   const u32 i = blockIdx.y, f = a.at(i), t = threadIdx.x, lane = t % 32;
   if (a.bad[f] || blockIdx.x >= a.nblk[f]) return;
   Coded & c = a.blocks(i)[blockIdx.x];
-  const u32 b0 = c.begin, n = c.size, g0 = b0 / a.S, segs = ceilDiv(b0 + n, a.S) - g0;
+  const u32 b0 = c.begin, n = c.size, h0 = a.nh[f], g0 = (b0 - h0) / a.S, segs = ceilDiv(b0 - h0 + n, a.S) - g0;
   const u8 * src = (const u8 *)a.frame(f) + b0;
   const Seq * hits = a.hit0(i);
   if (constantBlock(src, n)) {
@@ -603,7 +609,7 @@ __global__ void k_gather(Args a)
   }
   if (!t) s.same = 0;
   __syncthreads();
-  if (!t) plan_block(a, hits, b0, b0 + n, a.nf[f], s);
+  if (!t) plan_block(a, hits, h0, b0, b0 + n, a.nf[f], s);
   __syncthreads();
   u64 * seq = a.seq(i) + c.seqAt;
   u8 * lit = a.lits(i) + c.litAt;
@@ -615,7 +621,7 @@ __global__ void k_gather(Args a)
     if (!s.run[k].num) continue;               // its other fields are not set
     const Run r = s.run[k];
     const Seq * h = hits + (size_t)(g0 + k) * a.maxPer + r.first;
-    const u32 base = (g0 + k) * a.S - b0;      // a hit's place in the block, modulo 2^32
+    const u32 base = h0 + (g0 + k) * a.S - b0;      // a hit's place in the block, modulo 2^32
     for (u32 row = 0; row < r.num; row += 32) {
       const u32 j = row + lane;
       u32 ll = 0, from = 0, to = 0;
@@ -664,7 +670,7 @@ __global__ void k_states(Args a, int pass)
   const u32 nb = a.bad[f] ? 0 : a.nblk[f];
   Coded * blk = a.blocks(i);
   // The frame header (k_assemble): 9 bytes where the window is the frame, else 10.
-  const u32 n = a.nf[f], head = n <= 1u << a.wlog ? 9 : 10;
+  const u32 head = a.single(f) ? 9 : 10;
   if (!t) {
     for (u32 j = 0; j < 3; ++j) reps[j] = a.oneFrame ? 0 : j == 0 ? 1 : 4 * j;
     at = head; nseq = same = 0; bad = nb == 0;
@@ -863,13 +869,13 @@ __global__ void k_assemble(Args a)
   const u32 i = blockIdx.y, f = a.at(i), k = blockIdx.x;
   if (a.bad[f] || k >= a.nblk[f]) return;
   const Coded & c = a.blocks(i)[k];
-  const u32 n = a.nf[f];
+  const u32 n = a.fresh(f);
   const u8 * src = (const u8 *)a.frame(f) + c.begin;
   u8 * dst = a.out + f * a.outStride;
   if (!threadIdx.x && !k) {
     // As libzstd's: no window where it would cover the frame ("single segment"), the content
     // size in four bytes, no dictionary, no checksum (the caller stamps it).
-    const bool single = n <= 1u << a.wlog;
+    const bool single = a.single(f);
     le(dst, 0xfd2fb528u, 4);
     dst[4] = single ? 0xa0 : 0x80;
     if (!single) dst[5] = (u8)((a.wlog - 10) << 3);

@@ -4080,6 +4080,51 @@ CPU advantage may compress into the noise.
 - **Round-trip compatibility becomes a REQUIREMENT, not a nicety:** users can now produce `.tar.zst` from
   Explorer, so an Explorer-made archive is an adversarial fixture the suite must read. Add one.
 
+## FUTURE: AMD, Intel and older GPUs, through Vulkan beside CUDA (rtcheek, 2026-12-23)
+
+**The goal:** gzstd's GPU kernels on as many cards as possible, of any maker, new and old. The
+machines in mind are ordinary desktops: a small discrete AMD card, an Intel integrated GPU, often
+both in one machine. They have few CPU cores, which is where a GPU has the best chance of paying.
+
+**The route: Vulkan, beside the CUDA backend, not in place of it.** NVIDIA cards from Pascal up keep
+the CUDA kernels, which are tuned to that hardware. Considered and not chosen:
+- **HIP (AMD):** closest to the code as it stands, but users need AMD's ROCm, and it covers fewer cards.
+- **The CUDA driver API (libcuda) in place of the runtime:** about 40 calls to replace and CUB to
+  rewrite, and it stays NVIDIA-only. Its own merit is that one binary could carry kernels built by
+  CUDA 12 (Pascal, Volta) and by CUDA 13, which dropped both. Look again when CUDA 12 becomes a problem.
+- **The kernel driver's private interface:** changes with any driver, ends `--gds-only`, and saves
+  little: the ~0.9 s of `cuInit` is mostly two calls inside the driver.
+
+### What it must do
+- **Load Vulkan at run time, as NVML is loaded, and never require it.** Desktops usually have it
+  (Ubuntu's desktop task installs `libvulkan1` and `mesa-vulkan-drivers`); servers and containers
+  often do not. Without it, the run is a CPU run.
+- **Skip software devices** (Mesa's llvmpipe), which are the CPU in disguise.
+- **Say why a card is unusable** where the reason is permission: a user on SSH may lack `/dev/dri`
+  until they are in the `render` group.
+- **Start a device only where it pays**, by the same kind of rule the CUDA cards have.
+
+### The hazards
+- **Subgroup width.** The kernels assume a warp of 32 lanes. AMD runs 64 (GCN) or 32 (RDNA), Intel
+  8, 16 or 32. v0.19.11 and .12 wrote corrupt frames on Pascal over one assumption about how lanes
+  wait (v0.19.13), so expect the new defects here, and test on real cards of each width.
+- **Progress between groups.** A decode page waits for the page before it, and CUB's sort and scan
+  wait the same way. Vulkan does not promise that a waiting group lets another run, so those steps
+  need another design. CUB itself has to be replaced for -4 to -22.
+- **Small memory, and a card that also drives the screen:** short jobs, and smaller batches.
+
+### The order
+1. **The experiment, which decides the rest: `gzenc.cu` alone (levels to -3; 12 of the 79 kernels,
+   no CUB) in Vulkan, on the NVIDIA cards at hand.** Its output must be byte-identical to the CUDA
+   kernels', and the measurement is what Vulkan costs in speed. No new hardware is needed.
+2. One AMD card and one Intel GPU, old and small ones: the same bytes, and whether they beat the
+   CPU of the machine they are in.
+3. The decoder, the checks, then -4 to -22.
+4. **Both GPUs of one machine.** The task queue already feeds unequal devices, each taking the next
+   frame when free. New are a rule that keeps a slow device from holding the last frames, and one that
+   leaves out a device that does not make the whole run faster: an integrated GPU takes memory
+   bandwidth and power from the CPU's own workers, though it may read their memory without a copy.
+
 ## FUTURE: the GPU as a SEQUENCE PRODUCER, not as a codec
 
 **OVERTAKEN.**  v0.19.4 took this split (the cards' parse, ZSTD_compressSequences on the host), and v0.19.11 moved

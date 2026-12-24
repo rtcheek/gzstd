@@ -689,8 +689,9 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=656
-$EXTENSIVE && EXPECTED_TESTS=1060
+EXPECTED_TESTS=657
+$EXTENSIVE && EXPECTED_TESTS=1061
+# v0.19.14: +1 GPU cell in both modes: one frame's chunks copy from the one before.  DERIVED.
 # v0.19.11: +2 GPU cells in both modes (levels 4-22 written on the cards: raw, run and mixed
 # blocks; the cards' start priced at the level from -4 to -12): 653 -> 655, -e 1056 -> 1058,
 # no-GPU deltas +2.  DERIVED.
@@ -1212,7 +1213,7 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=212   # + one v0.19.12 (the short last block); + two v0.19.11 (the hard blocks, the -4 price); - 32 moved to -e in v0.19.10; + two v0.19.10 (one frame, staged); + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=213   # + one v0.19.14 (one frame's history); + one v0.19.12 (the short last block); + two v0.19.11 (the hard blocks, the -4 price); - 32 moved to -e in v0.19.10; + two v0.19.10 (one frame, staged); + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
 $EXTENSIVE && EXPECTED_NOGPU_DELTA=335   # + one v0.19.12; + two v0.19.11; + two v0.19.10; + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
@@ -16784,17 +16785,26 @@ section "zstd command lines that did the wrong thing quietly (v0.17.87 review)"
 zc="$TMPDIR/zcompat"; rm -rf "$zc"; mkdir -p "$zc"
 head -c 200000 "$TMPDIR/large.bin" > "$zc/a.txt"; tail -c 300000 "$TMPDIR/large.bin" > "$zc/b.txt"
 
-# 1. -20..-22 WITHOUT --ultra: zstd warns "compression level higher than max,
-# reduced to 19" and exits 0.  gzstd refused (exit 2) and called the refusal
-# "zstd-compatible behavior".  Now the same: a warning, level 19, exit 0 -- and the
-# output is the level-19 output, byte for byte.
-rc=0; "$GZSTD" --cpu-only -22 -f "$zc/a.txt" -o "$zc/a22.zst" >/dev/null 2>"$zc/u.err" || rc=$?
-"$GZSTD" --cpu-only -q -19 -f "$zc/a.txt" -o "$zc/a19.zst" 2>/dev/null
-if [[ $rc -eq 0 ]] && grep -aq 'reduced to 19' "$zc/u.err" && files_match "$zc/a22.zst" "$zc/a19.zst"; then
-  pass "levels 20..22 without --ultra warn and use 19, as zstd does"
-else
-  fail "levels 20..22 without --ultra warn and use 19, as zstd does" "exit $rc; $(head -c 100 "$zc/u.err")"
-fi
+# 1. -20..-22 WITHOUT --ultra run at the level named (v0.19.14), with a note of the memory
+# decoding takes; zstd warns and writes -19 ("reduced to 19"), as gzstd did from v0.17.87.
+# The bytes are --ultra's own, not -19's (-20 writes -19's where its window is no larger
+# than the input); -q drops the note; --ultra says nothing.
+zc_why=""
+head -c 1500000 "$0" > "$zc/a22.txt"
+for zc_lv in 20 22; do
+  rc=0; "$GZSTD" --cpu-only -T1 -$zc_lv -f "$zc/a22.txt" -o "$zc/a22.zst" >/dev/null 2>"$zc/u.err" || rc=$?
+  "$GZSTD" --cpu-only -T1 -q -19 -f "$zc/a22.txt" -o "$zc/a19.zst" 2>/dev/null
+  "$GZSTD" --cpu-only -T1 --ultra -$zc_lv -f "$zc/a22.txt" -o "$zc/au.zst" 2>"$zc/uu.err" >/dev/null
+  { [[ $rc -eq 0 ]] && grep -aq "note: -$zc_lv needs $((32 << (zc_lv - 20))) MiB of memory to decode" "$zc/u.err"; } \
+    || zc_why+=" [-$zc_lv: exit $rc; $(head -c 100 "$zc/u.err")]"
+  files_match "$zc/a22.zst" "$zc/au.zst" || zc_why+=" [-$zc_lv is not --ultra -$zc_lv]"
+  [[ $zc_lv == 22 ]] && files_match "$zc/a22.zst" "$zc/a19.zst" && zc_why+=" [-$zc_lv wrote -19]"
+  grep -aq 'of memory to decode' "$zc/uu.err" && zc_why+=" [--ultra -$zc_lv: a note]"
+done
+"$GZSTD" --cpu-only -q -22 -f "$zc/a22.txt" -o "$zc/a22.zst" 2>"$zc/u.err" || zc_why+=" [-q -22 failed]"
+[[ -s "$zc/u.err" ]] && zc_why+=" [-q -22 said $(head -c 80 "$zc/u.err")]"
+[[ -z "$zc_why" ]] && pass "levels 20..22 run without --ultra, and say what decoding them takes" \
+  || fail "levels 20..22 run without --ultra, and say what decoding them takes" "$zc_why"
 
 # 2. -C WITHOUT --tar.  Here -C DIR is tar's directory option and takes a value;
 # in zstd -C is --check and takes none.  `gzstd -C a.txt` swallowed a.txt as the
@@ -20118,7 +20128,8 @@ if has_gpu 2>/dev/null && command -v zstd >/dev/null 2>&1; then
   # records whose first matches are at 4 and 8, and ends each on matches at
   # 1111-3333.  MUTATION-TESTED: the cards' writer starting from 1, 4, 8 decodes wrong
   # at every level here; so does libzstd's without the filter and the guard, and
-  # without the block check and the guard at -16 and -19.
+  # without the block check and the guard at -16 and -19.  libzstd writes only frames
+  # that copy from nothing before them: its runs turn that off (v0.19.14).
   if command -v python3 >/dev/null 2>&1; then
     python3 - "$TMPDIR/sw-rep.bin" <<'PYEOF'
 import random, struct, sys
@@ -20154,7 +20165,8 @@ PYEOF
     sw_why=""
     for sw_run in "-4 0" "-16 0" "-19 0" "-4 1" "-16 1" "-19 1"; do
       sw_lv="${sw_run% *}, host writer ${sw_run#* }"
-      rc=0; GZSTD_DEBUG_LV_HOST=${sw_run#* } "$GZSTD" -v -k -f --sliding-window --gpu-only "${sw_run% *}" \
+      sw_h=16; [[ ${sw_run#* } == 1 ]] && sw_h=0
+      rc=0; GZSTD_DEBUG_SW_HISTORY_MIB=$sw_h GZSTD_DEBUG_LV_HOST=${sw_run#* } "$GZSTD" -v -k -f --sliding-window --gpu-only "${sw_run% *}" \
         "$TMPDIR/sw-rep.bin" -o "$TMPDIR/sw-rep.zst" 2>"$TMPDIR/sw-gpu.err" || rc=$?
       sw_who="3 of 3 GPU frames written on the cards"
       [[ ${sw_run#* } == 1 ]] && sw_who="0 of 3 GPU frames written on the cards, 3 by libzstd"
@@ -20171,6 +20183,61 @@ PYEOF
   else
     skip "--sliding-window --gpu-only from -4: one frame zstd decodes, past libzstd's repeat offsets" "no python3"
   fi
+
+  # A CHUNK COPIES FROM THE WINDOW BEFORE IT (v0.19.14, OneFrameHistory).  Four copies of
+  # 10 MiB of random bytes: only matches across the 16 MiB joints bring them to one copy's
+  # size, and without them (GZSTD_DEBUG_SW_HISTORY_MIB=0) three are left.  The bytes must
+  # not depend on the batch, as one batch's first chunk copies from the last batch's end
+  # and the others from their own.  A card short of VRAM takes less of the window, and one
+  # that takes no frame at all leaves the CPU's own frame: until v0.19.14 that ended in an
+  # internal error, exit 1.  MUTATION-TESTED: the wrong
+  # bytes brought to a batch, a match let past its chunk's end, no smaller history, and no
+  # rebuild without VRAM each fail their own check.
+  sw_name="--sliding-window from -4: a chunk copies from the one before it, at any batch size, in the VRAM there is"
+  head -c 10485760 /dev/urandom > "$TMPDIR/sw-r.bin"
+  cat "$TMPDIR/sw-r.bin" "$TMPDIR/sw-r.bin" "$TMPDIR/sw-r.bin" "$TMPDIR/sw-r.bin" > "$TMPDIR/sw-h.bin"
+  # 32 bytes across each joint, all of them 4 MiB before it and only the 12 before the
+  # joint 1 MiB before: the far match is the longer one only past its chunk's end.
+  for sw_j in 16777216 33554432; do
+    head -c 32 /dev/urandom > "$TMPDIR/sw-r.bin"
+    for sw_at in "4194304 32" "1048576 12" "0 32"; do
+      dd if="$TMPDIR/sw-r.bin" of="$TMPDIR/sw-h.bin" bs=1 count=${sw_at#* } seek=$((sw_j - 12 - ${sw_at% *})) \
+        conv=notrunc status=none
+    done
+  done
+  sw_why=""
+  sw_hist() {   # label, largest size, smallest size, the -v text wanted, environment..., -- arguments
+    local lab=$1 hi=$2 lo=$3 want=$4 e=() rc=0 n; shift 4
+    while [[ $1 != -- ]]; do e+=("$1"); shift; done; shift
+    env "${e[@]}" timeout -k 5 120 "$GZSTD" -vv -k -f --sliding-window --gpu-only "$@" \
+      "$TMPDIR/sw-h.bin" -o "$TMPDIR/sw-h.zst" 2>"$TMPDIR/sw-h.err" || rc=$?
+    n=$(stat -c %s "$TMPDIR/sw-h.zst" 2>/dev/null || echo 0)
+    [[ $rc -eq 0 && $n -le $hi && $n -ge $lo ]] || { sw_why+=" [$lab: exit $rc, $n bytes, want $lo to $hi]"; return; }
+    grep -aq -- "$want" "$TMPDIR/sw-h.err" || sw_why+=" [$lab: no '$want']"
+    zstd -d -q -c "$TMPDIR/sw-h.zst" 2>/dev/null | cmp -s - "$TMPDIR/sw-h.bin" || sw_why+=" [$lab: zstd -d differs]"
+  }
+  for sw_lv in -4 -9 -16 -19; do
+    sw_hist "$sw_lv" 10600000 10485760 'copies from up to 16 MiB before it' -- $sw_lv --ultra --gpu-batch 3
+    cp "$TMPDIR/sw-h.zst" "$TMPDIR/sw-h1.zst"
+    sw_hist "$sw_lv, batch 1" 10600000 10485760 'copies from up to 16 MiB before it' -- $sw_lv --ultra --gpu-batch 1
+    cmp -s "$TMPDIR/sw-h.zst" "$TMPDIR/sw-h1.zst" || sw_why+=" [$sw_lv: the bytes depend on the batch]"
+  done
+  # Without --ultra, half the window: 8 MiB, which 10 MiB repeats mostly escape.
+  sw_hist "-9, no --ultra" 28000000 11000000 'copies from up to 8 MiB before it' -- -9
+  sw_hist "-9, none" 99999999 28000000 'one frame of the GPU' GZSTD_DEBUG_SW_HISTORY_MIB=0 -- -9 --ultra
+  sw_hist "-19, 3500 MiB free" 42000000 10485760 'a piece copies from' GZSTD_DEBUG_GPU_FREE_MIB=3500 -- -19 --ultra
+  sw_hist "-19, no VRAM" 42000000 10485760 'no GPU could take the one frame' GZSTD_DEBUG_GPU_FREE_MIB=100 -- -19
+  # The GPUs picked by the default, not by --gpu-only, and --verify: the frame is decoded
+  # whole there too.  Chunks checked one by one refuse a good frame, and into a pipe the
+  # run then ends with exit 4.  FAILS where gz_pieces_refer_back asks for --gpu-only.
+  sw_rc=0; GZSTD_DEBUG_GPU_MIN_BYTES=0 timeout -k 5 120 "$GZSTD" -vv --sliding-window -9 --ultra --verify \
+    -c "$TMPDIR/sw-h.bin" 2>"$TMPDIR/sw-h.err" | cat > "$TMPDIR/sw-h.zst" || sw_rc=$?
+  { [[ $sw_rc -eq 0 ]] && grep -aq 'one frame from the GPUs' "$TMPDIR/sw-h.err" \
+      && grep -aq 'round-trip OK' "$TMPDIR/sw-h.err" \
+      && zstd -d -q -c "$TMPDIR/sw-h.zst" 2>/dev/null | cmp -s - "$TMPDIR/sw-h.bin"; } \
+    || sw_why+=" [default with --verify, into a pipe: exit $sw_rc: $(grep -a ERROR "$TMPDIR/sw-h.err" | head -c 120)]"
+  [[ -z "$sw_why" ]] && pass "$sw_name" || fail "$sw_name" "$sw_why"
+  rm -f "$TMPDIR"/sw-r.bin "$TMPDIR"/sw-h.bin "$TMPDIR"/sw-h.zst "$TMPDIR"/sw-h1.zst "$TMPDIR"/sw-h.err
 
   # --sliding-window under the staged flags (v0.19.10): the card makes the one
   # frame's checksum, batch after batch and across cards, and under --gds-only it
@@ -20343,6 +20410,7 @@ else
     skip "--sliding-window --gpu-only writes one frame zstd decodes; mixed modes refused" "no GPU"
     skip "-d decodes one zstd frame on a GPU, and finishes on the CPU when a job fails or hangs" "no GPU"
     skip "--sliding-window --gpu-only from -4: one frame zstd decodes, past libzstd's repeat offsets" "no GPU"
+    skip "--sliding-window from -4: a chunk copies from the one before it, at any batch size, in the VRAM there is" "no GPU"
     skip "--direct-stage --sliding-window: one frame, its checksum from the GPUs; -d says what it cannot stage" "no GPU"
     skip "--gds-only --sliding-window: one frame joined in VRAM; -d refuses what it cannot read" "no GPU"
   fi

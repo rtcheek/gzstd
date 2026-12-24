@@ -39,7 +39,7 @@ __device__ __forceinline__ Shape shape_of(const Args & a, u32 f, u32 k, u32 whic
   const RecordRun h = ((const RecordRun *)a.runs)[(size_t)f * a.segMax + k];
   if (which == MORE_SINGLES) {
     if (!h.off) return s;
-    s.period = h.width; s.phase = (k * a.S + h.phase) % h.width; s.copies = 1;
+    s.period = h.width; s.phase = (a.base(f, k) + h.phase) % h.width; s.copies = 1;
     s.at[0] = 1; s.len[0] = h.width - 1; s.off[0] = h.off;
   } else {
     const PairRun r = h.pair;
@@ -62,7 +62,7 @@ __device__ __forceinline__ u32 period_at(const Shape & s, u32 p) { return p - (p
 __global__ void k_run_hits(Args a, const Seq * parsed, const Span * spans, u32 perSeg, u32 which)
 {
   const u32 i = blockIdx.x / a.segMax, k = blockIdx.x % a.segMax, lane = threadIdx.x;
-  const u32 f = a.at(i), n = a.nf[f], lo = k * a.S;
+  const u32 f = a.at(i), n = a.nf[f], lo = a.base(f, k);
   if (!lane && !k) a.bad[f] = 0;
   if (lo >= n) return;
   Span & sp = a.span(i)[k];
@@ -112,7 +112,7 @@ __global__ void k_run_hits(Args a, const Seq * parsed, const Span * spans, u32 p
 // match, unless one reaches from there back to b.
 __device__ u32 run_cut(const Args & a, u32 i, u32 f, u32 b, u32 which)
 {
-  const u32 to = b + Block, g = to / a.S, base = g * a.S;
+  const u32 to = b + Block, g = (to - a.nh[f]) / a.S, base = a.base(f, g);
   const Shape s = shape_of(a, f, g, which);
   if (s.period) {
     const u32 p = period_at(s, to);
@@ -120,10 +120,10 @@ __device__ u32 run_cut(const Args & a, u32 i, u32 f, u32 b, u32 which)
   }
   const Span * span = a.span(i);
   const Seq * hits = a.hit0(i);
-  const u32 nseg = ceilDiv(a.nf[f], a.S);
+  const u32 nseg = ceilDiv(a.fresh(f), a.S);
   auto left = [&](u32 k) { return span[k].skip != span[k].count; };
   auto chain_end = [&](u32 k) { while (k < nseg && !left(k)) ++k; return span[k].end; };
-  auto start = [&](u32 k, u32 j) { return j == span[k].skip ? span[k].start : k * a.S + hit_pos(hits[(size_t)k * a.maxPer + j]); };
+  auto start = [&](u32 k, u32 j) { return j == span[k].skip ? span[k].start : a.base(f, k) + hit_pos(hits[(size_t)k * a.maxPer + j]); };
   u32 from = to;
   if (span[g].off && chain_end(g) > to) {
     u32 k = g;
@@ -146,12 +146,13 @@ __global__ void k_run_cuts(Args a, u32 which)
   if (a.bad[f]) return;
   Coded * blk = a.blocks(i);
   u32 nb = 0, slot = 0;
-  for (u32 b = 0; b < n; ++nb) {
+  const u32 h = a.nh[f];
+  for (u32 b = h; b < n; ++nb) {
     // A hit is 3 bytes or more, and a block may split one.
-    const u32 end = n - b <= Block ? n : run_cut(a, i, f, b, which), seqAt = b / 3 + 2 * nb;
+    const u32 end = n - b <= Block ? n : run_cut(a, i, f, b, which), seqAt = (b - h) / 3 + 2 * nb;
     if (nb == a.room.steps || seqAt + (end - b) / 3 + 2 > a.room.seqCap) { a.bad[f] = 1; return; }
     Coded & c = blk[nb];
-    c.begin = c.litAt = b; c.size = end - b; c.slot = slot; c.seqAt = seqAt;
+    c.begin = b; c.litAt = b - h; c.size = end - b; c.slot = slot; c.seqAt = seqAt;
     slot += slots_for(end - b);
     b = end;
   }

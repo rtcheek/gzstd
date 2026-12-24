@@ -52,14 +52,27 @@ gzlv_ctx * gzlv_create(int level, size_t batch, size_t max_chunk, int * err);
 // of max_chunk (16 MiB at 128 MiB) is enough to reuse the sort key storage.
 // Only candidate rows are tiled. Match history, frame boundaries, writer,
 // pinned host sizing and the async interface are unchanged.
-size_t gzlv_device_bytes_tiled(int level, size_t batch, size_t max_chunk, size_t tile_bytes);
-gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chunk, size_t tile_bytes, int * err);
+size_t gzlv_device_bytes_tiled(int level, size_t batch, size_t max_chunk, size_t tile_bytes,
+                               size_t history, size_t window);
+// history, window (v0.19.14, both or neither): for the segments of one frame
+// (gzlv_set_one_frame).  Each frame may copy from the `history` bytes before it (a multiple
+// of 8, at most 128 MiB), at distances to `window` (a power of two, at most 128 MiB: 16 MiB
+// serves levels 4-15 fully), which its header then says.  VRAM grows with (history +
+// max_chunk) / max_chunk, but for the match lists; the parse's time by its sorts.
+gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chunk, size_t tile_bytes,
+                             size_t history, size_t window, int * err);
 void gzlv_destroy(gzlv_ctx * ctx);
 
 // Parse `nb` frames: frame i is h_sizes[i] bytes at d_in_base + i * in_stride (device).
 // The work runs after everything already on `stream`, and `stream` waits for it.
 int gzlv_parse_async(gzlv_ctx * ctx, const void * d_in_base, size_t in_stride,
                      const size_t * h_sizes, size_t nb, cudaStream_t stream);
+// As gzlv_parse_async, for frames that follow one another in one input: each takes its history
+// from the frames before it in the batch, and the first from the `before` bytes at d_before
+// (VRAM), those just ahead of it (0: the input's start).
+int gzlv_parse_after_async(gzlv_ctx * ctx, const void * d_in_base, size_t in_stride,
+                           const size_t * h_sizes, size_t nb,
+                           const void * d_before, size_t before, cudaStream_t stream);
 
 // Write the batch just parsed, right after gzlv_parse_async, on the same thread and stream:
 // frame i into d_out_base + i * out_stride (at least gzlv_frame_bound of its size), its size

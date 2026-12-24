@@ -322,14 +322,23 @@ __device__ __forceinline__ void walk_short4(u32 i, u32 p, u32 D, u32 window, u32
   if (d4 && t) row[--t] = Match{d4, 4};
   *cnt = (u8)(ns + na);
 }
+// Frames searched together (pieces of one frame, one after another from `from`, each `piece`
+// long but the last): where p's own ends.  A match is cut there, as if it were searched alone:
+// how many are searched at once must not show in what is written.
+__device__ __forceinline__ u32 piece_end(u32 p, u32 from, u32 piece, u32 n)
+{
+  if (piece >= n - from) return n;
+  return min(n, from + ((p - from) / piece + 1) * piece);
+}
 template<int FF, bool TB = false, bool DS = false, bool Short4 = false, bool Tiled = false>
 __global__ void WALK_LB k_walk(const u64 * __restrict__ src, u32 n, int k, u32 D, u32 window, u32 distCap, u32 lencap,
                        const u32 * __restrict__ key, const u32 * __restrict__ pos, const u64 * __restrict__ gathered,
                        Match * __restrict__ out, u8 * __restrict__ cnt, u32 stop = 0xffffffffu,
                        const u64 * __restrict__ pfx2 = nullptr,
                        const u32 * __restrict__ fp = nullptr,
-                       const u32 * __restrict__ rank = nullptr, u32 first = 0, u32 count = 0)
+                       const u32 * __restrict__ rank = nullptr, u32 first = 0, u32 count = 0, u32 from = 0, u32 piece = 0xffffffffu)
 {
+  // from: rows are wanted for positions from here on (what comes before is history: found, not searched)
   // fp (k_gatherfp's): a candidate that differs from this position in the 8 bytes at the largest offset 8 << k
   // with 8 << k <= best - 7 (bytes wholly inside 0..best) cannot reach best + 1: passed over without a source read
   // Short4: out and cnt are the only handles to the k=8 frontier, now merged in place.
@@ -344,10 +353,12 @@ __global__ void WALK_LB k_walk(const u64 * __restrict__ src, u32 n, int k, u32 D
   const u32 t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (Tiled ? count : n)) return;
   const u32 p = Tiled ? first + t : pos[t], i = Tiled ? rank[p] : t;
-  const u32 row = Tiled ? t : p;
+  if (!Tiled && p < from) return;
+  const u32 row = Tiled ? t : p - from;
   const WalkPrefixes<Tiled> pfx{src, pos, gathered};
   // FF == 1 (the HC3 probe) is read without its count: an empty slot must say so, or it keeps the last batch's
-  if (p + 8 > n) { if (cnt) cnt[row] = 0; if (FF == 1) out[row] = Match{ 0, 0 }; return; }   // cnt null: no count (HC3)
+  const u32 end = Tiled ? n : piece_end(p, from, piece, n);
+  if (p + 8 > end) { if (cnt) cnt[row] = 0; if (FF == 1) out[row] = Match{ 0, 0 }; return; }   // cnt null: no count (HC3)
   const u32 longCount = Short4 ? cnt[row] : 0, na = longCount & ~WALK_HASH_CUTOFF;
   if (Tiled && !i) { cnt[row] = (u8)na; return; }
 #ifdef MUT_NOFALLBACK   // mutation test: the k=4 walk ignores the k=8 walk's cutoff
@@ -365,7 +376,7 @@ __global__ void WALK_LB k_walk(const u64 * __restrict__ src, u32 n, int k, u32 D
   }
   u32 maxOff = p < window ? p : window;
   if (maxOff > distCap) maxOff = distCap;
-  const u32 lim = n - p < lencap ? n - p : lencap;
+  const u32 lim = end - p < lencap ? end - p : lencap;
   Match ring[FF];
   int rn = 0;
   u32 best = 2, found = 0, skip = 0, status = 0;
@@ -526,17 +537,19 @@ template<int FF, bool Partial = false, bool Warm = false, bool Aligned = false>
 __global__ void WALK_LB k_walk8bm(const u64 * __restrict__ src, u32 n, u32 D, u32 window, u32 lencap,
                           const u32 * __restrict__ key, const u32 * __restrict__ pos, const u64 * __restrict__ pfx,
                           Match * __restrict__ out, u8 * __restrict__ cnt, u32 stop,
-                          const u32 * __restrict__ fp, const u32 * __restrict__ seg, int mode)
+                          const u32 * __restrict__ fp, const u32 * __restrict__ seg, int mode, u32 from, u32 piece)
 {
   // mode (bm=N): & 2 filters by bytes 8..15 only (no 16..23); & 4 takes the nearest candidate alone first
   const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const u32 p = pos[i];
-  if (p + 8 > n) { cnt[p] = 0; return; }
+  if (p < from) return;          // history
+  const u32 row = p - from, end = piece_end(p, from, piece, n);
+  if (p + 8 > end) { cnt[row] = 0; return; }
   const u64 my = pfx[i];
   const u32 myk = key[i];
   const u32 maxOff = p < window ? p : window;
-  const u32 lim = n - p < lencap ? n - p : lencap;
+  const u32 lim = end - p < lencap ? end - p : lencap;
   Match ring[FF];
   int rn = 0;
   u32 best = 2, found = 0, skip = 0, status = 0;
@@ -645,8 +658,8 @@ __global__ void WALK_LB k_walk8bm(const u64 * __restrict__ src, u32 n, u32 D, u3
       }
     }
   }
-  for (int t = 0; t < rn; ++t) out[(size_t)p * FF + t] = ring[t];
-  cnt[p] = (u8)(rn | status);
+  for (int t = 0; t < rn; ++t) out[(size_t)row * FF + t] = ring[t];
+  cnt[row] = (u8)(rn | status);
 }
 // h3=3: exact three-byte keys in stable order. Only the preceding entry can be the HC3 hit,
 // and the gathered prefixes give its length to 7 bytes without a source read.  If all eight
@@ -658,11 +671,12 @@ __global__ void WALK_LB k_walk8bm(const u64 * __restrict__ src, u32 n, u32 D, u3
 // save); 109.8 reading both ends from the source in place of the gather.
 __global__ void k_hc3(const u64 * __restrict__ src, u32 n, u32 window, u32 cap,
                       const u32 * __restrict__ pos, const u64 * __restrict__ pfx,
-                      const Match * __restrict__ a, const u8 * __restrict__ ca, Match * __restrict__ out)
+                      const Match * __restrict__ a, const u8 * __restrict__ ca, Match * __restrict__ out, u32 from = 0)
 {
   const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const u32 p = pos[i];
+  if (p < from) return;          // history
   Match m{};
   if (i && p + 8 <= n) {
     const u64 diff = pfx[i] ^ pfx[i - 1];
@@ -680,7 +694,7 @@ __global__ void k_hc3(const u64 * __restrict__ src, u32 n, u32 window, u32 cap,
       }
     }
   }
-  out[p] = m;    // no count, including at the final seven positions
+  out[p - from] = m;    // no count, including at the final seven positions
 }
 __global__ void k_merge(u32 n, int Fk, const Match * __restrict__ a, const u8 * __restrict__ ca,
                         const Match * __restrict__ b, const u8 * __restrict__ cb, Match * __restrict__ out, u8 * __restrict__ co)
@@ -831,10 +845,11 @@ __device__ __forceinline__ u32 offbase_to_dist(const u32 rep[3], u32 offBase, u3
 
 // ---------------------------------------------------------------- the DP (E6's dp_segment)
 struct DpArgs {
-  const u64 * src; size_t fwords;          // frames fpos + PAD apart
+  const u64 * src; const size_t * at;      // each frame's first word (frames searched together share one)
   const Match * list; const u8 * cnt;      // whole frames or one tile of candidate rows
   const Match * h3;                        // per frame fpos positions (len 0 = none)
-  size_t fpos;                             // full-frame stride even when the lists are tiled
+  const size_t * row;                      // each frame's first row in the lists (null: the only frame's)
+  const u32 * nh;                          // each frame's history: its segments, and the lists' rows, begin there
   u32 firstSeg = 0, listBase = 0, listEnd = 0xffffffffu;
   const u32 * nf;                          // each frame's length (null: every frame is n long)
   const St * seeds;                        // per frame
@@ -1040,11 +1055,13 @@ __global__ void __launch_bounds__(32) k_dpw(DpArgs a)
   const u32 g = a.segmap ? a.segmap[blockIdx.x] : a.firstSeg + blockIdx.x;
   if (g >= a.nseg) return;
   const u32 f = g / a.nsegPerFrame, sg = g % a.nsegPerFrame;
-  const u8 * src = (const u8 *)(a.src + f * a.fwords);
-  const Match * list = a.list + (size_t)f * a.fpos * FMAX;
-  const u8 * cnt = a.cnt + (size_t)f * a.fpos;
-  const Match * h3 = a.h3 ? a.h3 + (size_t)f * a.fpos : nullptr;
-  const u32 n = a.nf ? a.nf[f] : a.n, c0 = sg * a.S;
+  const u8 * src = (const u8 *)(a.src + a.at[f]);
+  const u32 h = a.nh[f];                    // rows are asked for by frame position, never below h
+  const ptrdiff_t row = (ptrdiff_t)(a.row ? a.row[f] : 0) - (ptrdiff_t)h;
+  const Match * list = a.list + row * FMAX;
+  const u8 * cnt = a.cnt + row;
+  const Match * h3 = a.h3 ? a.h3 + row : nullptr;
+  const u32 n = a.nf ? a.nf[f] : a.n, c0 = h + sg * a.S;
   if (c0 >= n) {   // gzstd: past a shorter frame's end, an empty segment, a plain end where it starts
     if (lane == 0) {
       if (a.counts) a.counts[g] = 0;
@@ -1297,7 +1314,7 @@ template<int LA, class Entry> static size_t dpw_smem(bool collect) { return (LA 
 
 // handoff: one thread per frame scans its segments -- a segment starts where pass 1's parse of the segments
 // before it ended (prefix max), with the repcodes the segment before it ended on
-__global__ void k_handoff(u32 nframes, u32 segPerFrame, u32 S, const u32 * __restrict__ endv, const u32 * __restrict__ repv,
+__global__ void k_handoff(u32 nframes, u32 segPerFrame, u32 S, const u32 * __restrict__ nh, const u32 * __restrict__ endv, const u32 * __restrict__ repv,
                           u32 * __restrict__ start, u32 * __restrict__ initrep, u32 firstSeg = 0)
 {
   const u32 f = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1306,7 +1323,7 @@ __global__ void k_handoff(u32 nframes, u32 segPerFrame, u32 S, const u32 * __res
   // than the preceding one cannot reach its start (halo <= segment).
   u32 pm = firstSeg ? endv[firstSeg - 1] : 0;
   for (u32 sg = firstSeg; sg < segPerFrame; ++sg) {
-    const u32 g = f * segPerFrame + sg, c0 = sg * S;
+    const u32 g = f * segPerFrame + sg, c0 = nh[f] + sg * S;
     start[g] = pm > c0 ? pm : c0;
     if (sg > 0) { initrep[3 * g] = repv[3 * (g - 1)]; initrep[3 * g + 1] = repv[3 * (g - 1) + 1]; initrep[3 * g + 2] = repv[3 * (g - 1) + 2]; }
     if (endv[g] > pm) pm = endv[g];
@@ -1373,11 +1390,11 @@ __global__ void __launch_bounds__(KSEED_T) k_seed(u32 nframes, const u32 * __res
 }
 
 // ---------------------------------------------------------------- host
-__global__ void k_plainends(u32 nseg, u32 segPerFrame, u32 S, u32 * __restrict__ endOut, u32 * __restrict__ repOut)
+__global__ void k_plainends(u32 nseg, u32 segPerFrame, u32 S, const u32 * __restrict__ nh, u32 * __restrict__ endOut, u32 * __restrict__ repOut)
 {
   const u32 g = blockIdx.x * blockDim.x + threadIdx.x;
   if (g >= nseg) return;
-  endOut[g] = (g % segPerFrame) * S; repOut[3 * g] = 1; repOut[3 * g + 1] = 4; repOut[3 * g + 2] = 8;
+  endOut[g] = nh[g / segPerFrame] + (g % segPerFrame) * S; repOut[3 * g] = 1; repOut[3 * g + 1] = 4; repOut[3 * g + 2] = 8;
 }
 template<int LA, bool Fast, int Tune, class Entry> static void launch_one(bool warp, const DpArgs & a, u32 DG, u32 nblocks)
 {
@@ -1408,7 +1425,7 @@ static void launch_dp(int LA, const DpArgs & a, u32 nblocks = 0)
 {
   // Both passes probe at most through n - 8. Even a 16 MiB frame with wlog 24
   // fits the original Opt, including the +3 on explicit offsets.
-  const size_t maxDist = std::min<size_t>(a.window, a.fpos - 8);
+  const size_t maxDist = std::min<size_t>(a.window, a.n - 8);
   if (maxDist + 3 < (1u << 24)) launch_dp_as<Opt>(LA, a, nblocks);
   else launch_dp_as<WideOpt>(LA, a, nblocks);
 }
@@ -1416,17 +1433,17 @@ struct Cfg { size_t fpos = 0; int L = 19, S = 8192, H = 1024, LA = 512, D4 = 64,
 // Shared by the timing harness and the pipeline. Keep the control and each alternative in separate kernels.
 static bool partial_bm(int mode) { return mode == 11 || mode == 19 || mode == 27 || mode == 35; }
 static void launch_bm8(const Cfg & c, const u64 *w, u32 n, u32 window, u32 cap, u32 stop, const u32 *key,
-                       const u32 *pos, const u64 *pfx, Match *a, u8 *ca, const u32 *fp, const u32 *seg)
+                       const u32 *pos, const u64 *pfx, Match *a, u8 *ca, const u32 *fp, const u32 *seg, u32 from, u32 piece)
 {
   const u32 G = (n + 255) / 256;   // bm=11: the partial bit-mask walk (the levels' only mode)
-  k_walk8bm<FMAX, true><<<G, 256>>>(w, n, c.D8, window, cap, key, pos, pfx, a, ca, stop, fp, seg, c.bm);
+  k_walk8bm<FMAX, true><<<G, 256>>>(w, n, c.D8, window, cap, key, pos, pfx, a, ca, stop, fp, seg, c.bm, from, piece);
 }
 static void launch_fused4(const Cfg & c, const u64 *w, u32 n, u32 window, u32 cap, u32 stop, const u32 *key,
-                          const u32 *pos, const u64 *pfx, Match *out, u8 *cnt)
+                          const u32 *pos, const u64 *pfx, Match *out, u8 *cnt, u32 from, u32 piece)
 {
   const u32 G = (n + 255) / 256;   // k4x=2: the fused k=4 walk with its four short records in scalars
   k_walk<FMAX, false, false, true><<<G, 256>>>(w, n, 4, c.D4, window, 0xffffffffu, cap, key, pos, pfx,
-                                                out, cnt, stop);
+                                                out, cnt, stop, nullptr, nullptr, nullptr, 0, 0, from, piece);
 }
 }  // namespace gzo
 
@@ -1476,15 +1493,17 @@ __global__ void k_gather(const u64 * __restrict__ src, u32 n, const u32 * __rest
 // one thread a sorted index: the longest match among the D nearest earlier positions with the
 // same first mml bytes, inside the window; len | offset << 8 (lengths capped at GZL_CAP)
 __global__ void k_cand4(const u64 * __restrict__ src, u32 n, u32 mml, u32 D, u32 window,
-                        const u32 * __restrict__ pos, const u64 * __restrict__ pfx, u32 * __restrict__ cand)
+                        const u32 * __restrict__ pos, const u64 * __restrict__ pfx, u32 * __restrict__ cand, u32 from, u32 piece)
 {
   const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const u32 p = pos[i];
-  if (p + 8 > n) { cand[p] = 0; return; }
+  if (p < from) return;          // history: found, not searched
+  const u32 end = gzo::piece_end(p, from, piece, n);
+  if (p + 8 > end) { cand[p - from] = 0; return; }
   const u64 m = mml >= 8 ? ~0ull : ((1ull << (8 * mml)) - 1);
   const u64 my = pfx[i], pk = my & m;
-  const u32 lim = n - p < GZL_CAP ? n - p : GZL_CAP;
+  const u32 lim = end - p < GZL_CAP ? end - p : GZL_CAP;
   u32 best = 0, boff = 0, found = 0;
   u64 ptail = 0;
   for (u32 j = i; j-- > 0 && found < D;) {
@@ -1504,7 +1523,7 @@ __global__ void k_cand4(const u64 * __restrict__ src, u32 n, u32 mml, u32 D, u32
     if (l > best) { best = l; boff = p - q; if (best >= 8 && best < lim) ptail = ld64a(src, p + best - 7); }
     if (l == lim) break;
   }
-  cand[p] = best >= mml ? (best | boff << 8) : 0;
+  cand[p - from] = best >= mml ? (best | boff << 8) : 0;
 }
 __device__ __forceinline__ u32 dcand(const u64 * __restrict__ w, const u32 * __restrict__ cand, u32 ip, u32 send, u32 * off)
 {
@@ -1525,18 +1544,18 @@ __device__ __forceinline__ u32 drep(const u64 * __restrict__ w, u32 ip, u32 rep,
 // one thread a segment; a segment owns the match starts in [s0, s1), and a match may end up to
 // halo bytes past s1.  Frame f's segments are f * segsPerFrame ..; a segment past its frame's
 // length (nf[f]) is empty.
-__global__ void k_parse(const u64 * __restrict__ srcAll, size_t fwords, const u32 * __restrict__ candAll, size_t fpos,
-                        const u32 * __restrict__ nf, u32 nframes, u32 segsPerFrame, u32 S, u32 halo, u32 lazy,
+__global__ void k_parse(const u64 * __restrict__ srcAll, const size_t * __restrict__ at, const u32 * __restrict__ candAll, const size_t * __restrict__ row,
+                        const u32 * __restrict__ nf, const u32 * __restrict__ nh, u32 nframes, u32 segsPerFrame, u32 S, u32 halo, u32 lazy,
                         u32 window, u32 maxPerSeg, Seq * __restrict__ seqs, u32 * __restrict__ counts)
 {
   const u32 g = blockIdx.x * blockDim.x + threadIdx.x;
   if (g >= nframes * segsPerFrame) return;
   const u32 f = g / segsPerFrame, s = g % segsPerFrame;
-  const u32 n = nf[f];
-  const u64 * w = srcAll + f * fwords;
-  const u32 * cand = candAll + f * fpos;
+  const u32 n = nf[f], h = nh[f];
+  const u64 * w = srcAll + at[f];
+  const u32 * cand = candAll + ((ptrdiff_t)row[f] - (ptrdiff_t)h);   // read at frame positions, never below h
   Seq * out = seqs + (size_t)g * maxPerSeg;
-  const u32 s0 = s * S;
+  const u32 s0 = h + s * S;
   if (s0 >= n) { counts[g] = 0; return; }
   const u32 s1 = n - s0 < S ? n : s0 + S;
   const u32 send = n - s1 < halo ? n : s1 + halo;
@@ -1844,13 +1863,13 @@ __device__ __forceinline__ PairRun field_pair(const u64 *s, u32 lo, u32 end, u32
 // One warp per segment. Widths range from one literal plus the minimum
 // match to one source word. Try successively higher columns of a counter,
 // preferring the slowest-changing one that actually copies the segment.
-__global__ void k_record_runs(const u64 *src, size_t fwords, const u32 *nf, u32 segMax,
+__global__ void k_record_runs(const u64 *src, const size_t *at, const u32 *nf, const u32 *nh, u32 segMax,
                               u32 S, u32 window, RecordRun *runs, const gzo::Seq *seqs,
                               const u32 *counts, u32 maxPer)
 {
   const u32 g = blockIdx.x, lane = threadIdx.x, f = g / segMax;
-  const u32 lo = (g % segMax) * S, end = min(nf[f], lo + S);
-  const u64 *w = src + f * fwords;
+  const u32 lo = nh[f] + (g % segMax) * S, end = min(nf[f], lo + S);
+  const u64 *w = src + at[f];
   if (!lo || end < lo + 4 * sizeof(u64)) {
     if (lane == 0) runs[g] = {};
     return;
@@ -1996,6 +2015,7 @@ namespace {
 
 enum Family { FAM_NONE = 0, FAM_LAZY = 1, FAM_OPT = 2 };
 static const u32 BLK = 128u << 10;
+static constexpr size_t VIEW = 2 * sizeof(size_t) + 2 * sizeof(u32);   // a frame's dat, drow, dnf, dnh
 static const size_t MIN_GPU_FRAME = 64u << 10;   // below: stock ZSTD_compress2 (the card's setup outweighs it)
 
 // What each level runs.  The lazy family's depth D (neighbours walked) and rule follow the
@@ -2042,6 +2062,13 @@ static u32 ceil_log2(size_t v) { u32 l = 0; while (((size_t)1 << l) < v) ++l; re
 // Every allocation's size, from one place: gzlv_device_bytes and gzlv_create must agree.
 struct Sizes {
   size_t B = 0, maxChunk = 0, fpos = 0, fstride = 0;   // fstride: bytes a frame takes in dsrc (8-aligned, + PAD)
+  // With history the frames are pieces of one input, one after another in dsrc behind the
+  // first one's.  Up to `group` of them are sorted and searched at once, so that one sort of
+  // the history serves them all: MEASURED, one H100, 4 GiB of system files, 16 MiB behind
+  // each 16 MiB piece, the time it adds at -9 / -16 / -19: 3% (within the
+  // noise) / 10% / 15%; 128 MiB behind each 128 MiB frame at -22, where a group is one: 28%.
+  size_t spos = 0;     // positions a sort takes: the history's, and a group's
+  u32 group = 1;
   u32 S = 0, segMax = 0, nsegMax = 0, maxPer = 0;
   bool fixedBlocks = false;   // libzstd < 1.5.4 permits only 128 KiB blocks before the tail
   // optimal family
@@ -2061,28 +2088,32 @@ static constexpr u32 OPT_SEGMENT = 8192, OPT_HALO = 1024;
 static_assert(OPT_SEGMENT + OPT_HALO <= gzo::WideOpt::ML_MASK);
 static_assert(OPT_HALO <= OPT_SEGMENT);
 
-static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_t tileBytes = 0)
+static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_t tileBytes = 0, size_t hist = 0, size_t window = 0)
 {
-  if (!B || B > 4096) return false;
+  if (!B || B > 4096 || hist > ((size_t)128 << 20) || hist % 8) return false;
   z = Sizes{};
   z.B = B; z.maxChunk = maxChunk;
   z.fixedBlocks = ZSTD_versionNumber() < 10504;
   z.fpos = (maxChunk + 7) & ~(size_t)7;
+  // Only where the history is a whole window: a later piece of a group sees more than it.
+  if (hist && !tileBytes && hist >= window)
+    z.group = (u32)std::max<size_t>(1, std::min(B, ((size_t)64 << 20) / z.fpos));
+  z.spos = hist + z.group * z.fpos;
   z.fstride = z.fpos + PAD;
   z.S = p.fam == FAM_LAZY ? p.S : OPT_SEGMENT;
   z.segMax = (u32)((z.fpos + z.S - 1) / z.S);
   z.nsegMax = (u32)(B * z.segMax);
-  const size_t F = z.fpos;
+  const size_t F = z.fpos, A = z.spos;
   if (tileBytes) {
     if (p.fam != FAM_OPT || tileBytes < z.R) return false;
     // Each region owns all its price statistics in both passes.
     z.tile = (u32)std::min(F, tileBytes / z.R * z.R);
   }
-  size_t d = B * z.fstride + B * 4;               // dsrc, dnf
-  d += 4 * F * 4;                                 // sort pairs, or positions and ranks for two keys
+  size_t d = hist + B * z.fstride + B * VIEW;     // dsrc, dat and the rest
+  d += 4 * A * 4;                                 // sort pairs, or positions and ranks for two keys
   if (p.fam == FAM_LAZY) {
     z.maxPer = (z.S + p.halo) / 4 + 4;            // every sequence covers 4 bytes or more
-    d += F * 8;                                    // prefixes
+    d += A * 8;                                    // prefixes
     d += B * F * 4;                                // candidates
   } else {
     z.maxPer = (z.S + 2) / 3 + 4;
@@ -2096,9 +2127,9 @@ static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_
     if (z.tile) {
       // Before the first tile the list slab holds two full-frame radix keys
       // or the HC3 gather. All three uses are disjoint in stream order.
-      z.listBytes = std::max(z.listBytes, F * sizeof(u64));
+      z.listBytes = std::max(z.listBytes, A * sizeof(u64));
     } else {
-      d += F * 8 + F * 4;                          // prefixes, one bm=11 fingerprint
+      d += A * 8 + A * 4;                          // prefixes, one bm=11 fingerprint
     }
     if (p.cp.minMatch == 3) z.h3Bytes = (z.tile ? 1 : B) * F * sizeof(gzo::Match);
     d += z.listBytes + z.countBytes + z.h3Bytes;
@@ -2124,13 +2155,13 @@ static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_
   z.room.seqStride = (p.fam == FAM_LAZY ? 4 : 5) * F;
   z.room.seqCap = (u32)(z.room.seqStride / 14);
   const size_t seqRoom = (p.fam == FAM_LAZY ? B * F * 4 : z.listBytes) / z.room.seqStride;
-  z.room.waveFrames = maxChunk < MIN_GPU_FRAME ? 0 : (u32)std::min({ B, 16 * F / z.room.stride, seqRoom, (size_t)1024 });
+  z.room.waveFrames = maxChunk < MIN_GPU_FRAME ? 0 : (u32)std::min({ B, 16 * A / z.room.stride, seqRoom, (size_t)1024 });
   // A regular frame's further encodings: all in the sort buffers, 14 F a frame.
   z.regular.size(F, z.S, z.segMax);
-  z.regular.room.waveFrames = (u32)std::min<size_t>(B, 16 * F / z.regular.stride);
+  z.regular.room.waveFrames = (u32)std::min<size_t>(B, 16 * A / z.regular.stride);
   z.device = d;
   // host: the frames, the offsets, the starts (pinned); the sequences start at 1/16 of the worst
-  z.pinned = B * maxChunk + offsets + (size_t)z.nsegMax * 4 + B * 4
+  z.pinned = B * maxChunk + offsets + (size_t)z.nsegMax * 4 + B * VIEW
            + (B * F / 16) * sizeof(gzo::Seq);
   return true;
 }
@@ -2140,9 +2171,9 @@ static size_t sort_bytes(const Sizes & z, int bits)
   size_t bytes = 0;
   if (z.tile) {
     cub::DoubleBuffer<u32> keys(nullptr, nullptr), positions(nullptr, nullptr);
-    CK(cub::DeviceRadixSort::SortPairs(nullptr, bytes, keys, positions, (int)z.fpos, 0, bits));
+    CK(cub::DeviceRadixSort::SortPairs(nullptr, bytes, keys, positions, (int)z.spos, 0, bits));
   } else {
-    CK(cub::DeviceRadixSort::SortPairs(nullptr, bytes, (u32 *)nullptr, (u32 *)nullptr, (u32 *)nullptr, (u32 *)nullptr, (int)z.fpos, 0, bits));
+    CK(cub::DeviceRadixSort::SortPairs(nullptr, bytes, (u32 *)nullptr, (u32 *)nullptr, (u32 *)nullptr, (u32 *)nullptr, (int)z.spos, 0, bits));
   }
   return bytes;
 }
@@ -2152,7 +2183,7 @@ static void cub_sizes(const Plan & p, Sizes & z)
   if (p.fam == FAM_OPT && p.cp.minMatch == 3) z.sortBytes = std::max(z.sortBytes, sort_bytes(z, 24));
   CK(cub::DeviceScan::ExclusiveSum(nullptr, z.scanBytes, (u32 *)nullptr, (u32 *)nullptr, (int)(z.nsegMax + 1)));
   if (p.fam == FAM_OPT && !z.tile)
-    CK(cub::DeviceScan::InclusiveScan(nullptr, z.scanTBytes, (u32 *)nullptr, (u32 *)nullptr, gzo::MaxU32(), (int)z.fpos));
+    CK(cub::DeviceScan::InclusiveScan(nullptr, z.scanTBytes, (u32 *)nullptr, (u32 *)nullptr, gzo::MaxU32(), (int)z.spos));
 }
 
 }  // namespace
@@ -2164,7 +2195,14 @@ struct gzlv_ctx {
   u32 window = 0, minMatch = 4, sufficient = 0, sufficient1 = 0, optLevel = 0, lencap = 0, wlog = 0;
   int splitLevel = 0;         // ZSTD_splitBlock's level for this strategy (zstd's splitLevels[])
   // device
-  u64 * dsrc = nullptr; u32 * dnf = nullptr;
+  u64 * dsrc = nullptr;
+  // each frame's: its first word in dsrc, its first row in the lists, its length with its
+  // history, its history's length; and the host's copy of them
+  size_t * dat = nullptr, * drow = nullptr; u32 * dnf = nullptr, * dnh = nullptr;
+  size_t * hat = nullptr, * hrow = nullptr;
+  std::vector<size_t> hpos;   // each piece's first byte in dsrc
+  std::vector<u32> groups;    // where each group of frames searched together begins, and nb
+  size_t hist = 0;            // the most history a frame gets (0: frames of their own)
   u32 * dkey = nullptr, * dpos = nullptr, * dkey2 = nullptr, * dpos2 = nullptr; u64 * dpfx = nullptr;
   u32 * dcand = nullptr;                                                   // lazy
   gzo::Match * dlist = nullptr, * dh3 = nullptr;   // optimal
@@ -2178,7 +2216,7 @@ struct gzlv_ctx {
   std::vector<void *> dallocs;
   std::vector<std::pair<void *, bool>> hallocs;   // host, and whether registered (else cudaHostAlloc)
   // host (pinned)
-  u8 * hsrc = nullptr; u32 * hoffs = nullptr, * hstart = nullptr, * hnf = nullptr;   // hnf: the card's lengths
+  u8 * hsrc = nullptr; u32 * hoffs = nullptr, * hstart = nullptr, * hnf = nullptr, * hnh = nullptr;   // hnf, hnh: the card's lengths
   const u8 * src = nullptr; size_t srcStride = 0;   // the fetched batch's frames: hsrc, or the caller's copy
   std::vector<u32> hlen;      // the frames' lengths
   gzo::Seq * hseqs = nullptr; size_t hseqsCap = 0;
@@ -2284,16 +2322,17 @@ static void parse_regions(gzlv_ctx & x, u32 nb, u32 fi, u32 first, u32 end)
     // The tile loop only visits nonempty segments. Initialize all plain
     // handoffs once so a later tile can read its predecessor's pass-1 state.
     const u32 total = nb * z.segMax;
-    k_plainends<<<(total + 255) / 256, 256>>>(total, z.segMax, z.S, x.dend, x.drep);
+    k_plainends<<<(total + 255) / 256, 256>>>(total, z.segMax, z.S, x.dnh + fi, x.dend, x.drep);
   }
   k_seed<<<(nreg + KSEED_T - 1) / KSEED_T, KSEED_T>>>(nreg, x.dhist + reg0 * 256, nullptr, x.dseeds + reg0, (int)x.optLevel);
   CK(cudaMemsetAsync(x.dcol + reg0 * 377, 0, (size_t)nreg * 377 * 4, cudaStreamPerThread));
   DpArgs a;
-  a.fwords = z.fstride / 8; a.src = x.dsrc + fi * a.fwords;
+  a.src = x.dsrc; a.at = x.dat + fi;
   a.list = x.dlist; a.cnt = x.dcnt; a.h3 = x.dh3; a.seeds = x.dseeds;
-  a.fpos = z.fpos; a.nf = x.dnf + fi;
-  a.firstSeg = seg0; a.listBase = first; a.listEnd = end;
-  a.n = (u32)z.fpos; a.S = z.S; a.H = (u32)c.H; a.nsegPerFrame = z.segMax; a.nseg = nb * z.segMax; a.maxPer = z.maxPer;
+  a.row = z.tile ? nullptr : x.drow + fi; a.nf = x.dnf + fi; a.nh = x.dnh + fi;
+  a.firstSeg = seg0;
+  if (z.tile) { a.listBase = first; a.listEnd = x.hnh[fi] + end; }
+  a.n = (u32)z.spos; a.S = z.S; a.H = (u32)c.H; a.nsegPerFrame = z.segMax; a.nseg = nb * z.segMax; a.maxPer = z.maxPer;
   a.window = x.window; a.minMatch = x.minMatch; a.adapt = 1; a.edges = nullptr;
   a.segPerRegion = z.segPerRegion; a.nregPerFrame = z.nreg;
   a.start = nullptr; a.initrep = nullptr; a.endOut = x.dend; a.repOut = x.drep;
@@ -2305,7 +2344,7 @@ static void parse_regions(gzlv_ctx & x, u32 nb, u32 fi, u32 first, u32 end)
   launch_dp(c.LA1, a, kept);
   a.segmap = nullptr; a.p1stride = 1;
   k_seed<<<(nreg + KSEED_T - 1) / KSEED_T, KSEED_T>>>(nreg, nullptr, x.dcol + reg0 * 377, x.dseeds + reg0, (int)x.optLevel);
-  k_handoff<<<(nb + 31) / 32, 32>>>(nb, seg1, z.S, x.dend, x.drep, x.dstart + base, x.dinitrep, seg0);
+  k_handoff<<<(nb + 31) / 32, 32>>>(nb, seg1, z.S, x.dnh + fi, x.dend, x.drep, x.dstart + base, x.dinitrep, seg0);
   a.start = x.dstart + base; a.initrep = x.dinitrep;
   a.collect = nullptr; a.seqs = x.dseqs + base * z.maxPer; a.counts = x.dcounts + base;
   a.endOut = nullptr; a.sufficient = x.sufficient;
@@ -2317,12 +2356,12 @@ static void parse_regions(gzlv_ctx & x, u32 nb, u32 fi, u32 first, u32 end)
 // in either buffer: the alternate position buffer then holds the inverse.
 // Each sort runs once per frame, never once per tile.
 struct Order { const u32 *pos, *rank; };
-static Order tile_order(gzlv_ctx & x, const u64 *w, u32 n, int k, u32 *a, u32 *b)
+static Order tile_order(gzlv_ctx & x, const u64 *w, u32 n, u32 h, int k, u32 *a, u32 *b)
 {
   using namespace gzo;
   const u32 G = (n + 255) / 256;
   u32 *keys = (u32 *)x.dlist;
-  cub::DoubleBuffer<u32> key(keys, keys + x.z.fpos), pos(a, b);
+  cub::DoubleBuffer<u32> key(keys, keys + x.z.spos), pos(a, b);
   k_keys<<<G, 256>>>(w, n, k, key.Current(), pos.Current());
   size_t bytes = x.z.sortBytes;
   // CUB's device query can read the last-error slot. Keep the launch status
@@ -2334,7 +2373,7 @@ static Order tile_order(gzlv_ctx & x, const u64 *w, u32 n, int k, u32 *a, u32 *b
     // before the k=8 sort reuses both position buffers.
     u64 *pfx = (u64 *)x.dlist;
     k_gather<<<G, 256>>>(w, n, pos.Current(), pfx);
-    k_hc3<<<G, 256>>>(w, n, x.window, x.lencap, pos.Current(), pfx, nullptr, nullptr, x.dh3);
+    k_hc3<<<G, 256>>>(w, n, x.window, x.lencap, pos.Current(), pfx, nullptr, nullptr, x.dh3, h);
     return {};
   }
   k_ranks<<<G, 256>>>(n, key.Current(), pos.Current(), pos.Alternate());
@@ -2348,25 +2387,39 @@ static void parse_tiled(gzlv_ctx & x, u32 nb)
   // Short frames and unused slots still participate in the batch-wide pack.
   CK(cudaMemsetAsync(x.dcounts, 0, ((size_t)nb * z.segMax + 1) * 4, cudaStreamPerThread));
   for (u32 fi = 0; fi < nb; ++fi) {
-    const u32 n = x.hnf[fi];
+    const u32 n = x.hnf[fi], h = x.hnh[fi];
     if (!n) continue;
-    const u64 *w = x.dsrc + fi * (z.fstride / 8);
-    if (x.minMatch == 3) tile_order(x, w, n, 3, x.dpos, x.dkey);
-    const Order o8 = tile_order(x, w, n, 8, x.dpos, x.dkey);
-    const Order o4 = tile_order(x, w, n, 4, x.dpos2, x.dkey2);
+    const u64 *w = x.dsrc + x.hat[fi];
+    if (x.minMatch == 3) tile_order(x, w, n, h, 3, x.dpos, x.dkey);
+    const Order o8 = tile_order(x, w, n, h, 8, x.dpos, x.dkey);
+    const Order o4 = tile_order(x, w, n, h, 4, x.dpos2, x.dkey2);
     CK(cudaMemsetAsync(x.dhist, 0, (size_t)z.nreg * 256 * 4, cudaStreamPerThread));
-    k_hist_reg<<<dim3(8, z.nreg), 256>>>((const u8 *)w, n, z.R, x.dhist);
-    for (u32 first = 0; first < n; first += z.tile) {
-      const u32 count = std::min(z.tile, n - first), G = (count + 255) / 256;
+    k_hist_reg<<<dim3(8, z.nreg), 256>>>((const u8 *)w + h, n - h, z.R, x.dhist);
+    for (u32 first = 0; first < n - h; first += z.tile) {
+      const u32 count = std::min(z.tile, n - h - first), G = (count + 255) / 256;
       // The plain k=8 walk examines the same neighbours as bm=11 without its
       // fingerprint rejection. Both walks keep the full frame's source limit.
       k_walk<FMAX, false, false, false, true><<<G, 256>>>(w, n, 8, x.c.D8, x.window, 0xffffffffu, x.lencap,
-          nullptr, o8.pos, nullptr, x.dlist, x.dcnt, 0xffffffffu, nullptr, nullptr, o8.rank, first, count);
+          nullptr, o8.pos, nullptr, x.dlist, x.dcnt, 0xffffffffu, nullptr, nullptr, o8.rank, h + first, count);
       k_walk<FMAX, false, false, true, true><<<G, 256>>>(w, n, 4, x.c.D4, x.window, 0xffffffffu, x.lencap,
-          nullptr, o4.pos, nullptr, x.dlist, x.dcnt, 0xffffffffu, nullptr, nullptr, o4.rank, first, count);
+          nullptr, o4.pos, nullptr, x.dlist, x.dcnt, 0xffffffffu, nullptr, nullptr, o4.rank, h + first, count);
       parse_regions(x, 1, fi, first, first + count);
     }
   }
+}
+
+// A group of frames searched at once, in the first one's view: the sorts take all n
+// positions, from its history's start, and the lists get the rows from h on.
+struct Search { const u64 * w; u32 first, end, n, h, piece; };
+static Search search_of(const gzlv_ctx & x, size_t gi)
+{
+  Search q{};
+  q.first = x.groups[gi]; q.end = x.groups[gi + 1];
+  q.w = x.dsrc + x.hat[q.first];
+  q.h = x.hnh[q.first];
+  q.piece = x.hlen[q.first];
+  for (u32 f = q.first; f < q.end; ++f) q.n = std::max(q.n, x.hnf[f]);
+  return q;
 }
 
 // The optimal family's batch, E9's slot_gpu with gzstd's shapes: frames of their own lengths.
@@ -2377,12 +2430,13 @@ static void parse_opt(gzlv_ctx & x, u32 nb)
   const Sizes & z = x.z;
   const u32 nreg = z.nreg;
   CK(cudaMemsetAsync(x.dhist, 0, (size_t)nb * nreg * 256 * 4, cudaStreamPerThread));
-  for (u32 fi = 0; fi < nb; ++fi) {
-    const u32 n = x.hnf[fi], G = (n + 255) / 256;
+  for (size_t gi = 0; gi + 1 < x.groups.size(); ++gi) {
+    const Search q = search_of(x, gi);
+    const u32 fi = q.first, n = q.n, h = q.h, G = (n + 255) / 256;
     if (n == 0) continue;   // a frame the CPU writes: its segments return empty
-    const u64 * w = x.dsrc + fi * (z.fstride / 8);
-    Match *list = x.dlist + (size_t)fi * z.fpos * FMAX;
-    u8 *cnt = x.dcnt + (size_t)fi * z.fpos;
+    const u64 * w = q.w;
+    Match *list = x.dlist + x.hrow[fi] * FMAX;
+    u8 *cnt = x.dcnt + x.hrow[fi];
     k_keys<<<G, 256>>>(w, n, 8, x.dkey, x.dpos);
     CK(cudaGetLastError());
     CK(cub::DeviceRadixSort::SortPairs(x.dtemp, x.z.sortBytes, x.dkey, x.dkey2, x.dpos, x.dpos2, (int)n));
@@ -2394,22 +2448,24 @@ static void parse_opt(gzlv_ctx & x, u32 nb)
     size_t st = z.scanTBytes;
     CK(cudaGetLastError());
     CK(cub::DeviceScan::InclusiveScan(x.dscant, st, x.dkey, x.dpos, MaxU32(), (int)n));
-    launch_bm8(c, w, n, x.window, x.lencap, 0xffffffffu, x.dkey2, x.dpos2, x.dpfx, list, cnt, x.dfp, x.dpos);
+    launch_bm8(c, w, n, x.window, x.lencap, 0xffffffffu, x.dkey2, x.dpos2, x.dpfx, list, cnt, x.dfp, x.dpos, h, q.piece);
     k_keys<<<G, 256>>>(w, n, 4, x.dkey, x.dpos);
     size_t sb = z.sortBytes;
     CK(cudaGetLastError());
     CK(cub::DeviceRadixSort::SortPairs(x.dtemp, sb, x.dkey, x.dkey2, x.dpos, x.dpos2, (int)n));
     k_gather<<<G, 256>>>(w, n, x.dpos2, x.dpfx);
-    launch_fused4(c, w, n, x.window, x.lencap, 0xffffffffu, x.dkey2, x.dpos2, x.dpfx, list, cnt);
+    launch_fused4(c, w, n, x.window, x.lencap, 0xffffffffu, x.dkey2, x.dpos2, x.dpfx, list, cnt, h, q.piece);
     if (x.minMatch == 3) {   // h3=3: the 24-bit sort
       k_keys<<<G, 256>>>(w, n, 3, x.dkey, x.dpos);
       size_t tmp = z.sortBytes;
       CK(cudaGetLastError());
       CK(cub::DeviceRadixSort::SortPairs(x.dtemp, tmp, x.dkey, x.dkey2, x.dpos, x.dpos2, (int)n, 0, 24));
       k_gather<<<G, 256>>>(w, n, x.dpos2, x.dpfx);
-      k_hc3<<<G, 256>>>(w, n, x.window, x.lencap, x.dpos2, x.dpfx, nullptr, nullptr, x.dh3 + (size_t)fi * z.fpos);
+      k_hc3<<<G, 256>>>(w, n, x.window, x.lencap, x.dpos2, x.dpfx, nullptr, nullptr, x.dh3 + x.hrow[fi], h);
     }
-    k_hist_reg<<<dim3(8, nreg), 256>>>((const u8 *)w, n, z.R, x.dhist + (size_t)fi * nreg * 256);
+    for (u32 f = fi; f < q.end; ++f)
+      if (x.hnf[f])
+        k_hist_reg<<<dim3(8, nreg), 256>>>((const u8 *)w + x.hnh[f], x.hnf[f] - x.hnh[f], z.R, x.dhist + (size_t)f * nreg * 256);
   }
   CK(cudaMemsetAsync(x.dcounts + (size_t)nb * z.segMax, 0, 4, cudaStreamPerThread));
   parse_regions(x, nb, 0, 0, (u32)z.fpos);
@@ -2418,19 +2474,20 @@ static void parse_opt(gzlv_ctx & x, u32 nb)
 static void parse_lazy(gzlv_ctx & x, u32 nb)
 {
   const Sizes & z = x.z;
-  for (u32 fi = 0; fi < nb; ++fi) {
-    const u32 n = x.hnf[fi], G = (n + 255) / 256;
+  for (size_t gi = 0; gi + 1 < x.groups.size(); ++gi) {
+    const Search q = search_of(x, gi);
+    const u32 n = q.n, h = q.h, G = (n + 255) / 256;
     if (n == 0) continue;
-    const u64 * w = x.dsrc + fi * (z.fstride / 8);
+    const u64 * w = q.w;
     gzl::k_keys<<<G, 256>>>(w, n, x.p.mml, x.dkey, x.dpos);
     size_t sb = z.sortBytes;
     CK(cudaGetLastError());
     CK(cub::DeviceRadixSort::SortPairs(x.dtemp, sb, x.dkey, x.dkey2, x.dpos, x.dpos2, (int)n));
     gzl::k_gather<<<G, 256>>>(w, n, x.dpos2, x.dpfx);
-    gzl::k_cand4<<<G, 256>>>(w, n, x.p.mml, x.p.D, x.window, x.dpos2, x.dpfx, x.dcand + (size_t)fi * z.fpos);
+    gzl::k_cand4<<<G, 256>>>(w, n, x.p.mml, x.p.D, x.window, x.dpos2, x.dpfx, x.dcand + x.hrow[q.first], h, q.piece);
   }
   const u32 nseg = nb * z.segMax;
-  gzl::k_parse<<<(nseg + 127) / 128, 128>>>(x.dsrc, z.fstride / 8, x.dcand, z.fpos, x.dnf, nb, z.segMax, z.S,
+  gzl::k_parse<<<(nseg + 127) / 128, 128>>>(x.dsrc, x.dat, x.dcand, x.drow, x.dnf, x.dnh, nb, z.segMax, z.S,
                                             x.p.halo, x.p.lazy, x.window, z.maxPer, x.dseqs, x.dcounts);
   CK(cudaMemsetAsync(x.dcounts + nseg, 0, 4, cudaStreamPerThread));
   CK(cudaGetLastError());
@@ -2875,13 +2932,14 @@ extern "C" size_t gzlv_frame_bound(size_t bytes) { return ZSTD_compressBound(byt
 
 extern "C" size_t gzlv_device_bytes(int level, size_t batch, size_t max_chunk)
 {
-  return gzlv_device_bytes_tiled(level, batch, max_chunk, 0);
+  return gzlv_device_bytes_tiled(level, batch, max_chunk, 0, 0, 0);
 }
 
-extern "C" size_t gzlv_device_bytes_tiled(int level, size_t batch, size_t max_chunk, size_t tile_bytes)
+extern "C" size_t gzlv_device_bytes_tiled(int level, size_t batch, size_t max_chunk, size_t tile_bytes,
+                                          size_t history, size_t window)
 {
   Plan p; Sizes z;
-  if (!plan_for(level, max_chunk, p) || !size_for(p, batch, max_chunk, z, tile_bytes)) return 0;
+  if (!plan_for(level, max_chunk, p) || !size_for(p, batch, max_chunk, z, tile_bytes, history, window)) return 0;
   try { cub_sizes(p, z); } catch (const GzlvError &) { (void)cudaGetLastError(); return 0; }
   return z.device + z.sortBytes + z.scanBytes + z.scanTBytes + 4096;
 }
@@ -2895,14 +2953,16 @@ extern "C" size_t gzlv_host_bytes(int level, size_t batch, size_t max_chunk)
 
 extern "C" gzlv_ctx * gzlv_create(int level, size_t batch, size_t max_chunk, int * err)
 {
-  return gzlv_create_tiled(level, batch, max_chunk, 0, err);
+  return gzlv_create_tiled(level, batch, max_chunk, 0, 0, 0, err);
 }
 
-extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chunk, size_t tile_bytes, int * err)
+extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chunk, size_t tile_bytes,
+                                         size_t history, size_t window, int * err)
 {
   if (err) *err = 0;
   Plan p; Sizes z;
-  if (!plan_for(level, max_chunk, p) || !size_for(p, batch, max_chunk, z, tile_bytes)) {
+  if (!plan_for(level, max_chunk, p) || !size_for(p, batch, max_chunk, z, tile_bytes, history, window)
+      || (history && (window < 1024 || window > ((size_t)128 << 20) || (window & (window - 1))))) {
     if (err) *err = (int)cudaErrorInvalidValue;
     return nullptr;
   }
@@ -2910,10 +2970,10 @@ extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chun
   if (!x) { if (err) *err = (int)cudaErrorMemoryAllocation; return nullptr; }
   try {
     CK(cudaGetDevice(&x->dev));
-    x->level = level; x->p = p; x->batch = batch;
+    x->level = level; x->p = p; x->batch = batch; x->hist = history;
     cub_sizes(p, z);
     x->z = z;
-    const size_t F = z.fpos, B = batch;
+    const size_t F = z.fpos, A = z.spos, B = batch;
     x->splitLevel = split_level_for((int)p.cp.strategy);
     if (p.fam == FAM_LAZY) {
       // the window is the frame (a ratio at or above the CPU's level window; frames decode whole)
@@ -2932,11 +2992,20 @@ extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chun
       x->optLevel = p.cp.strategy >= ZSTD_btultra ? 2 : 0;
       x->lencap = (u32)c.cap < z.S + (u32)c.H ? (u32)c.cap : z.S + (u32)c.H;
     }
-    dmalloc(*x, x->dsrc, B * z.fstride);
-    dmalloc(*x, x->dnf, B * 4);
-    dmalloc(*x, x->dkey, 4 * F * 4);   // one block of four: gzlv_encode_async's bytes go there
-    x->dpos = x->dkey + F; x->dkey2 = x->dpos + F; x->dpos2 = x->dkey2 + F;
-    if (!z.tile) dmalloc(*x, x->dpfx, F * 8);
+    if (history) {
+      // The one frame's window: every frame's header says it, and no offset passes it.  Just
+      // short of 16 MiB where that is the window: an offset, and it plus 3, then fit the 24
+      // bits a lazy candidate and the optimal parser's small node (launch_dp) have for them.
+      constexpr size_t Small = ((size_t)1 << 24) - 4;
+      x->wlog = ceil_log2(window);
+      x->window = (u32)(p.fam == FAM_LAZY || window <= Small + 4 ? std::min(window, Small) : window);
+    }
+    dmalloc(*x, x->dsrc, history + B * z.fstride);
+    dmalloc(*x, x->dat, B * VIEW);
+    x->drow = x->dat + B; x->dnf = (u32 *)(x->drow + B); x->dnh = x->dnf + B;
+    dmalloc(*x, x->dkey, 4 * A * 4);   // one block of four: gzlv_encode_async's bytes go there
+    x->dpos = x->dkey + A; x->dkey2 = x->dpos + A; x->dpos2 = x->dkey2 + A;
+    if (!z.tile) dmalloc(*x, x->dpfx, A * 8);
     dmalloc(*x, x->dtemp, z.sortBytes);
     if (p.fam == FAM_LAZY) {
       dmalloc(*x, x->dcand, B * F * 4);
@@ -2953,7 +3022,7 @@ extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chun
       dmalloc(*x, x->dp1map, map.size() * 4);
       CK(cudaMemcpy(x->dp1map, map.data(), map.size() * 4, cudaMemcpyHostToDevice));
       if (!z.tile) {
-        dmalloc(*x, x->dfp, F * 4);   // launch_bm8 instantiates Partial=true
+        dmalloc(*x, x->dfp, A * 4);   // launch_bm8 instantiates Partial=true
         dmalloc(*x, x->dscant, z.scanTBytes);
       }
     }
@@ -2966,11 +3035,14 @@ extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chun
     // hsrc and hseqs: at the first fetch that needs them (most batches need no fetch)
     hmalloc(*x, x->hoffs, ((size_t)z.nsegMax + 1) * 4);
     hmalloc(*x, x->hstart, (size_t)z.nsegMax * 4);
-    hmalloc(*x, x->hnf, B * 4);
+    hmalloc(*x, x->hat, B * VIEW);
+    x->hrow = x->hat + B; x->hnf = (u32 *)(x->hrow + B); x->hnh = x->hnf + B;
     CK(cudaEventCreateWithFlags(&x->evIn, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&x->evOut, cudaEventDisableTiming));
     x->bad.assign(B, 0);
     x->hlen.assign(B, 0);
+    x->hpos.assign(B, 0);
+    x->groups.reserve(B + 1);
     return x;
   } catch (const GzlvError & e) {
     if (err) *err = (int)e.e;
@@ -2989,6 +3061,13 @@ extern "C" void gzlv_destroy(gzlv_ctx * ctx) { release(ctx); }
 extern "C" int gzlv_parse_async(gzlv_ctx * x, const void * d_in_base, size_t in_stride,
                                 const size_t * h_sizes, size_t nb, cudaStream_t stream)
 {
+  return gzlv_parse_after_async(x, d_in_base, in_stride, h_sizes, nb, nullptr, 0, stream);
+}
+extern "C" int gzlv_parse_after_async(gzlv_ctx * x, const void * d_in_base, size_t in_stride,
+                                      const size_t * h_sizes, size_t nb,
+                                      const void * d_before, size_t before, cudaStream_t stream)
+{
+  if (before && (!d_before || before % 8)) return (int)cudaErrorInvalidValue;
   if (!x || !d_in_base || !h_sizes || nb == 0 || nb > x->z.B) return (int)cudaErrorInvalidValue;
   bool on_parse_stream = false;
   // EVERY ERROR READ FROM HERE IS THIS PARSE'S.  The thread's last error still holds
@@ -2999,24 +3078,50 @@ extern "C" int gzlv_parse_async(gzlv_ctx * x, const void * d_in_base, size_t in_
   try {
     CK(cudaSetDevice(x->dev));
     const Sizes & z = x->z;
+    if (before > x->hist) return (int)cudaErrorInvalidValue;
+    x->groups.clear();
+    size_t pos = before;           // the next piece's first byte in dsrc, with history
     for (size_t i = 0; i < nb; ++i) {
       if (h_sizes[i] > z.maxChunk) return (int)cudaErrorInvalidValue;
       x->hlen[i] = (u32)h_sizes[i];
-      x->hnf[i] = h_sizes[i] < MIN_GPU_FRAME ? 0 : (u32)h_sizes[i];   // the card skips what the CPU writes
+      const bool cpu = h_sizes[i] < MIN_GPU_FRAME;           // the card skips what the CPU writes
+      if (!x->hist) {
+        x->groups.push_back((u32)i);
+        x->hpos[i] = i * z.fstride;
+        x->hat[i] = x->hpos[i] / 8; x->hrow[i] = i * z.fpos;
+        x->hnh[i] = 0; x->hnf[i] = cpu ? 0 : (u32)h_sizes[i];
+        continue;
+      }
+      // A piece joins the group before it where that has room, and all before it are as long
+      // as the group's first (Search::piece).
+      const u32 g = x->groups.empty() ? 0 : x->groups.back();
+      const bool joins = i && !cpu && i - g < z.group && x->hnf[i - 1] && x->hlen[i - 1] == x->hlen[g];
+      if (!joins) x->groups.push_back((u32)i);
+      x->hpos[i] = pos;
+      const size_t start = joins ? x->hat[g] * 8 : (pos - std::min(x->hist, pos) + 7) & ~(size_t)7;
+      x->hat[i] = start / 8;
+      x->hrow[i] = joins ? x->hrow[g] + (pos - x->hpos[g]) : i * z.fpos;
+      x->hnh[i] = cpu ? 0 : (u32)(pos - start);
+      x->hnf[i] = cpu ? 0 : (u32)(pos - start + h_sizes[i]);
+      pos += h_sizes[i];
     }
+    x->groups.push_back((u32)nb);
     x->nb = (u32)nb; x->fetched = false;
     std::fill(x->bad.begin(), x->bad.end(), (u8)0);
     // after the caller's upload; on this thread's stream from here
     CK(cudaEventRecord(x->evIn, stream));
     CK(cudaStreamWaitEvent(cudaStreamPerThread, x->evIn, 0));
     on_parse_stream = true;
-    CK(cudaMemcpyAsync(x->dnf, x->hnf, nb * 4, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    CK(cudaMemcpyAsync(x->dat, x->hat, x->batch * VIEW, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    u8 * const d = (u8 *)x->dsrc;
+    if (before) CK(cudaMemcpyAsync(d, d_before, before, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
     for (size_t i = 0; i < nb; ++i) {
-      u8 * d = (u8 *)x->dsrc + i * z.fstride;
+      const size_t end = x->hpos[i] + h_sizes[i];
       if (h_sizes[i])
-        CK(cudaMemcpyAsync(d, (const u8 *)d_in_base + i * in_stride, h_sizes[i], cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        CK(cudaMemcpyAsync(d + x->hpos[i], (const u8 *)d_in_base + i * in_stride, h_sizes[i], cudaMemcpyDeviceToDevice, cudaStreamPerThread));
       // zero the tail and PAD: the walks read a word past what they compare
-      CK(cudaMemsetAsync(d + h_sizes[i], 0, z.fstride - h_sizes[i], cudaStreamPerThread));
+      if (!x->hist) CK(cudaMemsetAsync(d + end, 0, (i + 1) * z.fstride - end, cudaStreamPerThread));
+      else if (i + 1 == nb) CK(cudaMemsetAsync(d + end, 0, PAD, cudaStreamPerThread));
     }
     if (z.tile) parse_tiled(*x, (u32)nb);
     else if (x->p.fam == FAM_OPT) parse_opt(*x, (u32)nb);
@@ -3025,7 +3130,7 @@ extern "C" int gzlv_parse_async(gzlv_ctx * x, const void * d_in_base, size_t in_
     size_t sb = z.scanBytes;
     CK(cub::DeviceScan::ExclusiveSum(x->dscan, sb, x->dcounts, x->doffs, (int)(nseg + 1)));
     k_pack<<<nseg, 64>>>(nseg, z.maxPer, x->dseqs, x->dcounts, x->doffs, (size_t)z.nsegMax * z.maxPer, x->dpack);
-    k_record_runs<<<nseg, 32>>>(x->dsrc, z.fstride / 8, x->dnf, z.segMax, z.S, x->window,
+    k_record_runs<<<nseg, 32>>>(x->dsrc, x->dat, x->dnf, x->dnh, z.segMax, z.S, x->window,
                                 (RecordRun *)(x->doffs + nseg + 1), x->dseqs, x->dcounts, z.maxPer);
     CK(cudaGetLastError());
     CK(cudaEventRecord(x->evOut, cudaStreamPerThread));
@@ -3054,7 +3159,7 @@ static gzle::Args writer_args(const gzlv_ctx & x)
   const Sizes & z = x.z;
   const bool opt = x.p.fam == FAM_OPT;
   gzle::Args a{};
-  a.src = x.dsrc; a.fwords = z.fstride / 8; a.nf = x.dnf; a.nframes = x.nb;
+  a.src = x.dsrc; a.word = x.dat; a.nf = x.dnf; a.nh = x.dnh; a.nframes = x.nb;
   a.counts = x.dcounts; a.offs = x.doffs; a.starts = opt ? x.dstart : nullptr;
   a.runs = x.doffs + (size_t)x.nb * z.segMax + 1;
   a.hits = x.dseqs;
@@ -3157,7 +3262,11 @@ static int fetch(gzlv_ctx * x, cudaStream_t stream, const void * h_src, size_t h
     if (h_src) {
       x->src = (const u8 *)h_src; x->srcStride = h_stride;
     } else {
-      CK(cudaMemcpy2DAsync(x->hsrc, z.maxChunk, x->dsrc, z.fstride, z.maxChunk, x->nb, cudaMemcpyDeviceToHost, stream));
+      if (!x->hist)
+        CK(cudaMemcpy2DAsync(x->hsrc, z.maxChunk, x->dsrc, z.fstride, z.maxChunk, x->nb, cudaMemcpyDeviceToHost, stream));
+      else for (u32 i = 0; i < x->nb; ++i)
+        CK(cudaMemcpyAsync(x->hsrc + i * z.maxChunk, (const u8 *)x->dsrc + x->hpos[i], x->hlen[i],
+                           cudaMemcpyDeviceToHost, stream));
       x->src = x->hsrc; x->srcStride = z.maxChunk;
     }
     CK(cudaStreamSynchronize(stream));
@@ -3215,7 +3324,8 @@ extern "C" size_t gzlv_write_frame(gzlv_ctx * x, size_t i, void * dst, size_t ca
   const u8 * src = x->src + i * x->srcStride;
   size_t r = 0;
   int path = 0;
-  if (n < MIN_GPU_FRAME || x->bad[i]) {
+  // (A frame parsed behind history: libzstd would need that history too.)
+  if (n < MIN_GPU_FRAME || x->bad[i] || x->hnh[i]) {
     path = 1;
     r = cpu_frame(cc, x->level, src, n, dst, cap);
   } else {

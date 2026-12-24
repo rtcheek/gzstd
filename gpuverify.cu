@@ -564,7 +564,7 @@ struct GzxSegment { unsigned long long begin, end; };   // gzstd.cpp's twin
 
 __global__ void gzx_segment_kernel(unsigned char * const * __restrict__ ptrs,
                                    const size_t * __restrict__ sizes, int n,
-                                   unsigned long long window, GzxSegment * out)
+                                   unsigned long long window, int refers, GzxSegment * out)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
@@ -582,12 +582,13 @@ __global__ void gzx_segment_kernel(unsigned char * const * __restrict__ ptrs,
       for (unsigned k = 0; k < bytes; ++k) content |= (unsigned long long)p[at + k] << (8 * k);
       if (code == 1) content += 256;
     }
-    // No offset reaches past the frame's window, nor past its own content.
+    // No offset reaches past the frame's window -- nor past its own content, unless it
+    // copies from what comes before it (`refers`).
     unsigned long long reach = content;
     if (!single) {
       const unsigned long long base = 1ULL << (10 + (p[5] >> 3));
       const unsigned long long win  = base + (base >> 3) * (p[5] & 7u);
-      if (win < reach) reach = win;
+      if (refers || win < reach) reach = win;
     }
     if (reach <= window) {
       p[w.last] &= (unsigned char)~1u;
@@ -600,11 +601,11 @@ __global__ void gzx_segment_kernel(unsigned char * const * __restrict__ ptrs,
 
 // `out` is page-locked host memory; read it once `stream` has finished.
 extern "C" void gzx_launch_segment(void * const * d_ptrs, const size_t * d_sizes, int n,
-                                   unsigned long long window, void * out, cudaStream_t stream)
+                                   unsigned long long window, int refers, void * out, cudaStream_t stream)
 {
   if (n <= 0) return;
   const int threads = 64;
   const int blocks  = (n + threads - 1) / threads;
   gzx_segment_kernel<<<blocks, threads, 0, stream>>>(
-      (unsigned char * const *)d_ptrs, d_sizes, n, window, (GzxSegment *)out);
+      (unsigned char * const *)d_ptrs, d_sizes, n, window, refers, (GzxSegment *)out);
 }
