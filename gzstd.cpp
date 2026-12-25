@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.16";
+static constexpr const char * GZSTD_VERSION = "0.19.17";
 //
 // Architecture overview:
 //
@@ -3357,6 +3357,7 @@ struct Options {
   bool tar_files_from = false;           // --files-from FILE was given (creation-only validation)
   bool tar_remove_sources = false;       // --tar --rm / --remove-files: delete the archived sources afterwards
   bool tar_numeric_owner = false;        // --numeric-owner: omit uname/gname lookup
+  int  tar_same_perms = 0;               // -p/--same-permissions: 1; --no-same-permissions: -1
   bool tar_one_file_system = false;      // --one-file-system: don't cross mount points
   bool tar_xattrs = false;               // --xattrs: store/restore extended attributes (SCHILY.xattr.*)
   bool tar_acls = false;                 // --acls: store/restore POSIX ACLs (SCHILY.acl.*); needs both on create AND extract
@@ -4845,6 +4846,8 @@ static void print_help()
 "  -P, --absolute-names  keep leading '/' on stored member names (create)\n"
 "  --numeric-owner     numeric uid/gid only: no name lookup on create, no\n"
 "                      name-first chown on root extract (like GNU tar)\n"
+"  -p, --same-permissions  extract modes exactly, setuid too; root's default.\n"
+"                      Others get them less the umask (like GNU tar)\n"
 "  --one-file-system   do not descend into other mounted filesystems\n"
 "  --xattrs            store/restore extended attributes (give on both\n"
 "                      create and extract)\n"
@@ -5123,6 +5126,10 @@ static void print_help_long()
 "  -o, --output FILE\n"
 "     Explicit output path.  Overrides the default (input + .zst on\n"
 "     compress, input with .zst stripped on decompress).\n"
+"     Named or not, a new output takes its input's permissions and\n"
+"     modification time, and its group and owner where that is allowed,\n"
+"     as with gzip and zstd (v0.19.17; it was 0666 less the umask, dated\n"
+"     now).  Input from stdin, and --tar's archive, have none to give.\n"
 "\n"
 "  -f\n"
 "     Force overwrite.  Writes to a uniquely-named `<output>.gzstd.*.tmp`\n"
@@ -5723,6 +5730,17 @@ static void print_help_long()
 "     the fallback for names with no local account.  Non-root extraction\n"
 "     never chowns, so the flag changes nothing there.\n"
 "\n"
+"  -p, --same-permissions, --preserve-permissions; --no-same-permissions\n"
+"     What -d --tar makes of the stored modes, as in GNU tar.  Root gets\n"
+"     them exactly; anyone else gets them less the umask and without the\n"
+"     setuid, setgid and sticky bits, unless -p asks for them exactly.\n"
+"     --no-same-permissions gives root the second rule.  Where the\n"
+"     destination has a default ACL, that applies and not the umask.  A ./\n"
+"     entry sets the destination's own mode and time.  With --acls the\n"
+"     umask is not applied, as in GNU tar.  (Until v0.19.17\n"
+"     everyone got them exactly.)  No effect on create, which always\n"
+"     stores them all.\n"
+"\n"
 "  --one-file-system\n"
 "     Stay on each source's filesystem: a directory on a different mount\n"
 "     is recorded as an empty stub (so the mount point exists on restore)\n"
@@ -5837,7 +5855,7 @@ static void print_help_long()
 "     given.  Until v0.18.66 --gpu-only and --cpu-share decoded here on\n"
 "     the CPUs without a word.\n"
 "     Restores regular files, directories, symlinks, hardlinks, FIFOs and\n"
-"     device nodes with permissions and modification time; owners are\n"
+"     device nodes with permissions (see -p) and modification time; owners are\n"
 "     restored only when running as root — by NAME first, like GNU tar\n"
 "     (see --numeric-owner).  Reads any standard tar inside zstd (GNU,\n"
 "     ustar, or pax), not just gzstd's own.\n"
@@ -5849,8 +5867,9 @@ static void print_help_long()
 "     (members extract relative to -C DIR).  Existing files are overwritten.\n"
 "     MEMBER names after the archive select what to extract, exactly like\n"
 "     tar's name arguments: each names an entry as stored (see -l --tar),\n"
-"     a directory selects its whole subtree, and a name that matches\n"
-"     nothing is reported (\"Not found in archive\") with a non-zero exit.\n"
+"     a directory selects its whole subtree, `.` selects everything, and a\n"
+"     name that matches nothing is reported (\"Not found in archive\") with\n"
+"     a non-zero exit.\n"
 "     When the archive carries a member index (gzstd-created, see\n"
 "     --[no-]index), a selection extracts by SEEK: gzstd reads and\n"
 "     decompresses only the frames the selected entries touch, so pulling\n"
@@ -6949,7 +6968,8 @@ static void print_help_long()
 "                  1.6.0 does (v0.18.72; the later one used to be skipped,\n"
 "                  or with -f the last one won).\n"
 "     --output-dir-mirror DIR writes each output under DIR at its input's\n"
-"                  own path, creating directories; a path with \"..\" is\n"
+"                  own path, creating directories with the modes of the\n"
+"                  input's own (and rwx for you); a path with \"..\" is\n"
 "                  refused, an absolute one is mirrored in full.  Mirror\n"
 "                  wins over flat; -c and -o win over both.\n"
 "     --exclude-compressed  skips files whose name ends in one of zstd's\n"
@@ -7005,12 +7025,9 @@ static void print_help_long()
 "                  written at exit 0.  What it buys is the hashing: MEASURED,\n"
 "                  a --gpu-only decode of 4 GiB on an H100 took 2.2 s\n"
 "                  instead of 3.3; CPU and hybrid decodes barely change.\n"
-"     compress:    frames compressed on the CPU carry no checksum;\n"
-"                  --sliding-window --no-check is byte-identical to zstd.\n"
-"                  PARTIAL: a frame compressed on a GPU keeps the checksum\n"
-"                  gzstd adds to the GPU encoder's output (4 bytes a frame,\n"
-"                  hashed on otherwise idle cores).  Use --cpu-only for none\n"
-"                  at all.\n"
+"     compress:    frames carry no checksum, on the CPUs or the GPUs;\n"
+"                  --cpu-only --sliding-window --no-check is byte-identical\n"
+"                  to zstd.\n"
 "     --verify cannot be combined with it: the round trip is judged by\n"
 "     the checksums it leaves out.\n"
 "\n"
@@ -14868,7 +14885,8 @@ static bool gz_enxio_new_fifo(int dir_fd, const char * name)
 static FILE * open_output_verified(const std::string & path, FILE * in_file,
                                    const OutputDir & od, bool must_create,
                                    const std::vector<std::pair<dev_t, ino_t>> * forbidden = nullptr,
-                                   const OutputExpect & expect = OutputExpect{})
+                                   const OutputExpect & expect = OutputExpect{},
+                                   mode_t create_mode = 0666)
 {
   const bool protecting_sources = (forbidden && !forbidden->empty());
   const int excl = must_create ? O_EXCL : 0;
@@ -14894,7 +14912,7 @@ static FILE * open_output_verified(const std::string & path, FILE * in_file,
     fd = into ? ::openat(od.fd, od.base.c_str(),
                          O_WRONLY | O_NOFOLLOW | O_CLOEXEC | (nonblock ? O_NONBLOCK : 0))
               : ::openat(od.fd, od.base.c_str(),
-                         O_WRONLY | O_CREAT | O_NOFOLLOW | excl | O_CLOEXEC, 0666);
+                         O_WRONLY | O_CREAT | O_NOFOLLOW | excl | O_CLOEXEC, create_mode);
     const int e = errno;
     if (fd < 0) {
       if (e == EEXIST)
@@ -14919,7 +14937,7 @@ static FILE * open_output_verified(const std::string & path, FILE * in_file,
     if (into) gz_fifo_gate("GZSTD_DEBUG_OUTPUT_OPEN_GATE");   // between that check and the open
 #endif
     fd = into ? ::openat(od.fd, od.base.c_str(), O_WRONLY | O_CLOEXEC | (nonblock ? O_NONBLOCK : 0))
-              : ::openat(od.fd, od.base.c_str(), O_WRONLY | O_CREAT | excl | O_CLOEXEC, 0666);
+              : ::openat(od.fd, od.base.c_str(), O_WRONLY | O_CREAT | excl | O_CLOEXEC, create_mode);
     if (fd < 0) {
       if (errno == EEXIST)
         die_io("output appeared while starting up (use -f to overwrite): " + path);
@@ -15039,7 +15057,8 @@ static FILE * open_output_verified(const std::string & path, FILE * in_file,
 // `tmp_path` remains the full pathname, used only for messages and the
 // cleanup-on-failure registry.
 static FILE * open_output_atomic(const std::string & out, std::string & tmp_path,
-                                 const OutputDir & od, std::string & tmp_base)
+                                 const OutputDir & od, std::string & tmp_base,
+                                 bool keep_private = false)
 {
   // Same directory as the target: rename(2) must stay within one filesystem —
   // and now literally the same DESCRIPTOR, so the temp cannot be created in one
@@ -15069,7 +15088,8 @@ static FILE * open_output_atomic(const std::string & out, std::string & tmp_path
   // so it is never briefly world-readable, but this file gets RENAMED over the
   // output, so shipping 0600 would silently tighten every archive's permissions
   // — a behaviour change, not a fix.  0666 & ~umask reproduces the old result.
-  {
+  // (keep_private: the input's own mode follows at the end, gz_give_input_meta.)
+  if (!keep_private) {
     mode_t um = ::umask(0);
     ::umask(um);
     if (::fchmod(fd, (mode_t)(0666 & ~um)) != 0) { /* non-fatal: keep 0600 */ }
@@ -15097,6 +15117,52 @@ static FILE * open_output_atomic(const std::string & out, std::string & tmp_path
 //
 // So ask the descriptor what it is, rather than inferring it from the error: a
 // regular file must sync, and only a non-regular target is allowed to decline.
+// WHAT AN OUTPUT TAKES FROM ITS INPUT BESIDES THE BYTES (v0.19.17): permissions, group and owner
+// where they can be given, and the modification time, as gzip, xz and zstd do.  Until then every
+// output was 0666 less the umask and dated now, so a private file (0600) came back readable by
+// others, compressed and decompressed.  For one regular input by name; stdin, --tar and an output
+// that is not a new file keep the plain rule.  Best effort, as theirs: a filesystem without modes
+// must not fail a finished output, and one that could not be given them stays 0600.
+#ifndef _WIN32
+// The permissions of an open file, for an output that gets no ACL.  With one, the mode's group
+// bits are the ACL's MASK, not what the group may do: 0600 that also lets one named user read
+// shows 0640, and that mode given to a file without the ACL lets the whole group in (as gzip's,
+// xz's and zstd's outputs do).  So the group gets its own entry, within the mask.
+static mode_t gz_mode_sans_acl(int fd, mode_t mode)
+{
+  unsigned char b[4 + 8 * 512];           // a version, then tag, permissions and id per entry
+  const ssize_t n = ::fgetxattr(fd, "system.posix_acl_access", b, sizeof(b));
+  if (n < 0) return errno == ERANGE ? (mode_t)(mode & ~(mode_t)0070) : mode;
+  for (ssize_t at = 4; at + 8 <= n; at += 8)
+    if ((b[at] | b[at + 1] << 8) == 0x04)   // ACL_GROUP_OBJ, the file's own group
+      return (mode & ~(mode_t)0070) | (mode & (mode_t)((b[at + 2] & 7) << 3));
+  return mode;
+}
+
+static void gz_give_input_meta(int fd, const struct stat & from, const Options & opt)
+{
+  struct stat now {};
+  if (::fstat(fd, &now) != 0) return;
+  mode_t mode = from.st_mode & 0777;      // never set-id: the bytes are not the program's
+  if (now.st_gid != from.st_gid && ::fchown(fd, (uid_t)-1, from.st_gid) != 0) {
+    // Another group now: it, and everyone, get only what both had (xz's rule).
+    const mode_t both = ((mode & 0070) >> 3) & (mode & 0007);
+    mode = (mode & 0700) | (both << 3) | both;
+  }
+  if (::fchmod(fd, mode) != 0)
+    vlog(V_VERBOSE, opt, "[OUTPUT] cannot set permissions on " + opt.output + ": "
+                         + std::strerror(errno) + "\n");
+  struct timespec ts[2] {};
+  ts[0].tv_nsec = UTIME_NOW;
+  ts[1] = from.st_mtim;
+  if (::futimens(fd, ts) != 0)
+    vlog(V_VERBOSE, opt, "[OUTPUT] cannot set the time of " + opt.output + ": "
+                         + std::strerror(errno) + "\n");
+  // Last: without CAP_FOWNER the calls above need the file to be ours.
+  if (now.st_uid != from.st_uid && ::fchown(fd, from.st_uid, (gid_t)-1) != 0) { /* root only */ }
+}
+#endif
+
 static bool fsync_fd_ok(int fd)
 {
 #if defined(_POSIX_VERSION)
@@ -16597,6 +16663,17 @@ static int g_long_wlog = 0;
 // --zstd=... (v0.18.8): the parameters, in Options::zparams order, for the same
 // reason.  Its windowLog beats --long's, as in zstd.
 static int g_zparams[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+// The two for one input alone, put back after it: --max and --long where the CPUs write what
+// the GPUs do not take.  Until v0.19.17 they stayed, and a small file before a large one under
+// --max gave the large one 16 MiB frames for 128 (ultra_window_log reads them): 1% larger.
+struct GzZstdParamScope {
+  const int long_wlog = g_long_wlog;
+  int z[12];
+  GzZstdParamScope() { std::copy(g_zparams, g_zparams + 12, z); }
+  ~GzZstdParamScope() { g_long_wlog = long_wlog; std::copy(z, z + 12, g_zparams); }
+  GzZstdParamScope(const GzZstdParamScope &) = delete;
+  GzZstdParamScope & operator=(const GzZstdParamScope &) = delete;
+};
 static const ZSTD_cParameter g_zparam_ids[12] = {
   ZSTD_c_windowLog, ZSTD_c_chainLog, ZSTD_c_hashLog, ZSTD_c_searchLog,
   ZSTD_c_minMatch, ZSTD_c_targetLength, ZSTD_c_strategy, ZSTD_c_overlapLog,
@@ -17875,8 +17952,8 @@ static std::mutex              & g_gpu_bringup_mx = *new std::mutex;
 static std::condition_variable & g_gpu_bringup_cv = *new std::condition_variable;
 // Called with no other lock held.  The empty critical section fences against a
 // waiter that has evaluated its predicate but not yet parked.
-// Test-only: a GPU stream has registered with this operation's scheduler.  The
-// staged reader's stall hook can wait for it (GZSTD_DEBUG_DSTAGE_STALL_FRAME=N:MS:gpu).
+// Test-only: a GPU stream of this operation is up.  The readers' stall hooks can wait for
+// it (GZSTD_DEBUG_DSTAGE_STALL_FRAME=N:MS:gpu, GZSTD_DEBUG_POOLED_STALL_CHUNK=N:MS:gpu).
 static std::atomic<bool> g_debug_gpu_stream_up{false};
 static inline void gpu_bringup_signal() {
   { std::lock_guard<std::mutex> lk(g_gpu_bringup_mx); }
@@ -19972,6 +20049,7 @@ public:
   void log_summary(const Options & opt, const Meter * meter = nullptr) const {
     if (opt.verbosity < V_VERBOSE) return;
     const uint64_t fr = frames_.load(std::memory_order_relaxed);
+    if (!fr && opt.sliding_window) return;   // StreamVerifier checked the one frame, and said so
     const uint64_t by = bytes_.load(std::memory_order_relaxed);
     const uint64_t st = stall_ns_.load(std::memory_order_relaxed);
     const uint64_t sc = stall_count_.load(std::memory_order_relaxed);
@@ -20250,6 +20328,12 @@ static std::unique_ptr<VerifyPool> build_pass_verify_pool(PassOpt pass)
   // One frame's pieces copy from those before them, and none decodes alone: the frame is
   // decoded as it is written (StreamVerifier), on either engine.
   if (gz_pieces_refer_back(pass_opt)) return nullptr;
+  // So is the CPUs' one frame, at any level: a pool here was a thread with nothing to do.
+#ifdef GZSTD_GPU
+  if (pass_opt.sliding_window && pass_opt.cpu_only) return nullptr;
+#else
+  if (pass_opt.sliding_window) return nullptr;
+#endif
 
   const int cores = (pass_opt.cpu_threads > 0)
       ? pass_opt.cpu_threads
@@ -32722,6 +32806,7 @@ static unsigned gz_sw_fit_workers(const Options & opt, unsigned n, uint64_t tota
 static void compress_cpu_sliding_window(FILE * in, FILE * out, const Options & given, Meter * m)
 {
   // --max where the GPUs do not write it (none usable, a tiny input, a run rebuilt): zstd's.
+  const GzZstdParamScope params_scope;
   Options zstds;
   if (given.max_deep || given.far_wlog) {
     zstds = given;
@@ -33753,15 +33838,26 @@ static bool pooled_read_chunks(size_t host_chunk,
       // GZSTD_DEBUG_POOLED_STALL_CHUNK=N:MS: hold chunk N's reader MS ms after its
       // read -- one slow read while the other readers run ahead.  Test-only; it is
       // what opens the window for the claim-ahead cycles (v0.15.67, v0.17.85).
+      // N:MS:gpu counts the MS from when a GPU stream has registered (a minute at most).
       {
+        static const char * const stall_env = ::getenv("GZSTD_DEBUG_POOLED_STALL_CHUNK");
         static const std::pair<long long, long long> stall = [] {
           long long n = -1, ms = 0;
-          if (const char * e = ::getenv("GZSTD_DEBUG_POOLED_STALL_CHUNK"))
-            if (std::sscanf(e, "%lld:%lld", &n, &ms) != 2) n = -1;
+          if (stall_env && std::sscanf(stall_env, "%lld:%lld", &n, &ms) != 2) n = -1;
           return std::make_pair(n, ms);
         }();
-        if (stall.first >= 0 && idx == (size_t)stall.first)
+        if (stall.first >= 0 && idx == (size_t)stall.first) {
+          if (g_verbosity >= V_VERBOSE)
+            std::fprintf(stderr, "[STALL] pooled reader: chunk %zu held\n", idx);
+#ifdef GZSTD_GPU
+          if (std::strstr(stall_env, ":gpu")) {
+            std::unique_lock<std::mutex> lk(g_gpu_bringup_mx);
+            g_gpu_bringup_cv.wait_for(lk, std::chrono::seconds(60), [] {
+              return g_debug_gpu_stream_up.load(std::memory_order_acquire); });
+          }
+#endif
           std::this_thread::sleep_for(std::chrono::milliseconds(stall.second));
+        }
       }
       // emit takes ownership of `slot` in the pool path (the Task carries it and the
       // worker releases it); the reader must not touch the buffer after this.
@@ -34591,6 +34687,12 @@ struct GzGiveUp {
   int  limit_s = GPU_FRAMELESS_LIMIT_SECS;
   bool before_exit_only = false;  // skip a -d worker that has accounted for its exit
   bool init_only = false;         // only a GPU initialization call
+  // Frames wait for this GPU and nothing else will take them (GPU-only): its
+  // initialization gets the GPU initialization timer's limit, not limit_s.  The timer ends
+  // the run first; the 2 s are for a run whose timer thread did not start.  Until v0.19.17
+  // teardown gave up at 6 s, so an input the queue holds whole failed on a slow start --
+  // two dozen programs starting CUDA at once -- where a larger one waited.
+  std::function<bool()> frames_wait;
 };
 
 // Without blocking: give up on a thread that has sat in one watched call for the
@@ -34605,6 +34707,7 @@ static bool gz_gpu_watch_give_up(GzGpuCallWatch & w, uint64_t t0, int verbosity,
   const char * what = "";
   int dev = -1;
   bool init = false;
+  const bool frames_wait = g.frames_wait && g.frames_wait();   // takes other locks: before w.m
   {
     std::lock_guard<std::mutex> lk(w.m);
     if (w.finished || w.abandoned || !w.since) return false;
@@ -34615,7 +34718,8 @@ static bool gz_gpu_watch_give_up(GzGpuCallWatch & w, uint64_t t0, int verbosity,
     init = gz_gpu_site_is_init(w.site);
     if (g.init_only && !init) return false;
     const uint64_t now = now_ns();
-    if (now - std::max(w.since, t0) <= uint64_t(g.limit_s) * 1000000000ull)
+    const int limit_s = init && frames_wait ? std::max(g.limit_s, gz_gpu_init_timeout_secs() + 2) : g.limit_s;
+    if (now - std::max(w.since, t0) <= uint64_t(limit_s) * 1000000000ull)
       return false;
     w.abandoned = true;
     in_call = now - w.since;
@@ -34673,6 +34777,20 @@ static bool gz_gpu_watch_settle(GzGpuCallWatch & w, uint64_t t0, int verbosity,
     last = now;
     if (gz_gpu_watch_give_up(w, t0, verbosity, g)) return false;
   }
+}
+
+// GzGiveUp::frames_wait at teardown: a GPU-only run's queue holds frames, and no card is up
+// to take them.  `workers`: the workers' watches, or null while the bringup thread fills them.
+static bool gz_gpu_frames_wait(const Options & opt, TaskQueue & queue, const std::vector<GzGpuCallWatchP> * workers)
+{
+  if (!opt.gpu_only || g_gpu_aborted.load(std::memory_order_relaxed) || queue.drained()) return false;
+  if (workers)
+    for (const GzGpuCallWatchP & w : *workers) {
+      if (!w) continue;
+      std::lock_guard<std::mutex> lk(w->m);
+      if (w->streams > 0 && !w->exit_noted && !w->finished && !w->abandoned) return false;
+    }
+  return true;
 }
 
 // THE GPU INITIALIZATION TIMER (v0.18.64; rtcheek: "in --gpu-only mode start a 60
@@ -36234,9 +36352,18 @@ static void put_num(char * f, size_t n, uint64_t val) {
   }
 }
 
+// A time, which can be before 1970: GNU's base-256 is two's complement, with 0xff before a
+// negative number where 0x80 is before a positive one.  Until v0.19.17 -1 was written as
+// 2^64 - 1, which gzstd read back as -1 and GNU tar called out of range (exit 2; Codex).
+static void put_time(char * f, size_t n, int64_t val) {
+  if (val >= 0) { put_num(f, n, (uint64_t)val); return; }
+  uint64_t v = (uint64_t)val;
+  for (size_t i = n; i-- > 0; ) { f[i] = char(v & 0xff); v = (v >> 8) | (uint64_t(0xff) << 56); }
+}
+
 // Emit one 512-byte ustar/OLDGNU header block.
 static void emit_block(char * h, const std::string & name, uint32_t mode,
-                       uint64_t uid, uint64_t gid, uint64_t size, uint64_t mtime,
+                       uint64_t uid, uint64_t gid, uint64_t size, int64_t mtime,
                        char typeflag, const std::string & link,
                        const std::string & uname, const std::string & gname,
                        uint64_t devmajor, uint64_t devminor, bool posix_magic = false) {
@@ -36246,7 +36373,7 @@ static void emit_block(char * h, const std::string & name, uint32_t mode,
   put_num(h + 108, 8,  uid);
   put_num(h + 116, 8,  gid);
   put_num(h + 124, 12, size);
-  put_num(h + 136, 12, mtime);
+  put_time(h + 136, 12, mtime);
   h[156] = typeflag;
   if (!link.empty()) std::memcpy(h + 157, link.data(), std::min<size_t>(link.size(), 100));
   // Magic+version.  OLDGNU "ustar  \0" by default; POSIX "ustar\0" + "00" for
@@ -36443,7 +36570,7 @@ static size_t emit_header(const TarEntry & e, const TarLayout & lay, char * out)
   if (e.link.size() > 100) off += emit_longlink(out + off, e.link, 'K');
   auto uit = lay.unames.find(e.uid);
   auto git = lay.gnames.find(e.gid);
-  emit_block(out + off, e.path, e.mode, e.uid, e.gid, e.size, (uint64_t)e.mtime,
+  emit_block(out + off, e.path, e.mode, e.uid, e.gid, e.size, e.mtime,
              e.typeflag, e.link,
              uit != lay.unames.end() ? uit->second : empty,
              git != lay.gnames.end() ? git->second : empty,
@@ -38447,12 +38574,40 @@ struct ExtMeta {
   bool empty() const { return xattrs.empty() && acl_access.empty() && acl_default.empty(); }
 };
 
+// A member's time: whole seconds, and the nanoseconds a pax header can add to them (always
+// forward, as struct timespec: -0.5 s is -1 and 500,000,000).  A type of its own, so that no
+// copy on the way to the file drops them: until v0.19.17 only the seconds were kept.
+struct TarTime {
+  int64_t  sec = 0;
+  uint32_t nsec = 0;
+  TarTime(int64_t s = 0, uint32_t ns = 0) : sec(s), nsec(ns) {}
+  struct timespec ts() const { struct timespec t; t.tv_sec = (time_t)sec; t.tv_nsec = (long)nsec; return t; }
+};
+// A pax mtime: decimal seconds, "1700000000.123456789".  Digits past the ninth round down, as
+// GNU tar's.
+static TarTime pax_time(const std::string & v) {
+  const bool neg = !v.empty() && v[0] == '-';
+  int64_t s = (int64_t)strtoll(v.c_str(), nullptr, 10);
+  const size_t dot = v.find('.');
+  if (dot == std::string::npos) return s;
+  uint32_t ns = 0; int digits = 0; bool more = false;
+  for (size_t i = dot + 1; i < v.size() && v[i] >= '0' && v[i] <= '9'; ++i) {
+    if (digits < 9) { ns = ns * 10 + (uint32_t)(v[i] - '0'); ++digits; }
+    else more |= v[i] != '0';
+  }
+  while (digits++ < 9) ns *= 10;
+  if (!neg) return TarTime(s, ns);
+  if (more) ++ns;
+  if (!ns || s == INT64_MIN) return s;
+  return TarTime(s - 1, 1000000000u - ns);
+}
+
 // A parsed tar entry (metadata only).
 struct InEntry {
   std::string name, linkname, uname, gname;   // uname/gname: owner/group names (-l --tar)
   uint64_t size = 0, uid = 0, gid = 0;   // size = bytes stored in the stream
   uint32_t mode = 0, devmajor = 0, devminor = 0;
-  int64_t  mtime = 0;
+  TarTime  mtime;
   char     typeflag = '0';
   ExtMeta  ext;
   // GNU sparse ('S' / GNU.sparse.*): the file's data is stored as segments, not
@@ -38638,15 +38793,26 @@ static std::string tar_path_key(const std::string & name) {
   return out;   // trailing slash is gone with the empty last component
 }
 
+// A MEMBER argument as match_tar_member takes it.  "." and "./" are the whole archive, as they
+// are to GNU tar in one made of "." (v0.19.17: they came out empty here, and matched nothing).
+// An empty argument, an unset variable say, is still a name no member has.
+static std::string norm_tar_selector(const std::string & raw) {
+  std::string s = norm_member_name(raw);
+  while (!s.empty() && s.back() == '/') s.pop_back();
+  if (raw.find('.') != std::string::npos && tar_path_key(raw).empty()) return ".";
+  return s;
+}
+
 // GNU tar name matching: a selector picks the entry with exactly that name
 // and, when it is a directory, everything beneath it.  Trailing slashes are
 // ignored on both sides.  `members` hold normalized selector → root index
-// (see Extractor::set_members).  Returns the member index or -1.
+// (norm_tar_selector).  Returns the member index or -1.
 static int match_tar_member(const std::string & rel,
                             const std::vector<std::pair<std::string, int>> & members) {
   size_t rn = rel.size(); while (rn && rel[rn - 1] == '/') --rn;
   for (size_t k = 0; k < members.size(); ++k) {
     const std::string & mname = members[k].first;
+    if (mname == ".") return (int)k;
     if (mname.empty() || rn < mname.size()) continue;
     if (rel.compare(0, mname.size(), mname) != 0) continue;
     if (rn == mname.size() || rel[mname.size()] == '/') return (int)k;
@@ -40549,6 +40715,9 @@ public:
   }
 };
 
+// The process's umask, read before main starts a thread: umask() can only be asked by setting it.
+static const mode_t g_start_umask = [] { const mode_t u = ::umask(0); ::umask(u); return u; }();
+
 class Extractor {
 public:
   // validate_only: parse and structurally verify the tar (header checksums,
@@ -40563,8 +40732,20 @@ public:
             bool list_only = false)
     : opt_(opt), m_(m),
       as_root_(::geteuid() == 0 || std::getenv("GZSTD_DEBUG_FAKE_ROOT") != nullptr),
-      validate_only_(validate_only), list_only_(list_only) { roots_.push_back(dest_fd); }
-  ~Extractor() = default;   // writer pool joined by stop_pool()
+      exact_(as_root_ ? opt.tar_same_perms >= 0 : opt.tar_same_perms > 0),
+      born_(!exact_ && !as_root_ && !acl_modes(opt)),
+      mode_mask_(exact_ ? (mode_t)07777
+                 : acl_modes(opt) ? (mode_t)0777 : (mode_t)(0777 & ~g_start_umask)),
+      validate_only_(validate_only), list_only_(list_only) {
+    roots_.push_back(dest_fd);
+    // A umask that takes the OWNER's bits (0222, 0777) also took them from a directory still
+    // being filled and from a file whose tail is reopened for writing: members went missing.  The
+    // kernel does not apply those bits here; born_mode and the last chmod do.
+    if (own_umask_ && !validate_only_ && !list_only_) (void)::umask(g_start_umask & 077);
+  }
+  ~Extractor() {            // writer pool joined by stop_pool()
+    if (own_umask_ && !validate_only_ && !list_only_) (void)::umask(g_start_umask);
+  }
 
   // -d/-l --tar ARCHIVE MEMBER...: GNU tar member selection.  Each pair is a
   // raw selector name (normalized here) and an index into `roots` — the opened
@@ -40575,10 +40756,7 @@ public:
   void set_members(std::vector<std::pair<std::string, int>> members,
                    std::vector<int> roots) {
     members_ = std::move(members);
-    for (auto & mp : members_) {
-      mp.first = norm(mp.first);
-      while (!mp.first.empty() && mp.first.back() == '/') mp.first.pop_back();
-    }
+    for (auto & mp : members_) mp.first = norm_tar_selector(mp.first);
     member_hit_.assign(members_.size(), 0);
     if (!roots.empty()) roots_ = std::move(roots);
     // Resolve every referenced positional root before extraction starts.  A lazy
@@ -40641,6 +40819,9 @@ public:
   // the governor contracted a seeded/probed surplus, so the -v line can say so
   // instead of reporting only the high-water mark the run spent little time at.
   int writer_threads_settled() const { return n_writers_ + settled_extras_; }
+
+  // The directories a parallel plan lists after something beneath them (tar_plan_dirs).
+  void set_late_dirs(std::unordered_set<std::string> d) { late_dirs_ = std::move(d); }
 
   // Live sink-timing feed for the --adapt governor.  DISTINCT from m_ (which is
   // deliberately null on every extract construction to avoid double-counting
@@ -41760,6 +41941,68 @@ private:
 
   static constexpr uint64_t SMALL_FILE_MAX = 4 * 1024 * 1024;  // one pool job below this; windowed part jobs above
   const Options & opt_; Meter * m_; bool as_root_;   // extraction root = roots_[0]
+  // WHAT OF A STORED MODE IS RESTORED, GNU tar's rules (v0.19.17, the owner's ruling).  Until then
+  // everyone got all of it, so another's archive could leave a setuid or a world-writable file in
+  // a user's directory whatever their umask.
+  //  exact_  root, and -p: all of it.
+  //  born_   anyone else: what CREATING the member with the stored permissions gives, left alone.
+  //          That is those less the umask -- or, where the destination has a default ACL, what
+  //          that ACL allows, and in a setgid directory a new directory's setgid bit.  Computing
+  //          a mode and setting it undid both.
+  //  neither (--acls, or root's --no-same-permissions): the bits in mode_mask_, set.  The umask
+  //          does not apply under --acls: a member gets an ACL either way, its own or one made of
+  //          its mode, and none of what the destination's default ACL gave it (set_acls).
+  // Without exact_, a directory keeps the set-id and sticky bits it has.
+  const bool exact_, born_;
+  const mode_t mode_mask_;
+  const mode_t own_umask_ = g_start_umask & 0700;   // see the constructor
+  static bool default_acl(int pfd) {
+    return ::fgetxattr(pfd, "system.posix_acl_default", nullptr, 0) > 0;
+  }
+  // -p too leaves a file as created where a default ACL governs, unless it has a set-id or sticky
+  // bit to set.  Directories get the stored mode.  (GNU tar.)
+  bool born_here(int pfd, uint32_t mode) const {
+    return born_ || (exact_ && !as_root_ && !acl_modes(opt_) && !(mode & 07000) && default_acl(pfd));
+  }
+  uint32_t born_mode(int pfd, const struct stat & st) const {
+    const uint32_t m = (uint32_t)st.st_mode & 07777;
+    if (!own_umask_ || exact_ || default_acl(pfd)) return m;
+    return m & ~(uint32_t)own_umask_;   // no default ACL, so the umask was to apply
+  }
+  static constexpr uint32_t AS_MADE = ~0u;   // a file's mode that needs no setting: as created
+  // What a directory ends with: one this run made (`made`: born_mode of a mkdir with at least
+  // `mode`'s bits), and one that was here already with the mode `was`.
+  uint32_t old_dir_mode(uint32_t was, uint32_t mode) const {
+    return exact_ ? mode : (was & 07000) | (mode & mode_mask_);
+  }
+  uint32_t new_dir_mode(uint32_t made, uint32_t mode) const {
+    // GNU tar sets a new directory's mode only if it is not the one it made it with.  A user's is
+    // made with the stored permissions and the owner's write and search; under -p, and by root,
+    // with the owner's alone.  Left as made, it keeps the setgid bit of a setgid parent.
+    const uint32_t with = (mode & (born_ ? 0777 : 0700)) | (as_root_ ? 0 : 0300);
+    if ((born_ || exact_) && mode == with)     // --acls gives it an ACL made of the mode
+      return acl_modes(opt_) ? (made & 07000) | mode : made & (07000 | mode);
+    return old_dir_mode(made, mode);
+  }
+  // The directories open_parent made: no entry may describe them, and in a parallel extract a
+  // partition can need one before the partition that holds its entry has made it.
+  struct MadeDir { uint32_t born, cur; int root; std::string rel; };
+  // Those whose entry comes after one beneath them (tar_plan_dirs): the walk in order finds them
+  // made already, whichever partition gets there first.
+  std::unordered_set<std::string> late_dirs_;
+  std::mutex made_mx_;
+  std::map<std::string, MadeDir> made_dirs_;   // by dir_key
+  // One key for a directory, also where two -C destinations lead to it.
+  std::string dir_key(const std::string & path, int root) {
+    return cross_root_ordering_ ? deferred_key(path, root) : order_rel(path);
+  }
+  static bool acl_modes(const Options & o) {
+#ifdef GZSTD_HAVE_ACL
+    return o.tar_acls;
+#else
+    (void)o; return false;
+#endif
+  }
   bool validate_only_ = false;
   bool list_only_ = false;
   // -d --tar -c / -O (v0.17.89): no filesystem is touched, so it is a read-only
@@ -41913,9 +42156,9 @@ private:
                     (unsigned long long)(e.is_sparse ? e.real_size : e.size));
 
     char tbuf[24];
-    time_t tt = (time_t)e.mtime; struct tm tmv;
+    time_t tt = (time_t)e.mtime.sec; struct tm tmv;
     if (localtime_r(&tt, &tmv)) std::strftime(tbuf, sizeof tbuf, "%Y-%m-%d %H:%M", &tmv);
-    else std::snprintf(tbuf, sizeof tbuf, "%lld", (long long)e.mtime);
+    else std::snprintf(tbuf, sizeof tbuf, "%lld", (long long)e.mtime.sec);
 
     // GNU's alignment: "user group size" is padded to ugswidth, which only
     // ever grows; the pad lands to the LEFT of the size.
@@ -41934,9 +42177,10 @@ private:
   // Deferred work applied after all data is written.
   struct Hard { std::string name, target; int root = 0; bool superseded = false;
                 std::vector<std::string> order_keys; };
-  struct DirMeta { std::string path; uint32_t mode; int64_t mtime; uint64_t uid, gid;
+  struct DirMeta { std::string path; uint32_t mode; TarTime mtime; uint64_t uid, gid;
                    ExtMeta ext; int root = 0; bool superseded = false;
-                   std::vector<std::string> order_keys; };
+                   std::vector<std::string> order_keys;
+                   uint32_t stored = 0; bool existed = false; };   // the entry's mode; make_dir found it here
   std::vector<Hard> hardlinks_;
   std::vector<DirMeta> dirmeta_;
 
@@ -42361,7 +42605,12 @@ private:
     for (size_t k = 0; k + 1 < comps.size(); ++k) {
       int nx = ::openat(cur, comps[k].c_str(), O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
       if (nx < 0 && create && errno == ENOENT) {
-        if (::mkdirat(cur, comps[k].c_str(), 0755) != 0 && errno != EEXIST) { ::close(cur); return -1; }
+        struct stat st;
+        if (make_fillable(cur, comps[k], 0777, st)) {
+          std::string path = comps[0];
+          for (size_t i2 = 1; i2 <= k; ++i2) { path.push_back('/'); path += comps[i2]; }
+          remember_made_dir(cur, st, path, root);
+        } else if (errno != EEXIST) { ::close(cur); return -1; }
         nx = ::openat(cur, comps[k].c_str(), O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
       }
       ::close(cur);
@@ -42369,6 +42618,58 @@ private:
       cur = nx;
     }
     return cur;
+  }
+
+  // mkdir, and the owner can fill it: a default ACL can withhold the owner's bits.  `st` is what
+  // the kernel made (no type set if that cannot be told).  Another partition or writer can use the
+  // name as soon as it is there, so where the ACL does withhold them the directory is made, and
+  // widened, under a name of its own first: they failed on it, one member in 8,192 (v0.19.17).
+  bool make_fillable(int pfd, const std::string & leaf, uint32_t mode, struct stat & st) {
+    st = {};
+    if (acl_withholds_owner(pfd)) {
+      uint64_t nonce = 0;
+      if (!random_u64(nonce)) nonce = ((uint64_t)::getpid() << 32) ^ now_ns();
+      char own[48];
+      std::snprintf(own, sizeof own, ".gzstd-dir-%016llx", (unsigned long long)nonce);
+      if (::mkdirat(pfd, own, (mode_t)mode) == 0) {
+        if (::fstatat(pfd, own, &st, AT_SYMLINK_NOFOLLOW) == 0) widen_dir(pfd, own, st);
+        if (renameat_noreplace(pfd, own, pfd, leaf.c_str()) == 0) return true;
+        const int e = errno;
+        ::unlinkat(pfd, own, AT_REMOVEDIR);
+        if (e == EEXIST) { errno = e; return false; }
+        st = {};                       // no such rename here: the plain way
+      }
+    }
+    if (::mkdirat(pfd, leaf.c_str(), (mode_t)mode) != 0) return false;
+    if (::fstatat(pfd, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) st = {};
+    else if (S_ISDIR(st.st_mode)) widen_dir(pfd, leaf, st);
+    return true;
+  }
+  static bool acl_withholds_owner(int pfd) {
+    // A version, then { tag, permissions, id }; the owner's entry (tag 1) is the first.
+    unsigned char x[4 + 8 * 32];
+    const ssize_t n = ::fgetxattr(pfd, "system.posix_acl_default", x, sizeof x);
+    if (n < 0) return errno == ERANGE;             // too long to look at: take the careful way
+    return n >= 12 && (x[4] | x[5] << 8) == 1 && ((x[6] | x[7] << 8) & 7) != 7;
+  }
+
+  // A directory just made with mkdir(0777), before anything is written into it.
+  void remember_made_dir(int pfd, const struct stat & st, const std::string & path, int root) {
+    if (!S_ISDIR(st.st_mode)) return;
+    const uint32_t born = born_mode(pfd, st);
+    std::string key = dir_key(path, root);
+    std::lock_guard<std::mutex> g(made_mx_);
+    made_dirs_[std::move(key)] = { born, (uint32_t)(st.st_mode & 07777) | 0700, root, path };
+  }
+
+  // The owner's read, write and search on a directory about to be filled, through a handle on the
+  // directory itself: one without owner read cannot be opened, and a name can be swapped.
+  void widen_dir(int pfd, const std::string & leaf, const struct stat & st) {
+    if ((st.st_mode & 0700) == 0700) return;
+    const int lfd = ::openat(pfd, leaf.c_str(), O_PATH | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+    if (lfd < 0) return;
+    (void)::chmod(("/proc/self/fd/" + std::to_string(lfd)).c_str(), (st.st_mode & 07777) | 0700);
+    ::close(lfd);
   }
 
   // --sync-output, for extraction.  Without it an extract RETURNS AS SOON AS THE
@@ -42432,12 +42733,18 @@ private:
   // best-effort and reported only at -v, like the device-node path.  Default ACLs
   // (directories only) need a path, so they go through /proc/self/fd to keep the
   // secure-by-fd guarantee.
-  void set_meta_fd(int fd, bool is_dir, uint32_t mode, int64_t mtime, uint64_t uid, uint64_t gid,
+  void set_meta_fd(int fd, bool is_dir, uint32_t mode, TarTime mtime, uint64_t uid, uint64_t gid,
                    const ExtMeta & ext) {
     if (as_root_ && ::fchown(fd, (uid_t)uid, (gid_t)gid) != 0) { /* best-effort */ }
-    const mode_t m = (mode_t)(mode & 07777);
+    const bool as_made = mode == AS_MADE;
+    struct stat st;
+    const bool known = (is_dir || (as_made && !ext.xattrs.empty())) && ::fstat(fd, &st) == 0;
+    const mode_t m = (mode_t)((as_made ? (known ? st.st_mode : S_IWUSR) : mode) & 07777);
     const bool lift = !ext.xattrs.empty() && !(m & S_IWUSR);
-    (void)::fchmod(fd, lift ? (m | S_IWUSR) : m);
+    // A directory only if it has not got the mode already: a chmod by an owner outside its group
+    // drops the setgid bit, which one made in a shared setgid directory has.
+    if (lift || !(as_made || (known && (st.st_mode & 07777) == m)))
+      (void)::fchmod(fd, lift ? (m | S_IWUSR) : m);
     auto raw_acl = [](const std::string & name) {
       return name == "system.posix_acl_access" || name == "system.posix_acl_default";
     };
@@ -42450,29 +42757,46 @@ private:
     };
     set_xattrs(/*acls=*/false);
     if (lift) (void)::fchmod(fd, m);
-    struct timespec ts[2]; ts[0].tv_sec = (time_t)mtime; ts[0].tv_nsec = 0; ts[1] = ts[0];
+    const struct timespec ts[2] = { mtime.ts(), mtime.ts() };
     (void)::futimens(fd, ts);
+    drop_given_acls(fd, is_dir, ext);
     set_xattrs(/*acls=*/true);
+    set_acls(fd, is_dir, ext);
+  }
+
+  // --acls: a member has the ACLs stored for it and no others (v0.19.17, as in GNU tar).  One made
+  // in a directory with a default ACL was given its entries, which stayed if the member had none
+  // of its own.  Dropping an access ACL leaves the mode just set.  In two steps, before and after
+  // the raw system.posix_acl_* attributes, which an archive can hold instead (set_meta_fd).
+  // `node`: fd is an O_PATH handle (a fifo or device), which only its /proc path can change.
+  void drop_given_acls(int fd, bool is_dir, const ExtMeta & ext, bool node = false) {
+    if (!acl_modes(opt_)) return;
+    const std::string pp = node ? "/proc/self/fd/" + std::to_string(fd) : std::string();
+    auto drop = [&](const char * name) {
+      if ((node ? ::getxattr(pp.c_str(), name, nullptr, 0) : ::fgetxattr(fd, name, nullptr, 0)) > 0
+          && (node ? ::removexattr(pp.c_str(), name) : ::fremovexattr(fd, name)) != 0)
+        vlog(V_VERBOSE, opt_, std::string("gzstd: untar: removing ") + name + ": " + std::strerror(errno) + "\n");
+    };
+    if (ext.acl_access.empty())            drop("system.posix_acl_access");
+    if (is_dir && ext.acl_default.empty()) drop("system.posix_acl_default");
+  }
+  void set_acls(int fd, bool is_dir, const ExtMeta & ext, bool node = false) {
 #ifndef GZSTD_HAVE_ACL
-    (void)is_dir;
+    (void)fd; (void)is_dir; (void)ext; (void)node;
 #else
-    if (!ext.acl_access.empty()) {
-      acl_t a = ::acl_from_text(ext.acl_access.c_str());
-      if (a) {
-        if (::acl_set_fd(fd, a) != 0)
-          vlog(V_VERBOSE, opt_, std::string("gzstd: untar: acl(access): ") + std::strerror(errno) + "\n");
-        ::acl_free(a);
-      }
-    }
-    if (is_dir && !ext.acl_default.empty()) {
-      acl_t a = ::acl_from_text(ext.acl_default.c_str());
-      if (a) {
-        std::string pp = "/proc/self/fd/" + std::to_string(fd);  // fd opened O_NOFOLLOW per component
-        if (::acl_set_file(pp.c_str(), ACL_TYPE_DEFAULT, a) != 0)
-          vlog(V_VERBOSE, opt_, std::string("gzstd: untar: acl(default): ") + std::strerror(errno) + "\n");
-        ::acl_free(a);
-      }
-    }
+    auto set = [&](const std::string & text, acl_type_t type, const char * what) {
+      if (text.empty()) return;
+      acl_t a = ::acl_from_text(text.c_str());
+      if (!a) return;
+      // libacl sets a default ACL by path only; the fd was opened O_NOFOLLOW per component.
+      if ((node || type == ACL_TYPE_DEFAULT
+             ? ::acl_set_file(("/proc/self/fd/" + std::to_string(fd)).c_str(), type, a)
+             : ::acl_set_fd(fd, a)) != 0)
+        vlog(V_VERBOSE, opt_, std::string("gzstd: untar: acl(") + what + "): " + std::strerror(errno) + "\n");
+      ::acl_free(a);
+    };
+    set(ext.acl_access, ACL_TYPE_ACCESS, "access");
+    if (is_dir) set(ext.acl_default, ACL_TYPE_DEFAULT, "default");
 #endif
   }
 
@@ -42499,8 +42823,7 @@ private:
   // symlinks and FIFOs outright, so this is reachable only for the privileged
   // namespaces — security.*/trusted.*, e.g. SELinux labels restored as root.)
   //
-  // ACLs are deliberately not attempted: symlinks cannot carry them, and a
-  // FIFO/device inherits the directory default.
+  // ACLs are make_special's: symlinks cannot carry them.
   void apply_ext_path(const std::string & rel, const ExtMeta & ext, int root = 0) {
     if (ext.xattrs.empty()) return;
 #ifndef _WIN32
@@ -42526,7 +42849,8 @@ private:
   // Securely create/replace a regular file; returns an open write fd or -1.
   // o_direct: add O_DIRECT to the leaf open (large-file extract fast path).  The
   // secure O_NOFOLLOW-per-component walk is unchanged; only the final flag differs.
-  int create_file(const std::string & rel, uint32_t mode, bool o_direct = false, int root = 0) {
+  // `mode`: the entry's, and on return the one to give the file, or AS_MADE (see exact_, born_).
+  int create_file(const std::string & rel, uint32_t & mode, bool o_direct = false, int root = 0) {
     std::string leaf; int pfd = open_parent(rel, leaf, true, root);
     if (pfd < 0) return -1;
     ::unlinkat(pfd, leaf.c_str(), 0);              // remove any existing file/symlink first
@@ -42534,12 +42858,29 @@ private:
 #ifdef O_DIRECT
     if (o_direct) flags |= O_DIRECT;
 #endif
-    int fd = ::openat(pfd, leaf.c_str(), flags, mode & 07777);
+    // Where the mode is set later, the owner's bits only until set_meta_fd does (v0.19.17).  It is
+    // still OURS here: a setuid member that root extracted was, until its chown, a setuid ROOT
+    // file holding whatever the archive says, and one for a group's eyes was open to ours.
+    const bool born = born_here(pfd, mode);
+    int fd = ::openat(pfd, leaf.c_str(), flags, mode & (born ? 0777 : 0700));
+    if (fd >= 0 && born) {
+      struct stat st;
+      mode = !own_umask_ ? AS_MADE : ::fstat(fd, &st) == 0 ? born_mode(pfd, st) : mode & mode_mask_;
+    }
     ::close(pfd);
     return fd;
   }
 
-  bool make_dir(const std::string & rel, uint32_t mode, int root = 0) {
+  // `mode`: the entry's, and on return the one the directory is to end with; `existed`: it was
+  // here already.  An empty path is the destination itself (an archive's "./" entry).
+  bool make_dir(const std::string & rel, uint32_t & mode, bool & existed, int root = 0) {
+    struct stat st;
+    existed = false;
+    if (order_rel(rel).empty()) {
+      if (::fstat(roots_[root], &st) != 0) return false;
+      mode = old_dir_mode((uint32_t)st.st_mode, mode);
+      return existed = true;
+    }
     std::string leaf; int pfd = open_parent(rel, leaf, true, root);
     if (pfd < 0) return false;
     // Create with owner rwx forced on regardless of the stored mode: a
@@ -42548,26 +42889,28 @@ private:
     // it during extraction. finish_deferred() reapplies the TRUE stored mode
     // (via set_meta_fd) once the whole tree is populated, so this scratch
     // mode is never visible in the final result.
-    uint32_t scratch_mode = (mode & 07777) | 0700;
-    bool ok = true;
-    if (::mkdirat(pfd, leaf.c_str(), scratch_mode) != 0) {
-      if (errno == EEXIST) {
-        struct stat st;
-        if (::fstatat(pfd, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
-          if (!S_ISDIR(st.st_mode)) {
-            ::unlinkat(pfd, leaf.c_str(), 0);      // a planted symlink/file where a dir belongs
-            ok = (::mkdirat(pfd, leaf.c_str(), scratch_mode) == 0);
-          } else if ((st.st_mode & 0700) != 0700) {
-            // Pre-existing directory without owner rwx — typically a previous
-            // extract of this same archive restored a restrictive stored mode.
-            // Widen it like a fresh one (GNU tar fails here; re-extraction
-            // should be idempotent instead).  fd-based chmod to keep the
-            // O_NOFOLLOW guarantee; best-effort like set_meta_fd.
-            int dfd = ::openat(pfd, leaf.c_str(), O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
-            if (dfd >= 0) { (void)::fchmod(dfd, (st.st_mode & 07777) | 0700); ::close(dfd); }
-          }
+    const uint32_t scratch_mode = (mode & (exact_ ? 07777 : as_root_ ? 0700 : 0777)) | 0700;
+    auto made = [&] {
+      if (!make_fillable(pfd, leaf, scratch_mode, st)) return false;
+      mode = S_ISDIR(st.st_mode) ? new_dir_mode(born_mode(pfd, st), mode) : mode & mode_mask_;
+      return true;
+    };
+    bool ok = made();
+    if (!ok && errno == EEXIST) {
+      ok = true;
+      if (::fstatat(pfd, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISDIR(st.st_mode)) {
+          ::unlinkat(pfd, leaf.c_str(), 0);      // a planted symlink/file where a dir belongs
+          ok = made();
+        } else {
+          // One without owner rwx is typically a previous extract of this same archive, which
+          // restored a restrictive stored mode.  Widen it like a fresh one (GNU tar fails here;
+          // re-extraction should be idempotent instead); best-effort like set_meta_fd.
+          existed = true;
+          mode = old_dir_mode((uint32_t)st.st_mode, mode);
+          widen_dir(pfd, leaf, st);
         }
-      } else ok = false;
+      } else mode &= mode_mask_;
     }
     ::close(pfd);
     return ok;
@@ -42655,7 +42998,8 @@ private:
     char aside[48];
     std::snprintf(aside, sizeof aside, ".gzstd-aside-%016llx", (unsigned long long)nonce);
     if (renameat_noreplace(pfd, leaf.c_str(), pfd, aside) != 0) return;
-    if (::mkdirat(pfd, leaf.c_str(), 0700) != 0) {
+    struct stat dst;
+    if (!make_fillable(pfd, leaf, 0777, dst)) {
       // Put it back.  If even that fails, the original is under the aside name:
       // record it, so settle_prepared_dirs reports where it is (or, should the
       // stream restore the directory after all, unlinks it as make_dir would).
@@ -42663,8 +43007,7 @@ private:
         prepared_dirs_.push_back({rel, 0, 0, 0, aside});
       return;
     }
-    struct stat dst {};
-    (void)::fstatat(pfd, leaf.c_str(), &dst, AT_SYMLINK_NOFOLLOW);
+    remember_made_dir(pfd, dst, order_rel(rel), 0);
     prepared_dirs_.push_back({rel, dst.st_dev, dst.st_ino, 0, aside});
   }
 
@@ -42797,13 +43140,13 @@ private:
   // equivalent, since open_parent() walked the path with O_NOFOLLOW.
   // Best-effort like the rest of set_meta_fd: a filesystem that cannot store the
   // timestamp must not fail an otherwise complete extraction.
-  void set_meta_nofollow(int pfd, const std::string & leaf, int64_t mtime) {
-    struct timespec ts[2]; ts[0].tv_sec = (time_t)mtime; ts[0].tv_nsec = 0; ts[1] = ts[0];
+  void set_meta_nofollow(int pfd, const std::string & leaf, TarTime mtime) {
+    const struct timespec ts[2] = { mtime.ts(), mtime.ts() };
     (void)::utimensat(pfd, leaf.c_str(), ts, AT_SYMLINK_NOFOLLOW);
   }
 
   bool make_symlink(const std::string & rel, const std::string & target,
-                    int64_t mtime, uint64_t uid, uint64_t gid, int root = 0) {
+                    TarTime mtime, uint64_t uid, uint64_t gid, int root = 0) {
     std::string leaf; int pfd = open_parent(rel, leaf, true, root);
     if (pfd < 0) return false;
     ::unlinkat(pfd, leaf.c_str(), 0);
@@ -42815,18 +43158,18 @@ private:
   }
 
   bool make_special(const std::string & rel, uint32_t mode, char type,
-                    uint32_t major_, uint32_t minor_, int64_t mtime,
-                    uint64_t uid, uint64_t gid, int root = 0) {
+                    uint32_t major_, uint32_t minor_, TarTime mtime,
+                    uint64_t uid, uint64_t gid, const ExtMeta & ext, int root = 0) {
     std::string leaf; int pfd = open_parent(rel, leaf, true, root);
     if (pfd < 0) return false;
     ::unlinkat(pfd, leaf.c_str(), 0);
-    mode_t mt = (mode & 07777) | (type == '6' ? S_IFIFO : type == '3' ? S_IFCHR : S_IFBLK);
+    const bool born = born_here(pfd, mode);
+    mode_t mt = (mode & (born ? 0777 : 0700)) | (type == '6' ? S_IFIFO : type == '3' ? S_IFCHR : S_IFBLK);
     dev_t dev = (type == '6') ? 0 : makedev(major_, minor_);
     bool ok = (::mknodat(pfd, leaf.c_str(), mt, dev) == 0);
-    // THE OWNER, THEN THE EXACT MODE (v0.18.62, ROADMAP 47).  mknodat's mode passes
-    // through the umask, and nothing set it or the owner afterwards: a FIFO stored
-    // 0666 came back 0664 under umask 002 (a regular file gets its exact stored
-    // mode, set_meta_fd), and a root extract left every FIFO and device node owned
+    // THE OWNER, THEN THE MODE (v0.18.62, ROADMAP 47), unless mknodat gave it (born_).
+    // Nothing set either afterwards: root's FIFO stored 0666 came back 0664 under umask
+    // 002, and a root extract left every FIFO and device node owned
     // by root.  Through an O_PATH handle on the node itself -- never following a
     // name that could have been swapped for a symlink -- in set_meta_fd's order:
     // the owner first (the kernel clears set-id bits on a chown), then the mode,
@@ -42838,7 +43181,11 @@ private:
       if (lfd >= 0) {
         if (as_root_ && ::fchownat(lfd, "", (uid_t)uid, (gid_t)gid, AT_EMPTY_PATH) != 0) { /* best-effort */ }
         const std::string pp = "/proc/self/fd/" + std::to_string(lfd);
-        (void)::chmod(pp.c_str(), mode & 07777);
+        struct stat st;
+        if (!born) (void)::chmod(pp.c_str(), mode & 07777);
+        else if (own_umask_ && ::fstat(lfd, &st) == 0) (void)::chmod(pp.c_str(), born_mode(pfd, st));
+        drop_given_acls(lfd, /*is_dir=*/false, ext, /*node=*/true);
+        set_acls(lfd, /*is_dir=*/false, ext, /*node=*/true);
         ::close(lfd);
       }
     }
@@ -42866,7 +43213,7 @@ private:
   // pool threads sitting starved.
   struct BigFile {                  // shared completion state for one large file
     std::string rel;
-    uint32_t mode = 0; int64_t mtime = 0; uint64_t uid = 0, gid = 0; ExtMeta ext;
+    uint32_t mode = 0; TarTime mtime; uint64_t uid = 0, gid = 0; ExtMeta ext;
     uint64_t size = 0;
     int  root = 0;                  // roots_ index (member selection's -C)
     int  mfd = -1;                  // shared write fd (O_DIRECT under --direct)
@@ -42905,7 +43252,7 @@ private:
     sm.cv.notify_all();
   }
   struct Job {
-    std::string rel; uint32_t mode = 0; int64_t mtime = 0; uint64_t uid = 0, gid = 0;
+    std::string rel; uint32_t mode = 0; TarTime mtime; uint64_t uid = 0, gid = 0;
     std::vector<DataSeg> segs; uint64_t size = 0; ExtMeta ext;
     std::shared_ptr<BigFile> big;   // non-null: a large-file part
     uint64_t off = 0;               // part: absolute file offset of segs[0]
@@ -43596,18 +43943,24 @@ private:
     big->uid = e.uid; big->gid = e.gid; big->ext = e.ext; big->size = e.size;
     big->root = root;
     big->direct = opt_.direct_io;
-    // Create with owner-write forced on (like make_dir's scratch dir mode): the
+    int fd = create_file(rel, big->mode, big->direct, root);
+    if (fd < 0 && big->direct) {   // no O_DIRECT here (tmpfs, …): buffered parts
+      big->direct = false;
+      fd = create_file(rel, big->mode, false, root);
+    }
+    // Force owner-write on (like make_dir's scratch dir mode): the
     // O_DIRECT sub-4K tail reopens the file O_WRONLY, and a read-only stored mode
     // (e.g. 0444 shared libraries) would EACCES that reopen for a non-root
     // extractor (root bypasses the check, which is why root restores never hit
-    // it).  finalize_big's set_meta_fd reapplies the TRUE stored mode once every
+    // it).  finalize_big's set_meta_fd reapplies the TRUE mode once every
     // part is written — and it runs on all completion paths (success, part
     // failure, truncation), so the scratch bit is never the final mode.
-    const uint32_t scratch_mode = e.mode | 0200;
-    int fd = create_file(rel, scratch_mode, big->direct, root);
-    if (fd < 0 && big->direct) {   // no O_DIRECT here (tmpfs, …): buffered parts
-      big->direct = false;
-      fd = create_file(rel, scratch_mode, false, root);
+    if (fd >= 0 && big->direct) {
+      struct stat st;
+      if (::fstat(fd, &st) == 0 && !(st.st_mode & S_IWUSR)) {
+        if (big->mode == AS_MADE) big->mode = st.st_mode & 07777;
+        (void)::fchmod(fd, (st.st_mode & 07777) | S_IWUSR);
+      }
     }
     // A cut member's head (`sm`, ROADMAP 45c) queues only the parts before the
     // member's first cut, and publishes the file, or its failure, to the
@@ -43730,7 +44083,8 @@ private:
     if (debug_gate && (!gate_member || j.rel == gate_member)
         && !debug_gated.exchange(true, std::memory_order_relaxed))
       gz_fifo_gate("GZSTD_DEBUG_EXTRACT_WRITER_GATE");
-    int fd = create_file(j.rel, j.mode, false, j.root);
+    uint32_t mode = j.mode;
+    int fd = create_file(j.rel, mode, false, j.root);
     if (fd < 0) { fail_errno(j.rel, errno); return; }
     bool ok = true;
     // Write straight from the decompressed frame segments (zero-copy).  The
@@ -43757,7 +44111,7 @@ private:
       }
     }
     if (!ok) fail_errno(j.rel, errno);
-    set_meta_fd(fd, /*is_dir=*/false, j.mode, j.mtime, j.uid, j.gid, j.ext);
+    set_meta_fd(fd, /*is_dir=*/false, mode, j.mtime, j.uid, j.gid, j.ext);
     sync_if_asked(fd, j.rel);
     ::close(fd);
     if (m_) m_->wrote_bytes.fetch_add(j.size, std::memory_order_relaxed);
@@ -43850,7 +44204,7 @@ private:
   void parse(StreamReader & r, ParCtx * par = nullptr) {
     char blk[TAR_BLK];
     std::string pend_name, pend_link;     // GNU 'L'/'K' overrides for the next header
-    std::string pax_path, pax_link; uint64_t pax_size = 0; int64_t pax_mtime = 0;
+    std::string pax_path, pax_link; uint64_t pax_size = 0; TarTime pax_mtime;
     bool pax_has_size = false, pax_has_mtime = false;
     // POSIX owner overrides (pax format stores uid/gid > 2097151 and names
     // longer than the 32-byte ustar fields as records; GNU tar honors them).
@@ -43862,7 +44216,7 @@ private:
     // the next entry — so a standards-compliant archive with a global uid/gid/
     // mtime applied it to the FIRST member and silently reverted the rest to
     // their base header values, exiting 0.  Kept separate and never cleared.
-    uint64_t gpax_uid = 0, gpax_gid = 0; int64_t gpax_mtime = 0;
+    uint64_t gpax_uid = 0, gpax_gid = 0; TarTime gpax_mtime;
     std::string gpax_uname, gpax_gname;
     bool gpax_has_uid = false, gpax_has_gid = false, gpax_has_mtime = false,
          gpax_has_uname = false, gpax_has_gname = false;
@@ -43881,7 +44235,11 @@ private:
         // Parallel partition worker: hitting the slice limit at a header
         // boundary is the clean end of this partition, not a truncation.
         if (par && r.at_limit()) return;
-        if (zero_run == 0) fail_data("(archive)", "truncated tar stream");
+        // After one block of zeros the stream may end; not inside the next header.  blk holds
+        // those zeros, but for what the short read put over them (v0.19.17; Codex).
+        bool cut = zero_run == 0;
+        for (size_t k = 0; k < TAR_BLK && !cut; ++k) cut = blk[k] != 0;
+        if (cut) fail_data("(archive)", "truncated tar stream");
         return;
       }
       bool all_zero = true;
@@ -43929,7 +44287,7 @@ private:
           if (key == "path") pax_path = val;
           else if (key == "linkpath") pax_link = val;
           else if (key == "size") { pax_size = strtoull(val.c_str(), nullptr, 10); pax_has_size = true; }
-          else if (key == "mtime") { pax_mtime = (int64_t)strtoll(val.c_str(), nullptr, 10); pax_has_mtime = true; }
+          else if (key == "mtime") { pax_mtime = pax_time(val); pax_has_mtime = true; }
           else if (key == "uid")   { pax_uid = strtoull(val.c_str(), nullptr, 10); pax_has_uid = true; }
           else if (key == "gid")   { pax_gid = strtoull(val.c_str(), nullptr, 10); pax_has_gid = true; }
           else if (key == "uname") { pax_uname = val; pax_has_uname = true; }
@@ -43997,7 +44355,7 @@ private:
               : gpax_has_gname ? gpax_gname : get_str(blk + 297, 32);  // and name-first chown
       e.size = pax_has_size ? pax_size : size;
       e.mtime = pax_has_mtime ? pax_mtime
-              : gpax_has_mtime ? gpax_mtime : (int64_t)get_num(blk + 136, 12);
+              : gpax_has_mtime ? gpax_mtime : TarTime((int64_t)get_num(blk + 136, 12));
       e.typeflag = type;
       e.devmajor = (uint32_t)get_num(blk + 329, 8);
       e.devminor = (uint32_t)get_num(blk + 337, 8);
@@ -44104,6 +44462,7 @@ private:
       r.skip(e.size - map_bytes); r.skip(pad);
       return;
     }
+    e.mode &= born_ ? 0777 : mode_mask_;   // below here, what is to be restored of the stored mode
 
     // A member run_parallel cut: this partition holds its header and the first
     // of its data, and its slice ends inside that data (ROADMAP 45c).
@@ -44119,7 +44478,9 @@ private:
       return;
     }
 
-    if (rel.empty()) { if (e.size) { r.skip(e.size); r.skip(pad); } return; }
+    // "./" is the destination itself: its mode, time, owner and ACLs are restored, as GNU tar does
+    // (v0.19.17; the entry was ignored, so a private directory's copy was open to others).
+    if (rel.empty() && e.typeflag != '5') { if (e.size) { r.skip(e.size); r.skip(pad); } return; }
     // Path-traversal guard (the openat O_NOFOLLOW walk is the backstop; this gives
     // a clear message and refuses before touching the filesystem).
     if (has_dotdot(rel)) {
@@ -44192,11 +44553,12 @@ private:
           if (dir_delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(dir_delay_ms));
         }
         NsAdd t(ex_inline_ns_, opt_.verbosity >= V_VERBOSE && !par_mode_);
-        if (!make_dir(rel, e.mode, root)) fail(rel, "cannot create directory");
+        uint32_t mode = e.mode; bool existed = false;
+        if (!make_dir(rel, mode, existed, root)) fail(rel, "cannot create directory");
         else {
           (par ? par->dirmeta : dirmeta_).push_back(
-              {rel, e.mode, e.mtime, e.uid, e.gid, e.ext, root, false,
-               std::vector<std::string>{}});
+              {rel, mode, e.mtime, e.uid, e.gid, e.ext, root, false,
+               std::vector<std::string>{}, e.mode, existed});
           if (!par) remember_deferred_dir(rel, root);
         }
         break;
@@ -44217,7 +44579,7 @@ private:
       case '3': case '4': case '6': {              // char/block device, fifo
         NsAdd t(ex_inline_ns_, opt_.verbosity >= V_VERBOSE && !par_mode_);
         if (!make_special(rel, e.mode, e.typeflag, e.devmajor, e.devminor, e.mtime,
-                          e.uid, e.gid, root)) {
+                          e.uid, e.gid, e.ext, root)) {
           // EPERM = no CAP_MKNOD, so a device node in the archive was NOT
           // created.  That is a missing entry, and it must fail the extraction
           // like any other creation error.  Logging it at -v and continuing
@@ -44389,7 +44751,8 @@ private:
     // create_file replaces an existing destination. Validate before even
     // retiring an earlier deferred entry with the same name.
     if (!parallel) claim_path(rel, root);
-    int fd = create_file(rel, e.mode, false, root);
+    uint32_t mode = e.mode;
+    int fd = create_file(rel, mode, false, root);
     if (fd < 0) { fail_errno(rel, errno); r.skip(e.size - consumed); r.skip(pad); return; }
     for (const auto & seg : e.sparse_map) {
       uint64_t base = seg.first, len = seg.second, w = 0;
@@ -44412,7 +44775,7 @@ private:
     r.skip(pad);
     if (ok && ::ftruncate(fd, (off_t)e.real_size) != 0) ok = false;
     if (!ok) fail_io(rel, "sparse write failed");
-    set_meta_fd(fd, /*is_dir=*/false, e.mode, e.mtime, e.uid, e.gid, e.ext);
+    set_meta_fd(fd, /*is_dir=*/false, mode, e.mtime, e.uid, e.gid, e.ext);
     sync_if_asked(fd, rel);
     ::close(fd);
     if (m_) m_->wrote_bytes.fetch_add(e.real_size, std::memory_order_relaxed);
@@ -44463,18 +44826,85 @@ private:
   void finish_deferred() {
     for (const auto & h : hardlinks_)
       if (!h.superseded) restore_hardlink(h);
-    // Directory metadata in reverse order, so a parent's mtime isn't bumped by
-    // writing its children after it.
+    // DIRECTORIES, THE DEEPEST FIRST.  The mode restored can close a directory to its own owner
+    // (0600), and one below it was then out of reach: it kept the mode it was filled with, and
+    // its time was lost, at exit 0.  Reverse archive order alone, which this was until v0.19.17,
+    // does it only where a directory's entry comes before those beneath it.
+    struct Last { size_t depth; const DirMeta * entry; const MadeDir * made; };
+    std::vector<Last> last;
+    std::unordered_set<std::string> described;
     for (auto it = dirmeta_.rbegin(); it != dirmeta_.rend(); ++it) {
-      if (it->superseded) continue;    // a later member took this path
-      std::string leaf; int pfd = open_parent(it->path, leaf, false, it->root);
-      if (pfd < 0) continue;
-      int dfd = ::openat(pfd, leaf.c_str(), O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
-      ::close(pfd);
-      if (dfd < 0) continue;
-      set_meta_fd(dfd, /*is_dir=*/true, it->mode, it->mtime, it->uid, it->gid, it->ext);
-      ::close(dfd);
+      if (!it->superseded)             // else a later member took this path
+        last.push_back({ dir_depth(it->path, it->root), &*it, nullptr });
+      if (!made_dirs_.empty()) described.insert(dir_key(it->path, it->root));
     }
+    for (const auto & m : made_dirs_)
+      if (!described.count(m.first)) last.push_back({ dir_depth(m.first, -1), nullptr, &m.second });
+    std::stable_sort(last.begin(), last.end(), [](const Last & x, const Last & y) { return x.depth > y.depth; });
+    for (const Last & l : last) {
+      if (l.entry) finish_dir(*l.entry);
+      else finish_made_dir(*l.made);
+    }
+    // Back to the user's umask: files the run writes next (--stats-json) are to have it.
+    if (own_umask_) (void)::umask(g_start_umask);
+  }
+
+  // The components of its dir_key (`root` -1: `path` is one), so from the file system's root where
+  // members go to more than one -C, which can lie inside each other.
+  size_t dir_depth(const std::string & path, int root) {
+    auto parts = [](const std::string & p) {
+      size_t n = 0;
+      for (size_t i = 0; i < p.size();) {
+        const size_t j = std::min(p.find('/', i), p.size());
+        if (j > i && !(j == i + 1 && p[i] == '.')) ++n;
+        i = j + 1;
+      }
+      return n;
+    };
+    return parts(path) + (cross_root_ordering_ && root >= 0 ? parts(root_path(root)) : 0);
+  }
+
+  void finish_dir(const DirMeta & d) {
+    const int dfd = open_dir(d.path, d.root);
+    if (dfd < 0) {
+      if (errno == EACCES) fail(d.path, "cannot restore the directory's permissions and time");
+      return;
+    }
+    uint32_t mode = d.mode;
+    if (par_mode_ && !late_dirs_.empty() && late_dirs_.count(tar_path_key(d.path))) {
+      mode = old_dir_mode(mode, d.stored);     // its set-id bits are the directory's own
+    } else if (par_mode_ && d.existed) {
+      // A partition that needed the directory made it before this entry's partition came to it.
+      const auto m = made_dirs_.find(dir_key(d.path, d.root));
+      if (m != made_dirs_.end()) mode = new_dir_mode(m->second.born, d.stored);
+    }
+    set_meta_fd(dfd, /*is_dir=*/true, mode, d.mtime, d.uid, d.gid, d.ext);
+    ::close(dfd);
+  }
+
+  int open_dir(const std::string & path, int root) {
+    const int flags = O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC;
+    if (order_rel(path).empty()) return ::openat(roots_[root], ".", flags);
+    std::string leaf; const int pfd = open_parent(path, leaf, false, root);
+    if (pfd < 0) return -1;
+    const int dfd = ::openat(pfd, leaf.c_str(), flags);
+    ::close(pfd);
+    return dfd;
+  }
+
+  // A directory no entry describes ends with 0777 less the umask, under a default ACL too, and
+  // with none of its entries under --acls (GNU tar).
+  void finish_made_dir(const MadeDir & d) {
+    const uint32_t rwx = 0777 & ~(uint32_t)g_start_umask;
+    // Set, or left as made: GNU tar's rule for a directory, see new_dir_mode.
+    const bool set = acl_modes(opt_) || (!as_root_ && (own_umask_ & 0300));
+    const uint32_t want = set ? (d.born & 07000) | rwx : d.born & (07000 | rwx);
+    if (want == d.cur && !acl_modes(opt_)) return;
+    const int dfd = open_dir(d.rel, d.root);
+    if (dfd < 0) return;                      // a later member took this path
+    if (want != d.cur) (void)::fchmod(dfd, (mode_t)want);
+    drop_given_acls(dfd, /*is_dir=*/true, ExtMeta{});
+    ::close(dfd);
   }
 };
 
@@ -44701,10 +45131,7 @@ static bool build_seek_plan(FILE * in,
   if (!read_tar_index(in, es, &st) || !st.valid()) return false;
   // Normalize the selectors exactly like Extractor::set_members.
   std::vector<std::pair<std::string, int>> sel = members;
-  for (auto & mp : sel) {
-    mp.first = norm_member_name(mp.first);
-    while (!mp.first.empty() && mp.first.back() == '/') mp.first.pop_back();
-  }
+  for (auto & mp : sel) mp.first = norm_tar_selector(mp.first);
   uint64_t prev_end = 0;
   for (const InEntry & e : es) {
     // Structural sanity: entries contiguous and ascending (gzstd's layout
@@ -44999,7 +45426,7 @@ static bool foreign_scan_entries(FILE * in, const TarSeekTable & st,
     char blk[TAR_BLK];
     std::string pend_name, pend_link, pax_path, pax_link;
     std::string pax_uname, pax_gname;
-    uint64_t pax_size = 0, pax_uid = 0, pax_gid = 0; int64_t pax_mtime = 0;
+    uint64_t pax_size = 0, pax_uid = 0, pax_gid = 0; TarTime pax_mtime;
     bool pax_has_size = false, pax_has_uid = false, pax_has_gid = false,
          pax_has_mtime = false, pax_has_uname = false, pax_has_gname = false;
     uint64_t cursor = 0, entry_start = 0; bool in_ext = false;
@@ -45034,7 +45461,7 @@ static bool foreign_scan_entries(FILE * in, const TarSeekTable & st,
                 if (key == "path") pax_path = val;
                 else if (key == "size") { pax_size = strtoull(val.c_str(), nullptr, 10); pax_has_size = true; }
                 else if (key == "linkpath") pax_link = val;
-                else if (key == "mtime") { pax_mtime = (int64_t)strtoll(val.c_str(), nullptr, 10); pax_has_mtime = true; }
+                else if (key == "mtime") { pax_mtime = pax_time(val); pax_has_mtime = true; }
                 else if (key == "uid")   { pax_uid = strtoull(val.c_str(), nullptr, 10); pax_has_uid = true; }
                 else if (key == "gid")   { pax_gid = strtoull(val.c_str(), nullptr, 10); pax_has_gid = true; }
                 else if (key == "uname") { pax_uname = val; pax_has_uname = true; }
@@ -45091,7 +45518,7 @@ static bool foreign_scan_entries(FILE * in, const TarSeekTable & st,
         ie.mode = (uint32_t)get_num(blk + 100, 8);
         ie.uid  = pax_has_uid ? pax_uid : get_num(blk + 108, 8);
         ie.gid  = pax_has_gid ? pax_gid : get_num(blk + 116, 8);
-        ie.mtime = pax_has_mtime ? pax_mtime : (int64_t)get_num(blk + 136, 12);
+        ie.mtime = pax_has_mtime ? pax_mtime : TarTime((int64_t)get_num(blk + 136, 12));
         ie.uname = pax_has_uname ? pax_uname : get_str(blk + 265, 32);
         ie.gname = pax_has_gname ? pax_gname : get_str(blk + 297, 32);
         // NOTE: no global-'g' fallback here on purpose — this index builder
@@ -45133,10 +45560,7 @@ static bool build_foreign_seek_plan(FILE * in,
 
   // Selection + range/frame mapping, same as the indexed path.
   std::vector<std::pair<std::string, int>> sel = members;
-  for (auto & mp : sel) {
-    mp.first = norm_member_name(mp.first);
-    while (!mp.first.empty() && mp.first.back() == '/') mp.first.pop_back();
-  }
+  for (auto & mp : sel) mp.first = norm_tar_selector(mp.first);
   for (const ScanEnt & e : ents) {
     if (match_tar_member(norm_member_name(e.name), sel) < 0) continue;
     ++plan.sel_entries;
@@ -45530,22 +45954,41 @@ static bool tar_output_alias_collision(
 // Extractor::prepare_dirs (ROADMAP 45j).  A claim only: prepare_dirs widens or
 // sets aside, and settle_prepared_dirs undoes whatever the stream's own
 // directory entries did not confirm.
+// `late`: those of them whose entry comes after one beneath them, so that a walk in order finds
+// them made already (Extractor::set_late_dirs).
 static void tar_plan_dirs(const std::vector<std::pair<std::string, char>> & nt,
-                          std::vector<std::string> * dirs)
+                          std::vector<std::string> * dirs, std::unordered_set<std::string> * late)
 {
   if (!dirs) return;
-  for (const auto & k : nt)
-    if (k.second == '5' && !k.first.empty()) dirs->push_back(k.first);
+  std::unordered_set<std::string> used;      // every directory an entry so far is in
+  std::string last;                          // the one the last entry was in
+  for (const auto & k : nt) {
+    if (k.first.empty()) continue;
+    if (k.second == '5') {
+      dirs->push_back(k.first);
+      if (late && used.count(k.first)) late->insert(k.first);
+    }
+    const size_t sl = k.first.rfind('/');
+    if (!late || sl == std::string::npos || k.first.compare(0, sl, last) == 0) continue;
+    last = k.first.substr(0, sl);
+    for (std::string up = last; used.insert(up).second; ) {
+      const size_t e = up.rfind('/');
+      if (e == std::string::npos) break;
+      up.resize(e);
+    }
+  }
 }
 
 static bool build_full_parallel_plan(FILE * in, int dest_fd, const Options & opt,
                                      TarSeekTable & st, std::vector<uint64_t> & bounds,
                                      bool * decoded_cpu = nullptr,
                                      std::vector<TarSplitCand> * splits = nullptr,
-                                     std::vector<std::string> * dirs = nullptr) {
+                                     std::vector<std::string> * dirs = nullptr,
+                                     std::unordered_set<std::string> * late_dirs = nullptr) {
   bounds.clear();
   if (splits) splits->clear();
   if (dirs) dirs->clear();
+  if (late_dirs) late_dirs->clear();
   // DUPLICATES ARE REJECTED ON THE FILESYSTEM SPELLING, NOT THE ARCHIVE'S.  This
   // planner exists to partition members across workers, which is only safe when
   // no two members name one output file -- and `a//b`, `a/./b` and `a/b` are one
@@ -45592,7 +46035,7 @@ static bool build_full_parallel_plan(FILE * in, int dest_fd, const Options & opt
       }
       if (ok && (tar_leaf_dir_collision(nt)
                  || tar_output_alias_collision(dest_fd, nt))) ok = false;
-      if (ok) { st = std::move(s2); have = true; tar_plan_dirs(nt, dirs); }
+      if (ok) { st = std::move(s2); have = true; tar_plan_dirs(nt, dirs, late_dirs); }
       else { bounds.clear(); if (splits) splits->clear(); }
     }
   }
@@ -45617,7 +46060,7 @@ static bool build_full_parallel_plan(FILE * in, int dest_fd, const Options & opt
       }
       if (ok && (tar_leaf_dir_collision(nt)
                  || tar_output_alias_collision(dest_fd, nt))) ok = false;
-      if (ok) { st = std::move(s2); have = true; tar_plan_dirs(nt, dirs); } else bounds.clear();
+      if (ok) { st = std::move(s2); have = true; tar_plan_dirs(nt, dirs, late_dirs); } else bounds.clear();
     }
   }
 
@@ -45723,6 +46166,7 @@ static void compress_cpu_mt(FILE * in, FILE * out, const Options & given, Meter 
                             )
 {
   // --max --tar whose frames the GPUs were to help parse, and could not: zstd's hardest.
+  const GzZstdParamScope params_scope;
   Options zstds;
   if (given.max_deep) {
     zstds = given;
@@ -51269,6 +51713,9 @@ static void gpu_worker(
       // reserves enough queue depth for GPU batch demand.
       for (size_t s = 0; s < ctxs.size(); ++s)
         sched->register_gpu_stream(device_id);
+    } else {                           // --gpu-only: the readers' stall hooks can wait for it
+      g_debug_gpu_stream_up.store(true, std::memory_order_release);
+      gpu_bringup_signal();
     }
     // Set up: from here a call teardown gives up on is no failed bringup.
     if (watch) { std::lock_guard<std::mutex> lk(watch->m); watch->streams = (int)ctxs.size(); }
@@ -52978,6 +53425,28 @@ static void gz_gds_tar_odirect_preflight(const tarx::TarLayout & lay) {
  exception on a reader thread takes the same path; it would otherwise be
  std::terminate.
 ======================================================================*/
+// Frames that readers finish in any order reach the queue in sequence: one ahead of the
+// head waits here with its slot, and whoever brings the head pushes it and all that follow.
+struct GzInOrderPush {
+  TaskQueue & queue;
+  std::mutex m;
+  std::map<uint64_t, Task> waiting;      // read, but not yet the head
+  uint64_t next = 0;                     // the head: next frame the queue gets
+  explicit GzInOrderPush(TaskQueue & q) : queue(q) {}
+  void push(uint64_t c, Task && t) {
+    std::lock_guard<std::mutex> lk(m);
+    waiting.emplace(c, std::move(t));
+    while (!waiting.empty() && waiting.begin()->first == next) {
+      queue.push(std::move(waiting.begin()->second));
+      waiting.erase(waiting.begin());
+      ++next;
+    }
+  }
+  // The readers are gone.  Non-empty only after an abort (a frame before these was never
+  // delivered); the pool is marked done by then, so returning their slots is bookkeeping.
+  ~GzInOrderPush() { for (auto & kv : waiting) kv.second.release_input(); }
+};
+
 static void dstage_read_plain(TaskQueue & queue, GdsStagePool & pool, int fd,
                               uint64_t file_size, size_t chunk, uint64_t seq_base,
                               int nreaders, Meter * m, FrameThrottle & throttle,
@@ -52986,9 +53455,6 @@ static void dstage_read_plain(TaskQueue & queue, GdsStagePool & pool, int fd,
   const uint64_t nchunks = chunk ? (file_size + chunk - 1) / chunk : 0;
   std::atomic<uint64_t> next{0};
   std::atomic<bool>     failed{false};
-  std::mutex               ord_m;
-  std::map<uint64_t, Task> waiting;      // read, but not yet the head
-  uint64_t                 push_next = 0;  // the head: next frame the queue gets
   auto abort_pass = [&](const std::string & why) {
     if (failed.exchange(true)) return;           // the first failure is the cause
     try { gz_note_stage_read_failure(why); } catch (...) {}
@@ -53004,19 +53470,11 @@ static void dstage_read_plain(TaskQueue & queue, GdsStagePool & pool, int fd,
   // because every queued Task holds a slot and the frame being pushed still holds
   // one, so at most (slots - 1) are queued (TaskQueue's byte cap is 0 for staged
   // Tasks).  With the default's CPU pool (stage_cpu, v0.18.38) the depth is the
-  // pool less the workers, so push() CAN block at the cap, holding ord_m and its
-  // slot -- backpressure, not a cycle: every queued frame precedes the one being
+  // pool less the workers, so push() CAN block at the cap, holding the order's mutex
+  // and its slot -- backpressure, not a cycle: every queued frame precedes the one being
   // pushed, and the GPU's capacity escape and the CPU workers pop them without
-  // ord_m or a slot.  After an abort, push() drops the Task and returns its slot.
-  auto deliver = [&](uint64_t c, Task && t) {
-    std::lock_guard<std::mutex> lk(ord_m);
-    waiting.emplace(c, std::move(t));
-    while (!waiting.empty() && waiting.begin()->first == push_next) {
-      queue.push(std::move(waiting.begin()->second));
-      waiting.erase(waiting.begin());
-      ++push_next;
-    }
-  };
+  // either.  After an abort, push() drops the Task and returns its slot.
+  GzInOrderPush in_order(queue);
   // GZSTD_DEBUG_DSTAGE_FAIL_FRAME=N: force frame N's read to fail.  A filesystem
   // that accepts the O_DIRECT open and then refuses the read is not something a
   // test can arrange, so the PROGRAM opens the window.
@@ -53087,7 +53545,7 @@ static void dstage_read_plain(TaskQueue & queue, GdsStagePool & pool, int fd,
         t.seq       = seq_base + c;
         t.gds_stage = slot;
         t.src_len   = n;
-        deliver(c, std::move(t));
+        in_order.push(c, std::move(t));
       }
     } catch (const std::exception & e) {
       abort_pass(std::string("--direct-stage: a reader failed: ") + e.what());
@@ -53106,9 +53564,6 @@ static void dstage_read_plain(TaskQueue & queue, GdsStagePool & pool, int fd,
   }
   reader();
   for (auto & t : th) if (t.joinable()) t.join();
-  // Non-empty only after an abort (a frame before these was never delivered).
-  // The pool is marked done by then, so returning their slots is bookkeeping.
-  for (auto & kv : waiting) kv.second.release_input();
 }
 #endif
 
@@ -55323,9 +55778,19 @@ gds_cout_declined:
              + (lead < pool_n ? ", " + std::to_string(lead)
                   + (gpu_window_open ? " with GPU window open" : " until a GPU joins") : std::string())
              + "\n");
+      // ONE FRAME: ITS PIECES ARE QUEUED IN ORDER (v0.19.17), as --direct-stage's and
+      // --tar's already were.  Each batch takes its turn behind the one before it
+      // (OneFrameHistory), and a batch must be consecutive pieces.  The queue sorts what it
+      // holds, which is not enough: with piece 0 still being read, a card already up took the
+      // pieces after it, every stream waited for its turn, and none was left to take piece 0
+      // when it came -- a hang, from v0.19.14, in no release.  Or a batch had a gap in it, and the run
+      // started again on the CPU.  A reader holds its buffer before it claims a piece, so the
+      // one the others wait for always finishes.
+      GzInOrderPush in_order(queue);
       auto nv_emit = [&](const char * buf, size_t n, size_t idx, int slot) {
         Task t; t.seq = idx; t.view_ptr = buf; t.view_len = n; t.direct_buf = slot;
-        queue.push(std::move(t));
+        if (opt.sliding_window) in_order.push(idx, std::move(t));
+        else queue.push(std::move(t));
         // GPU-fault abort: push() dropped the task (queue is done) — stop
         // the readers instead of streaming the rest of the file into drops.
         return !g_gpu_aborted.load(std::memory_order_relaxed);
@@ -55466,7 +55931,9 @@ gds_cout_declined:
   // Left behind, it started no worker, and the CPU pool has done the work: a
   // deferred bringup always has one.
   if (gpu_bringup_thr.joinable()) {
-    if (gz_gpu_watch_settle(*bringup_watch, now_ns(), opt.verbosity)) gpu_bringup_thr.join();
+    GzGiveUp g;
+    g.frames_wait = [&] { return gz_gpu_frames_wait(opt, queue, nullptr); };
+    if (gz_gpu_watch_settle(*bringup_watch, now_ns(), opt.verbosity, g)) gpu_bringup_thr.join();
     else gpu_bringup_thr.detach();
   }
   // Do NOT call throttle.set_done() before join: workers must respect
@@ -55484,10 +55951,12 @@ gds_cout_declined:
   // barrier gave up on was counted there.
   {
     const uint64_t t0 = now_ns();
+    GzGiveUp g;
+    g.frames_wait = [&] { return gz_gpu_frames_wait(opt, queue, &worker_watch); };
     for (size_t i = 0; i < workers.size(); ++i) {
       GzGpuCallWatch * const w = i < worker_watch.size() ? worker_watch[i].get() : nullptr;
       const bool given_up_before = w && w->given_up();
-      if (!w || (!given_up_before && gz_gpu_watch_settle(*w, t0, opt.verbosity))) {
+      if (!w || (!given_up_before && gz_gpu_watch_settle(*w, t0, opt.verbosity, g))) {
         workers[i].join();
         continue;
       }
@@ -57622,13 +58091,14 @@ static void gpu_decomp_worker(
 
     // Set up: out of the watched phase, into the run.
     gz_gpu_watch_leave(watch.get());
+    // What teardown unregisters for this worker should it give up on it later; and, for a
+    // GPU-only run, which has no scheduler, that a card is up (gz_gpu_frames_wait).
+    if (watch) { std::lock_guard<std::mutex> lk(watch->m); watch->streams = (int)ctxs.size(); }
     // Signal scheduler that this GPU is ready for work
     if (sched) {
       sched->set_gpu_ready(device_id);
       for (size_t s = 0; s < ctxs.size(); ++s)
         sched->register_gpu_stream(device_id);
-      // What teardown unregisters for this worker should it give up on it later.
-      if (watch) { std::lock_guard<std::mutex> lk(watch->m); watch->streams = (int)ctxs.size(); }
       vlog(V_DEBUG, opt, "[GPU" + std::to_string(device_id) + "] decode ready: "
            + std::to_string(ctxs.size()) + " stream(s) registered with the scheduler\n");
     }
@@ -61474,6 +61944,7 @@ gds_out_declined:
         // buffers has, and is waited for at its join.
         GzGiveUp g;
         g.before_exit_only = true;
+        g.frames_wait = [&] { return gz_gpu_frames_wait(opt, queue, &worker_watch); };
         if (!w || !gz_gpu_watch_give_up(*w, t0, opt.verbosity, g)) continue;
         const int out = account_abandoned_worker(*w);
         // The last one out of a GPU-only run with frames left: its GPU never came
@@ -62155,7 +62626,9 @@ gds_out_declined:
   // device exists and its driver failed.
   auto join_bringup = [&]() -> bool {
     if (!gpu_bringup_thr.joinable()) return true;
-    if (gz_gpu_watch_settle(*bringup_watch, now_ns(), opt.verbosity)) {
+    GzGiveUp g;
+    g.frames_wait = [&] { return gz_gpu_frames_wait(opt, queue, nullptr); };
+    if (gz_gpu_watch_settle(*bringup_watch, now_ns(), opt.verbosity, g)) {
       gpu_bringup_thr.join();
       return true;
     }
@@ -63554,7 +64027,7 @@ static bool place_gpu_mask_guess(const Options & opt)
 
 static void apply_backend_defaults(Options & opt);
 static std::string derive_output(const std::string & input, Mode mode);
-static void gz_make_parent_dirs(const std::string & path);   // --output-dir-mirror (v0.18.8)
+static void gz_make_parent_dirs(const Options & opt);   // --output-dir-mirror (v0.18.8)
 
 #ifndef _WIN32
 // Reader-state diagnosis (per-thread), shared by the plain decompress loop and
@@ -63824,6 +64297,11 @@ static int extract_tar(const Options & opt, Meter * m, GzStatsTarget & stats_at)
     }
     members.emplace_back(mm.name, (int)ri);
   }
+  // "." alone is a full extraction, which has the faster path.
+  if (members.size() == 1 && tarx::norm_tar_selector(members[0].first) == ".") {
+    dest_fd = roots[(size_t)members[0].second];
+    members.clear();
+  }
 
   // Progress bar + completion summary.  This path bypasses main()'s
   // decompress progress setup (it returns early via extract_tar), so spawn the
@@ -63938,9 +64416,10 @@ static int extract_tar(const Options & opt, Meter * m, GzStatsTarget & stats_at)
       tarx::TarSeekTable pst; std::vector<uint64_t> pbounds;
       std::vector<tarx::TarSplitCand> psplits;
       std::vector<std::string> pdirs;
+      std::unordered_set<std::string> plate;
       bool decoded_cpu = false;
       const bool planned = tarx::build_full_parallel_plan(in, dest_fd, opt, pst, pbounds,
-                                                          &decoded_cpu, &psplits, &pdirs);
+                                                          &decoded_cpu, &psplits, &pdirs, &plate);
       if (decoded_cpu) m->note_cpu_decode_threads(1);
       if (planned) {
         // The slices the plan can make: one per entry, and one more per part
@@ -63965,6 +64444,7 @@ static int extract_tar(const Options & opt, Meter * m, GzStatsTarget & stats_at)
 #endif
           tarx::Extractor ex(dest_fd, opt, /*meter=*/nullptr);
           ex.set_sink_meter(m);   // live writer-pool sink timing → --adapt (not bytes)
+          ex.set_late_dirs(std::move(plate));
           ex.run_parallel(in, pbounds, psplits, pst.c_off, pst.u_off, pst.checksums, opt, m, pdirs,
                           [&](bool gpu_runs) { note_indexed_route(true, gpu_runs); });
           // The data frames were counted as they were read; the index and seek
@@ -64112,7 +64592,7 @@ static int extract_tar(const Options & opt, Meter * m, GzStatsTarget & stats_at)
     }
     write_record(arc_mark);
   }
-  for (int fd : roots) ::close(fd);   // [0] is dest_fd
+  for (int fd : roots) ::close(fd);   // dest_fd is one of them
 
   // Stop the progress bar and print a zstd-style decompress summary (mirrors
   // main()'s DECOMPRESS summary).  in = total compressed read, out = total
@@ -67254,7 +67734,7 @@ static int gzstd_main(int argc, char ** argv)
   // --output-dir-mirror creates the input's directories under DIR, as zstd does,
   // one input at a time so a skipped or failed input leaves nothing behind.
   if (!opt.out_dir_mirror.empty() && !opt.input_outputs.empty() && opt.input != "-")
-    gz_make_parent_dirs(opt.output);
+    gz_make_parent_dirs(opt);
 
   // --tar synthesizes its input from tar_sources; there is no input FILE*.
   HeldDir in_dir;                 // retained through --rm quarantine/removal
@@ -67301,6 +67781,15 @@ static int gzstd_main(int argc, char ** argv)
   bool in_id_ok = false;
   struct stat in_id{};
   if (in && in != stdin && ::fstat(fileno(in), &in_id) == 0) in_id_ok = true;
+#ifndef _WIN32
+  const bool give_meta = in_id_ok && !opt.tar_mode && opt.input != "-" && S_ISREG(in_id.st_mode);
+  struct stat meta_from = in_id;         // as it was opened, whatever happens to it since
+  if (give_meta) meta_from.st_mode = gz_mode_sans_acl(fileno(in), in_id.st_mode);
+  const mode_t create_mode = give_meta ? 0600 : 0666;
+#else
+  const bool give_meta = false;
+  const int create_mode = 0666;
+#endif
   // --stats-json opens its path with truncation after the coder finishes.
   // A test could therefore validate an archive, replace that same archive
   // with JSON, and still exit 0.  Check the opened input descriptor, including
@@ -67776,7 +68265,7 @@ static int gzstd_main(int argc, char ** argv)
         gz_require_usable_gpu(opt, "before --overwrite removal");
 #endif
       if (!opt.unsafe_overwrite) {
-        out = open_output_atomic(opt.output, tmp, out_dir, tmp_base);
+        out = open_output_atomic(opt.output, tmp, out_dir, tmp_base, give_meta);
         use_atomic = true;
       } else {
         // --overwrite MEANS UNLINK-FIRST, and that is the point of the flag: the
@@ -67910,7 +68399,8 @@ static int gzstd_main(int argc, char ** argv)
           // The name is now empty and was emptied by us: create exclusively, so a
           // newcomer is refused rather than clobbered.
           out = open_output_verified(opt.output, in, out_dir,
-                                     /*must_create=*/true, &tar_src_ids);
+                                     /*must_create=*/true, &tar_src_ids, OutputExpect{},
+                                     create_mode);
           if (out) register_tmp_file_at(out_dir.fd, out_dir.base, fileno(out));
         }
       }
@@ -67953,7 +68443,7 @@ static int gzstd_main(int argc, char ** argv)
       gz_fifo_gate("GZSTD_DEBUG_OUTPUT_GATE");   // after the decision, before the open
 #endif
       out = open_output_verified(opt.output, in, out_dir,
-                                 /*must_create=*/!out_present, &tar_src_ids, ex);
+                                 /*must_create=*/!out_present, &tar_src_ids, ex, create_mode);
       // Register for cleanup-on-failure only if we are CREATING a new file;
       // never register a pre-existing special target like /dev/null.
       if (!existed_before && out)
@@ -69097,6 +69587,16 @@ static int gzstd_main(int argc, char ** argv)
       out = nullptr;
     }
     if (in) std::fclose(in);  // null in --tar mode (no input FILE*)
+#ifndef _WIN32
+    // Every byte is written, and the registry holds the file this run created (it holds none
+    // for a device, a fifo or an fd link): before the rename, so that the output is never
+    // under its name with another mode.
+    if (give_meta && g_tmp_active && g_tmp_filefd >= 0) {
+      gz_give_input_meta((int)g_tmp_filefd, meta_from, opt);
+      if (opt.sync_output && !fsync_fd_ok((int)g_tmp_filefd))
+        die_io("--sync-output: fsync of output failed (" + std::string(std::strerror(errno)) + ")");
+    }
+#endif
     if (use_atomic) {
       {
       auto t_rename = std::chrono::steady_clock::now();
@@ -69187,7 +69687,7 @@ static int gzstd_main(int argc, char ** argv)
         }
         (void)::unlinkat(out_dir.fd, out_dir.base.c_str(), 0);
         const int dfd2 = ::openat(out_dir.fd, out_dir.base.c_str(),
-                                  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+                                  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, create_mode);
         // A FAILED COPY MUST NOT LEAVE ITS PARTIAL FILE UNDER THE FINAL NAME
         // (v0.17.87, review).  By here the old output is unlinked and this new
         // file owns the name; on a copy, fsync or close failure the complete
@@ -69228,6 +69728,9 @@ static int gzstd_main(int argc, char ** argv)
           }
         }
         ::close(sfd2);
+#ifndef _WIN32
+        if (give_meta && copy_ok) gz_give_input_meta(dfd2, meta_from, opt);
+#endif
         // --sync-output DURABILITY FOLLOWS THE BYTES.  The fsync above was of the
         // TEMP's inode; this fallback copies into a DIFFERENT inode and then
         // deletes that durable temp.  Closing without syncing reported success on
@@ -73091,16 +73594,37 @@ static bool gz_mirror_subdir(const std::string & input, std::string & sub)
   return true;
 }
 
-// mkdir -p of an output's parent directories, for --output-dir-mirror.
-static void gz_make_parent_dirs(const std::string & path)
+// mkdir -p of an output's parent directories, for --output-dir-mirror.  A directory below DIR
+// takes the mode of the one it mirrors (v0.19.17, as zstd's does): a private one was 0777 less
+// the umask.  Its owner's rwx is always there, or nothing could be written into the copy of a
+// read-only directory (zstd fails on one).
+static void gz_make_parent_dirs(const Options & opt)
 {
+  const std::string & path = opt.output;
+  const std::string & root = opt.out_dir_mirror;
+  auto mode_for = [&](const std::string & pre) -> mode_t {
+    if (pre.size() <= root.size() || pre.compare(0, root.size(), root) != 0) return 0777;
+    size_t at = root.size();
+    while (at < pre.size() && pre[at] == '/') ++at;
+    if (at == pre.size()) return 0777;
+    const std::string of = (opt.input[0] == '/' ? "/" : "") + pre.substr(at);
+    struct stat st {};
+    const int fd = ::open(of.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);   // open for its ACL
+    if (fd < 0 && ::stat(of.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+      return (st.st_mode & 0707) | 0700;                                     // or without the group
+    if (fd < 0) return 0777;
+    const bool ok = ::fstat(fd, &st) == 0;
+    const mode_t m = ok ? gz_mode_sans_acl(fd, st.st_mode) : 0700;
+    ::close(fd);
+    return (m & 0777) | 0700;
+  };
   const size_t slash = path.find_last_of('/');
   if (slash == std::string::npos || slash == 0) return;
   const std::string dir = path.substr(0, slash);
   for (size_t i = 1; i <= dir.size(); ++i) {
     if (i != dir.size() && dir[i] != '/') continue;
     const std::string pre = dir.substr(0, i);
-    if (::mkdir(pre.c_str(), 0777) == 0) continue;
+    if (::mkdir(pre.c_str(), mode_for(pre)) == 0) continue;
     const int err = errno;
     struct stat st {};
     if (err == EEXIST && ::stat(pre.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) continue;
@@ -73757,6 +74281,8 @@ static Options parse_args(int argc, char ** argv)
     }
     else if (a == "-P" || a == "--absolute-names") opt.tar_absolute_names = true;
     else if (a == "--numeric-owner") opt.tar_numeric_owner = true;
+    else if (a == "-p" || a == "--same-permissions" || a == "--preserve-permissions") opt.tar_same_perms = 1;
+    else if (a == "--no-same-permissions") opt.tar_same_perms = -1;
     else if (a == "--one-file-system") opt.tar_one_file_system = true;
     else if (a == "--xattrs") opt.tar_xattrs = true;
     else if (a == "--acls") opt.tar_acls = true;
@@ -74663,9 +75189,9 @@ static Options parse_args(int argc, char ** argv)
     opt.keep = true;  // never delete archive sources / input archives
   }
   else if (!opt.tar_excludes.empty() || opt.tar_numeric_owner || opt.tar_one_file_system
-           || opt.tar_absolute_names)
+           || opt.tar_absolute_names || opt.tar_same_perms)
     die_usage("--exclude/--exclude-from/--exclude-vcs/--numeric-owner/"
-              "--one-file-system/-P require --tar");
+              "--one-file-system/-P/-p/--no-same-permissions require --tar");
 
 #ifndef GZSTD_GPU
   // The v0.15.34 hint policy was applied only to the options inside the GPU
@@ -74817,8 +75343,10 @@ static Options parse_args(int argc, char ** argv)
   }
 #endif
   if ((opt.long_wlog || opt.zparams_set) && opt.mode == Mode::COMPRESS) {
-    const std::string flag = opt.max_flag ? "--max" : opt.long_wlog ? "--long" : "--zstd=";
-    const std::string why = opt.long_wlog && !opt.max_flag
+    // Beside a --zstd= the --long is zstd's too: --long=27 alone, the GPUs take.
+    const bool only_long = opt.long_wlog && !opt.max_flag && !opt.zparam_named;
+    const std::string flag = opt.max_flag ? "--max" : only_long ? "--long" : "--zstd=";
+    const std::string why = only_long
                           ? opt.hybrid ? ": the GPUs take it with --gpu-only, from -4 (one frame cannot mix them and the CPU)"
                           : opt.tar_mode ? " with --tar (its frames are 16 to 128 MiB, and no match leaves one)"
                                          : " here (the GPUs take --long=27 to 31, from -4)"

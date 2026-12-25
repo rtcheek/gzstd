@@ -53,7 +53,7 @@ was true of the common path and false of roughly thirty options.
 - **Real since v0.18.8** (each was ignored, `--no-check` silently; checked against zstd 1.5.7 on
   the same input): `-r`, `--output-dir-flat`, `--output-dir-mirror`, `--exclude-compressed`,
   `--long[=N]` (both ways; a `zstd --long=28` archive could not be decoded here before), `--no-check`
-  (both ways; a GPU-compressed frame keeps its checksum), `--rsyncable` (with `--sliding-window`),
+  (both ways), `--rsyncable` (with `--sliding-window`),
   `--zstd=...`, `--train -c -o` order, and a bare `-M N` as bytes. The `--sliding-window` forms are
   byte-identical to zstd's. A directory without `-r`, and an existing output among several inputs,
   are skipped and the run goes on, as in zstd.
@@ -93,7 +93,7 @@ was true of the common path and false of roughly thirty options.
 |---|---|---|
 | ~~Creating patches (`--patch-from` on compress)~~ | DONE v0.18.20 | one frame through the `--sliding-window` writer with OLD as its prefix and zstd 1.5.7's window/LDM rule (`FIO_adjustParamsForPatchFromMode`): byte-identical to `zstd --patch-from` at every level measured |
 | ~~`-r` / `--output-dir-flat` / `--output-dir-mirror`~~ | DONE v0.18.8 | plus `--exclude-compressed`; the per-file loop stays fail-fast, skips are decided before it |
-| ~~`--long`, `--no-check`~~ | DONE v0.18.8 | `--no-check` leaves GPU-compressed frames' checksums (partial, documented) |
+| ~~`--long`, `--no-check`~~ | DONE v0.18.8 | `--no-check` reaches the GPUs' frames since v0.19.5 |
 | `--rsyncable` in frame mode | Medium | Real with `--sliding-window` since v0.18.8.  Frame mode needs CONTENT-DEFINED frame boundaries (a rolling hash in the reader), which would also keep parallel decompress and the seek table -- a feature, not a wrapper |
 | ~~Bare `-M N` = bytes~~ | DONE v0.18.8 | the owner's ruling: zstd's meaning wins; a bare value under 1 MiB prints a note for old gzstd spellings |
 | ~~`--format=gzip\|xz\|lzma\|lz4`~~ | DECIDED AGAINST | refused when compressing since v0.18.20; a foreign input's error names its tool; see Phase 8 |

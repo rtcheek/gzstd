@@ -64,15 +64,23 @@ struct Prices { i32 lit[256], ll[36], ml[53], of[32]; };
 
 struct State { i32 cost; u32 rep[3]; u32 ll, ml, off; u32 from; };   // from: the state it came from, at p-1 or p-ml
 
+// log2 and pow of a double have a new version in glibc 2.29, and the release has to start on
+// 2.28 (RHEL 8): scripts/build-portable.sh refused v0.19.16 for these two.  The float ones'
+// newest is 2.27's, and 24 bits are plenty for a price in 256ths of a bit.  Not the long double
+// ones, whose version is older still: the block splitter calls log2 all the time, and log2l
+// takes eight times as long (27 ns, 3.5).
+inline double log2_of(double x) { return log2f((float)x); }
+inline double pow_of(double x, double y) { return powf((float)x, (float)y); }
+
 // The entropy of n counts, in bits, and each symbol's price.  One the counts lack costs as
 // half an occurrence would.
 inline double entropy(const double * c, int n, i32 * out, double extraCap = 1e9)
 {
   double s = 0, b = 0;
   for (int i = 0; i < n; ++i) s += c[i];
-  const double ls = std::log2(s + 1e-9);
+  const double ls = log2_of(s + 1e-9);
   for (int i = 0; i < n; ++i) {
-    const double p = ls - std::log2(c[i] > 0 ? c[i] : 0.5);
+    const double p = ls - log2_of(c[i] > 0 ? c[i] : 0.5);
     if (c[i] > 0) b += c[i] * p;
     if (out) out[i] = (i32)(std::max(0.02, std::min(p, extraCap)) * BIT + 0.5);
   }
@@ -315,7 +323,7 @@ static double blocks(const u8 * s, u32 n, const Params & P, double blend, u32 at
 inline void sharpen(const Stats & from, std::vector<Prices> & pr)
 {
   Stats t = from;
-  const auto raise = [](double * c, int n) { for (int i = 0; i < n; ++i) if (c[i] > 0) c[i] = std::pow(c[i], 1.3); };
+  const auto raise = [](double * c, int n) { for (int i = 0; i < n; ++i) if (c[i] > 0) c[i] = pow_of(c[i], 1.3); };
   raise(t.ll, 36); raise(t.ml, 53); raise(t.of, 32);
   Prices & r = pr[0];
   entropy(t.ll, 36, r.ll); entropy(t.ml, 53, r.ml); entropy(t.of, 32, r.of);

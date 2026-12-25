@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.16
+**Covers:** v0.9.50 → v0.19.17
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,127 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.17 — an output is as private as its input; an extraction gives the modes GNU tar gives; no hang when one piece of the GPUs' one frame is read slowly; the release starts on RHEL 8 again
+
+- **AN OUTPUT TAKES ITS INPUT'S PERMISSIONS AND TIME, as gzip's, xz's and zstd's do.**  It was
+  0666 less the umask, dated now, in every version until this one: a private file (0600)
+  compressed, or decompressed, to one that others could read (0644 or 0664).  v0.15.69 set that
+  mode on purpose, so that a replaced output would not come out tighter than before, and never
+  asked what the input allowed.  Now the permissions, the group and the owner where they can be
+  given, and the modification time are the input's, set on the file this run wrote before it
+  takes its name (gz_give_input_meta), and while it is being written it is 0600.  Two places are
+  stricter than zstd: a group that cannot be given gets only what everyone had, as xz does, and
+  a file with an ACL gives its group that group's own entry, not the ACL's mask, which is what
+  the mode shows (0600 and one named reader shows 0640, and gzip, xz and zstd let the group in).
+  Input from stdin, --tar's archive, and an output that is a device, a fifo or an open
+  descriptor keep the old rule.  --output-dir-mirror gives a directory the mode of the one it
+  mirrors, and the user rwx on it: zstd fails on a read-only one.
+  CHECKED: 7 umasks, 13 modes, 2 groups, and a plain, a setgid and a default-ACL directory, both
+  directions: 546 cases, each the same as zstd's; every engine and way of finishing a file; four
+  broken builds, each caught by its part of the new cell.  NOT CHECKED as real root: the calls
+  and their order were, with the kernel's answers simulated.
+- **-d --tar creates a file with the owner's bits only, and gives it the rest at the end.**  It
+  was created with its stored mode, still belonging to whoever extracts: for a moment a setuid
+  member that root extracted was a setuid ROOT file with the archive's contents.
+- **-d --tar gives the modes GNU tar gives (the owner's ruling).  THIS CHANGES WHAT A USER'S
+  EXTRACTION LEAVES.**  Root gets the stored modes exactly, as before.  Anyone else gets them
+  less the umask, with no setuid, setgid or sticky bit: they were exact, so another's archive
+  could leave a setuid or a world-writable file in a user's directory whatever their umask.
+  -p (--same-permissions, --preserve-permissions) gives a user the exact modes, and
+  --no-same-permissions gives root the user's rule.  Under --acls the umask is not applied, as in
+  GNU tar.  A directory that no entry describes is 0777 less the umask, where it was 0755 less it.
+- **...and what GNU tar gives where the destination has permissions of its own** (Codex found the
+  first four, against GNU tar; the rest came of looking around them).  Where a default ACL governs
+  the destination it takes the umask's place, also where it allows less.  A new directory in a
+  setgid one inherits the bit, and one that was there keeps its set-id and sticky bits.  --acls
+  drops the ACLs the destination gave a member that has none stored, and restores a fifo's.  A
+  umask that takes the owner's write (0222) lost members, and the end of a large file under
+  --direct (exit 3); every member is restored now, also without -p, where GNU tar fails.  And
+  "./" is the destination: it gets that entry's mode, time, owner and ACLs.  The entry was
+  ignored, so a copy of a 0700 directory was open to others.  An archive gzstd made has none.
+  HOW: a mode was computed and set.  Now a member is created with its stored permissions and left
+  as the kernel made it, unless there is more to set: one call fewer for each file, same speed.
+  CHECKED against GNU tar 1.35 (modes, ACLs, times, sizes): 25 modes on files, directories and
+  fifos, large and sparse files, 7 kinds of destination, 5 umasks, a user and root, with and
+  without the options, both builds, one thread and parallel: 3,990 extractions, the same but for
+  35 as root.  Root was simulated, for both programs, and those stop at a check a real root
+  passes: that gzstd owns the staging directory it has just made.  Different as before: --xattrs
+  alone restores an archive's raw ACL attributes here.  The new cell catches twelve broken
+  builds of thirteen; the other is only a race between partitions, checked by 48 parallel runs.
+- **...and in any order of entries.**  Codex's next round found that a directory its owner cannot
+  enter (0600), stored after what is in it, was closed before the directories beneath it were
+  finished: they kept the mode they were filled with and the time of the run, at exit 0, in every
+  version.  The deepest are finished first now, with those no entry describes, which could be
+  left 0755 for 0555.  Then random archives, destinations, options and umasks, against GNU tar:
+  they found that the parallel extraction took a directory stored after its contents (find
+  -depth) for a new one, and a default ACL then gave it other bits than the walk in order does.
+  315,000 extractions since: a user and simulated root, both builds, one thread and parallel, one
+  destination and two.  GNU tar failed on 40,000 more, a umask or an ACL that denies the owner
+  write mostly; gzstd on none.  Five differ, all with a second -C that is a directory the same
+  archive restores: it gave its setgid bit to what is made in it before that, or did not.  Not
+  counted: GNU tar loses the time of a directory it writes into again later, cannot set the ACL
+  of a destination it has just closed, and finishes one of two directories of the same name that
+  no entry describes under two -C; gzstd does all three.
+- **A parallel -d --tar could lose a member where a default ACL denies the owner write.**  A
+  partition used a new directory before the one that made it had given the owner the write bit:
+  "Permission denied", exit 1, 20 runs of 20 in v0.19.13 with 8,192 files in one new directory.
+  There the directory is made under a name of its own, and gets its real one when it can be
+  filled.  180 runs since, none lost.  And a directory that one -C names and another only passes
+  through has the mode of its entry, not 0777 less the umask.  (Both Codex.)
+- **-d --tar and -l --tar take `.` and `./` for the whole archive**, as GNU tar does with one made
+  of `.`: they were "Not found in archive".  Here they do so with any archive.  (Codex.)
+- --stats-json's file, written by -d --tar, has the user's umask also where that takes the
+  owner's write: 0444, as without --tar.  Wrong for a day, in no release.  (Codex.)
+- **The suite's last ten sections run at full speed.**  A cell in "Native tar extraction" wrote
+  4 MiB of zeros with printf and 4,194,304 arguments; bash kept the 400 MB, and every command
+  after it took 30 ms to start, not 1.  head -c now.  CPU-only -e: 8m13s to 5m55s, 729 cells.
+- **--tar writes a time before 1970 as GNU tar does** (found by Codex, as is the next).  -1 was
+  written as 2^64 - 1: gzstd read that back as -1, so its own -t and -d were content, and GNU
+  tar extracted the member, called the time out of range and exited 2.
+- **-d --tar restores the parts of a second** a pax archive holds, for files, directories,
+  symlinks and devices.  Only whole seconds were kept, rounded toward zero.
+- --cpu-only --sliding-window --verify starts one verifier, not a second that had nothing to do.
+- **`--sliding-window` and `--long` on the GPUs could hang, from v0.19.14, in no release.**  The
+  pieces of the one frame go to the cards in turn, each batch behind the one before it, but the
+  input's readers finish in any order, and the queue gave a card what it had.  With the first
+  piece still being read, every stream took a later one and waited, and none was left for the
+  first.  Or a batch had a gap in it, and the run started again on the CPU.  It takes a card
+  that is up before the pieces are read: the second file of a command (one run in three with a
+  small file first), or a slow disk.  The readers now queue those pieces in order, as
+  --direct-stage's have since v0.17.84 (GzInOrderPush).  Separate frames are read as before.
+- **A small input with --gpu-only waits for a slow GPU driver as long as a large one, 60 s.**
+  With the input read whole, the end of the run gave the driver 6 s to start a card, and the run
+  failed, exit 5: many of two dozen started at once on four cards did.  With another card at
+  work it is still 6 s.
+- **--max no longer makes a file larger for the small one before it, from v0.19.15, in no release.**
+  A file under 64 KiB is compressed by the CPUs with zstd's own --max, and its settings stayed
+  for the files after it: they came out about 1% larger, right to decode, in 16 MiB pieces for
+  128.  The same after a GPU fault.  Each file has its own settings now (GzZstdParamScope).
+  CHECKED: nine files from 0 bytes to 39 MB, in two orders in one command, each against the
+  same file alone, with 32 sets of options on the GPUs and the CPUs: the same bytes every time.
+- **A tar stream cut inside a header, right after one block of zeros, is an error** (-t, -l and
+  -d with --tar: exit 4).  A single block of zeros may end a stream, so the short read after it
+  passed for the end, and the cut member was missing without a word.  Zeros alone after it still
+  end it.  Found by Codex, as are the next two; all three are in v0.19.13 too.
+- `--sliding-window --verify -v` on the CPUs no longer says "0 frames checked" after it has said
+  that the whole stream was compared.
+- `--help` said that --no-check leaves the checksum in a GPU's frames.  Since v0.19.5 it does not.
+- `--long=27 --zstd=... --gpu-only` is refused for its --zstd=, not for the --long, which the
+  GPUs take.
+- **The portable build of v0.19.16 was refused: it needed glibc 2.29.**  Found by the workflow run
+  by hand before the tag, so no release had it.  --max's prices call log2 (since v0.19.15) and
+  pow (v0.19.16), which have a new version in glibc 2.29, and RHEL/Rocky 8 has 2.28.  They are
+  log2f and powf now, whose newest is 2.27's.  MEASURED, --max on seven files of 6 to 24 MB: the
+  same size on five, 2 bytes larger on one, 81 smaller on one (0.003%), in the same time.  Not
+  log2l, tried first: eight times as slow a call, and the block splitter makes it all the time.
+- **The suite looks for glibc 2.29 to 2.31 in any build**, by name: the release is linked on 2.31.
+  scripts/build-portable.sh still checks the release itself.
+- **scripts/release-check.sh covers what v0.19.14 to .16 added**: --max, --long=27, --ultra with
+  --sliding-window, and -17, -18 and -21, whose parsers keep a different number of ways to reach
+  each byte (two, two and four).  29 rows, from 23.  **And a row whose card failed is no longer
+  "ok"**: the CPUs do the work again and their archive is right, which hid it.  The same for
+  reading it back: the cards must have decoded every byte, by --stats-json.
 
 ## v0.19.16 — the GPUs' -16 to -22 are 1 to 3% smaller, and below the CPUs'
 

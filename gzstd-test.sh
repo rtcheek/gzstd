@@ -689,8 +689,10 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=661
-$EXTENSIVE && EXPECTED_TESTS=1066
+EXPECTED_TESTS=663
+$EXTENSIVE && EXPECTED_TESTS=1072
+# v0.19.17: +1 source guard and +1 GPU cell in both modes: glibc 2.29 to 2.31, and one frame
+# with a read held back.  DERIVED.
 # v0.19.16: +1 GPU cell in both modes: the optimal levels against the CPUs'.  DERIVED.
 # v0.19.14: +1 GPU cell in both modes: one frame's chunks copy from the one before.  DERIVED.
 # v0.19.11: +2 GPU cells in both modes (levels 4-22 written on the cards: raw, run and mixed
@@ -1214,8 +1216,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=217   # + one v0.19.16 (the optimal levels); + three v0.19.15 (--max, --long on the GPUs, a fault on a quiet pipe); + one v0.19.14 (one frame's history); + one v0.19.12 (the short last block); + two v0.19.11 (the hard blocks, the -4 price); - 32 moved to -e in v0.19.10; + two v0.19.10 (one frame, staged); + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=340   # + one v0.19.16; + four v0.19.15; + one v0.19.12; + two v0.19.11; + two v0.19.10; + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=218   # + one v0.19.17 (a slow read, one frame); + one v0.19.16 (the optimal levels); + three v0.19.15 (--max, --long on the GPUs, a fault on a quiet pipe); + one v0.19.14 (one frame's history); + one v0.19.12 (the short last block); + two v0.19.11 (the hard blocks, the -4 price); - 32 moved to -e in v0.19.10; + two v0.19.10 (one frame, staged); + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=342   # MEASURED v0.19.17 (728 ran); + one v0.19.17; + one v0.19.16; + four v0.19.15; + one v0.19.12; + two v0.19.11; + two v0.19.10; + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -1401,6 +1403,24 @@ if command -v readelf >/dev/null 2>&1; then
     || fail "the library search path never reaches the current directory" "$_rp_why"
 else
   skip_host "the library search path never reaches the current directory" "readelf (binutils) not installed"
+fi
+
+# THE RELEASE HAS TO START ON glibc 2.28 (RHEL/Rocky 8), and is linked on 2.31 (v0.19.17).  So
+# whatever this build takes from 2.29, 2.30 or 2.31, the release would too; what it takes from
+# later ones is this host's own (fstat's 2.33, say), and there has the older version.
+# scripts/build-portable.sh refuses such a binary, but it runs on a tag: --max's log2 and pow
+# (2.29) came to light there, in v0.19.16, after two versions' suites.  MUTATION-TESTED: v0.19.16
+# fails, naming both.
+if command -v readelf >/dev/null 2>&1; then
+  if ! _gl_new=$(readelf -W --dyn-syms "$GZSTD" 2>/dev/null | awk '$8 ~ /@GLIBC_2\.(29|30|31)$/ { print $8 }' | sort -u); then
+    fail "nothing from glibc 2.29 to 2.31, which the release could not have on RHEL 8" "readelf could not read the binary"
+  elif [[ -n $_gl_new ]]; then
+    fail "nothing from glibc 2.29 to 2.31, which the release could not have on RHEL 8" "${_gl_new//$'\n'/ }"
+  else
+    pass "nothing from glibc 2.29 to 2.31, which the release could not have on RHEL 8"
+  fi
+else
+  skip_host "nothing from glibc 2.29 to 2.31, which the release could not have on RHEL 8" "readelf (binutils) not installed"
 fi
 
 # ============================================================
@@ -15513,7 +15533,7 @@ section "A GPU driver that stops answering (v0.18.64)"
 #   * A GPU-only run (--gpu-only, --gds-only, --direct-stage) has no CPU to fall
 #     back on: an initialization that does not return within 60 s
 #     (GZSTD_DEBUG_GPU_INIT_SEC here) fails the run, exit 5, the output removed --
-#     and so does one teardown gives up on with frames left for it.
+#     at teardown too, while frames wait for it and no other card is up (v0.19.17).
 #   * The fixed-share hybrid (--cpu-share) gives up on it after the same 60 s,
 #     loudly, and the CPUs finish.
 # GZSTD_DEBUG_GPU_HANG=bringup|context|setup|release stalls the first thread into
@@ -15629,15 +15649,16 @@ if has_gpu 2>/dev/null; then
 
   if $EXTENSIVE; then   # no GPU context: moved to -e in v0.19.10
   # 4 and 5. GPU-only whose only GPU never gets a context, on an input the queue
-  # holds whole, so the run reaches teardown before the timer: nothing else takes
-  # the frames, and the run FAILS rather than finish on the CPU (rtcheek) -- the
-  # same outcome the timer gives a larger input (6).
+  # holds whole, so the run reaches teardown before the timer's limit: nothing else
+  # takes the frames, and the run FAILS rather than finish on the CPU (rtcheek) -- at
+  # that limit, as a larger input does (6).  Until v0.19.17 teardown gave up at 6 s,
+  # whatever the limit, and a slow start failed a small input: FAILS there ("6 s").
   dh_fails "compress --gpu-only fails when no GPU context comes" "$dh_c" \
-    '.* while creating its device context' -- \
-    GZSTD_DEBUG_GPU_HANG=context "$GZSTD" --gpu-only -v --chunk-size=1 -f "$dh_sm" -o "$dh_c"
+    'no answer from the GPU driver for 10 s while creating its device context' -- \
+    GZSTD_DEBUG_GPU_INIT_SEC=10 GZSTD_DEBUG_GPU_HANG=context "$GZSTD" --gpu-only -v --chunk-size=1 -f "$dh_sm" -o "$dh_c"
   dh_fails "-d --gpu-only fails when no GPU context comes" "$dh_out" \
-    '.* while creating its device context' -- \
-    GZSTD_DEBUG_GPU_HANG=context "$GZSTD" -d --gpu-only -v -f "$dh_smz" -o "$dh_out"
+    'no answer from the GPU driver for 10 s while creating its device context' -- \
+    GZSTD_DEBUG_GPU_INIT_SEC=10 GZSTD_DEBUG_GPU_HANG=context "$GZSTD" -d --gpu-only -v -f "$dh_smz" -o "$dh_out"
   fi   # $EXTENSIVE (no GPU context)
 
   # 6-8. THE TIMER: GPU-only runs that never reach teardown -- v0.18.64's first
@@ -15664,11 +15685,11 @@ if has_gpu 2>/dev/null; then
     'no answer from the GPU driver for 10 s while setting up its buffers' -- \
     GZSTD_DEBUG_GPU_INIT_SEC=10 GZSTD_DEBUG_GPU_HANG=setup \
     "$GZSTD" -d --gpu-only --gpu-batch 64 -v -f "$dh_bigz" -o "$dh_out"
-  # 8b. Compress's setup, which teardown gives up on: its queue holds 320 MiB
-  # whole on a big host, so this run reaches teardown before the 60 s timer.
+  # 8b. Compress's setup: its queue holds 320 MiB whole on a big host, so this run
+  # reaches teardown, which leaves it to the timer (4 and 5).
   dh_fails "compress --gpu-only fails when a GPU's setup never returns" "$dh_c" \
-    '.* while setting up its buffers' -- \
-    GZSTD_DEBUG_GPU_HANG=setup \
+    'no answer from the GPU driver for 10 s while setting up its buffers' -- \
+    GZSTD_DEBUG_GPU_INIT_SEC=10 GZSTD_DEBUG_GPU_HANG=setup \
     "$GZSTD" --gpu-only -v --chunk-size=1 -f "$dh_big" -o "$dh_c"
   fi   # $EXTENSIVE (GPU-only, a stuck setup)
 
@@ -20285,6 +20306,25 @@ PYEOF
       && zstd -d -q -c "$TMPDIR/sw-h.zst" 2>/dev/null | cmp -s - "$TMPDIR/sw-h.bin"; } \
     || sw_why+=" [default with --verify, into a pipe: exit $sw_rc: $(grep -a ERROR "$TMPDIR/sw-h.err" | head -c 120)]"
   [[ -z "$sw_why" ]] && pass "$sw_name" || fail "$sw_name" "$sw_why"
+
+  # A SLOW READ OF ONE PIECE (v0.19.17, GzInOrderPush): the readers finish out of order, and
+  # a card that is already up must not be given the pieces after it.  The program opens the
+  # window: chunk 0 is held for a second from when a card is up.  Before, every stream took a
+  # later piece and waited for its turn behind chunk 0, which nobody was left to take: a hang
+  # since v0.19.14, met with the second file of a command and with a cold disk.
+  # MUTATION-TESTED: with the pieces queued as they are read, all three time out.
+  sw_name="one frame on the GPUs: a slow read of its first piece holds the later ones back"
+  sw_why=""
+  for sw_run in "-4 --sliding-window" "-9 --sliding-window --gpu-batch 2" "-9 --long=27 --gpu-batch 2"; do
+    rc=0; GZSTD_DEBUG_POOLED_STALL_CHUNK=0:1000:gpu timeout --foreground -k 5 30 "$GZSTD" -v -f --gpu-only --no-mmap \
+      --chunk-size=4 $sw_run "$TMPDIR/sw-h.bin" -o "$TMPDIR/sw-h.zst" 2>"$TMPDIR/sw-h.err" || rc=$?
+    [[ $rc -eq 0 ]] || { sw_why+=" [$sw_run: exit $rc]"; continue; }
+    grep -aq 'one frame of the GPU' "$TMPDIR/sw-h.err" || sw_why+=" [$sw_run: not the GPUs' one frame]"
+    grep -aq 'pooled reader: chunk 0 held' "$TMPDIR/sw-h.err" || sw_why+=" [$sw_run: no read was held: NOT TESTED]"
+    ! grep -aq 'rebuilding CPU-only' "$TMPDIR/sw-h.err" || sw_why+=" [$sw_run: the CPUs had to redo it]"
+    zstd -d -q -c "$TMPDIR/sw-h.zst" 2>/dev/null | cmp -s - "$TMPDIR/sw-h.bin" || sw_why+=" [$sw_run: zstd -d differs]"
+  done
+  [[ -z "$sw_why" ]] && pass "$sw_name" || fail "$sw_name" "$sw_why"
   rm -f "$TMPDIR"/sw-r.bin "$TMPDIR"/sw-h.bin "$TMPDIR"/sw-h.zst "$TMPDIR"/sw-h1.zst "$TMPDIR"/sw-h.err
 
   # --max (v0.19.15): THE GPUS FIND THE MATCHES AND THE CPUS PARSE THEM (gzdeep.h).  One
@@ -20292,9 +20332,12 @@ PYEOF
   # random bytes over and over, which has one distance, must not come out stored in the
   # frame's later pieces (their opening-sequence filter waits for three: 20 MiB of it took
   # 20 MiB).  Its first piece needs no filter, and its prices two starts (v0.19.16): floats
-  # in runs came out 8.5% larger than zstd's, and counters 5.9%.
+  # in runs came out 8.5% larger than zstd's, and counters 5.9%.  A file under 64 KiB is the
+  # CPUs', and its settings are its own: until v0.19.17 they stayed for the files after it,
+  # which came out 1% larger, in 16 MiB pieces for 128.
   # MUTATION-TESTED: the parse at one state a position, the filter's output taken as it is,
-  # the filter on the first piece, and one start for the prices each fail here (the last two in -e).
+  # the filter on the first piece, one start for the prices, and the small file's settings
+  # left in place each fail here (the third and fourth in -e).
   dm_name="--max on the GPUs: smaller than -22's frame and zstd's --max, and plain zstd decodes it"
   if gz_lib_at_least 1.5.4; then
     t0=$(now_ms); dm_why=""
@@ -20322,6 +20365,11 @@ PYEOF
     (( $(stat -c %s "$TMPDIR/dm.zst") < 16384 )) || dm_why+=" [one distance: $(stat -c %s "$TMPDIR/dm.zst") bytes]"
     rc=0; cat "$TMPDIR/dm.bin" | "$GZSTD" -q --max --verify 2>/dev/null | zstd -d -q -c 2>/dev/null | cmp -s - "$TMPDIR/dm.bin" || rc=$?
     [[ $rc -eq 0 ]] || dm_why+=" [through pipes: differs]"
+    head -c 17825792 /dev/zero > "$TMPDIR/dm-z.bin"        # 17 MiB: one 128 MiB piece, or two of 16
+    rc=0; "$GZSTD" -v -f --max "$TMPDIR/dm-r.bin" "$TMPDIR/dm-z.bin" 2>"$TMPDIR/dm.err" || rc=$?
+    { [[ $rc -eq 0 ]] && grep -aq 'a 32 MiB window' "$TMPDIR/dm.err" \
+        && zstd -d -q -c "$TMPDIR/dm-z.bin.zst" 2>/dev/null | cmp -s - "$TMPDIR/dm-z.bin"; } \
+      || dm_why+=" [after a small file: exit $rc, 16 MiB pieces, or differs]"
     rm -rf "$TMPDIR/dm-x"; mkdir "$TMPDIR/dm-x"
     rc=0; ( cd "$TMPDIR" && "$GZSTD" -q -f --max --tar -o dm.tzst dm.bin dm-r.bin ) 2>/dev/null || rc=$?
     zstd -d -q -c "$TMPDIR/dm.tzst" 2>/dev/null | tar xf - -C "$TMPDIR/dm-x" 2>/dev/null
@@ -25464,7 +25512,7 @@ PYEOF
   DD="$TMPDIR/ddsrc"; rm -rf "$DD"; mkdir -p "$DD"
   head -c 5000000 /dev/urandom > "$DD/dense.bin"          # >4 MiB dense → O_DIRECT path
   head -c 5000000 /dev/urandom >  "$DD/holey.bin"
-  printf '\0%.0s' $(seq 1 4194304) >> "$DD/holey.bin" 2>/dev/null  # + a 4 MiB zero run
+  head -c 4194304 /dev/zero >> "$DD/holey.bin"  # + a 4 MiB zero run
   # Read-only >4 MiB file: the O_DIRECT sub-4K tail reopens O_WRONLY, which a
   # 0444 mode EACCES'd for a non-root extractor before the scratch-mode fix
   # (create with owner-write, finalize reapplies the true mode).  Meaningful
@@ -25842,7 +25890,7 @@ for mt_root in 0 1; do for mt_t in 1 4; do
     GZSTD_DEBUG_FAKE_ROOT=1 timeout --foreground -k 5 120 "$GZSTD" -d -q -f --cpu-only -T $mt_t --tar \
       "${mt_x[@]}" -C "$mt_o" "$MT/a.tzst" 2>/dev/null || rc=$?
   else
-    timeout --foreground -k 5 120 "$GZSTD" -d -q -f --cpu-only -T $mt_t --tar \
+    timeout --foreground -k 5 120 "$GZSTD" -d -q -f --cpu-only -T $mt_t -p --tar \
       "${mt_x[@]}" -C "$mt_o" "$MT/a.tzst" 2>/dev/null || rc=$?
   fi
   (( rc == 0 )) || { mt_why+=" $mt_l:rc=$rc"; continue; }
@@ -26074,7 +26122,8 @@ LAST_TEST_MS=$(( $(now_ms) - t0 ))
 # ROADMAP 47 (v0.18.62): a FIFO or device node came back with the umask applied
 # (mknodat's mode passes through it, and nothing set the mode afterwards -- a FIFO
 # stored 0666 extracted 0664 under umask 002) and, as root, owned by the extractor.
-# Now its owner, then its exact mode, as a regular file's.  The owner is checked
+# Now its owner, then its exact mode, as a regular file's (for a user, under -p since
+# v0.19.17).  The owner is checked
 # under GZSTD_DEBUG_FAKE_ROOT with a supplementary group, as the name-first
 # ownership test does; without one, the mode alone.
 t0=$(now_ms); sp_why=""
@@ -26084,7 +26133,7 @@ mkfifo "$SPC/src/d/q" && chmod 0640 "$SPC/src/d/q"
 sp_grp=$(id -Gn | tr ' ' '\n' | grep -v "^$(id -gn)$" | head -1)
 [[ -n "$sp_grp" ]] && chgrp "$sp_grp" "$SPC/src/d/p"
 "$GZSTD" -q -f --cpu-only --tar -C "$SPC/src" -o "$SPC/a.tzst" d 2>/dev/null || sp_why+=" create"
-( umask 027; "$GZSTD" -d -q -f --cpu-only --tar -C "$SPC/x" "$SPC/a.tzst" 2>/dev/null ) || sp_why+=" extract"
+( umask 027; "$GZSTD" -d -q -f --cpu-only -p --tar -C "$SPC/x" "$SPC/a.tzst" 2>/dev/null ) || sp_why+=" extract"
 [[ $(stat -c %a "$SPC/x/d/p" "$SPC/x/d/q" | tr '\n' ' ') == "666 640 " ]] \
   || sp_why+=" modes[$(stat -c %a "$SPC/x/d/p" "$SPC/x/d/q" | tr '\n' ' ')]"
 if [[ -n "$sp_grp" ]]; then
@@ -27025,6 +27074,20 @@ else
     done
   done
   rm -f "$TMPDIR"/v.policy.*
+  # The tar stream itself cut inside a header, right after one block of zeros: a single block
+  # may end it, so until v0.19.17 this was valid.  Zeros alone after it still are.
+  mkdir -p "$TMPDIR/v.cut"; echo one > "$TMPDIR/v.cut/a"; echo two > "$TMPDIR/v.cut/b"
+  tar --format=gnu -C "$TMPDIR/v.cut" -cf "$TMPDIR/v.cut.tar" a b
+  { head -c 1024 "$TMPDIR/v.cut.tar"; head -c 512 /dev/zero; } > "$TMPDIR/v.cut.z"
+  { cat "$TMPDIR/v.cut.z"; tail -c +1025 "$TMPDIR/v.cut.tar" | head -c 100; } | zstd -q -f -o "$TMPDIR/v.cut.1.zst"
+  { cat "$TMPDIR/v.cut.z"; head -c 100 /dev/zero; } | zstd -q -f -o "$TMPDIR/v.cut.2.zst"
+  for vt_op in "-t --tar" "-l --tar" "-d -O --tar"; do
+    vt_rc=0; "$GZSTD" -q --cpu-only $vt_op "$TMPDIR/v.cut.1.zst" >/dev/null 2>&1 || vt_rc=$?
+    [[ $vt_rc -eq 4 ]] || vt_why+=" cut-in-a-header[$vt_op]:$vt_rc"
+    vt_rc=0; "$GZSTD" -q --cpu-only $vt_op "$TMPDIR/v.cut.2.zst" >/dev/null 2>&1 || vt_rc=$?
+    [[ $vt_rc -eq 0 ]] || vt_why+=" cut-in-zeros[$vt_op]:$vt_rc"
+  done
+  rm -rf "$TMPDIR"/v.cut*
   [[ -z "$vt_why" ]] && pass "-t --tar rejects a truncated archive" \
     || fail "-t --tar truncated" "got$vt_why"
 
@@ -27248,6 +27311,217 @@ else
     skip "--keep-going recovers on the streaming decode route" "zstd CLI unavailable"
   fi
 
+  # 1e-2. AN OUTPUT IS AS PRIVATE AS ITS INPUT (v0.19.17).  Every output used to be 0666 less
+  #     the umask and dated now, so a 0600 file came back readable by others from both
+  #     directions, where gzip, xz and zstd give the output the input's mode and time.
+  t0=$(now_ms); om_why=""; OM="$TMPDIR/om"; rm -rf "$TMPDIR/om"; mkdir -p "$OM/m/priv/ro"
+  om_new() { rm -f "$OM/in"; printf 'private %s\n' {1..400} > "$OM/in"; chmod "$1" "$OM/in"; touch -d @1500000000 "$OM/in"; }
+  om_is()  { local got; got=$(stat -c '%a %Y' "$2" 2>/dev/null); [[ $got == "$1 1500000000" ]] || om_why+=" [$3: ${got:-none}, not $1]"; }
+  om_umask=$(umask)
+  for om_u in 000 022 077; do
+    for om_m in 600 640 444; do
+      umask 022; om_new $om_m; umask $om_u; om_l="umask $om_u"
+      "$GZSTD" -q --cpu-only "$OM/in" -o "$OM/new.zst" 2>/dev/null; om_is $om_m "$OM/new.zst" "$om_l new"
+      "$GZSTD" -q -d --cpu-only "$OM/new.zst" -o "$OM/new" 2>/dev/null; om_is $om_m "$OM/new" "$om_l -d"
+      rm -f "$OM/new" "$OM/new.zst"
+    done
+  done
+  umask 000; om_new 600
+  for om_o in "-f" "--overwrite" "-f --sliding-window" "-f -T1" "-f --sync-output"; do
+    echo old > "$OM/old.zst"; chmod 666 "$OM/old.zst"
+    "$GZSTD" -q --cpu-only $om_o "$OM/in" -o "$OM/old.zst" 2>/dev/null; om_is 600 "$OM/old.zst" "$om_o"
+  done
+  echo old > "$OM/old.zst"
+  GZSTD_DEBUG_RENAME_FALLBACK=1 "$GZSTD" -q -f --cpu-only "$OM/in" -o "$OM/old.zst" 2>/dev/null; om_is 600 "$OM/old.zst" "copied into place"
+  # Private from the start, not only when it is done.
+  head -c 48000000 /dev/urandom > "$OM/slow"; chmod 600 "$OM/slow"
+  for om_o in "-f" "-q"; do                       # a temp name, and the final one
+    rm -f "$OM/slow.zst"; [[ $om_o == -f ]] && echo old > "$OM/slow.zst" && chmod 600 "$OM/slow.zst"
+    timeout 60 "$GZSTD" -q $om_o --cpu-only -T1 -19 "$OM/slow" -o "$OM/slow.zst" 2>/dev/null & om_pid=$!
+    om_f=""; for ((om_i = 0; om_i < 500; om_i++)); do
+      if [[ $om_o == -f ]]; then om_f=$(find "$OM" -name 'slow.zst.gzstd.*' -print -quit)
+      elif [[ -e "$OM/slow.zst" ]]; then om_f="$OM/slow.zst"; fi
+      [[ -n $om_f ]] && break; sleep 0.02
+    done
+    om_got=$(stat -c %a "$om_f" 2>/dev/null); kill -0 $om_pid 2>/dev/null || om_got+=" (already done)"
+    kill $om_pid 2>/dev/null; wait $om_pid 2>/dev/null
+    [[ $om_got == 600 ]] || om_why+=" [while writing, $om_o: ${om_got:-never seen}]"
+  done
+  # ...and so is a file that -d --tar extracts: held halfway, a setuid member is not yet setuid
+  # (as root it would be a setuid ROOT file until its chown), nor open to anyone else.
+  umask 000; chmod 4755 "$OM/slow"; mkfifo "$OM/feed"; mkdir "$OM/x"
+  "$GZSTD" -q -f --cpu-only --chunk-size=1 --tar -C "$OM" -o "$OM/su.zst" slow 2>/dev/null
+  timeout 60 "$GZSTD" -q -d --cpu-only -p --tar -C "$OM/x" - < "$OM/feed" 2>/dev/null & om_pid=$!
+  exec 9> "$OM/feed"; head -c 24000000 "$OM/su.zst" >&9
+  for ((om_i = 0; om_i < 500; om_i++)); do [[ -e "$OM/x/slow" ]] && break; sleep 0.02; done
+  om_got=$(stat -c %a "$OM/x/slow" 2>/dev/null)
+  tail -c +24000001 "$OM/su.zst" >&9; exec 9>&-; wait $om_pid || om_got+=" exit $?"
+  [[ $om_got == 700 ]] || om_why+=" [while extracting: ${om_got:-never seen}]"
+  [[ $(stat -c %a "$OM/x/slow") == 4755 ]] && cmp -s "$OM/slow" "$OM/x/slow" || om_why+=" [extracted: $(stat -c %a "$OM/x/slow")]"
+  # Input with no file to copy from, and an output that is no new file, keep the plain rule.
+  umask 027; "$GZSTD" -q --cpu-only -o "$OM/std.zst" < "$OM/in" 2>/dev/null
+  [[ $(stat -c %a "$OM/std.zst") == 640 ]] || om_why+=" [stdin: $(stat -c %a "$OM/std.zst")]"
+  mkfifo -m 622 "$OM/ff"; cat "$OM/ff" > /dev/null & "$GZSTD" -q -f --cpu-only "$OM/in" -o "$OM/ff" 2>/dev/null; wait $!
+  [[ $(stat -c %a "$OM/ff") == 622 ]] || om_why+=" [a fifo was given $(stat -c %a "$OM/ff")]"
+  # Mirrored directories, one of them read-only.
+  umask 022; echo x > "$OM/m/priv/ro/f"; chmod 555 "$OM/m/priv/ro"; chmod 700 "$OM/m/priv"
+  (cd "$OM" && "$GZSTD" -q -r --cpu-only --output-dir-mirror mm m 2>/dev/null) || om_why+=" [mirror: exit $?]"
+  om_got=$(stat -c %a "$OM/mm/m/priv" "$OM/mm/m/priv/ro" "$OM/mm/m/priv/ro/f.zst" 2>/dev/null | tr '\n' ' ')
+  [[ $om_got == "700 755 644 " ]] || om_why+=" [mirror: $om_got]"
+  chmod 755 "$OM/m/priv/ro"
+  # With an ACL the group bits of a mode are its mask: 0600 and one named reader shows 0640.
+  om_new 600
+  if command -v setfacl >/dev/null 2>&1 && setfacl -m u:0:r "$OM/in" 2>/dev/null \
+     && [[ $(stat -c %a "$OM/in") == 640 ]]; then
+    touch -d @1500000000 "$OM/in"; "$GZSTD" -q -f --cpu-only "$OM/in" -o "$OM/acl.zst" 2>/dev/null; om_is 600 "$OM/acl.zst" "ACL"
+  fi
+  umask "$om_umask"; LAST_TEST_MS=$(( $(now_ms) - t0 ))
+  if [[ -z $om_why ]]; then pass "an output has its input's permissions and time, and is never wider meanwhile"
+  else fail "an output has its input's permissions and time, and is never wider meanwhile" "$om_why"; fi
+  rm -rf "$TMPDIR/om"
+
+  # 1e-3. WHAT -d --tar MAKES OF A STORED MODE IS WHAT GNU TAR DOES (v0.19.17): a user gets
+  #     it less the umask and with no set-id or sticky bit, root and -p exactly.  Every
+  #     extraction used to be exact.  A directory no entry describes is 0777 less the umask.
+  t0=$(now_ms); tm_why=""; TM="$TMPDIR/tm"
+  if tar --version 2>/dev/null | grepq 'GNU tar'; then
+    rm -rf "$TMPDIR/tm"; mkdir -p "$TM/s/d2775" "$TM/s/d777" "$TM/s/d1777"; tm_umask=$(umask)
+    for tm_m in 600 640 664 666 755 777 1777 2755 4755 6777; do echo $tm_m > "$TM/s/f$tm_m"; chmod $tm_m "$TM/s/f$tm_m"; done
+    head -c 5000000 /dev/urandom > "$TM/s/big"; chmod 4775 "$TM/s/big"; mkfifo "$TM/s/p"; chmod 666 "$TM/s/p"
+    truncate -s 2M "$TM/s/sp"; printf x >> "$TM/s/sp"; chmod 2666 "$TM/s/sp"; echo x > "$TM/s/d777/in"
+    for tm_m in 2775 777 1777; do chmod $tm_m "$TM/s/d$tm_m"; done
+    tar --sparse -cf "$TM/all.tar" -C "$TM" s; tar -cf "$TM/part.tar" -C "$TM" s/d777/in s/f4755
+    tm_modes() { (cd "$1" && find . -printf '%P %m\n' | sort); }
+    for tm_a in all part; do
+      "$GZSTD" -q -f --cpu-only --chunk-size=1 -o "$TM/$tm_a.zst" "$TM/$tm_a.tar" 2>/dev/null || tm_why+=" [$tm_a: exit $?]"
+      for tm_u in 000 022 077; do for tm_o in "" "-p" "--no-same-permissions" "root" "root --no-same-permissions"; do
+        tm_t=${tm_o#root}; tm_t=${tm_t# }; tm_g=$tm_t; tm_r=(); [[ $tm_o == root* ]] && tm_r=(GZSTD_DEBUG_FAKE_ROOT=1)
+        [[ $tm_o == root ]] && tm_t=-p
+        umask $tm_u; mkdir "$TM/ref"; tar -x $tm_t -f "$TM/$tm_a.tar" -C "$TM/ref" 2>/dev/null; tm_want=$(tm_modes "$TM/ref")
+        for tm_j in 1 4; do
+          mkdir "$TM/out"; env "${tm_r[@]}" "$GZSTD" -q -d --cpu-only -T$tm_j $tm_g --tar -C "$TM/out" "$TM/$tm_a.zst" 2>/dev/null \
+            || tm_why+=" [$tm_a, umask $tm_u, '$tm_o', -T$tm_j: exit $?]"
+          tm_got=$(tm_modes "$TM/out"); chmod -R u+rwX "$TM/out"; rm -rf "$TMPDIR/tm/out"
+          [[ $tm_got == "$tm_want" ]] || tm_why+=" [$tm_a, umask $tm_u, '$tm_o', -T$tm_j: $(diff <(echo "$tm_want") <(echo "$tm_got") | grep '^[<>]' | head -4 | tr '\n' ' ')]"
+        done; chmod -R u+rwX "$TM/ref"; rm -rf "$TMPDIR/tm/ref"
+      done; done
+    done
+    umask "$tm_umask"; LAST_TEST_MS=$(( $(now_ms) - t0 ))
+    if [[ -z $tm_why ]]; then pass "-d --tar gives the modes GNU tar gives: a user, -p and root"
+    else fail "-d --tar gives the modes GNU tar gives: a user, -p and root" "$tm_why"; fi
+    rm -rf "$TMPDIR/tm"
+  else
+    skip "-d --tar gives the modes GNU tar gives: a user, -p and root" "no GNU tar"
+  fi
+
+  # 1e-4. ...AND WHAT IT MAKES OF THE DESTINATION (v0.19.17), GNU tar beside it.  A default ACL
+  #     there takes the umask's place, a new directory inherits a setgid bit, one that was here
+  #     keeps its own, --acls drops the ACLs the destination gave, and "./" is the destination
+  #     itself: gzstd set a computed mode over the first two, cleared the third, left the fourth
+  #     and ignored the fifth.  And a umask that takes the owner's write (0222) lost members and
+  #     the tail of a large file, under -p too.
+  t0=$(now_ms); td_why=""; TD="$TMPDIR/td"; td_t="-d --tar gives GNU tar's modes and ACLs where the destination has its own"
+  if tar --version 2>/dev/null | grepq 'GNU tar'; then
+    rm -rf "$TMPDIR/td"; mkdir -p "$TD/s/d750/sub" "$TD/s/d700" "$TD/s/d555" "$TD/s/d755"; td_umask=$(umask); umask 022
+    for td_m in 600 640 664 666 755 4755; do echo $td_m > "$TD/s/f$td_m"; chmod $td_m "$TD/s/f$td_m"; done
+    head -c 5000123 /dev/urandom > "$TD/s/big"; chmod 464 "$TD/s/big"; mkfifo "$TD/s/p"; chmod 660 "$TD/s/p"
+    for td_m in 750/sub 750 700 555 755; do echo x > "$TD/s/d$td_m/in"; done; td_acl=false; td_kinds="setgid old"; td_opts=("" "-p")
+    if command -v setfacl >/dev/null 2>&1 && command -v getfacl >/dev/null 2>&1 && mkdir "$TD/probe" \
+       && setfacl -d -m u:1:rwx,g::rwx "$TD/probe" 2>/dev/null; then
+      td_acl=true; td_kinds+=" acl closed"; setfacl -m u:1:rw "$TD/s/p" "$TD/s/f640"; setfacl -d -m u:1:rwx "$TD/s/d750"
+      td_opts+=("--acls")
+    fi
+    chmod 750 "$TD/s/d750"; chmod 555 "$TD/s/d555"; chmod 755 "$TD/s/d755"; chmod 700 "$TD/s/d700" "$TD/s"; touch -d 2001-02-03T04:05:06Z "$TD/s"
+    td_x=(); $td_acl && td_x=(--acls)
+    tar "${td_x[@]}" -cf "$TD/dot.tar" -C "$TD/s" .; tar -cf "$TD/part.tar" -C "$TD/s" d750/sub/in f664
+    # As find -depth lists them, a directory after what is in it: made already when its entry comes.
+    tar --no-recursion -cf "$TD/post.tar" -C "$TD/s" d755/in d750/sub/in big d750/sub d750 d755
+    td_show() { (cd "$1" && stat -c '%Y' . | sed 's/^1[0-9]*$/now/'; find . -printf '%P %m %s\n' | sed 's/^\([^ ]* [0-7]*\) .*/&/;/^d/s/ [0-9]*$//;s/^ \([0-7]*\) .*/. \1/' | sort
+                 if $td_acl; then find . ! -type l -print0 | sort -z | xargs -0 getfacl -p 2>/dev/null | grep -v '^# [og][wr]'; fi); }
+    td_dest() {
+      mkdir "$1"
+      case ${2:-} in
+        setgid) chmod 2775 "$1" ;;
+        old)    mkdir -p "$1/d750" "$1/d700"; chmod 3775 "$1/d750"; chmod 1777 "$1/d700" ;;
+        acl)    setfacl -d -m u:1:rwx,g::rwx "$1" ;;
+        closed) setfacl -d -m g::r-x,o::- "$1" ;;
+      esac
+    }
+    for td_a in dot part post; do
+      "$GZSTD" -q -f --cpu-only --chunk-size=1 -o "$TD/$td_a.zst" "$TD/$td_a.tar" 2>/dev/null || td_why+=" [$td_a: exit $?]"
+      for td_k in $td_kinds; do for td_u in 022 077; do for td_o in "${td_opts[@]}"; do
+        [[ $td_a$td_u == post077 ]] && continue
+        td_dest "$TD/ref" $td_k; umask $td_u; tar -x $td_o -f "$TD/$td_a.tar" -C "$TD/ref" 2>/dev/null; umask 022
+        td_want=$(td_show "$TD/ref")
+        for td_j in 1 4; do
+          td_dest "$TD/out" $td_k; umask $td_u
+          "$GZSTD" -q -d --cpu-only -T$td_j $td_o --tar -C "$TD/out" "$TD/$td_a.zst" 2>/dev/null \
+            || td_why+=" [$td_a into $td_k, umask $td_u, '$td_o', -T$td_j: exit $?]"
+          umask 022; td_got=$(td_show "$TD/out"); chmod -R u+rwX "$TD/out"; rm -rf "$TMPDIR/td/out"
+          [[ $td_got == "$td_want" ]] || td_why+=" [$td_a into $td_k, umask $td_u, '$td_o', -T$td_j: $(diff <(echo "$td_want") <(echo "$td_got") | grep '^[<>]' | head -4 | tr '\n' ' ')]"
+        done; chmod -R u+rwX "$TD/ref"; rm -rf "$TMPDIR/td/ref"
+      done; done; done
+    done
+    for td_o in "" "-p" "-p --direct"; do
+      mkdir "$TD/out"; umask 0222; "$GZSTD" -q -d --cpu-only $td_o --stats-json "$TD/st" --tar -C "$TD/out" "$TD/dot.zst" 2>/dev/null || td_why+=" [umask 0222 '$td_o': exit $?]"
+      umask 022; [[ $(stat -c %a "$TD/st") == 444 ]] || td_why+=" [umask 0222 '$td_o': --stats-json's file is $(stat -c %a "$TD/st")]"; rm -f "$TD/st"
+      cmp -s "$TD/s/big" "$TD/out/big" || td_why+=" [umask 0222 '$td_o': the large file differs]"
+      [[ -f "$TD/out/d750/sub/in" && -f "$TD/out/d555/in" ]] || td_why+=" [umask 0222 '$td_o': a member is missing]"
+      td_got=$(stat -c %a "$TD/out/d750" "$TD/out/d700" "$TD/out/big" | tr '\n' ' '); td_want="750 700 464 "; [[ -z $td_o ]] && td_want="550 500 444 "
+      [[ $td_got == "$td_want" ]] || td_why+=" [umask 0222 '$td_o': modes $td_got]"
+      chmod -R u+rwX "$TD/out"; rm -rf "$TMPDIR/td/out"
+    done
+    # A directory its own owner cannot enter (600), stored after what is in it: what is below had
+    # to be finished first, and kept the mode it was filled with and the time of the run, exit 0.
+    # d/e has an entry, d/g has none.  And "." selects everything, "" nothing.
+    mkdir -p "$TD/l/d/e" "$TD/l/d/g"; echo x > "$TD/l/d/e/f"; echo x > "$TD/l/d/g/f"; chmod 500 "$TD/l/d/e"
+    touch -d 2001-02-03T04:05:06Z "$TD/l/d/e"; tar -cf "$TD/late.tar" --no-recursion -C "$TD/l" d/e/f d/g/f d/e
+    chmod 600 "$TD/l/d"; tar -rf "$TD/late.tar" --no-recursion -C "$TD/l" d; "$GZSTD" -q -f --cpu-only -o "$TD/late.zst" "$TD/late.tar"
+    td_late() { stat -c %a "$1/d"; chmod 700 "$1/d"; stat -c '%a %Y' "$1/d/e"; stat -c %a "$1/d/g"; chmod -R u+rwX "$1"; rm -rf "$TMPDIR/td/${1##*/}"; }
+    for td_u in 022 0222; do for td_o in "" "-p"; do
+      [[ $td_u$td_o == 0222 ]] && continue      # GNU tar cannot fill the directories there
+      td_k=; $td_acl && [[ $td_u == 0222 ]] && td_k=closed
+      td_dest "$TD/ref" $td_k; td_dest "$TD/out" $td_k; umask $td_u; tar -x $td_o -f "$TD/late.tar" -C "$TD/ref" 2>/dev/null
+      "$GZSTD" -q -d --cpu-only $td_o --tar -C "$TD/out" "$TD/late.zst" 2>/dev/null || td_why+=" [a closed directory last, umask $td_u '$td_o': exit $?]"
+      umask 022; td_want=$(td_late "$TD/ref" | tr '\n' ' '); td_got=$(td_late "$TD/out" | tr '\n' ' ')
+      [[ $td_got == "$td_want" ]] || td_why+=" [a closed directory last, umask $td_u '$td_o': $td_got, not $td_want]"
+    done; done
+    for td_o in . ./; do
+      mkdir "$TD/out"; "$GZSTD" -q -d --cpu-only --tar -C "$TD/out" "$TD/dot.zst" $td_o 2>/dev/null && [[ -f "$TD/out/d750/sub/in" ]] || td_why+=" [$td_o selects nothing]"
+      chmod -R u+rwX "$TD/out"; rm -rf "$TMPDIR/td/out"
+    done
+    mkdir "$TD/out"; "$GZSTD" -q -d --cpu-only --tar -C "$TD/out" "$TD/dot.zst" "" 2>/dev/null && td_why+=" [an empty name selects something]"
+    "$GZSTD" -v -d --cpu-only -T4 --tar -C "$TD/out" "$TD/dot.zst" . 2>&1 | grepq 'parallel-extract' || td_why+=" [. alone is not a full extraction]"
+    chmod -R u+rwX "$TD/out"; rm -rf "$TMPDIR/td/out"
+    # One directory that two destinations lead to: the entry under the second gives it its mode,
+    # also after the first has made it on the way to a file.
+    chmod 700 "$TD/l/d"; tar --no-recursion -cf "$TD/two.tar" -C "$TD/l" --transform 's,^d/e/f,n/d/f,;s,^d/e$,d,' d/e/f d/e; "$GZSTD" -q -f --cpu-only -o "$TD/two.zst" "$TD/two.tar"
+    mkdir -p "$TD/ref/n" "$TD/out/n"; umask 0222; tar -xpf "$TD/two.tar" -C "$TD/ref" n/d/f -C "$TD/ref/n" d 2>/dev/null
+    "$GZSTD" -q -d --cpu-only -p --tar "$TD/two.zst" -C "$TD/out" n/d/f -C "$TD/out/n" d 2>/dev/null || td_why+=" [two destinations: exit $?]"
+    umask 022; td_got="$(stat -c '%a %Y' "$TD/ref/n/d") $(stat -c '%a %Y' "$TD/out/n/d")"
+    [[ $td_got == "500 981173106 500 981173106" ]] || td_why+=" [two destinations: GNU tar's and gzstd's $td_got]"
+    chmod -R u+rwX "$TD/ref" "$TD/out"; rm -rf "$TMPDIR/td/ref" "$TMPDIR/td/out"
+    # A default ACL that denies the owner write: a partition could use a new directory before the
+    # one that made it had widened it, and lost a member (exit 1; most runs of v0.19.13 to .16).
+    if $td_acl; then
+      mkdir -p "$TD/w/d"; (cd "$TD/w/d" && seq 1 8192 | xargs touch); (cd "$TD/w" && find d -type f | tar -cf ../w.tar -T -)
+      "$GZSTD" -q -f --cpu-only --chunk-size=1 -o "$TD/w.zst" "$TD/w.tar"
+      for td_j in 1 2 3 4; do
+        mkdir "$TD/out"; setfacl -d -m u::r-x,g::r-x,o::- "$TD/out"; "$GZSTD" -q -d --cpu-only -T8 --tar -C "$TD/out" "$TD/w.zst" 2>/dev/null
+        td_got="exit $?, $(find "$TD/out" -type f | wc -l) of 8192, $(ls -A "$TD/out" | tr '\n' ' ')"; chmod -R u+rwX "$TD/out"; rm -rf "$TMPDIR/td/out"
+        [[ $td_got == "exit 0, 8192 of 8192, d " ]] || { td_why+=" [an ACL that denies the owner write: $td_got]"; break; }
+      done
+      mkdir "$TD/out"; setfacl -d -m u::r-x,g::r-x,o::- "$TD/out"; "$GZSTD" -q -d --cpu-only -p --acls --tar -C "$TD/out" "$TD/dot.zst" 2>/dev/null
+      td_got="exit $?, $(stat -c %a "$TD/out/d700")"; chmod -R u+rwX "$TD/out"
+      [[ $td_got == "exit 0, 700" ]] || td_why+=" [an ACL that denies the owner write, -p --acls: $td_got]"
+    fi
+    umask "$td_umask"; LAST_TEST_MS=$(( $(now_ms) - t0 ))
+    if [[ -n $td_why ]]; then fail "$td_t" "$td_why"; else $td_acl && pass "$td_t" || pass "$td_t" "(no ACLs here: setgid and umask only)"; fi
+    chmod -R u+rwX "$TD"; rm -rf "$TMPDIR/td"
+  else
+    skip "$td_t" "no GNU tar"
+  fi
+
   # 1f. --verify must actually verify on EVERY compress path.  The verifier taps
   #     the ordered writer, and -T1 and --sliding-window do not use one — so both
   #     built a pool, checked ZERO frames, and exited 0 while --rm deleted the
@@ -27258,10 +27532,16 @@ else
   grep -qa "frames" <<<"$vout" || vf_ok=0
   vout2=$("$GZSTD" --cpu-only --sliding-window --verify -v -f -o "$TMPDIR/vf2.zst" "$TMPDIR/medium.txt" 2>&1)
   grep -qa "round-trip OK" <<<"$vout2" || vf_ok=0
+  grep -qa "0 frames (0.00 B) checked" <<<"$vout2" && vf_ok=0      # after the OK, until v0.19.17
+  # With one thread to be had, the verifier has it: a pool with nothing to do took it.
+  # --no-progress: the progress line's thread starts first.
+  vout3=$(GZSTD_DEBUG_THREADS=1 "$GZSTD" --cpu-only --sliding-window --verify --no-progress -v -f -o "$TMPDIR/vf2.zst" "$TMPDIR/medium.txt" 2>&1)
+  grep -qa "no verify thread" <<<"$vout3" && vf_ok=0
+  grep -qa "round-trip OK" <<<"$vout3" || vf_ok=0
   if [ "$vf_ok" = 1 ]; then
     pass "--verify checks frames on -T1 and --sliding-window"
   else
-    fail "--verify checks frames on -T1 and --sliding-window" "T1=[$vout] sw=[$vout2]"
+    fail "--verify checks frames on -T1 and --sliding-window" "T1=[$vout] sw=[$vout2] one thread=[$vout3]"
   fi
   rm -f "$TMPDIR/vf1.zst" "$TMPDIR/vf2.zst"
 
@@ -27357,6 +27637,39 @@ PYEOF
     skip "global pax header applies to every member" "python3 unavailable"
   fi
   rm -rf "$TMPDIR/glob.tar" "$TMPDIR/glob.tar.zst" "$TMPDIR/globout"
+
+  # 1d-2. TIMES BEFORE 1970, AND PARTS OF A SECOND (v0.19.17, both found by Codex).
+  #     --tar wrote -1 as 2^64 - 1: gzstd read that back as -1, so its own -t and -d
+  #     were content, and GNU tar called it out of range and exited 2.  And -d --tar
+  #     kept only the whole seconds of a pax time.  GNU tar is the judge both ways;
+  #     a file, a directory and a symlink take their times by three different calls.
+  if tar --version 2>/dev/null | grepq 'GNU tar'; then
+    TT="$TMPDIR/tt"; tt_why=""; rm -rf "$TMPDIR/tt"; mkdir -p "$TT/src/dir"
+    printf 'x\n' > "$TT/src/neg"; printf 'x\n' > "$TT/src/half"; printf 'x\n' > "$TT/src/frac"; ln -s frac "$TT/src/link"
+    touch -d @-86400 "$TT/src/neg"; touch -d @-0.5 "$TT/src/half"; touch -d @1700000000.123456789 "$TT/src/frac"
+    touch -h -d @-1.25 "$TT/src/link"; touch -d @-7.000000001 "$TT/src/dir"
+    tt_times() { (cd "$1/src" 2>/dev/null && stat -c '%n %.9Y' neg half frac link dir); }
+    tt_want=$(tt_times "$TT")
+    "$GZSTD" -q -f --cpu-only --tar -C "$TT" -o "$TT/own.zst" src 2>/dev/null || tt_why+=" [create: exit $?]"
+    "$GZSTD" -q -d --cpu-only -f -o "$TT/own.tar" "$TT/own.zst" 2>/dev/null
+    mkdir "$TT/gnu"; tt_rc=0; tar xf "$TT/own.tar" -C "$TT/gnu" 2>"$TT/err" || tt_rc=$?
+    [[ $tt_rc -eq 0 ]] || tt_why+=" [GNU tar on gzstd's archive: exit $tt_rc, $(head -1 "$TT/err" | cut -c1-90)]"
+    # This format holds whole seconds, rounded down, as GNU tar's own does.
+    tt_got=$(tt_times "$TT/gnu" | tr '\n' ' ')
+    [[ $tt_got == "neg -86400.000000000 half -1.000000000 frac 1700000000.000000000 link -2.000000000 dir -8.000000000 " ]] \
+      || tt_why+=" [gzstd's archive holds: $tt_got]"
+    tar --format=pax -cf "$TT/pax.tar" -C "$TT" src 2>/dev/null; "$GZSTD" -q -f --cpu-only -o "$TT/pax.zst" "$TT/pax.tar" 2>/dev/null
+    for tt_a in "-T1" "-T4"; do
+      rm -rf "$TMPDIR/tt/out"; mkdir "$TT/out"
+      "$GZSTD" -q -d --cpu-only $tt_a --tar -C "$TT/out" "$TT/pax.zst" 2>/dev/null || tt_why+=" [extract $tt_a: exit $?]"
+      [[ $(tt_times "$TT/out") == "$tt_want" ]] || tt_why+=" [extract $tt_a: $(tt_times "$TT/out" | tr '\n' ' ')]"
+    done
+    if [[ -z $tt_why ]]; then pass "--tar keeps times before 1970 and parts of a second, as GNU tar does"
+    else fail "--tar keeps times before 1970 and parts of a second, as GNU tar does" "$tt_why"; fi
+    rm -rf "$TMPDIR/tt"
+  else
+    skip "--tar keeps times before 1970 and parts of a second, as GNU tar does" "no GNU tar"
+  fi
 
   # 1c. --tar must refuse an archive output that IS one of its sources.
   #     Tar mode leaves the input FILE* null, so neither the path identity check

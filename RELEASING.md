@@ -131,7 +131,7 @@ Copy the workflow artifact and the script over. On a mixed-GPU host, set
 Use an O_DIRECT-capable work directory for the `--direct-stage` row.
 
 ```bash
-scripts/release-check.sh ./gzstd /path/to/workdir     # ends "23 ok, 0 failed"
+scripts/release-check.sh ./gzstd /path/to/workdir     # ends "29 ok, 0 failed"
 ```
 
 ## 4b. The released binary is not the one the suites test
