@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.17";
+static constexpr const char * GZSTD_VERSION = "0.19.18";
 //
 // Architecture overview:
 //
@@ -5956,13 +5956,16 @@ static void print_help_long()
 "       tar c DIR | gzstd --max > DIR.tar.zst\n"
 "     THIS IS NOT zstd's --max (v0.19.15).  The GPUs search for matches\n"
 "     up to 128 MiB back. The CPUs start from two sets of prices and\n"
-"     make twelve passes, keeping up to 32 ways to reach each byte.\n"
+"     make twelve passes, keeping up to 32 ways to reach each byte; where\n"
+"     rows repeat, they start a third time, from the rows (v0.19.18).\n"
 "     The output is one frame (or, with --tar, 128 MiB frames)\n"
 "     that any zstd decodes with no option, in 128 MiB of memory.\n"
 "     MEASURED against `zstd --max` (1.6.0), 8 MiB of each: a tar of\n"
 "     system files 5% smaller, programs 3.6%, text 2.8%, JSON 2%, source\n"
 "     code the same; numeric columns and records, 4 MiB of each, from\n"
-"     4.5% smaller to 0.3% larger; lists of random words 0.9% larger.\n"
+"     4.5% smaller to 0.3% larger; lists of random words 0.9% larger;\n"
+"     line numbers, counters and rows with one in them 1.3 to 290 times\n"
+"     smaller, but a CSV whose rows change width 13% larger.\n"
 "     512 MiB of system files, part of them compressed already: 0.6%\n"
 "     smaller, in about a minute on 128 cores and two H100s, where zstd\n"
 "     took 389 s.\n"
@@ -6906,7 +6909,7 @@ static void print_help_long()
 "  --ultra also asks for the smallest output from -4 up, with\n"
 "     --sliding-window on the GPUs.  In zstd it only unlocks -20 to -22.\n"
 "  --max is gzstd's own, on the GPUs and CPUs together, and smaller than\n"
-"     zstd's.  --max --cpu-only is zstd's, byte for byte.\n"
+"     zstd's on most data.  --max --cpu-only is zstd's, byte for byte.\n"
 "  --long with a GPU option (--gpu-only, --direct-stage, --gds-only) writes\n"
 "     one frame on the GPUs.  Alone it is zstd's matching, on the CPUs.\n"
 "  LEVELS past -22 are refused; zstd takes the highest it allows.\n"

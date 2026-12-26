@@ -1461,10 +1461,14 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     a 2 GiB window on system files (0.03%, zstd's --max with and without).
     **After v0.19.16, open:** (i) -13 to -15 on the cards (the lazy family) against zstd's btlazy2: genes 35% larger,
     lists of random words 11%, a CSV of counters 9% -- k_parse at one state with a small search may serve them;
-    (ii) the pieces of one frame after the first, in what the host writes (--max, --long): oneframe::filter waits for
-    three distances before it repeats one, so a piece with one or two writes them all in full (2 bits a match) or as
-    literals; the cards' writer follows each slot and does not; (iii) a CSV of counters (25% larger at -19) and
-    16-byte structs (43% at -22), where zstd's prices, renewed at every sequence, still find a better parse.  Not measured, ruled out: a learned
+    (ii) ~~the pieces of one frame after the first, in what the host writes (--max, --long), with one distance or two~~
+    DONE v0.19.18 (oneframe::opening gives such a piece its three); (iii) a CSV of counters (25% larger at -19) and
+    16-byte structs (43% at -22), where zstd's prices, renewed at every sequence, still find a better parse.  At --max
+    the CSV is 13% larger than zstd's --max (237,055 bytes and 209,922).  MEASURED on one 512 KiB tile and no part of
+    it: the search (256 to 1,000,000 neighbours) and the length of the lists (8 to 64), under 3%; first prices that
+    make a sequence dearer, 0.  zstd's blocks there are short (580 to 2,800 sequences) with long matches and many
+    literals, ours long (to 32,000) with short matches: a start from rows whose width changes is the next to try.
+    Not measured, ruled out: a learned
     dictionary (one frame has its own history, and no decoder without the dictionary could read the file).
 
 52. **AUDIT THE nvCOMP-ERA RULES (the owner, 2026-12-17).**  "The nvCOMP usage may become a curse because we've

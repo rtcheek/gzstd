@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.17
+**Covers:** v0.9.50 → v0.19.18
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,69 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.18 — --max is the smallest on counters, line numbers and rows with one in them, where the GPUs' own levels beat it
+
+- **--max lost to -19 and -22 on regular data, by 1.7 to 10 times (since v0.19.15).**  Found by the
+  release check's sizes, put side by side for one file: 267 MB of a program, counters, records,
+  CSV, text and noise took 83,455,947 bytes at --max and 75,373,345 at -22.  The archives were
+  right.  In such data every row is the same copy and the same literal at one distance back, and a
+  block of them takes some 20 bytes; but the distance is far (256 KiB for a 4-byte counter), its
+  copies are no longer than a near one's, so the cards' candidates lack it, and no price in the
+  parse says what a whole block of it saves.  The levels have k_record_runs for that; --max had
+  nothing.
+- **Now the host looks for it (gzdeep.h, regular), and gives the parse a third start.**  In each
+  16 KiB of a tile: the widths of the rows, to 512 bytes; the distances at which their changing
+  columns come round, one after another as far as the window; and the copies those make, one
+  distance with literals or two in turn without.  The cheapest way through the cells replaces the
+  parse there, its blocks give the prices, and the parser tries its distances wherever they apply.
+  Then the wide passes run from there too, and the smallest of all of them is kept.  MEASURED,
+  bytes, 8 MiB of each:
+
+  | input | best of -19, -20, -22 | zstd --max | --max before | --max now |
+  |---|---|---|---|---|
+  | 4-byte counter | 186,992 | 1,723,957 | 423,771 | 82,280 |
+  | the same, big-endian | 187,052 | 700,606 | 320,644 | 83,063 |
+  | 8-byte counter | 101,715 | 665,594 | 818,049 | 2,290 |
+  | 12-byte rows: a counter, two constants | 64,431 | 670,919 | 151,871 | 2,427 |
+  | line numbers, 8 digits | 74,409 | 182,761 | 222,942 | 14,174 |
+  | hex dump of zeros | 2,045 | not done in 170 s | 20,032 | 1,719 |
+  | 64-bit floats, a ramp | 842,692 | 389,278 | 325,187 | 9,068 |
+  | rows of 20 bytes, three columns moving | 924,532 | 1,029,188 | 597,141 | 463,344 |
+  | CSV: x, 3x, a word | 441,039 | 209,922 | 256,649 | 237,055 |
+  | the 267 MB file | 75,373,345 | 90,811,773 | 83,455,947 | 73,030,011 |
+
+  Of 28 kinds of regular data --max was larger than the best level on 11, and now on none; it is
+  larger than it was on none.  zstd's --max is still smaller on one, the CSV, whose rows change
+  their width: by 13%, 22 before, in 135 s for some 10.  A deeper search and longer lists of
+  candidates do not close it (ROADMAP).
+- **The pieces after a frame's first can repeat a distance on such data.**  One frame is written
+  in pieces (128 MiB each at --max), and a later one does not know the repeat offsets it starts
+  with: it makes its first matches literals until three distances have come (oneframe::filter).
+  Data with one distance or two never has three, so the piece was written with every offset in
+  full, some 2 bits a match.  Now it opens with three short copies at distances of their own, some 15 bytes
+  (oneframe::opening), where that is smaller.  MEASURED: 335 MB of a 4-byte counter, three pieces,
+  20,903,289 bytes in v0.19.17, 12,096,003 with the third start alone, 113,331 now, in 36 s for 48
+  (-22: 3,368,186; with --sliding-window 1,153,976).  In pieces of
+  1 MiB, 18 of the 28 kinds take what one piece takes, within 2%, and the worst 56% more (6,830
+  bytes and 10,641).  Programs gain too: 12 MiB of them in pieces of 2 MiB, 2.7%.
+- **What it costs.**  Data with no rows in it, nothing: programs, libraries, a tar, JSON and C++
+  source take the same bytes and the same time.  A tile with rows is parsed twice where the third
+  start is 0.1% cheaper: the 267 MB file took 80 s, 61 before.  Without that limit 64 MiB of
+  programs took 81 s for 46, for 0.02%.
+- **Reviewed by Codex, which found that a frame could still come out larger:** each tile's new
+  parse is the smaller one alone, but tiles share repeat offsets, and three regular tiles in a row
+  can cost more together.  The frame is written both ways and the smaller kept.  It also made
+  the search for widths and pairs three times quicker on its worst input (0.96 s to 0.31 s for
+  4 MiB).  In the opening it found that a piece whose first block is noise lost its three copies,
+  since zstd stores such a block as it is: they now go in front of the first block with matches
+  too (200,000 bytes of noise, then counters: 553,742 bytes to 260,851).
+  CHECKED: 1,483 random inputs through the parser and 48,000 through the opening, under the address
+  and undefined-behaviour checkers, every copy compared.  The suite's --max cell holds line
+  numbers and a hex dump under -22, and line numbers in three pieces under 10,000 bytes; five
+  broken builds fail it.
+- **scripts/release-check.sh says how large each row's input is**, and holds --max under -22 on
+  counters.  One line named one test file, and two rows used others.
 
 ## v0.19.17 — an output is as private as its input; an extraction gives the modes GNU tar gives; no hang when one piece of the GPUs' one frame is read slowly; the release starts on RHEL 8 again
 

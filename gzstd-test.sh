@@ -20361,6 +20361,41 @@ PYEOF
       "$GZSTD" -q -f --max --cpu-only "$TMPDIR/dm.bin" -o "$TMPDIR/dm.zst" 2>/dev/null
       (( dm_n * 1000 < $(stat -c %s "$TMPDIR/dm.zst") * 995 )) || dm_why+=" [$dm_n bytes, zstd --max $(stat -c %s "$TMPDIR/dm.zst")]"
     fi
+    # REGULAR DATA (v0.19.18, gzdeep.h's regular): the copies that serve every row are far off
+    # and no longer than near ones, and --max never saw them: line numbers 27,637 bytes against
+    # -22's 26,689 (now 5,196), a hex dump of zeros 5,321 against 1,470 (now 873).
+    # MUTATION-TESTED: without the third start both fail; with it only where a cell costs
+    # 6400 bits, or with one distance and never two, the hex dump does.
+    seq 10000000 10250000 > "$TMPDIR/dm-n.bin"
+    awk 'BEGIN { for (i = 0; i < 70000; i++) printf "%08x  00 00 00 00 00 00 00 00\n", 16 * i }' > "$TMPDIR/dm-h.bin"
+    for dm_k in n:500 h:900; do                             # what of each 1000 bytes of -22's it may take
+      rm -f -- "$TMPDIR/dm.zst" "$TMPDIR/dm-22.zst"
+      dm_one "--max" "$TMPDIR/dm-${dm_k%:*}.bin"
+      if ! dm_n=$(stat -c %s "$TMPDIR/dm.zst" 2>/dev/null) || (( dm_n == 0 )); then
+        dm_why+=" [regular data ${dm_k%:*}: no --max archive]"
+        continue
+      fi
+      if ! timeout -k 5 200 "$GZSTD" -v -f --ultra -22 --sliding-window --gpu-only \
+           "$TMPDIR/dm-${dm_k%:*}.bin" -o "$TMPDIR/dm-22.zst" 2>"$TMPDIR/dm-22.err" ||
+         ! dm_22=$(stat -c %s "$TMPDIR/dm-22.zst" 2>/dev/null) || (( dm_22 == 0 )) ||
+         ! grep -aqE '[1-9][0-9]* of [0-9]+ GPU frames written on the cards|[1-9][0-9]* by libzstd from the cards' "$TMPDIR/dm-22.err"; then
+        dm_why+=" [regular data ${dm_k%:*}: no -22 GPU archive]"
+        continue
+      fi
+      (( dm_n * 1000 < dm_22 * ${dm_k#*:} )) || dm_why+=" [regular data ${dm_k%:*}: $dm_n bytes, -22 $dm_22]"
+    done
+    # ...and in the frame's later pieces, which cannot repeat a distance until three of their
+    # own have come (oneframe::opening): 33,740 bytes without it, now 5,248.
+    # MUTATION-TESTED: without the opening, and with multiples of the first distances alone.
+    rm -f -- "$TMPDIR/dm.zst"
+    dm_one "--max --chunk-size=1" "$TMPDIR/dm-n.bin"
+    if ! dm_n=$(stat -c %s "$TMPDIR/dm.zst" 2>/dev/null) || (( dm_n == 0 || dm_n >= 10000 )); then
+      dm_why+=" [regular data in three pieces: ${dm_n:-no archive}]"
+    fi
+    if ! grep -aq '0 of 3 GPU frames written on the cards, 3 by libzstd from the cards' "$TMPDIR/dm.err" ||
+       [[ $(zstd -l "$TMPDIR/dm.zst" 2>/dev/null | awk 'NR==2{print $1}') != 1 ]]; then
+      dm_why+=" [regular data: expected three GPU-parsed pieces in one frame]"
+    fi
     dm_one "--max --chunk-size=1" "$TMPDIR/dm-p.bin"
     (( $(stat -c %s "$TMPDIR/dm.zst") < 16384 )) || dm_why+=" [one distance: $(stat -c %s "$TMPDIR/dm.zst") bytes]"
     rc=0; cat "$TMPDIR/dm.bin" | "$GZSTD" -q --max --verify 2>/dev/null | zstd -d -q -c 2>/dev/null | cmp -s - "$TMPDIR/dm.bin" || rc=$?

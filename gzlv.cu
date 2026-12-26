@@ -2064,6 +2064,7 @@ struct gzlv_ctx {
     u32 first = 0, count = 0;
     std::unique_ptr<u32[]> at; std::unique_ptr<gzdeep::Cand[]> c;
     std::vector<gzdeep::Seq> seqs; std::vector<u32> cuts;   // the parse, and where in it its blocks end
+    gzdeep::Baseline baseline;
     bool done = false;
   };
   // The frame at s, with `before` bytes it may copy from ahead of it: `view`, or the caller's
@@ -2503,6 +2504,74 @@ static Filtered filter(const ZSTD_Sequence * v, size_t count, std::vector<ZSTD_S
   if (!done) { f.reach = n; f.last = block ? block - 1 : 0; }
   return f;
 }
+// A piece whose matches are all at one distance or two never has the filter's three: they become
+// literals, or every offset is written in full.  So open it with three short copies at distances
+// of their own (v0.19.18), some 15 bytes, and all that follow may repeat.  `out`: v with them in
+// front of block `begin`, whose first byte is s. The distances are those of the first sequences
+// and their multiples, or the nearest that will do. `h` bytes before s may be copied from.
+// False: no three.
+static bool opening(const ZSTD_Sequence * v, size_t count, const u8 * s, size_t h, size_t window,
+                    std::vector<ZSTD_Sequence> & out, size_t begin = 0)
+{
+  constexpr size_t FIRST = 6, TIMES = 8, LOOK = 1024, LONG = 16, NEAR = 32768;
+  out.clear();
+  size_t off[FIRST * TIMES], got = 0, block = 0, end = begin;
+  for (; end < count && (v[end].offset || v[end].matchLength); ++end) block += (size_t)v[end].litLength + v[end].matchLength;
+  if (end == count) return false;
+  block += v[end].litLength;
+  for (size_t j = begin; j < count && j - begin < 256 && got < FIRST; ++j)
+    if (v[j].offset && std::find(off, off + got, (size_t)v[j].offset) == off + got) off[got++] = v[j].offset;
+  for (size_t j = 0, own = got; j < own; ++j)
+    for (size_t k = 2; k <= TIMES; ++k)
+      if (std::find(off, off + got, k * off[j]) == off + got) off[got++] = k * off[j];
+  ZSTD_Sequence opener[3];
+  size_t made = 0;
+  size_t r[3] = {1, 4, 8}, p = 0, from = 0;      // as filter's: what may not come yet
+  const size_t limit = std::min(block, LOOK);
+  while (made < 3 && p + 3 * (3 - made) <= limit) {
+    const size_t copyEnd = limit - 3 * (2 - made);
+    size_t best = 0, len = 2;
+    const auto look = [&](size_t o) {
+      if (o > window || o > h + p || o == r[0] || o == r[1] || o == r[2] || o + 1 == r[0]) return;
+      size_t l = 0;
+      while (l < LONG && p + l < copyEnd && s[p + l] == *(s + p + l - o)) ++l;
+      if (l > len) { len = l; best = o; }
+    };
+    for (size_t j = 0; j < got; ++j) look(off[j]);
+    const size_t near = std::min({NEAR, window, h + p});
+    if (!best && near >= 2) {
+      const u8 * const here = s + p, * const lo = here - near;
+      const u8 * hi = here - 1;
+      while (!best && hi > lo) {
+        const u8 * hit = (const u8 *)memrchr(lo, *here, (size_t)(hi - lo));
+        if (!hit) break;
+        look((size_t)(here - hit));
+        hi = hit;
+      }
+    }
+    if (!best) { ++p; continue; }
+    opener[made++] = ZSTD_Sequence{ (u32)best, (u32)(p - from), (u32)len, 0 };
+    r[2] = r[1]; r[1] = r[0]; r[0] = best;
+    from = p += len;
+  }
+  if (made < 3) return false;
+  // Copy the sequence list once, including any preceding blocks and the new opener.
+  out.reserve(count + made);
+  out.insert(out.end(), v, v + begin);
+  out.insert(out.end(), opener, opener + made);
+  size_t at = 0; u32 lits = 0;                   // then what is left of v's own from there on
+  for (size_t j = begin; j <= end; ++j) {
+    const size_t a = std::max(at, from), b = std::max(at + v[j].litLength, from);
+    const size_t e = std::max(at + v[j].litLength + v[j].matchLength, from);
+    lits += (u32)(b - a);
+    at += (size_t)v[j].litLength + v[j].matchLength;
+    if (j == end) out.push_back(ZSTD_Sequence{ 0, lits, 0, 0 });
+    else if (e - b < 3) lits += (u32)(e - b);
+    else { out.push_back(ZSTD_Sequence{ v[j].offset, lits, (u32)(e - b), 0 }); lits = 0; }
+  }
+  out.insert(out.end(), v + end + 1, v + count);
+  return true;
+}
 // The blocks of frame z that are raw or RLE, in order; empty when it cannot be read.
 static std::vector<bool> plain_blocks(const void * z, size_t zl)
 {
@@ -2938,31 +3007,24 @@ static void deep_part(gzlv_ctx & x, size_t i, size_t part, ZSTD_CCtx * cc)
   gzdeep::Work w;
   if (gzdeep::parse(s, t.count, before, D.at.window, gzdeep::Lists{ t.at.get(), t.c.get() }, P, w, size) != ~(size_t)0) {
     t.seqs = std::move(w.best); t.cuts = std::move(w.bestCutSeq);
+    t.baseline = std::move(w.baseline);
     t.done = true;
   }
   t.at.reset(); t.c.reset();
 }
 
-// Write n bytes at s from sequences with block ends, using up to h bytes before s as history.
-// Decode the result with its history and the repeat offsets appropriate to its position.
-// Returns 0 on failure.
-static size_t write_view(ZSTD_CCtx * cc, int level, int wlog, const std::vector<ZSTD_Sequence> & v,
-                         const u8 * s, size_t h, u32 n, void * dst, size_t cap, bool first)
+// Write checked sequences and verify the result with its history and the repeat offsets
+// appropriate to its position. Returns 0 on failure. `dropped` records the last filter's
+// lost match bytes even if the writer subsequently uses full offsets.
+static size_t write_once(ZSTD_CCtx * cc, int level, int wlog, const std::vector<ZSTD_Sequence> & v,
+                         const u8 * s, size_t h, u32 n, void * dst, size_t cap, bool first, size_t & dropped)
 {
+  dropped = 0;
   // The segment that opens the output's frame needs no filter: the repeat offsets a frame
   // starts with are there.  MEASURED: 4 MiB of floats, each written eight times, have matches
   // at one distance alone, 4, which the filter lets no segment repeat: --max 527,886 bytes,
   // 485,298 without it (zstd --max 486,374).
   const bool one = g_one_frame.load(std::memory_order_relaxed) != 0 && !first;
-  // libzstd checks no offset here (writer_params). Check the frame's own limits before
-  // verifying, since safe_behind decodes with a 2 GiB window behind a primer.
-  size_t at = 0;
-  for (const ZSTD_Sequence & q : v) {
-    at += q.litLength;
-    if (at > n || q.matchLength > n - at || (q.matchLength && (!q.offset || q.offset > (size_t)1 << wlog || q.offset > h + at))) return 0;
-    at += q.matchLength;
-  }
-  if (at != n) return 0;
   size_t r = 0;
   std::vector<bool> plain;
   std::vector<ZSTD_Sequence> fv;
@@ -2972,6 +3034,7 @@ static size_t write_view(ZSTD_CCtx * cc, int level, int wlog, const std::vector<
     oneframe::Filtered f;
     if (one && resolve) {
       f = oneframe::filter(v.data(), v.size(), fv, n, pass ? &plain : nullptr);
+      dropped = f.dropped;
       if (f.reach == (size_t)-1) { pass = 2; continue; }
       if (!fv.empty()) { q = fv.data(); count = fv.size(); }
     }
@@ -3006,6 +3069,47 @@ static size_t write_view(ZSTD_CCtx * cc, int level, int wlog, const std::vector<
   return 0;
 }
 
+// Write n bytes at s with up to h bytes of history. Try three opening distances when
+// the repeat offset filter lost matches.
+static size_t write_view(ZSTD_CCtx * cc, int level, int wlog, const std::vector<ZSTD_Sequence> & v,
+                         const u8 * s, size_t h, u32 n, void * dst, size_t cap, bool first)
+{
+  // libzstd leaves offset validation to the caller, and the opener reads from the source.
+  const size_t window = (size_t)1 << wlog;
+  size_t at = 0;
+  for (const ZSTD_Sequence & q : v) {
+    at += q.litLength;
+    if (at > n || q.matchLength > n - at || (q.matchLength && (!q.offset || q.offset > window || q.offset > h + at))) return 0;
+    at += q.matchLength;
+  }
+  if (at != n) return 0;
+  size_t dropped, again;
+  const size_t r = write_once(cc, level, wlog, v, s, h, n, dst, cap, first, dropped);
+  if (first || !g_one_frame.load(std::memory_order_relaxed) || (r && dropped <= 32)) return r;
+  try {
+    std::vector<ZSTD_Sequence> o;
+    std::unique_ptr<u8[]> z;
+    const auto try_opening = [&](size_t begin, size_t prefix) -> size_t {
+      if (!oneframe::opening(v.data(), v.size(), s + prefix, h + prefix, window, o, begin)) return 0;
+      if (!r) return write_once(cc, level, wlog, o, s, h, n, dst, cap, first, again);
+      if (!z) z.reset(new u8[r]);
+      const size_t t = write_once(cc, level, wlog, o, s, h, n, z.get(), r, first, again);
+      if (!t || t >= r) return 0;
+      memcpy(dst, z.get(), t);
+      return t;
+    };
+    if (const size_t t = try_opening(0, 0)) return t;
+    // Raw and RLE blocks can discard the first opener. A literal-only prefix has no
+    // repeat offsets to establish, so also try opening at its first block with matches.
+    size_t begin = 0, prefix = 0;
+    while (begin < v.size() && !v[begin].matchLength && !v[begin].offset) prefix += v[begin++].litLength;
+    if (begin && begin < v.size()) {
+      if (const size_t t = try_opening(begin, prefix)) return t;
+    }
+    return r;
+  } catch (const std::bad_alloc &) { return r; }   // the first is whole already
+}
+
 // Frame i from its tiles' parses.  0: not to be had, the caller's to write otherwise.
 static size_t deep_frame(gzlv_ctx & x, size_t i, void * dst, size_t cap, ZSTD_CCtx * cc, bool first)
 {
@@ -3014,15 +3118,37 @@ static size_t deep_frame(gzlv_ctx & x, size_t i, void * dst, size_t cap, ZSTD_CC
   const size_t h = D.at.before;
   const u32 n = x.hlen[i];
   const u8 * s = D.at.s;
-  std::vector<ZSTD_Sequence> v;
   u32 at = 0;
+  bool changed = false;
   for (const gzlv_ctx::Tile & t : D.tiles) {
     if (!t.done || t.first != at) return 0;
-    deep_sequences(v, t.seqs, t.cuts);
+    changed |= !t.baseline.seqs.empty();
     at += t.count;
   }
   if (at != n) return 0;
-  return write_view(cc, x.level, D.at.wlog, v, s, h, n, dst, cap, first && !h);
+  std::vector<ZSTD_Sequence> v;
+  const auto write = [&](bool baseline) {
+    v.clear();
+    for (const gzlv_ctx::Tile & t : D.tiles) {
+      if (baseline && !t.baseline.seqs.empty()) deep_sequences(v, t.baseline.seqs, t.baseline.cuts);
+      else deep_sequences(v, t.seqs, t.cuts);
+    }
+    return write_view(cc, x.level, D.at.wlog, v, s, h, n, dst, cap, first && !h);
+  };
+  if (!changed) return write(false);
+  // Blocks share repeat offsets, and a joinable segment may have to write them in full.
+  // Compare the two complete encodings using the same history and writer.
+  const size_t baseline = write(true);
+  if (!baseline) return write(false);
+  std::unique_ptr<u8[]> keep(new (std::nothrow) u8[baseline]);
+  if (!keep) return baseline;
+  memcpy(keep.get(), dst, baseline);
+  try {
+    const size_t r = write(false);
+    if (r && r < baseline) return r;
+  } catch (const std::bad_alloc &) {}             // the baseline is already available
+  memcpy(dst, keep.get(), baseline);
+  return baseline;
 }
 
 // The fetched parse of frame i, match by match: emit(start, end, distance).  `before`: the bytes
