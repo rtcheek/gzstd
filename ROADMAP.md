@@ -1413,8 +1413,8 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     111).  Levels 1, 2 and --fast=N still run gzenc's one policy (-3's ratio) -- see (v): they are next.
     **The cards write the frames too since v0.19.11** (gzlv_encode.h): the host's 4-5 core-seconds a GB of
     entropy coding are gone at every level, for at most 0.05% in size (CHANGELOG).  **Frames of
-    regular records too since v0.19.12** (gzlv_regular.h): the card encodes such a frame again from its records and
-    runs and keeps the smallest.  Left: frames under 64 KiB; and ~1% on regular data, libzstd's reuse of a block's
+    regular records too since v0.19.12** (gzlv_rows.h since v0.19.19): the card writes such a frame again from its
+    rows and keeps the smaller.  Left: frames under 64 KiB; and ~1% on regular data, libzstd's reuse of a block's
     tables in the next (repeat FSE modes, treeless literals), which the cards do not write.
     **What is left:** (i) ~~the default~~ DONE v0.19.4: -4 to -19 hybrid, 50(a) above; its priors (one core's
     rate a level, a card's, a card's start) are this server's H100s -- per-host pricing, as --adapt's, is
@@ -1459,15 +1459,14 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     (iii) the last tile's worth of --max: one 4 MiB tile is one thread for 20-30 s, so a run ends on few
     cores.  MEASURED and not worth it: a deeper search (0.004%), short repeats from past 128 MiB (0.004%),
     a 2 GiB window on system files (0.03%, zstd's --max with and without).
-    **After v0.19.16, open:** (i) -13 to -15 on the cards (the lazy family) against zstd's btlazy2: genes 35% larger,
-    lists of random words 11%, a CSV of counters 9% -- k_parse at one state with a small search may serve them;
+    **After v0.19.16, open:** (i) ~~-13 to -15 on the cards (the lazy family) against zstd's btlazy2~~ DONE v0.19.19:
+    k_parse at one state, smaller than the CPUs' on all measured; and the whole frame as the window to -19;
     (ii) ~~the pieces of one frame after the first, in what the host writes (--max, --long), with one distance or two~~
-    DONE v0.19.18 (oneframe::opening gives such a piece its three); (iii) a CSV of counters (25% larger at -19) and
-    16-byte structs (43% at -22), where zstd's prices, renewed at every sequence, still find a better parse.  At --max
-    the CSV is 13% larger than zstd's --max (237,055 bytes and 209,922).  MEASURED on one 512 KiB tile and no part of
-    it: the search (256 to 1,000,000 neighbours) and the length of the lists (8 to 64), under 3%; first prices that
-    make a sequence dearer, 0.  zstd's blocks there are short (580 to 2,800 sequences) with long matches and many
-    literals, ours long (to 32,000) with short matches: a start from rows whose width changes is the next to try.
+    DONE v0.19.18 (oneframe::opening gives such a piece its three); (iii) ~~a CSV with two counters a row on the cards:
+    1.3 to 2.1 times zstd's size from -17, and 16-byte structs, 43% at -22~~ DONE v0.19.19, at --max (gzdeep.h, turns)
+    and on the cards (gzlv_rows.h): a cell of 16 KiB at a time takes the rows' copies or the parse's, so a frame of mixed
+    kinds gains where it has rows.  845 KB to 226 at -19, zstd 430.  Of 40 kinds the worst against zstd is now a log,
+    3.1% larger at -16 and 1.5% at -19, then lists of random words, 1.6% at -19.
     Not measured, ruled out: a learned
     dictionary (one frame has its own history, and no decoder without the dictionary could read the file).
 

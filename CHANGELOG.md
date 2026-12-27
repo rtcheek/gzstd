@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.18
+**Covers:** v0.9.50 → v0.19.19
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,102 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.19 — counters, columns, rows and CSV on the GPUs are smaller than zstd's at every level, where some were twice as large; -13 to -15 have the optimal parser; -16 to -19 copy from the whole frame; --max halves a CSV with two counters
+
+- **Regular data on the cards could take twice zstd's size, and is now smaller at every level.**
+  Every row of such data is the same copies and the same literals at the right distance back.  The cards' old search (k_record_runs) allowed a row one or two literal columns and four copies at
+  fixed places, and replaced a whole frame or none of it.  The new one (gzlv_rows.h) is --max's: in each
+  16 KiB, the widths at which bytes repeat, the distances at which the changing columns come round,
+  and the cheapest way to copy a row from one of them or from two in turn; then the cheapest way through
+  128 KiB of such cells, each in a shape or as the parse had it.  MEASURED, bytes, 8 or 16 MiB of each,
+  before / now / zstd's at the level:
+
+  | input | -9 | -19 |
+  |---|---|---|
+  | CSV: x, 3x, a word | 1,528,684 / 229,479 / 1,335,616 | 844,792 / 225,712 / 430,170 |
+  | two 4-byte counters | 5,938,107 / 435,213 / 5,912,189 | 1,546,433 / 431,224 / 1,553,945 |
+  | one 4-byte counter | 190,250 / 19,837 / 5,657,341 | 186,992 / 16,131 / 1,723,957 |
+  | rows of 20 bytes, three columns moving | 1,101,768 / 245,174 / 963,088 | 974,135 / 240,517 / 808,892 |
+  | a picture, 192 bytes a color | 124,205 / 1,305 / 93,879 | 11,484 / 1,305 / 8,387 |
+  | programs and counters in turn | 4,467,499 / 1,640,972 / 4,469,514 | 2,397,533 / 1,491,794 / 2,312,333 |
+  | a log | 2,654,730 / 2,654,572 / 2,652,003 | 2,307,567 / 2,258,461 / 2,225,891 |
+  | a numeric walk | 6,286,757 / 5,108,407 / 6,297,259 | 4,818,814 / 4,657,269 / 4,704,057 |
+
+  Of 40 kinds at ten levels, 400 archives, 99 were larger than zstd's, the CSV 2.1 times and the picture
+  13.5 times at -13; now 19 are, none of them regular data, by 3.1% at most (that log, at -16).  One kind is
+  larger than before: 8 MiB of a hex dump of zeros, 4 KB for 2.  The 267 MB file of
+  mixed kinds: -4 94,530,402 to 80,296,659, -19 76,823,443 to 74,437,501, and -20 74,227,599, where it was
+  larger than -19 (78,963,717).
+  **Such data takes longer:** 2 GB of that CSV on one H100, 3.5 s for 1.9 at -9 and 8.6 for 6.6 at -13;
+  of the 20-byte rows 2.7 for 1.8 and 6.4 for 4.8.
+- **The cards cut blocks where the price says, not where zstd's pre-splitter does.**  That one compares
+  byte counts, 8 KiB at a time.  Now every place a KiB apart is priced, 4 KiB in the first writing
+  (gzlv_encode.h, k_find_cuts), literals and sequence codes both.  And the parse of -13 and up starts from
+  four sets of prices, not two (three at one state a position), each 256 KiB keeping its best.  Files that
+  are not regular gain too: 2 GB of system files 0.5% at -4 and -9, 0.2 to 0.3% from -13; a 512 MB part of them 1.5 and 0.5%.
+  In time, -4 and -9 are as fast or faster, and -13 to -22 take 3 to 10% more.
+  zstd -d reads the -9 output about 4% slower, in smaller blocks; the GPUs as fast as before.
+- **--max: its blocks could begin a row late.**  Block ends were counted from the last one's, and
+  drifted; now they are at fixed places, every KiB.  An 8 MiB 4-byte counter: 82,280 bytes to 9,464.
+  Four sets of starting prices there too, and the widest pass is repeated while it gains 0.5%.  A flag
+  and a counter in 9 bytes: 2,122,248 to 1,618,746; lines of 7 decimal digits 13,195 to 4,866; line numbers
+  5,407 to 2,134.  128 MiB of system files take 71 s for 111, 512 MiB 134 for 139, at the same size.
+- **-13 to -15 on the cards have the parser of -16 and up.**  They had the lazy one of -4 to -12: one
+  candidate a position and zstd's lazy rules, where zstd searches a binary tree there.  -13 gave the
+  same bytes as -12, and at -15 genes were 18% larger than zstd's and random words 6%.  Now
+  they are the optimal parse with one state a position and 32, 64 and 128 neighbours searched.
+  MEASURED, bytes, 16 MiB of each at most:
+
+  | input | before | now | zstd -15 |
+  |---|---|---|---|
+  | genes | 4,737,013 | 3,268,533 | 3,999,890 |
+  | random words | 4,606,996 | 4,191,382 | 4,336,070 |
+  | CSV: x, 3x, a word | 1,551,921 | 1,419,771 | 1,314,709 |
+  | JSON | 2,110,204 | 1,814,042 | 2,095,632 |
+  | programs | 2,819,219 | 2,642,180 | 2,828,263 |
+  | C++ source | 1,070,209 | 988,357 | 1,046,384 |
+  | a numeric walk | 6,209,878 | 5,045,148 | 6,214,799 |
+
+  (The CSV is 228,721 bytes with the search above.)  **It costs time:** 2 GB of
+  system files on one H100, -15, 5.3 s for 2.3; 4 GiB on four, -13, 4.9-5.5 for 3.3.  That is 2.4%
+  smaller, and what -16 took.  -12 and below keep the lazy parser, for whoever wants the speed.  The
+  rules that go by the level now have one boundary (GZLV_LAZY_LEVEL_MAX): how many cards, how many
+  streams, a card's rate, tiles on a small card.
+- **-16 to -19 could copy only from 4 or 8 MiB back in a frame of 16.**  Their window was zstd's for
+  the level, where the lazy levels, and one frame of --sliding-window, had the whole frame since
+  they were written.  A decoder holds the frame either way.  MEASURED, 2 GB of system files, one
+  H100, before / now: -16 945,057,549 / 915,911,256 (with two states a position as well, now 6.5 s
+  for 5.3), -17 924,297,397 / 915,623,482, -18 919,738,727 / 911,113,405, -19 917,433,766 /
+  908,816,356, the last three in the same time to 7%.  A library of GPU code is 13 to 27% smaller,
+  genes 6 to 16%.  Found when -15, given this parser, came out larger than the lazy one there.
+- **--max: a CSV with two counters a row is 105,082 bytes, 237,055 before; zstd's --max 209,922.**
+  v0.19.18 blamed rows that change their width.  That was wrong: the width changes 12 times in
+  466,035 rows.  The rows have two columns that change, and the search for rows copied from two
+  distances in turn cut a row into two pieces, which serves one.  Now it finds the cheapest cut:
+  pieces of a preferred length, sampled from even divisions of a row into up to twelve parts,
+  and other lengths and literals at a price (gzdeep.h, turns).  The two distances are
+  chosen by the bytes that neither has right.  Rows of 20 bytes with three columns moving,
+  463,344 bytes to 222,941.  With the block ends above, 22 of the 28 kinds of regular data are smaller than
+  v0.19.18's, one the same, and five larger: four by 19 to 352 bytes, a numeric walk by 0.07%.
+- **From -13 a run on one card asks for two streams.**  From 4 GiB it asked for six and took back all but two,
+  a batch of frames being too small for more; with --gpu-batch it kept the six.  Found by Codex, which
+  also made the search for rows quicker than v0.19.18's on its worst input (0.31 s for 0.42 on 4 MiB).
+- **The help said a CSV of counters is 3 to 25% larger on the cards.**  With two counters a row it was
+  1.3 to 2.1 times larger from -17 up, and is now half of zstd's size.
+- CHECKED: levels 12 to 22 on 12 kinds of data, every archive decoded by zstd; -14 on cards of 1.5 to
+  11 GB, the same bytes, in tiles where the lists do not fit; one frame, staged reads and hybrid at the
+  new levels; 730,000 cuts of rows and 220 random inputs through the parser under the address and
+  undefined-behaviour checkers, every copy compared.  For the search on the cards: 40 kinds at ten
+  levels, and 1,200 random structured files of 1 byte to 2 MiB in 6 to 10 modes each, all decoded by
+  zstd; the same bytes on every card and in tiles.  Two faults came out, neither ever committed.  A last
+  frame under 64 KiB made the card read outside its memory, and the run went on, silently, on the CPUs.
+  And Codex, reading the code, found that two copies from one distance could meet where the card's 8 KiB
+  stretches do, which made a later copy decode wrong: none of those files had it, rows with noise
+  in them did, one file in five.  Now 12,400 archives of 1,580 such files are right.
+  The suite holds a case of each.
+  It also holds genes at -13 and -15 under the CPUs', copies from 10 MiB back at -16 and -18, five kinds
+  of regular data at -9 to -22 and three at --max; v0.19.18 fails each.
 
 ## v0.19.18 — --max is the smallest on counters, line numbers and rows with one in them, where the GPUs' own levels beat it
 
@@ -41,9 +137,9 @@
   | the 267 MB file | 75,373,345 | 90,811,773 | 83,455,947 | 73,030,011 |
 
   Of 28 kinds of regular data --max was larger than the best level on 11, and now on none; it is
-  larger than it was on none.  zstd's --max is still smaller on one, the CSV, whose rows change
-  their width: by 13%, 22 before, in 135 s for some 10.  A deeper search and longer lists of
-  candidates do not close it (ROADMAP).
+  larger than it was on none.  zstd's --max is still smaller on one, the CSV: by 13%, 22 before,
+  in 135 s for some 10.  A deeper search and longer lists of candidates do not close it (v0.19.19
+  does).
 - **The pieces after a frame's first can repeat a distance on such data.**  One frame is written
   in pieces (128 MiB each at --max), and a later one does not know the repeat offsets it starts
   with: it makes its first matches literals until three distances have come (oneframe::filter).

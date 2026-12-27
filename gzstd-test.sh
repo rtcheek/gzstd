@@ -15198,7 +15198,7 @@ if has_gpu 2>/dev/null; then
   # level, on data that tells its parts apart.  MUTATION-TESTED at -19, % larger than the
   # CPUs': one state a position, letters 4.4 (0.1 smaller); one start for the prices, counters
   # 12 and floats 2.0 (0.1 smaller, and the same); v0.19.15, counters 18.
-  gl_name="GPU compress at -19: counters, runs of floats and genes no larger than the CPUs'"
+  gl_name="GPU compress at -13 to -19: counters, runs of floats and genes no larger than the CPUs', copies from the whole frame"
   if command -v python3 >/dev/null 2>&1; then
     t0=$(now_ms); gl_why=""; gl_num="$TMPDIR/gl-num.bin"   # not gl_src: later cells read that
     for gl_case in counters:103 floats:101 letters:102; do
@@ -15211,7 +15211,37 @@ if has_gpu 2>/dev/null; then
       gl_g=$(stat -c %s "$gl_zst"); gl_c=$(stat -c %s "$gl_cpu" 2>/dev/null || echo 0)
       (( gl_c > 0 && gl_g * 100 <= gl_c * ${gl_case#*:} )) || gl_why+=" [${gl_case%:*}: $gl_g B against the CPUs' $gl_c]"
     done
-    rm -f "$gl_num"
+    # -13 to -15 have that parser since v0.19.19 (the lazy one: 15 and 31% larger than the CPUs' here,
+    # now 23 and 8% smaller), and to -19 a copy may come from anywhere in the frame, where it reached 4 MiB
+    # back at -16 and 8 at -17 to -19: 10 MiB of noise, and its first 3 again, were 13 MiB.
+    # MUTATION-TESTED: v0.19.18 fails all four.
+    gz_prices letters 2097152 "$TMPDIR/gl-gene.bin" || gl_why+=" [could not generate genes]"
+    python3 - "$TMPDIR/gl-distance.bin" <<'PYEOF' || gl_why+=" [could not generate the long-distance fixture]"
+import random, sys
+n = 10 << 20
+b = random.Random(1919).getrandbits(8 * n).to_bytes(n, 'little')
+with open(sys.argv[1], 'wb') as out:
+    out.write(b + b[:3 << 20])
+PYEOF
+    for gl_case in 13:gene 15:gene 16:distance 18:distance; do
+      gl_l=${gl_case%:*}; gl_f="$TMPDIR/gl-${gl_case#*:}.bin"
+      rc=0; timeout --foreground -k 10 180 "$GZSTD" --gpu-only --gpu-devices=1 -$gl_l -v -f "$gl_f" -o "$gl_zst" > "$gl_log" 2>&1 || rc=$?
+      [[ $rc -eq 0 ]] || { gl_why+=" [-$gl_case: exit $rc]"; continue; }
+      grep -aq "\[GPU\] level $gl_l: 1 of 1 GPU frames written on the cards" "$gl_log" || gl_why+=" [-$gl_case: not written on the card]"
+      "$GZSTD" -q -d --cpu-only -c "$gl_zst" 2>/dev/null | cmp -s - "$gl_f" || gl_why+=" [-$gl_case: differs]"
+      gl_g=$(stat -c %s "$gl_zst")
+      if [[ $gl_case == *:distance ]]; then
+        (( gl_g < 10600000 )) || gl_why+=" [-$gl_l: $gl_g B, a copy from 10 MiB back not taken]"
+      else
+        if ! "$GZSTD" -q -f --cpu-only -$gl_l "$gl_f" -o "$gl_cpu" 2>/dev/null; then
+          gl_why+=" [genes at -$gl_l: CPU compression failed]"
+          continue
+        fi
+        gl_c=$(stat -c %s "$gl_cpu" 2>/dev/null || echo 0)
+        (( gl_c > 0 && gl_g * 100 <= gl_c * 97 )) || gl_why+=" [genes at -$gl_l: $gl_g B against the CPUs' $gl_c]"
+      fi
+    done
+    rm -f "$gl_num" "$TMPDIR/gl-gene.bin" "$TMPDIR/gl-distance.bin"
     LAST_TEST_MS=$(( $(now_ms) - t0 ))
     [[ -z "$gl_why" ]] && pass "$gl_name" || fail "$gl_name" "$gl_why"
   else
@@ -15228,7 +15258,7 @@ if has_gpu 2>/dev/null; then
   # libzstd's of the same parse (GZSTD_DEBUG_LV_HOST=1, which that run must report).
   # MUTATION-TESTED: raw blocks counted into the offsets, or no second pass over the
   # blocks after them, decode wrong at -19; a match with no literal opening a block, at both.
-  gl_name="GPU compress of raw, run and mixed blocks at -5 and -19: written on the cards, decoded by zstd and gzstd"
+  gl_name="GPU compress of raw, run and mixed blocks, and a last frame under 64 KiB, at -5 and -19: decoded by zstd and gzstd"
   if command -v python3 >/dev/null 2>&1; then
     gl_mix="$TMPDIR/gl-mix"; gl_why=""
     python3 - "$GZSTD" "$gl_mix" <<'PYEOF'
@@ -15279,36 +15309,48 @@ PYEOF
       "$GZSTD" -q -d --cpu-only -c "$gl_cpu" 2>/dev/null | cmp -s - "$gl_mix" || gl_why+=" [-$gl_l: libzstd reference differs]"
       gl_g=$(stat -c %s "$gl_zst"); gl_c=$(stat -c %s "$gl_cpu" 2>/dev/null || echo 0)
       (( gl_c > 0 && gl_g * 100 <= gl_c * 101 )) || gl_why+=" [-$gl_l: $gl_g B against libzstd's $gl_c]"
+      # A last frame under 64 KiB is the CPU's to write, and the card must pass over it.  A
+      # fault there costs the run its GPUs and nothing else shows it: the archive is right.
+      # MUTATION-TESTED: with its last block's cuts counted (k_count), an illegal access.
+      head -c $((1048576 + 40000)) "$gl_mix" > "$gl_cpu.in"
+      rc=0; timeout --foreground -k 10 180 "$GZSTD" --gpu-only --gpu-devices=1 --chunk-size=1 -$gl_l \
+        -v -f "$gl_cpu.in" -o "$gl_zst" > "$gl_log" 2>&1 || rc=$?
+      { [[ $rc -eq 0 ]] && grep -aq "\[GPU\] level $gl_l: 1 of 2 GPU frames written on the cards, 0 by libzstd from the cards' parse, 1 compressed on the CPU" "$gl_log" \
+          && ! grep -aq 'rebuilding CPU-only' "$gl_log" \
+          && "$GZSTD" -q -d --cpu-only -c "$gl_zst" 2>/dev/null | cmp -s - "$gl_cpu.in"; } \
+        || gl_why+=" [-$gl_l: a last frame of 40000 bytes: exit $rc, the GPUs lost, or differs]"
     done
+    rm -f "$gl_cpu.in"
     [[ -z "$gl_why" ]] && pass "$gl_name" || fail "$gl_name" "$gl_why"
     rm -f "$gl_mix"
   else
     skip "$gl_name" "no python3"
   fi
 
-  # Regular data: the cards write each frame, and since v0.19.12 encode it again, from
-  # its records and runs, keeping the smallest (gzlv_regular.h; libzstd did, on the
-  # CPUs).  -v counts both.  MUTATION-TESTED, each by a ratio or a round trip here.
-  # The ordinary parse and the single-column matcher both miss this
-  # alternating pair. The old best was 3.56 MB. Allow for writer version
-  # and framing overhead above the new 0.80-0.83 MB on 40 MiB.
+  # Regular data: the cards write each frame, look for rows in it, and write it again from
+  # those where that is smaller (gzlv_rows.h, v0.19.19).  -v counts the frames written twice.
+  # A ratio a fixture: above v0.19.18's at every level here, below this version's.
+  # Seven apart: two distances in turn, no one column that changes.
   gl_reg="$TMPDIR/gl-regular"
   LC_ALL=C seq 0 7 33856928 > "$gl_reg"
-  # Four nine-byte fields. A near copy is one whole row back (36),
-  # independent of the field width. Before the sequence-guided probe
-  # even the smallest frame set was 3.91 MB. Keep the same four cells.
+  # Four nine-byte fields, each a counter of its own.
   gl_fields="$TMPDIR/gl-fields"
   LC_ALL=C awk 'BEGIN {
     for (i=0; i*36 < 40*1048576; ++i) printf "%08d,%08d,%08d,%08d\n", i, 3*i, 7*i, 13*i
   }' > "$gl_fields"
   truncate -s $((40*1048576)) "$gl_fields"
+  # A CSV with two counters a row: four copies a row, from two distances in turn.  At -19 it was
+  # 1.6 times zstd's size, and is half of it.
+  gl_csv="$TMPDIR/gl-csv"
+  LC_ALL=C awk 'BEGIN { for (i = 0; n < 40 * 1048576; i++) { s = i "," 3 * i ",ok"; n += length(s) + 1; print s } }' > "$gl_csv"
   # Counters, one literal column a record: 4-byte integers, with a byte damaged every so
   # often (a run is only a proposal; each copy is checked).  And stretches of one sequence
-  # repeated, a new one every few hundred: blocks cut where each begins.
-  gl_count="$TMPDIR/gl-count"; gl_runs="$TMPDIR/gl-runs"; gl_cases="rows fields"
+  # repeated, a new one every few hundred: blocks cut where each begins.  And 512 KiB of words
+  # and of counters in turn: rows in a part of the frame, the parse in the rest.
+  gl_count="$TMPDIR/gl-count"; gl_runs="$TMPDIR/gl-runs"; gl_turns="$TMPDIR/gl-turns"; gl_seams="$TMPDIR/gl-seams"; gl_cases="rows fields csv"
   if command -v python3 >/dev/null 2>&1; then
-    gl_cases+=" count runs"
-    python3 - "$gl_count" "$gl_runs" <<'PYEOF'
+    gl_cases+=" count runs turns seams"
+    python3 - "$gl_count" "$gl_runs" "$gl_turns" "$gl_seams" <<'PYEOF'
 import array, random, sys
 r = random.Random(1912)
 a = array.array('I', range(5 << 20))
@@ -15324,15 +15366,37 @@ while len(o) < 5 << 20:
         q = len(o) - d
         o += o[q:q + ml]
 open(sys.argv[2], 'wb').write((o[:5 << 20] * 8))
+w = [''.join(r.choices('abcdefghijklmnopqrstuvwxyz', k=r.randint(3, 11))) for _ in range(4000)]
+t = ' '.join(r.choices(w, weights=[1 / (i + 1) for i in range(4000)], k=(20 << 20) // 4)).encode()
+c = array.array('I', range(5 << 20))
+if sys.byteorder == 'big': c.byteswap()
+c = c.tobytes()
+open(sys.argv[3], 'wb').write(b''.join(t[i:i + (1 << 19)] + c[i:i + (1 << 19)] for i in range(0, 20 << 20, 1 << 19)))
+# Damaged rows, copied from two distances in turn: width, the two in rows, a piece, and how
+# often a letter is new or from the other.  The card lays 8 KiB at a time, and where two of
+# those meet, both may choose one distance: two copies then, and the wrong bytes further on.
+shapes = ((16, 3, 30, 4, 16, 10), (36, 3, 16, 6, 32, 10), (45, 2, 28, 4, 4, 20), (28, 3, 12, 10, 16, 20),
+          (16, 2, 14, 5, 32, 40), (32, 3, 7, 6, 64, 20), (39, 1, 9, 4, 8, 10), (42, 2, 12, 15, 4, 20),
+          (63, 1, 15, 26, 8, 40), (63, 1, 7, 11, 4, 10), (14, 2, 14, 5, 16, 80), (44, 1, 28, 13, 64, 10))
+with open(sys.argv[4], 'wb') as out:
+    for seed in 4, 8, 9, 10:                  # of 1 to 12, those that found it
+        x = random.Random(seed).random; s = bytearray()
+        for w, a, b, m, rare, noise in shapes * 3:
+            a *= w; b *= w
+            s += bytes(97 + int(4 * x()) for _ in range(b))
+            for p in range(len(s), len(s) + 65536):
+                if p % w == 0 and x() * rare < 1: s.append(97 + int(4 * x()))
+                else: s.append(s[p - (a if (p // w + p // m + (x() * noise < 1)) & 1 else b)])
+        out.write(s + bytes(-len(s) % (1 << 17)))
 PYEOF
   fi
   for gl_l in 9 16 19 22; do
-    gl_what="rows and fields"; gl_do="rows fields"; gl_detail=""
+    gl_what="rows, fields and CSV"; gl_do="rows fields csv"; gl_detail=""
     if [[ $gl_l == 9 || $gl_l == 19 ]]; then
       if [[ $gl_cases == *count* ]]; then
-        gl_what="rows, fields, counters and runs"; gl_do=$gl_cases
+        gl_what="rows, fields, CSV, counters, runs, words and counters in turn, and damaged rows"; gl_do=$gl_cases
       else
-        gl_detail="[counters and runs skipped: no python3]"
+        gl_detail="[counters, runs, turns and damaged rows skipped: no python3]"
       fi
     fi
     gl_name="GPU -$gl_l regular $gl_what: small, written on the cards, byte-exact round trips"
@@ -15344,10 +15408,14 @@ PYEOF
     if (( gl_l == 22 )); then gl_frames=1; fi
     gl_why=""
     for gl_case in $gl_do; do
+      gl_n=$gl_frames
       case $gl_case in
-        rows)   gl_fixture="$gl_reg";    gl_ratio=32 ;;
-        fields) gl_fixture="$gl_fields"; gl_ratio=12 ;;
-        count)  gl_fixture="$gl_count";  gl_ratio=32 ;;
+        rows)   gl_fixture="$gl_reg";    gl_ratio=75 ;;      # v0.19.18: 52-54, now 89-130
+        fields) gl_fixture="$gl_fields"; gl_ratio=45 ;;      # 16-28, 54-57
+        csv)    gl_fixture="$gl_csv";    gl_ratio=60 ;;      # 11-22, 68-69
+        count)  gl_fixture="$gl_count";  gl_ratio=300 ;;     # 37, 480-560
+        turns)  gl_fixture="$gl_turns";  gl_ratio=7 ;;       # 2-5, 7.5-8.5
+        seams)  gl_fixture="$gl_seams";  gl_ratio=1; gl_n=1 ;;   # that it decodes; MUTATION-TESTED
         # between the frames cut at the runs and those not: 0.88 / 0.96 MB at -9, 0.84 / 0.96 at -19
         runs)   gl_fixture="$gl_runs";   gl_ratio=45.5 ;;
       esac
@@ -15355,9 +15423,10 @@ PYEOF
       timeout --foreground -k 10 180 "$GZSTD" --gpu-only --gpu-devices=1 --ultra -$gl_l \
         -v -f "$gl_fixture" -o "$gl_zst" > "$gl_log" 2>&1 || rc=$?
       if (( rc )); then gl_why+=" [$gl_case exit $rc]"; continue; fi
-      grep -aq "\[GPU\] level $gl_l: $gl_frames of $gl_frames GPU frames written on the cards, 0 by libzstd" "$gl_log" \
-        || gl_why+=" [$gl_case expected $gl_frames frames written on the cards]"
-      grep -aq "\[GPU\] level $gl_l: $gl_frames frames of regular data encoded again on the cards, $gl_frames of them smaller" "$gl_log" \
+      grep -aq "\[GPU\] level $gl_l: $gl_n of $gl_n GPU frames written on the cards, 0 by libzstd" "$gl_log" \
+        || gl_why+=" [$gl_case expected $gl_n frames written on the cards]"
+      # (the runs have no rows: the first writing cuts their blocks as well)
+      [[ $gl_case == runs ]] || grep -aq "\[GPU\] level $gl_l: $gl_n frames of regular data encoded again on the cards, $gl_n of them smaller" "$gl_log" \
         || gl_why+=" [$gl_case: $(tr '\r' '\n' < "$gl_log" | grep -ao '[0-9]* frames of regular data.*' | head -1 || echo 'not encoded again')]"
       gl_g=$(stat -c %s "$gl_zst")
       awk -v g="$gl_g" -v x="$gl_ratio" 'BEGIN { exit !(g > 0 && g * x <= 40 * 1048576) }' || gl_why+=" [$gl_case $gl_g bytes]"
@@ -15368,7 +15437,7 @@ PYEOF
     done
     [[ -z "$gl_why" ]] && pass "$gl_name" "$gl_detail" || fail "$gl_name" "$gl_why"
   done
-  rm -f "$gl_reg" "$gl_fields" "$gl_count" "$gl_runs"
+  rm -f "$gl_reg" "$gl_fields" "$gl_csv" "$gl_count" "$gl_runs" "$gl_turns" "$gl_seams"
 
   # The first block is RLE. The last block has no matches and needs more room
   # for its 255 literals than a single quarter of the four-stream buffer (v0.19.12;
@@ -15432,7 +15501,7 @@ PYEOF
   # Named outside the gate: the cleanup below removes them.
   gl_fifo="$TMPDIR/gl.fifo"; gl_pipe_src="$TMPDIR/gl-pipe.bin"
   if $EXTENSIVE; then   # the CPU gate with no card coming: moved to -e in v0.19.10
-  # --hybrid from -16 holds the CPU workers off the frames the cards will finish
+  # --hybrid from -13 holds the CPU workers off the frames the cards will finish
   # first (HybridSched::arm_lv_gate): a CPU frame there takes seconds.  When no card
   # comes the gate must open, or the CPU workers wait for ever on a queue nobody
   # else drains.  Four ways, each asserted by the line that names what opened it:
@@ -15508,7 +15577,7 @@ PYEOF
     "$gl_fifo" "$gl_pipe_src"
 else
   skip "GPU compress at -4, -9, -16, -19: every frame written on the cards, decoded by zstd and gzstd" "no GPU"
-  skip "GPU compress at -19: counters, runs of floats and genes no larger than the CPUs'" "no GPU"
+  skip "GPU compress at -13 to -19: counters, runs of floats and genes no larger than the CPUs', copies from the whole frame" "no GPU"
   for gl_l in 9 16 19 22; do
     case $gl_l in 9|19) gl_what="rows, fields, counters and runs" ;; *) gl_what="rows and fields" ;; esac
     skip "GPU -$gl_l regular $gl_what: small, written on the cards, byte-exact round trips" "no GPU"
@@ -20356,19 +20425,30 @@ PYEOF
     [[ $(zstd -l "$TMPDIR/dm.zst" 2>/dev/null | awk 'NR==2{print $1}') == 1 ]] || dm_why+=" [not one frame]"
     "$GZSTD" -q -f --ultra -22 --sliding-window --gpu-only "$TMPDIR/dm.bin" -o "$TMPDIR/dm.zst" 2>/dev/null
     dm_22=$(stat -c %s "$TMPDIR/dm.zst")
-    (( dm_n * 1000 < dm_22 * 985 )) || dm_why+=" [$dm_n bytes, -22 $dm_22]"
+    (( dm_n * 1000 < dm_22 * 996 )) || dm_why+=" [$dm_n bytes, -22 $dm_22]"
     if (( $(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo) >= 24 )); then
       "$GZSTD" -q -f --max --cpu-only "$TMPDIR/dm.bin" -o "$TMPDIR/dm.zst" 2>/dev/null
       (( dm_n * 1000 < $(stat -c %s "$TMPDIR/dm.zst") * 995 )) || dm_why+=" [$dm_n bytes, zstd --max $(stat -c %s "$TMPDIR/dm.zst")]"
     fi
-    # REGULAR DATA (v0.19.18, gzdeep.h's regular): the copies that serve every row are far off
-    # and no longer than near ones, and --max never saw them: line numbers 27,637 bytes against
-    # -22's 26,689 (now 5,196), a hex dump of zeros 5,321 against 1,470 (now 873).
-    # MUTATION-TESTED: without the third start both fail; with it only where a cell costs
-    # 6400 bits, or with one distance and never two, the hex dump does.
+    # REGULAR DATA (gzdeep.h's regular): the copies that serve every row are far off and no
+    # longer than near ones, so the lists lack them.  Line numbers, a hex dump of zeros, a CSV
+    # with two counters a row, and a 32-bit counter: under -22's, which looks for rows too, and
+    # under a size of its own.  v0.19.17 / .18 / now: 27,637 / 5,407 / 2,134, 5,321 / 829 / 822,
+    # - / 51,937 / 27,181 and 423,771 / 82,280 / 9,464.
+    # MUTATION-TESTED: without the search all four fail; with blocks cut every 8 KiB at best,
+    # not 1, the counter does.
     seq 10000000 10250000 > "$TMPDIR/dm-n.bin"
     awk 'BEGIN { for (i = 0; i < 70000; i++) printf "%08x  00 00 00 00 00 00 00 00\n", 16 * i }' > "$TMPDIR/dm-h.bin"
-    for dm_k in n:500 h:900; do                             # what of each 1000 bytes of -22's it may take
+    awk 'BEGIN { for (i = 300000; i < 420000; i++) printf "%d,%d,ok\n", i, 3 * i }' > "$TMPDIR/dm-c.bin"
+    dm_do="n:3000 h:1100 c:30000"                              # the most bytes each may take
+    if command -v python3 >/dev/null 2>&1; then
+      dm_do+=" u:12000"
+      python3 -c 'import array, sys
+a = array.array("I", range(2 << 20))
+if sys.byteorder == "big": a.byteswap()
+sys.stdout.buffer.write(a.tobytes())' > "$TMPDIR/dm-u.bin"
+    fi
+    for dm_k in $dm_do; do
       rm -f -- "$TMPDIR/dm.zst" "$TMPDIR/dm-22.zst"
       dm_one "--max" "$TMPDIR/dm-${dm_k%:*}.bin"
       if ! dm_n=$(stat -c %s "$TMPDIR/dm.zst" 2>/dev/null) || (( dm_n == 0 )); then
@@ -20382,14 +20462,15 @@ PYEOF
         dm_why+=" [regular data ${dm_k%:*}: no -22 GPU archive]"
         continue
       fi
-      (( dm_n * 1000 < dm_22 * ${dm_k#*:} )) || dm_why+=" [regular data ${dm_k%:*}: $dm_n bytes, -22 $dm_22]"
+      zstd -d -q -c "$TMPDIR/dm-22.zst" 2>/dev/null | cmp -s - "$TMPDIR/dm-${dm_k%:*}.bin" || dm_why+=" [regular data ${dm_k%:*}: -22 differs]"
+      (( dm_n < dm_22 && dm_n < ${dm_k#*:} )) || dm_why+=" [regular data ${dm_k%:*}: $dm_n bytes, -22 $dm_22]"
     done
     # ...and in the frame's later pieces, which cannot repeat a distance until three of their
-    # own have come (oneframe::opening): 33,740 bytes without it, now 5,248.
+    # own have come (oneframe::opening): 33,740 bytes without it, now 2,194.
     # MUTATION-TESTED: without the opening, and with multiples of the first distances alone.
     rm -f -- "$TMPDIR/dm.zst"
     dm_one "--max --chunk-size=1" "$TMPDIR/dm-n.bin"
-    if ! dm_n=$(stat -c %s "$TMPDIR/dm.zst" 2>/dev/null) || (( dm_n == 0 || dm_n >= 10000 )); then
+    if ! dm_n=$(stat -c %s "$TMPDIR/dm.zst" 2>/dev/null) || (( dm_n == 0 || dm_n >= 3000 )); then
       dm_why+=" [regular data in three pieces: ${dm_n:-no archive}]"
     fi
     if ! grep -aq '0 of 3 GPU frames written on the cards, 3 by libzstd from the cards' "$TMPDIR/dm.err" ||

@@ -9,11 +9,10 @@
 //   k_join     the same across segments: what the chain before a segment takes of it, and
 //              where that chain ends;
 //   k_stitch   again for a segment whose neighbour was taken whole, in order;
-//   k_prints, k_nexts, k_cuts
-//              zstd's block pre-splitter.  Every cut falls on an 8 KiB step, so the block
-//              that WOULD start at each step is found for all of them at once, and the
-//              frame's cuts are the walk from one to the next: the cuts of gzps::split_block;
-//   k_gather   a block's sequences (17-bit lengths, 28-bit distance) and its literals;
+//   k_whole, k_gather
+//              the sequences (17-bit lengths, 28-bit distance) and literals of every 128 KiB;
+//   k_find_cuts, k_place, k_cut, k_count
+//              the blocks: each 128 KiB cut where the pieces cost less, by their own counts;
 //   k_states   the repeat offsets each block starts from;
 //   k_encode   a block's sections, with the -3 encoder's coder (gzent.h);
 //   k_assemble the frame.
@@ -24,9 +23,11 @@
 // needs only the last three distinct of every block before it, and a thread only those of
 // the sequences before its own.  One sequence breaks the rule, a match with no literals
 // before it at the distance just used: the format has no code for it, it is sent in full,
-// and the three then hold it twice.  None is ever written: within a block such a match
-// continues the one before and is joined to it, and a block's first match always follows a
-// literal (k_gather gives up the match's first byte for one, cheaper than a full offset).
+// and the three then hold it twice.  None is ever written.  Within a block such a match
+// continues the one before and is joined to it (k_tidy, k_join; k_lay for rows).  A block's
+// first match follows a literal (k_gather gives up the match's first byte for one, cheaper than
+// a full offset), but in a frame written again: there it may open the block where its distance
+// is not the last one's, and k_states drops the rewrite if the decoder's last is the same yet.
 //
 // A BLOCK STORED RAW OR RLE LEAVES THE DECODER'S OFFSETS ALONE.  Which are raw is known only
 // once they are encoded, so k_states runs again after k_encode, without them, and the few
@@ -36,8 +37,8 @@
 // starting offsets no longer hold, and the frame goes to the host.
 //
 // THE HOST STILL WRITES (status GZLV_FRAME_HOST, gzlv_write_frame as before): a frame under
-// 64 KiB, and one whose sequences are out of bounds.  Regular data is written here, and then
-// again in other ways, for the smallest (GZLV_FRAME_MORE, gzlv_regular.h; v0.19.12).
+// 64 KiB, and one whose sequences are out of bounds.  A frame with rows in it is written here,
+// and then again from those, for the smaller (GZLV_FRAME_MORE, gzlv_rows.h).
 //
 // NO DEVICE MEMORY OF ITS OWN but a few KB a frame: the parse's sort buffers and match lists
 // are dead by now, and hold everything here (Room).
@@ -45,8 +46,7 @@ namespace gzle {
 using namespace gzenc;
 using gzo::Seq;
 
-constexpr u32 Step = 8u << 10;                 // the pre-splitter's: a block starts on one
-constexpr u32 BlockSteps = Block / Step, Bins = 1024;
+constexpr u32 Step = 8u << 10;                 // what a frame's room is counted in
 constexpr u32 MaxSegs = Block / 4096 + 1;      // a block may start and end inside one
 // A block's room for its streams and bits, in slots: one a 256 source bytes, and one more
 // for the partial words and closing bits.  Each literal stream gets a quarter of the literal
@@ -80,7 +80,7 @@ __device__ __forceinline__ u32 seq_value(u64 v) { const u32 r = u32(v >> 62); re
 struct Coded {
   u32 begin, size;                // its source bytes, in the frame
   u32 litAt, slot;                // its literals, and the first of its slots
-  u32 seqAt, nseq, nlit, same;    // same: sequences equal to the one before
+  u32 seqAt, nseq, nlit;
   u32 kind, again, bytes, at;     // bytes: with the block header; at: its place in the frame
   u32 own[3], reps[3];            // its last three distinct distances, and those before it
   u32 stuck;                      // its first sequence has no code (k_encode)
@@ -89,21 +89,14 @@ struct Coded {
 };
 static_assert(sizeof(Coded) % 4 == 0);
 
-// What else to try on a frame (its status: GZLV_FRAME_MORE and these).
-enum More : u32 { MORE_SINGLES = 1, MORE_PAIRS = 2, MORE_CUTS = 4 };
-// The fewest equal sequences that begin a block of their own.  Its header and sequence count
-// are 32 bits, a bit saved on each of 32; but it also carries its own tables, which libzstd's
-// blocks can take from the one before.  MEASURED, 16 mosaics of regular pieces, against
-// libzstd's writer cutting at 32: 32 -1.3 to +9.1%, 64 -1.2 to +3.2, 128 -0.5 to +4.7.
-constexpr u32 MinRun = 64;
 // Pass 0: every block's starting offsets, as if all but the RLE ones come out compressed.
 // Pass 1: again, without those that came out raw; a block it changes is encoded again.
 // Pass 2: again, to check that changed nothing more; then each block's place and the frame's
 // size and status.
 
 struct Room {
-  // a frame's bytes: literals, literal streams, sequence bits, blocks.  The pre-splitter's
-  // counts and next cuts go in the streams' and the bits' places, before those are written.
+  // a frame's bytes: literals, literal streams, sequence bits, blocks.  The blocks before they
+  // are cut, and the cuts, go in the bits' and the FSE steps' places, before those are written.
   u32 steps = 0, blocks = 0, waveFrames = 0, seqCap = 0;   // blocks: the most a frame may have
   size_t stride = 0, seqStride = 0;
   __host__ __device__ size_t slots() const { return (size_t)steps * (Step / Slot) + 2 * (size_t)blocks; }
@@ -112,25 +105,25 @@ struct Room {
     return ((size_t)steps * Step + slots() * 4 * (4 * StreamSlot + BitSlot) + blocks * sizeof(Coded) + 255) & ~(size_t)255;
   }
 };
-static_assert(Step / Slot * 4 * StreamSlot * 4 >= Bins * 2);
 
 struct Args {
   // the batch, as parsed
   // (nf: each frame's length, with the nh bytes of history ahead of what is written.  Every
   // position is the frame's, from its history's start; a segment, step or block index is not.)
   const u64 * src; const size_t * word; const u32 * nf, * nh; u32 nframes;
-  const u32 * counts, * offs, * starts; const void * runs;
+  const u32 * counts, * offs, * starts;
   Seq * hits;
   u32 S, segMax, maxPer, window, minKeep;
-  Span * spans; u32 * bad, * nblk, * more;
+  u32 worth;                                 // what cutting a block has to save, in bits (k_find_cuts)
+  Span * spans; u32 * bad, * nblk;
+  u32 * more; struct Found * found;          // gzlv_rows.h's, one a frame and one a cell
   // this wave
   u32 first; Room room; u8 * bytes, * seqs;
-  int splitLevel, oneFrame; u32 wlog;
+  int oneFrame; u32 wlog;
   u8 * out; size_t outStride; size_t * sizes; int * status;
-  // another encoding of frames already written (gzlv_regular.h): `list` names them, `total`
-  // of them, and one replaces the frame only where it is smaller.  With `own` the hits and
-  // spans are the wave's, not the batch's.
-  const u32 * list; u32 total, again, own;
+  // again: frames already written (gzlv_rows.h), `total` of them, named in `list`; one replaces the
+  // frame only where it is smaller, and the hits and spans are the wave's, not the batch's.
+  const u32 * list; u32 total, again;
 
   __device__ const u64 * frame(u32 f) const { return src + word[f]; }
   __device__ u32 base(u32 f, u32 k) const { return nh[f] + k * S; }      // where segment k begins
@@ -139,14 +132,12 @@ struct Args {
   __device__ bool single(u32 f) const { return !nh[f] && nf[f] <= 1u << wlog; }
   // i: the frame's place in the wave
   __device__ u32 at(u32 i) const { return list ? list[first + i] : first + i; }
-  __device__ Seq * hit0(u32 i) const { return hits + (size_t)(own ? i : at(i)) * segMax * maxPer; }
-  __device__ Span * span(u32 i) const { return spans + (size_t)(own ? i : at(i)) * (segMax + 1); }
+  __device__ Seq * hit0(u32 i) const { return hits + (size_t)(again ? i : at(i)) * segMax * maxPer; }
+  __device__ Span * span(u32 i) const { return spans + (size_t)(again ? i : at(i)) * (segMax + 1); }
   __device__ u8 * lits(u32 i) const { return bytes + i * room.stride; }
   __device__ u32 * stream(u32 i) const { return (u32 *)(lits(i) + (size_t)room.steps * Step); }
   __device__ u32 * bits(u32 i) const { return stream(i) + room.slots() * 4 * StreamSlot; }
   __device__ Coded * blocks(u32 i) const { return (Coded *)(bits(i) + room.slots() * BitSlot); }
-  __device__ uint16_t * prints(u32 i) const { return (uint16_t *)stream(i); }
-  __device__ u32 * nexts(u32 i) const { return bits(i); }
   __device__ u64 * seq(u32 i) const { return (u64 *)(seqs + i * room.seqStride); }
   __device__ u16 * step(u32 i, u32 which) const { return (u16 *)(seq(i) + room.seqCap) + (size_t)which * room.seqCap; }
 };
@@ -202,7 +193,7 @@ struct Chain { u32 off, end; };
 // one thread should not compare what comes next, and the block is to find how far the
 // chain's distance copies (j.reach) and take the hits within that; then call again.
 struct Join { u32 idx, reach; };           // hits taken; reach 0: not known
-// strict: only a hit at the chain's own distance joins it (gzlv_regular.h).
+// strict: only a hit at the chain's own distance joins it (gzlv_rows.h).
 template<bool Ask, class Load>
 __device__ __forceinline__ bool join_segment(const Args & a, const u64 * w, u32 base, u32 count, const Load & load,
                                              Chain & c, Join & j, Span & out, bool strict)
@@ -251,7 +242,7 @@ __global__ void k_join(Args a, u32 nseg)
     }
   Join j{};
   Span out;
-  join_segment<false>(a, a.frame(f), a.base(f, k), sp.count, [&](u32 i) { return h[i]; }, c, j, out, a.own);
+  join_segment<false>(a, a.frame(f), a.base(f, k), sp.count, [&](u32 i) { return h[i]; }, c, j, out, a.again);
   // `count` is what the neighbour reads: this leaves it as it was.
   sp.skip = out.skip; sp.start = out.start; sp.off = out.off; sp.end = out.end;
 }
@@ -263,7 +254,7 @@ __global__ void k_stitch(Args a)
   __shared__ Span span[Threads + 1];      // [0]: the segment before this tile
   __shared__ Join join;
   __shared__ Chain chain;
-  __shared__ u32 singles, pairs, at, stop;
+  __shared__ u32 at, stop;
   __shared__ __align__(16) u32 todo[Threads / 32];   // read in one load, which must not reach `stop`
   const u32 i = blockIdx.x, t = threadIdx.x;
   if (a.first + i >= a.total) return;
@@ -272,21 +263,13 @@ __global__ void k_stitch(Args a)
   const u64 * w = a.frame(f);
   const u32 nseg = ceilDiv(a.fresh(f), a.S);
   const Seq * hits = a.hit0(i);
-  const RecordRun * runs = a.again ? nullptr : (const RecordRun *)a.runs + (size_t)f * a.segMax;
   Span * all = a.span(i);
-  if (!t) { singles = pairs = 0; span[0] = { 1, 0, 0, 0, 0 }; }   // no chain before the frame: segment 0 stands
+  if (!t) span[0] = { 1, 0, 0, 0, 0 };   // no chain before the frame: segment 0 stands
   __syncthreads();
   for (u32 first = 0; first < nseg; first += Threads) {
     const u32 m = smaller(Threads, nseg - first), k = first + t;
     if (t < Threads / 32) todo[t] = 0;
-    if (t < m) {
-      span[t + 1] = all[k];
-      if (runs) {
-        const u32 bytes = smaller(a.S, n - a.base(f, k));
-        if (runs[k].off) atomicAdd(&singles, bytes);
-        if (runs[k].pair.off) atomicAdd(&pairs, bytes);
-      }
-    }
+    if (t < m) span[t + 1] = all[k];
     if (!t) { at = 0; join = {}; }
     __syncthreads();
     // Those to go over, as far as k_join's spans say: going over one can only take more of
@@ -323,7 +306,7 @@ __global__ void k_stitch(Args a)
             Chain c = chain;
             Join take = join;
             Span out;
-            const bool done = join_segment<true>(a, w, a.base(f, g), count, load, c, take, out, a.own);
+            const bool done = join_segment<true>(a, w, a.base(f, g), count, load, c, take, out, a.again);
             chain = c; join = take;
             if (!done) { stop = a.base(f, g) + hit_end(load(count - 1)); break; }
             span[at + 1] = out;
@@ -381,91 +364,28 @@ __global__ void k_stitch(Args a)
     end.off = l.off; end.end = a.base(f, nseg - 1) + hit_end(l);
   }
   all[nseg] = end;
-  // Regular records: the frame is written as any other, and then again from its runs.
-  if (!a.again) a.more[f] = (2 * (u64)singles >= a.fresh(f) ? MORE_SINGLES : 0) | (2 * (u64)pairs >= a.fresh(f) ? MORE_PAIRS : 0);
 }
 
-// ---------------------------------------------------------------- zstd's pre-splitter (gzps, by_chunks)
-struct Split { u32 rate, log, events; };
-__host__ __device__ __forceinline__ Split split_plan(int level)
-{
-  // rates[] and hashParams[] at level - 1; events as record() counts them, limit / rate.
-  // (Level 0, from the borders, is the fast strategy's: no level from 4 up has it.)
-  const u32 rate = level <= 1 ? 43 : level == 2 ? 11 : level == 3 ? 5 : 1;
-  return { rate, level <= 1 ? 8u : level == 2 ? 9u : 10u, (Step - 1) / rate };
-}
-__global__ void k_prints(Args a)
-{
-  __shared__ u32 bin[Bins];
-  const u32 i = blockIdx.y, f = a.at(i), c = blockIdx.x, n = a.fresh(f);
-  if (a.bad[f] || n < Step || c * Step > n - Step) return;
-  const Split p = split_plan(a.splitLevel);
-  for (u32 j = threadIdx.x; j < Bins; j += blockDim.x) bin[j] = 0;
-  __syncthreads();
-  const u8 * s = (const u8 *)a.frame(f) + a.nh[f] + c * Step;
-  for (u32 j = threadIdx.x * p.rate; j < Step - 1; j += blockDim.x * p.rate)
-    atomicAdd(&bin[p.log == 8 ? s[j] : (s[j] | (u32)s[j + 1] << 8) * 0x9e3779b9u >> (32 - p.log)], 1u);
-  __syncthreads();
-  uint16_t * out = a.prints(i) + (size_t)c * Bins;
-  for (u32 j = threadIdx.x; j < Bins; j += blockDim.x) out[j] = (uint16_t)bin[j];
-}
-// The end of the block that starts at step c, were one to: by_chunks, with the bins shared
-// out among the threads.  The u32 sums hold for its reason (15 chunks against one).
-__global__ void k_nexts(Args a)
-{
-  __shared__ u32 past[Bins], sum[BlockSteps];
-  const u32 i = blockIdx.y, f = a.at(i), c = blockIdx.x, n = a.fresh(f), t = threadIdx.x;
-  if (a.bad[f] || n < Block || c * Step > n - Block) return;
-  const Split p = split_plan(a.splitLevel);
-  const u32 bins = 1u << p.log;
-  const uint16_t * print = a.prints(i) + (size_t)c * Bins;
-  for (u32 j = t; j < bins; j += blockDim.x) past[j] = print[j];
-  if (t < BlockSteps) sum[t] = 0;
-  __syncthreads();
-  u32 end = BlockSteps;
-  for (u32 k = 1; k < BlockSteps; ++k) {
-    print += Bins;
-    const u32 pastEvents = k * p.events;
-    u32 mine = 0;
-    for (u32 j = t; j < bins; j += blockDim.x) {
-      const u32 fresh = print[j];
-      const int d = (int)(past[j] * p.events) - (int)(fresh * pastEvents);
-      mine += d < 0 ? -d : d;
-      past[j] += fresh;
-    }
-    atomicAdd(&sum[k], mine);
-    __syncthreads();
-    const u32 penalty = k <= 3 ? 4 - k : 0;
-    if (sum[k] >= (u64)pastEvents * p.events * (14 + penalty) / 16) { end = k; break; }
-  }
-  if (!t) a.nexts(i)[c] = c + end;
-}
-__global__ void k_cuts(Args a)
+// ---------------------------------------------------------------- a frame's blocks, before they are cut
+__global__ void k_whole(Args a, u32 count)
 {
   const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (a.first + i >= a.total || i >= a.room.waveFrames) return;
+  if (i >= count) return;
   const u32 f = a.at(i);
   a.nblk[f] = 0;
   if (!a.nf[f] || a.bad[f]) return;
-  const u32 n = a.fresh(f);
-  const u32 * next = a.nexts(i);
+  const u32 n = a.fresh(f), seq0 = a.offs[(size_t)f * a.segMax];
   Coded * blk = a.blocks(i);
-  const u32 seq0 = a.offs[(size_t)f * a.segMax];
   u32 nb = 0, slot = 0;
-  for (u32 pos = 0; pos < n; ++nb) {
-    const u32 left = n - pos;
-    const u32 size = left < Block ? left : pos ? (next[pos / Step] * Step - pos) : Block;
-    blk[nb].begin = a.nh[f] + pos;
-    blk[nb].litAt = pos;
-    blk[nb].size = size;
-    blk[nb].slot = slot;
-    slot += slots_for(size);
-    // A block adds at most one sequence to those its segments parsed: the piece of a match
-    // from before it.
-    blk[nb].seqAt = a.offs[(size_t)f * a.segMax + pos / a.S] - seq0 + nb;
-    pos += size;
+  for (u32 pos = 0; pos < n; pos += Block, ++nb) {
+    Coded & b = blk[nb];
+    b.begin = a.nh[f] + pos; b.litAt = pos; b.size = smaller(Block, n - pos); b.slot = slot;
+    // Room for its sequences: 3 bytes or more each, or as many as its segments parsed; and one
+    // more, the piece of a match from before it.
+    b.seqAt = (a.again ? pos / 3 : a.offs[(size_t)f * a.segMax + pos / a.S] - seq0) + 2 * nb;
+    slot += slots_for(b.size);
   }
-  if (a.offs[(size_t)(f + 1) * a.segMax] - seq0 + nb > a.room.seqCap) { a.bad[f] = 1; return; }
+  if ((a.again ? n / 3 : a.offs[(size_t)(f + 1) * a.segMax] - seq0) + 2 * nb > a.room.seqCap) { a.bad[f] = 1; return; }
   a.nblk[f] = nb;
 }
 
@@ -481,10 +401,10 @@ struct Gather {
   Run run[MaxSegs];
   u32 inFrom, inTo, inOff;      // the piece of a match from before the block (inOff 0: none)
   u32 nseq, nlit, done;         // done: the end of the last match
-  u32 own[Threads][3], same;
+  u32 own[Threads][3];
 };
-// Thread 0's: which hits the block sends, and with what ends.  The pre-splitter's blocks
-// begin where a segment does; those of gzlv_regular.h begin anywhere.
+// Thread 0's: which hits the block sends, and with what ends.  A block begins
+// where one of its cuts is: anywhere.
 __device__ void plan_block(const Args & a, const Seq * hits, u32 h0, u32 b0, u32 b1, u32 n, Gather & s)
 {
   const u32 g0 = (b0 - h0) / a.S, segs = ceilDiv(b1 - h0, a.S) - g0;      // h0: where segment 0 begins
@@ -544,7 +464,7 @@ __device__ void plan_block(const Args & a, const Seq * hits, u32 h0, u32 b0, u32
       q = load(i0);
       from = start(i0, q);
       to = stop(i0, q);
-      const bool opens = a.own && from == b0 && !nseq && q.off != (i0 > sp.skip ? load(i0 - 1).off : sp.off);
+      const bool opens = a.again && from == b0 && !nseq && q.off != (i0 > sp.skip ? load(i0 - 1).off : sp.off);
       if (fits(from, to, opens)) break;
     }
     if (i0 >= i1) continue;
@@ -596,7 +516,7 @@ __global__ void k_gather(Args a)
   const Seq * hits = a.hit0(i);
   if (constantBlock(src, n)) {
     if (!t) {
-      c.kind = Rle; c.bytes = 4; c.nseq = c.nlit = c.same = 0;
+      c.kind = Rle; c.bytes = 4; c.nseq = c.nlit = 0;
       for (u32 j = 0; j < 3; ++j) c.own[j] = 0;
     }
     return;
@@ -607,7 +527,6 @@ __global__ void k_gather(Args a)
     const u32 k = t / 2, count = span[k].count;
     if (count) (t & 1 ? s.tail : s.head)[k] = hits[(size_t)(g0 + k) * a.maxPer + (t & 1 ? count - 1 : 0)];
   }
-  if (!t) s.same = 0;
   __syncthreads();
   if (!t) plan_block(a, hits, h0, b0, b0 + n, a.nf[f], s);
   __syncthreads();
@@ -646,9 +565,6 @@ __global__ void k_gather(Args a)
   copyBytes(lit + s.nlit - tail, src + s.done, tail);
   __syncthreads();
   const u32 each = ceilDiv(nseq, Threads), lo = smaller(nseq, t * each), hi = smaller(nseq, lo + each);
-  u32 same = 0;
-  for (u32 j = lo ? lo : 1; j < hi; ++j) same += seq[j] == seq[j - 1];
-  if (same) atomicAdd(&s.same, same);
   u32 own[3];
   last_three(seq, lo, hi, own);
   for (u32 j = 0; j < 3; ++j) s.own[t][j] = own[j];
@@ -657,15 +573,308 @@ __global__ void k_gather(Args a)
   u32 reps[3] = { 0, 0, 0 };
   for (u32 k = 0; k < Threads; ++k) advance(s.own[k], reps);
   for (u32 j = 0; j < 3; ++j) c.own[j] = reps[j];
-  c.nseq = nseq; c.nlit = s.nlit; c.same = s.same; c.kind = Compressed;
+  c.nseq = nseq; c.nlit = s.nlit; c.kind = Compressed;
+}
+
+// ---------------------------------------------------------------- where a block is worth cutting
+// k_gather's blocks of 128 KiB, each cut where its literals or codes change enough to be worth
+// tables of their own: by what the pieces cost, from atoms of 4 KiB (1 KiB where the frame is
+// written again), joined by twos as long as that is cheaper, then each with the one before it.
+// (v0.19.19; until then where zstd 1.6.0's pre-splitter cuts, by 8 KiB, from byte counts alone.)
+//
+// PRICES ARE INTEGERS, so that every card cuts alike and writes the same bytes.
+struct Counts { u32 lit[256], len[36 + 53 + 32]; };        // literals; and the codes of LL, ML and OF
+constexpr u32 AtML = 36, AtOF = 36 + 53;
+
+// log2 in 1/4096, to 0.01 bits.
+__device__ __forceinline__ u32 lg(u32 v)
+{
+  const u32 h = high(v), f = h > 12 ? (v >> (h - 12)) & 4095 : (v << (12 - h)) & 4095;
+  return (h << 12) + f + ((f * (4096 - f) >> 12) * 1419 >> 12);
+}
+struct Totals { u32 n[2], used[4], clg[4], extra; };
+// What a block with these counts takes, in bits, its header with it: its literals raw, all one
+// or Huffman coded; each kind of code all one, by a table of its own, or at worst by the
+// format's.  All threads.
+__device__ u32 block_bits(const Counts & c, Totals & z, u32 bytes)
+{
+  const u32 t = threadIdx.x;
+  __syncthreads();
+  if (!t) z = Totals{};
+  __syncthreads();
+  for (u32 j = t; j < 256 + AtOF + 32; j += Threads) {
+    const u32 k = j < 256 ? c.lit[j] : c.len[j - 256];
+    if (!k) continue;
+    const u32 i = j - 256, which = j < 256 ? 0 : i < AtML ? 1 : i < AtOF ? 2 : 3;
+    atomicAdd(&z.used[which], 1u);
+    atomicAdd(&z.clg[which], (u32)(k * (u64)lg(k) >> 3));
+    if (which < 2) atomicAdd(&z.n[which], k);
+    const u32 x = !which ? 0 : which == 3 ? i - AtOF : which == 1 ? gzo::c_LLbits[i] : gzo::c_MLbits[i - AtML];
+    if (x) atomicAdd(&z.extra, x * k);
+  }
+  __syncthreads();
+  const u32 lits = z.n[0], ns = z.n[1], head = lits < 32 ? 8 : lits < 4096 ? 16 : 24;
+  const auto entropy = [&](u32 n, u32 clg) { const u32 all = (u32)(n * (u64)lg(n) >> 3); return all > clg ? (all - clg) >> 9 : 0; };
+  u32 bits = 24 + (ns < 128 ? 8 : ns < 0x7f00 ? 16 : 24);
+  if (z.used[0] == 1) bits += head + 8;
+  else if (lits) {
+    const u32 h = entropy(lits, z.clg[0]);
+    bits += smaller(lits * 8 + head, max(h + h / 170, lits) + z.used[0] * 3 + 64);
+  }
+  if (ns) {
+    bits += 8 + z.extra;
+    for (u32 k = 1; k < 4; ++k) bits += z.used[k] == 1 ? 8 : smaller(entropy(ns, z.clg[k]) + z.used[k] * 5 + 12, ns * 6);
+  }
+  return smaller(bytes * 8 + 24, bits);
+}
+__device__ __forceinline__ void clear(Counts & c)
+{
+  __syncthreads();
+  for (u32 j = threadIdx.x; j < sizeof(Counts) / 4; j += Threads) ((u32 *)&c)[j] = 0;
+  __syncthreads();
+}
+// One copy of len bytes behind ll literals; value: what its distance is sent as (1 to 3: a repeat).
+__device__ __forceinline__ void count(Counts & c, u32 ll, u32 len, u32 value)
+{
+  bump(&c.len[lengthSymbol(ll, false) & 63]);
+  bump(&c.len[AtML + (lengthSymbol(len - 3, true) & 63)]);
+  bump(&c.len[AtOF + high(value)]);
+}
+
+constexpr u32 MinAtom = 1u << 10, Atoms = Block / MinAtom, Group = 64, Groups = (Block / 3 + 1) / Group + 1;
+// A block as gathered, to be cut in `cuts` + 1; and a cut: the block's sequences, source bytes
+// and literals before it, and of the literals of the sequence it falls in, those before it.
+struct Whole { u32 begin, size, litAt, seqAt, nseq, nlit, kind, cuts, slots, index, slot; };
+struct Cut { u32 seq, pos, lit, skip; };
+// They go where the block's bits and FSE steps will.
+__device__ __forceinline__ Whole * wholes(const Args & a, u32 i) { return (Whole *)a.bits(i); }
+struct Cutter {
+  Counts held[8], now; Totals totals;                      // held: the left half waiting at each size
+  u32 pos[Groups], lit[Groups];                            // of each group of sequences; then those before it
+  Cut atom[Atoms + 1];
+  u32 cost[8], bits, pieces;                               // cost: of what is held, cut as it is best
+  u8 whole[2 * Atoms], piece[Atoms + 1];                   // whole, a heap: that stretch stays in one
+};
+static_assert(sizeof(Cutter) <= 32768, "keep within Volta shared memory budget");
+__device__ __forceinline__ Cut * cut_list(const Args & a, u32 i, const Whole & w) { return (Cut *)a.step(i, 0) + w.litAt / MinAtom; }
+// What sequence j's distance would be sent as, from the few before it in its block.
+__device__ __forceinline__ u32 likely_value(const u64 * v, u32 j)
+{
+  const u32 d = seq_off(v[j]), last = j < 8 ? 0 : j - 8, none = seq_ll(v[j]) ? 0 : 1;
+  u32 a = 0, b = 0;
+  for (u32 k = j; k-- > last;) {
+    const u32 x = seq_off(v[k]);
+    if (x == a || x == b) continue;
+    if (x == d) return (!a ? 1 : !b ? 2 : 3) - none + (none && !a);
+    if (!a) a = x; else if (!b) b = x; else break;
+  }
+  return d + 3;
+}
+__device__ void count_stretch(const u64 * v, const u8 * lit, const Cut & from, const Cut & to, Counts & c)
+{
+  clear(c);
+  const u32 t = threadIdx.x;
+  for (u32 j = from.seq + t; j < to.seq; j += Threads)
+    count(c, seq_ll(v[j]) - (j == from.seq ? from.skip : 0), seq_ml3(v[j]) + 3, likely_value(v, j));
+  for (u32 j = from.lit + t; j < to.lit; j += Threads) bump(&c.lit[lit[j]]);
+}
+__device__ __forceinline__ void add(Counts & to, const Counts & a, const Counts & b)
+{
+  __syncthreads();
+  for (u32 j = threadIdx.x; j < sizeof(Counts) / 4; j += Threads) ((u32 *)&to)[j] = ((const u32 *)&a)[j] + ((const u32 *)&b)[j];
+  __syncthreads();
+}
+template<u32 Atom>
+__global__ void k_find_cuts(Args a)
+{
+  __shared__ Cutter s;
+  // At the lazy levels a cut has to save 250 bits: a block takes its reader time too.  MEASURED
+  // at -9, 512 MB of system files, against 0: 0.02% larger, decoded 2% faster.
+  const u32 worth = a.worth;
+  const u32 i = blockIdx.y, f = a.at(i), b = blockIdx.x, t = threadIdx.x;
+  if (a.bad[f] || b >= a.nblk[f]) return;
+  const Coded & c = a.blocks(i)[b];
+  Whole w{ c.begin, c.size, c.litAt, c.seqAt, c.nseq, c.nlit, c.kind, 0, 0, 0, 0 };
+  if (w.kind != Compressed) w.nseq = 0;
+  const u64 * v = a.seq(i) + w.seqAt;
+  const u8 * lit = a.lits(i) + w.litAt;
+  Cut * list = cut_list(a, i, w);
+  if (w.kind == Compressed && w.size > 2 * Atom) {
+    const u32 groups = ceilDiv(w.nseq, Group);
+    for (u32 g = t; g < groups; g += Threads) {
+      u32 p = 0, l = 0;
+      for (u32 j = g * Group; j < smaller(w.nseq, (g + 1) * Group); ++j) { p += seq_ll(v[j]) + seq_ml3(v[j]) + 3; l += seq_ll(v[j]); }
+      s.pos[g] = p; s.lit[g] = l;
+    }
+    const Cut end = { w.nseq, w.size, w.nlit, 0 };
+    for (u32 k = t; k <= Atoms; k += Threads) s.atom[k] = !k ? Cut{ 0, 0, 0, 0 } : k * Atom < w.size ? Cut{ ~0u, 0, 0, 0 } : end;
+    __syncthreads();
+    if (!t) {
+      u32 p = 0, l = 0;
+      for (u32 g = 0; g < groups; ++g) { const u32 x = s.pos[g], y = s.lit[g]; s.pos[g] = p; s.lit[g] = l; p += x; l += y; }
+    }
+    __syncthreads();
+    // An atom begins inside a run of literals, or else with the next sequence: not between a
+    // sequence's literals and its match.  A block that opens with a match, no literal before it,
+    // has no code for it if the last block comes out raw and the decoder's last distance is that.  So
+    // only where the frame is written already; else at the next sequence that has a literal.
+    const u32 atoms = ceilDiv(w.size, Atom);
+    for (u32 g = t; g < groups; g += Threads) {
+      u32 p = s.pos[g], l = s.lit[g];
+      for (u32 j = g * Group; j < smaller(w.nseq, (g + 1) * Group); ++j) {
+        const u32 ll = seq_ll(v[j]), q = p + ll + seq_ml3(v[j]) + 3;
+        for (u32 k = ceilDiv(p + 1, Atom); k * Atom <= q && k < atoms; ++k) {
+          const u32 in = k * Atom - p;
+          if (in < ll) { s.atom[k] = Cut{ j, p + in, l + in, in }; continue; }
+          u32 e = j + 1, at = q;
+          if (!a.again) for (; e < smaller(w.nseq, j + 32) && !seq_ll(v[e]); ++e) at += seq_ml3(v[e]) + 3;
+          if (e < w.nseq ? a.again || seq_ll(v[e]) : w.size > at) s.atom[k] = Cut{ e, at, l + ll, 0 };
+        }
+        p = q; l += ll;
+      }
+    }
+    __syncthreads();
+    {                                                      // and in the literals behind the last
+      u32 done = 0;
+      if (w.nseq) { done = s.pos[groups - 1]; for (u32 j = (groups - 1) * Group; j < w.nseq; ++j) done += seq_ll(v[j]) + seq_ml3(v[j]) + 3; }
+      for (u32 k = done / Atom + 1 + t; k < atoms; k += Threads)
+        s.atom[k] = Cut{ w.nseq, k * Atom, w.nlit - (w.size - k * Atom), k * Atom - done };
+    }
+    __syncthreads();
+    if (!t) for (u32 k = atoms; --k;) if (s.atom[k].seq == ~0u) s.atom[k] = s.atom[k + 1];
+    __syncthreads();
+    u32 top = 0;
+    while ((1u << top) < atoms) ++top;
+    for (u32 k = 0; k < 1u << top; ++k) {
+      const Cut from = s.atom[smaller(k, atoms)], to = s.atom[smaller(k + 1, atoms)];
+      const bool some = to.pos > from.pos;
+      if (some) count_stretch(v, lit, from, to, s.now); else clear(s.now);
+      u32 best = some ? block_bits(s.now, s.totals, to.pos - from.pos) : 0, L = 0;
+      if (!t) s.whole[(1u << top) + k] = 1;
+      for (; k >> L & 1; ++L) {
+        const u32 left = s.cost[L];
+        __syncthreads();
+        add(s.now, s.held[L], s.now);
+        u32 all = left + best;
+        if (left && best) {
+          const Cut x = s.atom[smaller(k >> (L + 1) << (L + 1), atoms)];
+          all = block_bits(s.now, s.totals, to.pos - x.pos);
+        }
+        if (!t) s.whole[(1u << (top - L - 1)) + (k >> (L + 1))] = all <= left + best + worth;
+        best = all <= left + best + worth ? all : left + best;
+      }
+      __syncthreads();
+      if (L < top) {
+        for (u32 j = t; j < sizeof(Counts) / 4; j += Threads) ((u32 *)&s.held[L])[j] = ((const u32 *)&s.now)[j];
+        if (!t) s.cost[L] = best;
+      }
+      __syncthreads();
+    }
+    if (!t) {                                              // the largest that stay whole, from the left
+      u32 n = 0;
+      for (u32 k = 0; k < atoms;) {
+        u32 L = 0;
+        for (u32 x = top; x && !L; --x) if (!(k & mask(x)) && s.whole[(1u << (top - x)) + (k >> x)]) L = x;
+        if (s.atom[k].pos < w.size && (!n || s.atom[k].pos > s.atom[s.piece[n - 1]].pos)) s.piece[n++] = (u8)k;
+        k += 1u << L;
+      }
+      s.piece[n] = (u8)atoms; s.pieces = n;
+    }
+    __syncthreads();
+    // Then each with what is before it: what the twos kept apart.
+    const u32 pieces = s.pieces;
+    u32 bits = 0, start = 0;
+    for (u32 k = 0; k < pieces; ++k) {
+      const Cut from = s.atom[s.piece[k]], to = s.atom[s.piece[k + 1]];
+      count_stretch(v, lit, from, to, s.now);
+      const u32 own = block_bits(s.now, s.totals, to.pos - from.pos);
+      bool join = false;
+      if (k) {
+        add(s.held[1], s.held[0], s.now);
+        const u32 both = block_bits(s.held[1], s.totals, to.pos - start);
+        __syncthreads();
+        join = both <= bits + own + worth;
+        if (join) bits = both;
+      }
+      const Counts & keep = join ? s.held[1] : s.now;
+      __syncthreads();
+      for (u32 j = t; j < sizeof(Counts) / 4; j += Threads) ((u32 *)&s.held[0])[j] = ((const u32 *)&keep)[j];
+      __syncthreads();
+      if (!join) {
+        if (k) { if (!t) list[w.cuts] = from; ++w.cuts; w.slots += slots_for(from.pos - start); }
+        bits = own; start = from.pos;
+      }
+    }
+    if (t) return;
+    w.slots += slots_for(w.size - start);
+  } else w.slots = slots_for(w.size);
+  if (!t) wholes(a, i)[b] = w;
+}
+// The new blocks' places.  With more of them than there is room for, none is cut.
+__global__ void k_place(Args a)
+{
+  const u32 i = blockIdx.x, f = a.at(i);
+  if (a.bad[f]) return;
+  Whole * w = wholes(a, i);
+  const u32 nb = a.nblk[f];
+  u32 index = 0, slot = 0;
+  for (u32 b = 0; b < nb; ++b) {
+    w[b].index = index; w[b].slot = slot;
+    index += w[b].cuts + 1; slot += w[b].slots;
+  }
+  if (index > a.room.blocks) {
+    slot = 0;
+    for (u32 b = 0; b < nb; ++b) { w[b].cuts = 0; w[b].index = b; w[b].slot = slot; slot += slots_for(w[b].size); }
+  }
+}
+__global__ void k_cut(Args a)
+{
+  __shared__ u32 own[Threads][3];
+  const u32 i = blockIdx.y, f = a.at(i), b = blockIdx.x, t = threadIdx.x;
+  if (a.bad[f] || b >= a.nblk[f]) return;
+  const Whole w = wholes(a, i)[b];
+  const Cut * list = cut_list(a, i, w);
+  u64 * v = a.seq(i) + w.seqAt;
+  u32 slot = w.slot;
+  Cut from = { 0, 0, 0, 0 };
+  for (u32 k = 0; k <= w.cuts; ++k) {
+    const Cut to = k < w.cuts ? list[k] : Cut{ w.nseq, w.size, w.nlit, 0 };
+    const u32 count = to.seq - from.seq, each = ceilDiv(count, Threads);
+    const u32 lo = from.seq + smaller(count, t * each), hi = smaller(to.seq, lo + each);
+    u32 mine[3];
+    last_three(v, lo, hi, mine);
+    for (u32 j = 0; j < 3; ++j) own[t][j] = mine[j];
+    __syncthreads();
+    if (!t) {
+      if (count) v[from.seq] -= from.skip;                 // (a sequence's literals: its low bits)
+      u32 reps[3] = { 0, 0, 0 };
+      for (u32 j = 0; j < Threads; ++j) advance(own[j], reps);
+      Coded & c = a.blocks(i)[w.index + k];
+      c.begin = w.begin + from.pos; c.size = to.pos - from.pos;
+      c.litAt = w.litAt + from.lit; c.nlit = to.lit - from.lit;
+      c.seqAt = w.seqAt + from.seq; c.nseq = count;
+      c.slot = slot; c.kind = w.kind; c.bytes = 4;   // (4: an RLE block's)
+      for (u32 j = 0; j < 3; ++j) c.own[j] = reps[j];
+    }
+    slot += slots_for(to.pos - from.pos);
+    from = to;
+    __syncthreads();
+  }
+}
+__global__ void k_count(Args a)
+{
+  const u32 i = blockIdx.x, f = a.at(i);
+  if (a.bad[f] || !a.nblk[f]) return;
+  const Whole w = wholes(a, i)[a.nblk[f] - 1];
+  a.nblk[f] = w.index + w.cuts + 1;
 }
 
 // ---------------------------------------------------------------- the states between blocks
-struct State { u32 own[3], reps[3], kind, bytes, nseq, same, again, at, stuck; };
+struct State { u32 own[3], reps[3], kind, bytes, again, at, stuck; };
 __global__ void k_states(Args a, int pass)
 {
   __shared__ State st[32];
-  __shared__ u32 reps[3], at, nseq, same, bad;
+  __shared__ u32 reps[3], at, bad;
   const u32 i = blockIdx.x, f = a.at(i), t = threadIdx.x;
   const u32 nb = a.bad[f] ? 0 : a.nblk[f];
   Coded * blk = a.blocks(i);
@@ -673,7 +882,7 @@ __global__ void k_states(Args a, int pass)
   const u32 head = a.single(f) ? 9 : 10;
   if (!t) {
     for (u32 j = 0; j < 3; ++j) reps[j] = a.oneFrame ? 0 : j == 0 ? 1 : 4 * j;
-    at = head; nseq = same = 0; bad = nb == 0;
+    at = head; bad = nb == 0;
   }
   __syncwarp();
   for (u32 first = 0; first < nb; first += 32) {
@@ -681,7 +890,7 @@ __global__ void k_states(Args a, int pass)
     Coded & c = blk[first + t];
     if (t < m) {
       State v{};
-      v.kind = c.kind; v.nseq = c.nseq; v.same = c.same;
+      v.kind = c.kind;
       for (u32 j = 0; j < 3; ++j) v.own[j] = c.own[j];
       if (pass && v.kind == Compressed)
         for (u32 j = 0; j < 3; ++j) v.reps[j] = c.reps[j];
@@ -704,7 +913,6 @@ __global__ void k_states(Args a, int pass)
         }
         v.at = at;
         at += v.bytes;
-        nseq += v.nseq; same += v.same;
       }
     __syncwarp();
     if (t < m) {
@@ -719,13 +927,9 @@ __global__ void k_states(Args a, int pass)
   if (a.again) {
     if (pass == 2 && !bad && at < a.sizes[f]) a.sizes[f] = at;
     else if (pass == 2) bad = 1;             // not smaller: the frame stays as it is
-  } else {
-    // Runs of one repeated sequence: again, with blocks cut where they begin.
-    if (pass == 0 && nseq > MinRun && 2 * same >= nseq) a.more[f] |= MORE_CUTS;
-    if (pass == 2) {
-      a.sizes[f] = bad ? 0 : at;
-      a.status[f] = bad ? GZLV_FRAME_HOST : a.more[f] ? GZLV_FRAME_MORE | (int)a.more[f] : 0;
-    }
+  } else if (pass == 2) {
+    a.sizes[f] = bad ? 0 : at;
+    a.status[f] = bad ? GZLV_FRAME_HOST : a.more[f] ? GZLV_FRAME_MORE : 0;
   }
   if (bad) a.bad[f] = 1;
 }
@@ -814,7 +1018,8 @@ __global__ void k_encode(Args a, u32 margin)
     s.nseq = nseq; s.nlit = nlit;
     // A match with no literal before it at the distance just used: the format has no code
     // for it, and the offsets would then not be the last three distinct.  k_gather gives up
-    // a byte to it, but for the blocks of gzlv_regular.h, where this only follows a raw one.
+    // a byte to it; in a frame written again it can only follow a raw or RLE block, which leaves
+    // the decoder an older distance.
     c.stuck = nseq && !seq_ll(seq[0]) && seq_off(seq[0]) == reps[0];
   }
   __syncthreads();
@@ -906,8 +1111,9 @@ __global__ void k_none(u32 nframes, size_t * sizes, int * status)
 }
 
 // A wave of `count` frames whose blocks are cut and gathered, to the frames themselves.
-static void write_blocks(const Args & a, const dim3 & grid, u32 count)
+static void write_blocks(const Args & a, u32 count)
 {
+  const dim3 grid(a.room.blocks, count);
   k_states<<<count, 32>>>(a, 0);
   k_encode<<<grid, Threads>>>(a, RAW_MARGIN);
   k_states<<<count, 32>>>(a, 1);
@@ -915,13 +1121,19 @@ static void write_blocks(const Args & a, const dim3 & grid, u32 count)
   k_states<<<count, 32>>>(a, 2);
   k_assemble<<<grid, Threads>>>(a);
 }
-static void cut_and_gather(const Args & a, const dim3 & grid, u32 count)
+// A wave's blocks, gathered and cut.
+static void cut_blocks(const Args & a, u32 count)
 {
-  k_prints<<<grid, 128>>>(a);
-  k_nexts<<<grid, 64>>>(a);
-  k_cuts<<<1, count>>>(a);
+  const dim3 grid(ceilDiv(a.segMax * a.S, Block), count);
+  k_whole<<<ceilDiv(count, 64), 64>>>(a, count);
   k_gather<<<grid, Threads>>>(a);
+  if (a.again) k_find_cuts<MinAtom><<<grid, Threads>>>(a);
+  else k_find_cuts<4 * MinAtom><<<grid, Threads>>>(a);
+  k_place<<<count, 1>>>(a);
+  k_cut<<<grid, Threads>>>(a);
+  k_count<<<count, 1>>>(a);
 }
+static void find_rows(Args a);                  // gzlv_rows.h
 // Everything above, on this thread's stream.  a.bytes and a.seqs hold one wave.
 static void encode(Args a)
 {
@@ -931,11 +1143,11 @@ static void encode(Args a)
   k_tidy<<<(nseg + 127) / 128, 128>>>(a);
   k_join<<<(nseg + 127) / 128, 128>>>(a, nseg);
   k_stitch<<<a.nframes, Threads>>>(a);
+  find_rows(a);
   for (a.first = 0; a.first < a.nframes; a.first += a.room.waveFrames) {
     const u32 count = std::min(a.room.waveFrames, a.nframes - a.first);
-    const dim3 grid(a.room.steps, count);
-    cut_and_gather(a, grid, count);
-    write_blocks(a, grid, count);
+    cut_blocks(a, count);
+    write_blocks(a, count);
     CK(cudaGetLastError());
   }
 }

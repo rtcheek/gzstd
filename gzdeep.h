@@ -24,12 +24,18 @@ constexpr int PLAN[] = { 8, 8, 16, 32 };
 struct Params {
   const int * plan = PLAN;
   int passes = (int)(sizeof PLAN / sizeof *PLAN);
-  int starts = 4;                                // passes from each of the two starts
+  int more = 12;                                 // of the widest, as long as each
+  double enough = 0.995;                         // makes the tile that much smaller (0.998: 0.04% on system files, for 28% more time)
+  int starts = 4;                                // passes from each start
   double blend = 0.1;                            // of the tile's average block, in each block's prices
   int slack = 28;                                // bits past the best state's that another may cost
   u32 nice = 256;                                // past this length a match is taken whole
-  // Where a block may end: the first sequence past so many bytes; after the last pass, half
-  // that.  MEASURED on five 8 MiB samples, against 4096 with a blend of 0.25: 0.03 to 0.2%.
+  // Where a block may end: every so many bytes of the tile, inside a run of literals or else
+  // with the next sequence; after the last pass, half that, and four times it in the starts,
+  // which want prices alone.  MEASURED on five 8 MiB samples, against 4096 with a blend of 0.25:
+  // 0.03 to 0.2%.  (v0.19.19; until then so many bytes from the last one's end, which drifts:
+  // where a counter's next byte turns over, the block began a row late, and its literals, all
+  // one byte but the first, took a bit each: 82,280 bytes for 8 MiB of a 32-bit counter, now 9,464.)
   u32 atom = 1024;
   u32 maxBlock = 128u << 10;
 };
@@ -74,16 +80,17 @@ inline double log2_of(double x) { return log2f((float)x); }
 inline double pow_of(double x, double y) { return powf((float)x, (float)y); }
 
 // The entropy of n counts, in bits, and each symbol's price.  One the counts lack costs as
-// half an occurrence would.
+// half an occurrence would; and with fewer than 32, or none, the prices are those of 32, or
+// what a pass did not use would come out free.
 inline double entropy(const double * c, int n, i32 * out, double extraCap = 1e9)
 {
   double s = 0, b = 0;
   for (int i = 0; i < n; ++i) s += c[i];
-  const double ls = log2_of(s + 1e-9);
+  const double ls = log2_of(s + 1e-9), least = log2_of(std::max(s, 32.0));
   for (int i = 0; i < n; ++i) {
-    const double p = ls - log2_of(c[i] > 0 ? c[i] : 0.5);
-    if (c[i] > 0) b += c[i] * p;
-    if (out) out[i] = (i32)(std::max(0.02, std::min(p, extraCap)) * BIT + 0.5);
+    const double x = log2_of(c[i] > 0 ? c[i] : 0.5);
+    if (c[i] > 0) b += c[i] * (ls - x);
+    if (out) out[i] = (i32)(std::max(0.02, std::min(least - x, extraCap)) * BIT + 0.5);
   }
   return b;
 }
@@ -93,17 +100,39 @@ inline void extra_bits(Prices & r)
   for (int k = 0; k < 53; ++k) r.ml[k] += MLbits[k] * BIT;
   for (int k = 0; k < 32; ++k) r.of[k] += k * BIT;
 }
+// What a block with these counts takes, its header with it: its literals raw, all one or
+// Huffman coded, at a bit each or more; each kind of code all one, by a table of its own, or at
+// worst by the format's.
+// (Called for every run of atoms a block could be: n log n from a table.)
+struct NLogN {
+  static constexpr int N = 4096;
+  double of[N];
+  NLogN() { of[0] = 0; for (int i = 1; i < N; ++i) of[i] = i * std::log2f((float)i); }
+  double operator()(double n) const { return n < N ? of[(int)n] : n * log2_of(n); }
+};
 inline double block_bits(const Stats & s, u32 bytes)
 {
-  double lits = 0, ns = 0, ex = 0; int used = 0, codes = 0;
-  for (int i = 0; i < 256; ++i) { lits += s.lit[i]; used += s.lit[i] > 0; }
-  for (int i = 0; i < 36; ++i) { ns += s.ll[i]; codes += s.ll[i] > 0; ex += s.ll[i] * LLbits[i]; }
-  for (int i = 0; i < 53; ++i) { codes += s.ml[i] > 0; ex += s.ml[i] * MLbits[i]; }
-  for (int i = 0; i < 32; ++i) { codes += s.of[i] > 0; ex += s.of[i] * i; }
-  // the literals (a Huffman code, 0.6% over their entropy; its table) and the sequences
-  const double l = lits ? std::min(lits * 8, entropy(s.lit, 256, nullptr) * 1.006 + used * 3.0 + 80) : 0;
-  const double q = ns ? entropy(s.ll, 36, nullptr) + entropy(s.ml, 53, nullptr) + entropy(s.of, 32, nullptr) + ex + codes * 5.0 + 60 : 0;
-  return std::min((double)bytes * 8, l + q + 40) + 24;
+  static const NLogN nlogn;
+  const auto sum = [](const double * c, int n, int & kinds, double & each) {
+    double all = 0, e = 0; int k = 0;
+    for (int i = 0; i < n; ++i) if (c[i] > 0) { all += c[i]; ++k; e += nlogn(c[i]); }
+    kinds = k; each = e;
+    return all;
+  };
+  double each, bits = 64; int used;                // its header, and what its tables come to over the estimate
+  const double lits = sum(s.lit, 256, used, each);
+  const int head = lits < 32 ? 8 : lits < 4096 ? 16 : 24;
+  bits += used < 2 ? head + 8 * used : std::min(lits * 8 + head, std::max((nlogn(lits) - each) * 1.006, lits) + used * 3 + 64);
+  const auto codes = [&](const double * c, int n, const u8 * extra) {
+    int kinds;
+    const double all = sum(c, n, kinds, each);
+    if (kinds) bits += kinds == 1 ? 8 : std::min(nlogn(all) - each + kinds * 5 + 12, all * 6);
+    for (int i = 0; i < n; ++i) bits += c[i] * (extra ? extra[i] : i);
+    return all;
+  };
+  const double ns = codes(s.ll, 36, LLbits); codes(s.ml, 53, MLbits); codes(s.of, 32, nullptr);
+  bits += !ns ? 8 : ns < 128 ? 16 : ns < 0x7f00 ? 24 : 32;
+  return std::min(bits, bytes * 8.0 + 24);
 }
 // zstd's repeat offsets: the code of `off` behind `ll` literals, and rep[] after it.
 inline u32 use_offset(u32 rep[3], u32 off, u32 ll)
@@ -142,7 +171,7 @@ struct Work {
   std::vector<State> st; std::vector<u8> cnt;    // the positions from here to a longest match on
   std::vector<u64> trace;                        // the states worth extending, position by position,
   std::vector<u32> tail;                         // as the way back needs them; and where each one's begin
-  std::vector<Seq> seqs, best;
+  std::vector<Seq> seqs, best, pieces;
   std::vector<u32> cut, bestCut;                 // the blocks: ends, in bytes; and in sequences
   std::vector<u32> cutSeq, bestCutSeq;
   std::vector<Prices> pr;
@@ -306,13 +335,20 @@ static double blocks(const u8 * s, u32 n, const Params & P, double blend, u32 at
   w.atoms.clear(); w.atomEnd.clear(); w.atomSeq.clear();
   Stats z; z.zero();
   u32 rep[3] = { 0, 0, 0 }, p = 0, a = 0, run = 0;
+  // An atom may end inside a run of literals: a Seq for those before it.
+  std::vector<Seq> & pieces = w.pieces; pieces.clear();
+  for (Seq q : w.seqs) {
+    for (u32 e = p - p % atom + atom; e < p + q.ll; e += atom) { pieces.push_back(Seq{ e - p, 0, 0 }); q.ll -= e - p; p = e; }
+    pieces.push_back(q); p += q.ll + q.ml;
+  }
+  w.seqs.swap(pieces); p = 0;
   for (size_t i = 0; i < w.seqs.size(); ++i) {
     const Seq & q = w.seqs[i];
     for (u32 k = 0; k < q.ll; ++k) z.lit[s[p + k]]++;
     run += q.ll;
     if (q.ml) { z.of[hb(use_offset(rep, q.off, run))]++; z.ll[ll_code(run)]++; z.ml[ml_code(q.ml - 3)]++; run = 0; }
     p += q.ll + q.ml;
-    if (p - a >= atom || i + 1 == w.seqs.size()) { w.atoms.push_back(z); w.atomEnd.push_back(p); w.atomSeq.push_back((u32)i + 1); z.zero(); a = p; }
+    if (p / atom != a / atom || i + 1 == w.seqs.size()) { w.atoms.push_back(z); w.atomEnd.push_back(p); w.atomSeq.push_back((u32)i + 1); z.zero(); a = p; }
   }
   const size_t A = w.atoms.size();
   std::vector<double> cost(A + 1, 1e300); std::vector<u32> from(A + 1, 0);
@@ -361,18 +397,20 @@ inline void sharpen(const Stats & from, std::vector<Prices> & pr)
 // back, every row is the same copy and the same literal: a block of 32768 of them takes some 20
 // bytes.  But that distance is far (256 KiB for a 4-byte counter), its copies are no longer than
 // a near one's, so the cards' lists lack it, and no price says what a whole block of it saves.
-// The cards' own levels propose such runs (k_record_runs, gzlv.cu); this does for --max, and in
+// The cards' own levels have the same search (gzlv_rows.h); this is --max's, and in
 // more shapes: rows of any width to ROW, any number of literal columns.  For each CELL:
 //   rows       the widths at which half the bytes or more repeat;
 //   distances  from a width, a column that changes comes round after k rows: k widths back
 //              it is right, and a slower column wrong.  From there again, as far as the window;
-//   copies     at one distance, literals where it is wrong; or at two in turn and no literals.
-// What costs less than the parse so far replaces it there, and is the third start's.
+//   copies     at one distance, literals where it is wrong; or at two in turn, in pieces of one
+//              length as far as they go.
+// What costs less than the parse so far replaces it there, and is one more start's.
 constexpr u32 ROW = 512;
 struct Copy { u32 at, len, off; };
 struct Regular {
   const u8 * s; u32 n; size_t hist; u32 window;
   std::vector<Copy> next;                        // a shape's copies, somewhere
+  std::vector<i32> cost; std::vector<u32> way, lits;       // turns' own
 
   bool reaches(u32 a, u32 d) const { return d <= window && d <= hist + a; }
   // The widths of the rows in [a, b), likeliest first.
@@ -427,40 +465,95 @@ struct Regular {
       p += l + (l < LONGEST);
     }
   }
-  // Rows of w copied from two distances in turn: two rows are m, m, m bytes and the rest, as
-  // k_run_hits has them, from the phase where that is right most often.  False: hardly ever.
-  bool two(u32 a, u32 b, u32 w, u32 d0, u32 d1)
+  // The bytes of [a, b) that a copy from d back has wrong, a bit each.
+  void wrong(u32 a, u32 b, u32 d, std::vector<u64> & v) const
   {
-    constexpr u32 LOOKS = 16;
-    const u32 m = w / 2, period = 2 * w, rest = period - 3 * m, looks = std::min(LOOKS, (b - a) / period - 1);
-    if (m < 3 || b - a < 4 * period) return false;
-    const auto right = [&](u32 p, u32 l, u32 d) { return common(s + p, s + p - d, l) == l; };
-    u32 phase = 0, most = 0;
-    for (u32 ph = 0; ph < w * (1 + (w & 1)) && most < 4 * looks; ++ph) {
-      u32 ok = 0;
-      for (u32 i = 0; i < looks && ok + 4 * (looks - i) > most && (i < 4 || ok >= 2 * i); ++i) {
-        const u32 p = (a + (u32)((u64)i * (b - a - 2 * period) / looks)) / period * period + period + ph;
-        if (p + period > b) continue;
-        for (u32 c = 0; c < 4; ++c) ok += right(p + c * m, c < 3 ? m : rest, c & 1 ? d1 : d0);
+    v.assign((b - a + 63) / 64, 0);
+    for (u32 i = 0; i < b - a; ++i) v[i / 64] |= (u64)(s[a + i] != s[(ptrdiff_t)(a + i) - (ptrdiff_t)d]) << (i % 64);
+  }
+  // [a, b) copied from two distances in turn, in pieces of m bytes wherever that can be.  With
+  // no literals between them the turns are free (a repeat offset's one code), and so is a
+  // length that nearly all have: rows of 16 bytes with two columns that change are 4, 4, 4, 4
+  // for some 0.03 bytes each, where 3, 3, 3, 7 take half a byte (v0.19.19; before, a row
+  // was two pieces or none).  The cheapest cut, with a piece of another length, a literal and
+  // a match behind one at a flat price each; `rare`: few pieces are of another length, and
+  // their code is dear.  Into next; returns the price, in bits.
+  u32 turns(u32 a, u32 b, u32 d0, u32 d1, u32 m, bool rare, bool list)
+  {
+    constexpr i32 SAME = 1, AFTER = 12, SWAP = 4, FAR = 1 << 30;   // quarter bits
+    const i32 OTHER = rare ? 40 : 24, LIT = rare ? 8 : 24;
+    const u32 n = b - a, d[2] = { d0, d1 };
+    // c: the cheapest way to have copied up to here, last from d[x]; l: ...and then literals.
+    // way: where the copy began, and what was before it: 0 the other distance's copy, 1 or 2
+    // literals behind a copy from this one or the other.  run: literals since, for l.
+    cost.resize(((size_t)n + 1) * 4); way.resize(((size_t)n + 1) * 2); lits.resize(((size_t)n + 1) * 2);
+    i32 * const C = cost.data();
+    struct Run { u32 from, at; i32 low; u8 what; } run[2] = { { 0, 0, FAR, 0 }, { 0, 0, FAR, 0 } };
+    const auto open = [&](u32 p, u32 x, u8 & what) {       // the price of having a copy from d[x] begin at p
+      const i32 * q = C + (size_t)p * 4;
+      i32 v = q[1 - x]; what = 0;
+      if (q[2 + x] + AFTER < v) { v = q[2 + x] + AFTER; what = 1; }
+      if (q[3 - x] + AFTER + SWAP < v) { v = q[3 - x] + AFTER + SWAP; what = 2; }
+      return v;
+    };
+    C[0] = C[1] = 0; C[2] = C[3] = FAR; lits[0] = lits[1] = 0;
+    for (u32 p = 1; p <= n; ++p) {
+      i32 * q = C + (size_t)p * 4;
+      for (u32 x = 0; x < 2; ++x) {
+        Run & r = run[x];
+        q[x] = FAR;
+        if (s[a + p - 1] != s[(ptrdiff_t)(a + p - 1) - (ptrdiff_t)d[x]] || p - r.from > LONGEST) r = Run{ p, 0, FAR, 0 };
+        else if (p >= r.from + 3) {
+          u8 what; i32 v = open(p - 3, x, what);
+          if (v < r.low) { r.low = v; r.at = p - 3; r.what = what; }
+          if (r.low < FAR) { q[x] = r.low + OTHER; way[(size_t)p * 2 + x] = r.at << 2 | r.what; }
+          if (p >= r.from + m) {
+            v = open(p - m, x, what);
+            if (v + SAME < q[x]) { q[x] = v + SAME; way[(size_t)p * 2 + x] = (p - m) << 2 | what; }
+          }
+        }
+        const i32 * o = q - 4;
+        const bool more = o[2 + x] <= o[x];                // one more literal, or the first
+        q[2 + x] = std::min((more ? o[2 + x] : o[x]) + LIT, FAR);
+        lits[(size_t)p * 2 + x] = more ? lits[(size_t)(p - 1) * 2 + x] + 1 : 1;
       }
-      if (ok > most) { most = ok; phase = ph; }
     }
-    if (most < 3 * looks) return false;
+    const i32 * e = C + (size_t)n * 4;
+    u32 k = (u32)(std::min_element(e, e + 4) - e), p = n;
+    const u32 total = (u32)e[k] / 4;
+    if (!list) return total;
     next.clear();
-    for (u32 row = a / period * period + phase - (a % period < phase ? period * (a >= period) : 0); row < b; row += period)
-      for (u32 c = 0; c < 4; ++c) {
-        const u32 x = std::max(row + c * m, a), y = std::min(row + c * m + (c < 3 ? m : rest), b);
-        if (y >= x + 3 && y <= b && right(x, y - x, c & 1 ? d1 : d0)) next.push_back(Copy{ x, y - x, c & 1 ? d1 : d0 });
-      }
-    return true;
+    u32 x = k & 1;
+    if (k >= 2) p -= lits[(size_t)p * 2 + x];
+    while (p) {
+      const u32 v = way[(size_t)p * 2 + x], from = v >> 2;
+      next.push_back(Copy{ a + from, p - from, d[x] });
+      p = from;
+      if ((v & 3) != 1) x = 1 - x;
+      if (v & 3) p -= lits[(size_t)p * 2 + x];
+    }
+    std::reverse(next.begin(), next.end());
+    return total;
   }
   // The copies of a shape in [a, b), into next.
-  struct Shape { u32 width, d0, d1; bool operator==(const Shape & o) const { return width == o.width && d0 == o.d0 && d1 == o.d1; } };
-  bool copies(const Shape & h, u32 a, u32 b)
+  struct Shape {
+    u32 width, d0, d1, m; bool rare;
+    bool operator==(const Shape & o) const { return width == o.width && d0 == o.d0 && d1 == o.d1 && m == o.m && rare == o.rare; }
+  };
+  static u32 pair_limit(u32 bytes, u32 width) { return bytes / width / 2; }
+  bool copies(const Shape & h, u32 a, u32 b, bool check_pair = false)
   {
     if (!reaches(a, h.d0) || !reaches(a, h.d1)) return false;
-    if (h.d1) return two(a, b, h.width, h.d0, h.d1);
-    one(a, b, h.d0);
+    if (h.d1) {
+      if (check_pair) {
+        // Apply the same coverage limit when trying the shape on another cell.
+        const u32 limit = pair_limit(b - a, h.width);
+        const u8 * x = s + a, * y = x - h.d0, * z = x - h.d1;
+        for (u32 i = 0, both = 0; i < b - a; ++i)
+          if (x[i] != y[i] && x[i] != z[i] && ++both > limit) return false;
+      }
+      turns(a, b, h.d0, h.d1, h.m, h.rare, true);
+    } else one(a, b, h.d0);
     return true;
   }
   double bits(u32 a, u32 b, const std::vector<Copy> & c) const
@@ -482,7 +575,7 @@ struct Regular {
 // distances in w.pick.  False: nowhere.
 static bool regular(const u8 * s, u32 n, size_t hist, u32 window, Work & w)
 {
-  Regular r{ s, n, hist, window, {} };
+  Regular r{ s, n, hist, window, {}, {}, {}, {} };
   std::vector<Copy> old, out;
   u32 p = 0;
   for (const Seq & q : w.best) { p += q.ll; if (q.ml) old.push_back(Copy{ p, q.ml, q.off }); p += q.ml; }
@@ -498,34 +591,54 @@ static bool regular(const u8 * s, u32 n, size_t hist, u32 window, Work & w)
   const size_t cells = ((size_t)n + CELL - 1) / CELL;
   std::vector<double> had(cells);
   std::vector<std::pair<u32, Shape>> shapes;
-  std::vector<u32> d, pairable; std::vector<Copy> tmp;
+  std::vector<u32> d; std::vector<Copy> tmp; std::vector<std::vector<u64>> off;
   size_t k = 0;
   for (size_t i = 0; i < cells; ++i) {
     const u32 a = (u32)i * CELL, b = std::min(n, a + CELL);
     tmp.clear(); cut(k, a, b, tmp);
     double low = had[i] = r.bits(a, b, tmp);
     if (low < 260 || b - a < 1024) continue;     // one match all through costs 170
-    Shape best{ 0, 0, 0 };
+    Shape best{ 0, 0, 0, 0, false };
     const auto take = [&](const Shape & h) {
-      if (!r.copies(h, a, b)) return false;
+      if (!r.copies(h, a, b)) return;
       const double c = r.bits(a, b, r.next);
       if (c < low) { low = c; best = h; }
-      return true;
     };
     u32 ws[4]; const u32 nw = r.widths(a, b, ws);
     for (u32 j = 0; j < nw; ++j) {
-      const u32 width = ws[j], half = width / 2;
+      const u32 width = ws[j];
       r.distances(a, b, width, d);
-      pairable.clear();
-      for (const u32 x : d) {
-        if (take(Shape{ width, x, 0 }) && half >= 3 && width <= 128 &&
-            std::any_of(r.next.begin(), r.next.end(), [&](const Copy & c) { return c.len >= half; }))
-          pairable.push_back(x);
+      d.erase(std::remove_if(d.begin(), d.end(), [&](u32 x) { return !r.reaches(a, x); }), d.end());
+      for (const u32 x : d) take(Shape{ width, x, 0, 0, false });
+      if (width < 6 || width > 128) continue;
+      // Two in turn: the pairs that have the fewest bytes wrong at both, one of them near.
+      if (off.size() < d.size()) off.resize(d.size());
+      for (size_t x = 0; x < d.size(); ++x) r.wrong(a, b, d[x], off[x]);
+      struct Pair { u32 both; u32 x, y; } top[3]; u32 got = 0;
+      for (u32 x = 0; x < d.size(); ++x) for (u32 y = x + 1; y < d.size(); ++y) {
+        if (std::min(d[x], d[y]) > 32 * width) continue;
+        u32 both = 0;
+        for (size_t q = 0; q < off[x].size(); ++q) both += (u32)__builtin_popcountll(off[x][q] & off[y][q]);
+        if (both > r.pair_limit(b - a, width)) continue;
+        u32 at = got;
+        while (at && both < top[at - 1].both) --at;
+        if (at == 3) continue;
+        got = std::min(got + 1, 3u);
+        for (u32 q = got - 1; q > at; --q) top[q] = top[q - 1];
+        top[at] = Pair{ both, x, y };
       }
-      // Each distance must match at least one half row: either one alone supplies at most
-      // two of the four copies per period, below two()'s three-quarters threshold.
-      for (const u32 x : pairable) for (const u32 y : pairable)
-        if (x != y && std::min(x, y) <= 32 * width) take(Shape{ width, x, y });
+      // Try the rounded piece lengths for even divisions of a row into up to twelve parts.
+      const u32 look = a + std::min(b - a, std::max(4096u, 32 * width));
+      for (u32 t = 0; t < got; ++t) {
+        u32 m = 0, least = ~0u;
+        for (u32 parts = 2; parts <= 12 && width / parts + 1 >= 3; parts += 2)
+          for (u32 v = width / parts; v <= width / parts + (width % parts != 0); ++v) {
+            if (v < 3) continue;
+            const u32 c = r.turns(a, look, d[top[t].x], d[top[t].y], v, false, false);
+            if (c < least) { least = c; m = v; }
+          }
+        if (m) for (const bool rare : { false, true }) take(Shape{ width, d[top[t].x], d[top[t].y], m, rare });
+      }
     }
     if (!best.width) continue;
     size_t at = 0;
@@ -548,7 +661,7 @@ static bool regular(const u8 * s, u32 n, size_t hist, u32 window, Work & w)
     for (size_t c = 0; c < C; ++c) {
       const bool stay = cost[c] <= cost[low] + BLOCK;
       from[i * C + c] = (u8)(stay ? c : low);
-      const double own = !c ? had[i] : r.copies(shapes[c - 1].second, a, b) ? r.bits(a, b, r.next) : 1e15;
+      const double own = !c ? had[i] : r.copies(shapes[c - 1].second, a, b, true) ? r.bits(a, b, r.next) : 1e15;
       to[c] = (stay ? cost[c] : cost[low] + BLOCK) + (c && own < 1e15 ? std::max(own - BLOCK, 0.0) : own);
     }
     cost.swap(to);
@@ -581,6 +694,12 @@ static bool regular(const u8 * s, u32 n, size_t hist, u32 window, Work & w)
   tidy(w.seqs);
   return true;
 }
+
+// What a pass has to go by before anything is known of the matches, in bits: a literal (0: by
+// its own frequency), a repeat and a new distance (their codes); and after how many passes the
+// common codes are made cheaper than they came out.
+struct Start { double lit, rep, dist; int sharp; };
+constexpr Start STARTS[] = { { 0, 4.5, 4.5, 0 }, { 8, 4.5, 4.5, 2 }, { 3.5, 1.5, 4.5, 0 }, { 2, 1, 7, 0 } };
 
 // Parse s[0..n), with `hist` bytes readable before it.  size() measures a parse as written.
 template<class Size>
@@ -615,35 +734,40 @@ static size_t parse(const u8 * s, u32 n, size_t hist, u32 window, const Lists & 
     }
     return weigh(atom);
   };
-  // TWO STARTS (v0.19.16).  The cheapest estimated block cost seeds the wider passes.
+  // SEVERAL STARTS (STARTS).  The cheapest estimated block cost seeds the wider passes.
   // Prices and parse settle on each other, and from the bytes' own frequencies not always on
   // the best pair.  See k_parse (gzlv.cu), whose sample does the same.  MEASURED, 4 MiB of
   // 32-bit random walks, against zstd --max: 5.9% larger from one start, 1.9% smaller from the better of two.
   Stats f; f.zero();
   for (u32 i = 0; i < n; ++i) f.lit[s[i]] += 1;
   std::vector<Prices> kept; std::vector<u32> keptCut; double low = 1e300;
-  for (const bool flat : { false, true }) {
+  for (const Start & from : STARTS) {
     Prices r;
-    if (flat) std::fill(r.lit, r.lit + 256, 8 * BIT); else entropy(f.lit, 256, r.lit, 12);
+    if (from.lit > 0) std::fill(r.lit, r.lit + 256, (i32)(from.lit * BIT)); else entropy(f.lit, 256, r.lit, 12);
     for (int k = 0; k < 36; ++k) r.ll[k] = (LLbits[k] + (k < 2 ? 3 : 5)) * BIT;
     for (int k = 0; k < 53; ++k) r.ml[k] = (MLbits[k] * 2 + (k < 8 ? 7 : 11)) * BIT / 2;
-    for (int k = 0; k < 32; ++k) r.of[k] = (k * 2 + 9) * BIT / 2;
+    for (int k = 0; k < 32; ++k) r.of[k] = (i32)(((k < 2 ? from.rep : from.dist) + k) * BIT);
     w.pr.assign(1, r); w.cut.assign(1, n);
     for (int it = 0; it < P.starts; ++it) {
-      const double bits = run(1, P.atom);
+      const double bits = run(1, P.atom * 4);
       if (bits < low) { low = bits; kept = w.pr; keptCut = w.cut; }
-      if (flat && it < 2) { w.pr.resize(1); w.cut.assign(1, n); sharpen(w.all, w.pr); }
+      if (it < from.sharp) { w.pr.resize(1); w.cut.assign(1, n); sharpen(w.all, w.pr); }
     }
   }
+  double reached = 1e300;                        // the wide passes' cheapest estimate
   const auto wide = [&] {
     w.pr = kept; w.cut = keptCut;
-    for (int it = 0; it < P.passes; ++it) run(P.plan[it], it + 1 < P.passes ? P.atom : P.atom / 2);
+    for (int it = 0; it < P.passes + P.more; ++it) {
+      const size_t before = best;
+      reached = std::min(reached, run(P.plan[std::min(it, P.passes - 1)], it + 1 < P.passes ? P.atom : P.atom / 2));
+      if (it + 1 >= P.passes && best > before * P.enough) break;
+    }
   };
   wide();
-  // The third start, for regular data alone, and the wide passes again from there: where the
-  // cheaper start leads to the larger end, the other's is kept.  Not for less than 0.1%, which
-  // a few rows in a program are: MEASURED, 64 MiB of programs, 0.02% for twice the time.
-  const double other = low;
+  // Another start, for regular data alone, and the wide passes again from there: where the
+  // cheaper start leads to the larger end, the other's is kept.  Not where it is less than 0.1%
+  // below what the wide passes reached, as a few rows in a program are: MEASURED, 4 MiB of
+  // programs, 0.09% for 1.6 times the time.
   if (regular(s, n, hist, window, w)) {
     saveBaseline = best != ~(size_t)0;
     low = 1e300;
@@ -653,7 +777,7 @@ static size_t parse(const u8 * s, u32 n, size_t hist, u32 window, const Lists & 
       if (it == P.starts) break;
       bits = run(1, P.atom);
     }
-    if (low < other * 0.999) wide();
+    if (low < reached * 0.999) wide();
   }
   return best;
 }

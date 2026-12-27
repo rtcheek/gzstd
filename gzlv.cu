@@ -3,29 +3,24 @@
 // THE CARD PARSES AND WRITES.  Per batch of frames, all on the card: a radix sort of
 // every position's first bytes puts each position's earlier matches next to it, a walk over
 // those neighbours keeps the candidates, and a parse picks the sequences -- one segment of
-// the frame at a time, every segment in parallel.  Two parses, by strategy (ZSTD_getCParams
-// for the level):
-//   greedy, lazy, lazy2, btlazy2 (levels 4-15): the lazy family -- one candidate a position,
+// the frame at a time, every segment in parallel.  Two parses, by level:
+//   levels 4-12: the lazy family -- one candidate a position,
 //     the longest of D exact-prefix neighbours in the frame, and zstd's lazy/lazy2 rules
 //     over 4 KiB segments that may end a match up to 1 KiB into the next (E3/E4 in the
 //     encoder prototypes).  The window is the frame: a ratio at or above the CPU's.
-//   btopt, btultra, btultra2 (16-22): the optimal-parse family -- up to 8 candidates a
+//   levels 13-22: the optimal-parse family -- up to 8 candidates a
 //     position from 8-, 4- and 3-byte keys, each longer and further than the last, and
-//     the cheapest way through each 8 KiB segment, keeping up to 8 ways to reach a
-//     position (k_parse, v0.19.16; before it, a port of zstd_opt.c's program).
-// Both families also check for records with one literal column or a pair of
-// alternating repeat offsets.
+//     the cheapest way through each segment (4 KiB at one state, 8 KiB otherwise), keeping
+//     up to 8 ways to reach a position (k_parse, v0.19.16; before it, a port of zstd_opt.c's program).
 //
 // Then the card writes the frames (v0.19.11, gzlv_encode.h): it joins the segments'
-// sequences, cuts blocks where zstd 1.6.0's pre-splitter would (ported below, BSD notice),
-// resolves the repeat offsets, and codes literals and sequences as gzenc.cu does
-// (gzent.h) -- so the host touches no byte of a frame.  Until then the host wrote every
-// one from the card's sequences, with ZSTD_compressSequences: 40 ms of a core a 16 MiB
-// frame.  Regular data the card encodes again, from its records and runs, and keeps the
-// smallest (v0.19.12, gzlv_regular.h; libzstd did).  THE HOST STILL WRITES the frames the
-// parse cannot serve (GZLV_FRAME_HOST) -- under 64 KiB, or a segment past its bounds --
-// from the input, at the same level.  Every frame is a plain zstd frame that any decoder
-// from 1.4.4 on takes.
+// sequences, cuts blocks where that makes them smaller, resolves the repeat offsets, and codes
+// literals and sequences as gzenc.cu does (gzent.h) -- so the host touches no byte of a frame.
+// Until then the host wrote every one from the card's sequences, with ZSTD_compressSequences:
+// 40 ms of a core a 16 MiB frame.  A frame with rows in it the card writes again from those, and
+// keeps the smaller (gzlv_rows.h, v0.19.19).  THE HOST STILL WRITES the frames the parse cannot
+// serve (GZLV_FRAME_HOST) -- under 64 KiB, or a segment past its bounds -- from the input, at the
+// same level.  Every frame is a plain zstd frame that any decoder from 1.4.4 on takes.
 //
 // SHAPE: frames are one batch, up to `batch` of them, each up to `max_chunk` bytes (16 MiB
 // at levels 4-19, 128 MiB at 20-22) and each its own length.  Segments are laid
@@ -688,20 +683,23 @@ __device__ __forceinline__ u32 MLcode(u32 mlb) { return mlb > 127 ? hb32(mlb) + 
 // paid for it many times over in the next lines of a table, a log or a program.
 //
 // THE PASSES (parse_regions).  Prices are fixed for a pass and a region of 256 KiB; each pass's
-// parse gives the next one's.  First a sample, 1 KiB in 16, nine times: then all of it, at the
+// parse gives the next one's.  First a sample, 1 KiB in 16, up to fifteen times: then all of it, at the
 // best prices found, for each region's statistics, where each segment ends and the repeat
 // offsets it ends on; then the states the level asks for, each segment starting where the pass
 // before ended the last one and ending where it ended this one.
 //
-// TWO STARTS, AND THE BEST KEPT.  Prices and parse settle on each other, and not always on the
-// best pair: from the bytes' own frequencies, the high bytes of 32-bit counters cost next to
-// nothing as literals, so no match is worth its price, so matches stay rare and dear.  zstd
-// reprices after every sequence and falls out of it.  Here the sample is parsed four times from
-// those frequencies and five from literals at eight bits each, with the common codes made
-// cheaper than they came out after the first two of those.  Each region goes on with the prices
-// of the pass that parsed its sample in the fewest bits a byte, as estimated from its counts.  MEASURED at -19, 4 MiB of each,
-// against one pass from the frequencies: 32-bit random walks 20% smaller, floats in runs 1.8%,
-// telemetry records 4%, small integers 2%, text, programs and JSON 0.1 to 0.4%; for 12% more time.
+// FOUR STARTS, AND THE BEST KEPT (starts).  Prices and parse settle on each other, and not
+// always on the best pair: from the bytes' own frequencies, the high bytes of 32-bit counters
+// cost next to nothing as literals, so no match is worth its price, so matches stay rare and
+// dear.  zstd reprices after every sequence and falls out of it.  Here the sample is parsed
+// three to five times from each start, and each region goes on with the prices of the pass that
+// parsed its sample in the fewest bits a byte, as estimated from its counts.  The first two:
+// those frequencies, and literals at eight bits each, which asks for a match wherever there is
+// one.  MEASURED at -19, 4 MiB of each, against one pass from the frequencies: 32-bit random
+// walks 20% smaller, floats in runs 1.8%, telemetry records 4%, small integers 2%, text,
+// programs and JSON 0.1 to 0.4%; for 12% more time.  The other two (v0.19.19), with cheap
+// literals and cheap repeats: a server's log 2.1%, random walks 2.2%, small integers 0.7%, JSON
+// 0.4%, the rest unchanged; from both, a match with a new distance is what is dear.
 //
 // MEASURED against zstd_opt.c's program in two passes, which this replaced: one H100, the
 // pieces of a tar of system files that compress, 1.4 GiB, bytes and the whole run's wall:
@@ -1106,17 +1104,19 @@ __global__ void __launch_bounds__(32) k_parse(ParseArgs a)
 }
 
 // One table's prices, in 1/256 bit, extra bits included, from n counts, each raised to
-// `power`.  Returns what the counts themselves come to in bits.
+// `power`.  Returns what the counts themselves come to in bits.  With few counts, or none,
+// they are the prices of 32: a pass that takes no match says nothing of what one costs, and
+// where its codes came out free the next pass took matches everywhere (10 to 40% larger).
 template<class T, class E>
 __device__ __forceinline__ float price_table(const u32 * c, int n, float most, float power, T * out, E extra)
 {
   const auto weight = [&](int i) { return power == 1 || !c[i] ? (float)c[i] : powf((float)c[i], power); };
   float sum = 0, bits = 0;
   for (int i = 0; i < n; ++i) sum += weight(i);
-  const float all = log2f(sum + 1e-6f);
+  const float all = log2f(fmaxf(sum, 32)), own = log2f(sum + 1e-6f);
   for (int i = 0; i < n; ++i) {
-    const float b = all - log2f(c[i] ? weight(i) : 0.5f);
-    if (c[i]) bits += c[i] * (b + extra(i));
+    const float x = log2f(c[i] ? weight(i) : 0.5f), b = all - x;
+    if (c[i]) bits += c[i] * (own - x + extra(i));
     out[i] = (T)((int)(fminf(fmaxf(b, 0.02f), most) * 256 + 0.5f) + extra(i) * 256);
   }
   return bits;
@@ -1126,18 +1126,21 @@ __device__ __forceinline__ void by_length(Price & o)
   for (u32 l = 0; l < 64; ++l) o.dll[l] = o.ll[LLcode(l + 1)] - o.ll[LLcode(l)];
   for (u32 m = 3; m < 128; ++m) o.ml[m] = o.mlc[MLcode(m - 3)];
 }
-// A region's prices before anything is known of its matches.  Its literals at their own
-// frequencies, or all at eight bits (flat), which asks for a match wherever there is one.
-__global__ void k_start(u32 nreg, bool flat, const u32 * __restrict__ hist, Price * __restrict__ out)
+// A region's prices before anything is known of its matches, in bits: a literal (0: by its own
+// frequency), a repeat and a new distance (that is, their codes).  From there `passes` over the
+// sample; after the first `sharp`, the common codes made cheaper than they came out.
+struct Start { float lit, rep, dist; int passes, sharp; };
+constexpr Start starts[] = { { 0, 4.5f, 4.5f, 4, 0 }, { 8, 4.5f, 4.5f, 5, 2 }, { 3.5f, 1.5f, 4.5f, 3, 0 }, { 2, 1, 7, 3, 0 } };
+__global__ void k_start(u32 nreg, Start from, const u32 * __restrict__ hist, Price * __restrict__ out)
 {
   const u32 r = blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= nreg) return;
   Price & o = out[r];
-  if (flat) for (int k = 0; k < 256; ++k) o.lit[k] = 8 * 256;
+  if (from.lit) for (int k = 0; k < 256; ++k) o.lit[k] = (int16_t)(from.lit * 256);
   else price_table(hist + (size_t)r * 256, 256, 12, 1, o.lit, [](int) { return 0; });
   for (int k = 0; k < 36; ++k) o.ll[k] = (c_LLbits[k] + (k < 2 ? 3 : 5)) * 256;
   for (int k = 0; k < 53; ++k) o.mlc[k] = (c_MLbits[k] * 2 + (k < 8 ? 7 : 11)) * 128;
-  for (int k = 0; k < 32; ++k) o.of[k] = (k * 2 + 9) * 128;
+  for (int k = 0; k < 32; ++k) o.of[k] = (int16_t)(((k < 2 ? from.rep : from.dist) + k) * 256);
   by_length(o);
 }
 // Its prices from what a pass counted there, for the next one.  The best so far are kept
@@ -1413,283 +1416,6 @@ __global__ void k_parse(const u64 * __restrict__ srcAll, const size_t * __restri
 }
 }  // namespace gzl
 
-// Rebuild a recurring pair of repeat offsets independently in every segment.
-// For row width w=2m, two m-byte copies with LL=0 can use code 1 forever:
-// it swaps the last two distances. For w=2m+1, take m,m,m,m+2 over TWO
-// rows. Three identical ML symbols out of four instead of two equally
-// frequent lengths. Either distance can own the long copy. A probe only
-// proposes a parse: the writer checks every copy, including carries.
-struct PairRun {
-  u32 off;                      // far distance
-  u8 width, phase, reverse;     // phase in frame coordinates, reverse = far first
-  u8 extra;                     // near distance = (1 + extra) * width
-};
-
-// Two copies per row, each from the minimum match to one word.
-// For an odd width the fourth copy absorbs both extra bytes.
-__host__ __device__ static inline bool pair_width(u32 w)
-{
-  return w >= 6 && w <= 2 * sizeof(u64) && 2*w - 3*(w/2) <= sizeof(u64);
-}
-
-// A single cyclic band of changing columns in three adjacent rows.
-// Try the cycle of its last column, which can keep ticking through a
-// carry. As in record_cycle, bound the search by one byte alphabet.
-__device__ __forceinline__ u32 pair_cycle(const u8 *s, u32 lo, u32 end, u32 w, u32 &last)
-{
-  if (end - lo < 8 * w) return 0;
-  u32 diff = 0;
-  for (u32 i = 0; i < w; ++i) {
-    const u8 *p = s + lo + i;
-    if (p[0] != p[w] || p[w] != p[2*w]) diff |= 1u << i;
-  }
-  if (!diff || __popc(diff) > w - w/2) return 0;
-  const u32 edge = diff & ~((diff >> 1) | ((diff & 1) << (w - 1)));
-  if (!edge || (edge & (edge - 1))) return 0;
-  last = __ffs(edge) - 1;
-  const u8 *p = s + lo + last;
-  if (p[0] == p[w] || p[w] == p[2*w]) return 0;
-  for (u32 k = 2; k <= 256 && lo + last + (k + 2) * w < end; ++k)
-    if (p[0] == p[k*w] && p[w] == p[(k+1)*w] && p[2*w] == p[(k+2)*w]) return k;
-  return 0;
-}
-
-__device__ __forceinline__ bool pair_probe(const u64 *s, u32 lo, u32 width, u32 phase,
-                                           u32 first, u32 second)
-{
-  const u32 m = width / 2;
-  const u64 shortMask = gzo::kmask(m), longMask = gzo::kmask(2 * width - 3 * m);
-  // Test three complete repetitions, allowing a partial row at either end.
-  for (u32 p = lo + phase; p + 2 * width < lo + 8 * width; p += 2 * width) {
-    const u64 a = gzo::ld64a(s, p) ^ gzo::ld64a(s, p - first);
-    const u64 b = gzo::ld64a(s, p + m) ^ gzo::ld64a(s, p + m - second);
-    const u64 c = gzo::ld64a(s, p + 2*m) ^ gzo::ld64a(s, p + 2*m - first);
-    const u64 d = gzo::ld64a(s, p + 3*m) ^ gzo::ld64a(s, p + 3*m - second);
-    if (((a | b | c) & shortMask) | (d & longMask)) return false;
-  }
-  return true;
-}
-
-__device__ __forceinline__ PairRun pair_run(const u64 *s, u32 lo, u32 end, u32 window, u32 lane)
-{
-  // One lane per width, then one per (phase, order). Every copy fits
-  // one word. Ballot order breaks ties identically across devices.
-  const u32 w = 6 + lane;
-  u32 last = 0;
-  const u32 cycle = pair_width(w) ? pair_cycle((const u8 *)s, lo, end, w, last) : 0;
-  u32 choices = __ballot_sync(FULL, cycle != 0);
-  while (choices) {
-    const u32 i = __ffs(choices) - 1, width = 6 + i;
-    choices &= choices - 1;
-    const u32 k = __shfl_sync(FULL, cycle, i), edge = __shfl_sync(FULL, last, i);
-    const bool reverse = lane >= width;
-    const bool active = lane < width * (1 + (width & 1));
-    const u32 phase = (edge + 1 + lane + (reverse ? width/2 : 0)) % width;
-    u32 d = width;
-    while (d <= min(lo, window) / k) d *= k;
-    for (; d > width; d /= k) {
-      const bool ok = active && pair_probe(s, lo, width, phase, reverse ? d : width, reverse ? width : d);
-      const u32 hits = __ballot_sync(FULL, ok);
-      if (hits) {
-        const u32 pick = __ffs(hits) - 1, shift = __shfl_sync(FULL, phase, pick);
-        return {d, (u8)width, (u8)((lo + shift) % width), (u8)(pick >= width), 0};
-      }
-    }
-  }
-  return {};
-}
-
-// A second, compact parse for regular records. A run copies a segment at
-// one distance, except for one literal column. After the first record this
-// gives rep1, LL=1 and ML=width-1 throughout, often with a single literal
-// value. A local length frontier cannot price that block-wide saving.
-static_assert(sizeof(PairRun) == 8);  // stride uses the old padding byte
-struct RecordRun { u32 off; uint16_t width, phase; PairRun pair; };
-static_assert(alignof(RecordRun) == alignof(u32));
-// A batch's sequence offsets, and its runs after them.
-static size_t offset_bytes(size_t nseg) { return (nseg + 1) * sizeof(u32) + nseg * sizeof(RecordRun); }
-
-// Index of the sole differing byte, or 8 for zero or multiple differences.
-__device__ __forceinline__ u32 changed_column(u64 diff)
-{
-  if (!diff) return 8;
-  const u32 b = ((u32)__ffsll((long long)diff) - 1) / 8;
-  return (diff & ~(255ull << (8 * b))) ? 8 : b;
-}
-
-// Infer a cycle from adjacent records. Try the next pair too in case of
-// a carry. Limit the search to one byte alphabet. This is only a proposal.
-__device__ __forceinline__ u32 record_cycle(const u64 *w, u32 lo, u32 end, u32 width)
-{
-  const u8 *s = (const u8 *)w;
-  const u64 mask = gzo::kmask(width);
-  for (u32 p = lo; p <= lo + width; p += width) {
-    const u32 b = changed_column((gzo::ld64a(w, p) ^ gzo::ld64a(w, p + width)) & mask);
-    if (b == 8 || s[p + b + width] == s[p + b + 2 * width]) continue;
-    for (u32 k = 2; k <= 256 && p + b + k * width < end; ++k)
-      if (s[p + b] == s[p + b + k * width]) return k;
-  }
-  return 0;
-}
-
-// Every non-literal byte must match, including partial records at both
-// ends. The source PAD covers the last load. The distance may span tiles.
-__device__ __forceinline__ bool record_matches(const u64 *w, u32 lo, u32 end, u32 width,
-                                               u32 phase, u32 d, u32 lane)
-{
-  const u64 copy = gzo::kmask(width) & ~(255ull << (8 * phase));
-  for (u32 p = lo + lane * width; p < end; p += 32 * width) {
-    const u64 diff = gzo::ld64a(w, p) ^ gzo::ld64a(w, p - d);
-    if (diff & copy & gzo::kmask(end - p)) return false;
-  }
-  return true;
-}
-
-// Infer field spacing from the card's own parse. A field may be a single
-// sequence or a pair. Its copy distance must be a multiple of the span.
-// Vote over a warp of adjacent starts. Ties go to the shorter span.
-static constexpr u32 FIELD_MAX = 2 * (3 + 31);  // two matches without ML extra bits
-__device__ __forceinline__ u32 field_span(const gzo::Seq *q, u32 count, u32 lane)
-{
-  if (count < 2) return 0;
-  const u32 n = min(count - 1, 32u);
-  u32 a = 0, b = 0;
-  if (lane < n) {
-    const u32 i = (count - 1 - n) / 2 + lane;
-    const gzo::Seq x = q[i], y = q[i+1];
-    a = x.ll + x.ml;
-    b = a + y.ll + y.ml;
-    if (a < 6 || a > FIELD_MAX || x.off % a) a = 0;
-    if (b < 6 || b > FIELD_MAX || x.off % b) b = 0;
-  }
-  // Reject sparse samples before comparing individual spans.
-  if (4u * __popc(__ballot_sync(FULL, a || b)) < n) return 0;
-  u32 best = 0, votes = 0;
-  for (u32 pass = 0; pass < 2; ++pass) {
-    const u32 candidate = pass ? b : a;
-    u32 pending = __ballot_sync(FULL, candidate != 0);
-    while (pending) {
-      const u32 w = __shfl_sync(FULL, candidate, __ffs(pending) - 1);
-      pending &= ~__ballot_sync(FULL, candidate == w);
-      const u32 support = __popc(__ballot_sync(FULL, a == w || b == w));
-      if (support > votes || (support == votes && w < best)) {
-        best = w;
-        votes = support;
-      }
-    }
-  }
-  // On average at least one aligned start per four-copy group.
-  return 4 * votes >= n ? best : 0;
-}
-
-// A field can recur several fields back. Give each lane one possible
-// stride. Require a contiguous short match and a cycling column at that
-// stride before trying the more expensive two-distance probe.
-__device__ __forceinline__ u32 field_cycle(const u8 *s, u32 lo, u32 end, u32 w, u32 step, u32 &edge)
-{
-  if (4 * step > end - lo) return 0;
-  u32 run = 0;
-  for (u32 i = 0; i < 2*w && run < w/2; ++i)
-    run = s[lo+i] == s[lo+i+step] ? run + 1 : 0;
-  if (run < w/2) return 0;
-  for (u32 i = 0; i < w; ++i) {
-    const u32 p = lo + i;
-    if (s[p] == s[p+step] || s[p+step] == s[p+2*step]) continue;
-    for (u32 k = 2; k <= 256 && p + (k+2)*step < end; ++k) {
-      const u32 q = p + k*step;
-      if (s[p] == s[q] && s[p+step] == s[q+step] && s[p+2*step] == s[q+2*step]) {
-        edge = i;
-        return k;
-      }
-    }
-  }
-  return 0;
-}
-
-__device__ __forceinline__ bool field_probe(const u64 *s, u32 lo, u32 w, u32 phase, u32 a, u32 b)
-{
-  const u32 m = w/2;
-  for (u32 p = lo + phase; p + 2*w < lo + 8*w; p += 2*w) {
-    for (u32 j = 0; j < 4; ++j) {
-      const u32 x = p + j*m, len = j == 3 ? 2*w - 3*m : m;
-      if (gzo::dcount(s, x, x - ((j & 1) ? b : a), len) != len) return false;
-    }
-  }
-  return true;
-}
-
-__device__ __forceinline__ PairRun field_pair(const u64 *s, u32 lo, u32 end, u32 window, u32 lane,
-                                              const gzo::Seq *q, u32 count)
-{
-  const u32 w = field_span(q, count, lane);
-  if (!w || 8*w > end - lo) return {};
-  const u32 limit = min(lo, window), step = (lane + 1) * w;
-  u32 edge = 0;
-  const u32 cycle = step <= limit ? field_cycle((const u8 *)s, lo, end, w, step, edge) : 0;
-  u32 choices = __ballot_sync(FULL, cycle != 0);
-  while (choices) {
-    const u32 i = __ffs(choices) - 1, near = (i + 1)*w;
-    choices &= choices - 1;
-    const u32 k = __shfl_sync(FULL, cycle, i), col = __shfl_sync(FULL, edge, i);
-    u32 d = near;
-    while (d <= limit / k) d *= k;
-    for (; d > near; d /= k) {
-      const u32 phases = w * (1 + (w & 1));
-      for (u32 base = 0; base < phases; base += 32) {
-        const u32 j = base + lane;
-        const bool reverse = j >= w;
-        const u32 shift = (col + 1 + j + (reverse ? w/2 : 0)) % w;
-        const bool ok = j < phases && field_probe(s, lo, w, shift, reverse ? d : near, reverse ? near : d);
-        const u32 hits = __ballot_sync(FULL, ok);
-        if (hits) {
-          const u32 pick = __ffs(hits) - 1, phase = __shfl_sync(FULL, shift, pick);
-          return {d, (u8)w, (u8)((lo + phase) % w), (u8)(base + pick >= w), (u8)i};
-        }
-      }
-    }
-  }
-  return {};
-}
-
-// One warp per segment. Widths range from one literal plus the minimum
-// match to one source word. Try successively higher columns of a counter,
-// preferring the slowest-changing one that actually copies the segment.
-__global__ void k_record_runs(const u64 *src, const size_t *at, const u32 *nf, const u32 *nh, u32 segMax,
-                              u32 S, u32 window, RecordRun *runs, const gzo::Seq *seqs,
-                              const u32 *counts, u32 maxPer)
-{
-  const u32 g = blockIdx.x, lane = threadIdx.x, f = g / segMax;
-  const u32 lo = nh[f] + (g % segMax) * S, end = min(nf[f], lo + S);
-  const u64 *w = src + at[f];
-  if (!lo || end < lo + 4 * sizeof(u64)) {
-    if (lane == 0) runs[g] = {};
-    return;
-  }
-  const PairRun pair = pair_run(w, lo, end, window, lane);
-  const u32 width = 4 + lane;
-  const u32 cycle = width <= sizeof(u64) ? record_cycle(w, lo, end, width) : 0;
-  u32 choices = __ballot_sync(FULL, cycle != 0);
-  while (choices) {
-    const u32 i = __ffs(choices) - 1, step = 4 + i;
-    choices &= choices - 1;
-    const u32 k = __shfl_sync(FULL, cycle, i), limit = min(lo, window);
-    u32 d = step;
-    while (d <= limit / k) d *= k;
-    for (; d > step; d /= k) {
-      const u32 b = changed_column((gzo::ld64a(w, lo) ^ gzo::ld64a(w, lo - d)) & gzo::kmask(step));
-      if (b == 8) continue;
-      if (__all_sync(FULL, record_matches(w, lo, end, step, b, d, lane))) {
-        if (lane == 0) runs[g] = { d, (uint16_t)step, (uint16_t)b, pair };
-        return;
-      }
-    }
-  }
-  PairRun chosen = pair;
-  if (!pair.off && counts[g] <= maxPer)
-    chosen = field_pair(w, lo, end, window, lane, seqs + (size_t)g * maxPer, counts[g]);
-  if (lane == 0) runs[g] = {0, 0, 0, chosen};
-}
-
 // both families: each segment's sequences (fixed slots of maxPer) packed densely, so only
 // those cross the bus; a segment whose count passed its slots is skipped (the host sees it)
 __global__ void k_pack(u32 nseg, u32 maxPer, const gzo::Seq * __restrict__ seqs, const u32 * __restrict__ counts,
@@ -1801,7 +1527,7 @@ static size_t split_block(const u8 * p, size_t blockSize, int level, Work & w)
 #include "gzdeep.h"
 #include "gzfar.h"
 #include "gzlv_encode.h"
-#include "gzlv_regular.h"
+#include "gzlv_rows.h"
 
 // ============================================================ the host side
 namespace {
@@ -1813,7 +1539,7 @@ static const size_t MIN_GPU_FRAME = 64u << 10;   // below: stock ZSTD_compress2 
 
 // The optimal family's segments: their bytes, and how far past one its last match may end.
 static constexpr u32 OPT_SEGMENT = 8192, OPT_HALO = 256;
-// The sample its prices settle on: so many bytes in every so many.  It is parsed nine times,
+// The sample its prices settle on: so many bytes in every so many.  It is parsed up to fifteen times,
 // at two states where the level keeps as many: a pass takes 1/16 of one over everything.
 static constexpr u32 OPT_SAMPLE = 1024, OPT_EVERY = 16384;
 
@@ -1855,18 +1581,24 @@ static bool plan_for(int level, size_t maxChunk, Plan & p)
   if (level < 4 || level > 22 || maxChunk == 0 || maxChunk > ((level >= 20 ? 128u : 16u) << 20)) return false;
   p = Plan{};
   p.cp = ZSTD_getCParams(level, (unsigned long long)maxChunk, 0);
-  if (level <= 15) {
+  if (level <= GZLV_LAZY_LEVEL_MAX) {
     p.fam = FAM_LAZY;
-    static const u32 depth[16] = { 0, 0, 0, 0, /*4*/ 2, 4, 6, 8, 12, 16, 24, 32, 64, 64, 96, 128 };
-    static const u32 rule[16]  = { 0, 0, 0, 0, /*4*/ 1, 1, 1, 2, 2,  2,  2,  2,  2,  2,  2,  2 };
-    p.D = depth[level]; p.lazy = rule[level];
+    static const u32 depth[] = { /*4*/ 2, 4, 6, 8, 12, 16, 24, 32, 64 };
+    static const u32 rule[]  = { /*4*/ 1, 1, 1, 2, 2,  2,  2,  2,  2 };
+    p.D = depth[level - 4]; p.lazy = rule[level - 4];
     p.mml = p.cp.minMatch < 4 ? 4 : p.cp.minMatch > 6 ? 6 : p.cp.minMatch;
   } else {
+    // -13 to -15 since v0.19.19 (the lazy parse before: 2.5% larger on 2 GB of system files,
+    // 29 to 45% on genes, in 0.3 of the card's time).  Half of a frame's time is
+    // its two whole parses, so a shallower search saves little: MEASURED, 512 MiB, one H100,
+    // ms: the searches 191 at 8 and 8 neighbours, 219 at 32 and 32, 268 at 128 and 64, 324 at
+    // 256 and 256; the samples 207; the parses 497 at one state, 675 at two.
     p.fam = FAM_OPT;
-    static const int k8[] = { 128, 256, 512, 1024, 1024, 2048, 4096 }, k4[] = { 64, 256, 256, 256, 256, 256, 1024 };
-    static const int states[] = { 1, 2, 2, 4, 4, 4, 8 };
-    p.k8 = k8[level - 16]; p.k4 = k4[level - 16]; p.states = states[level - 16];
-    p.S = level == 16 ? OPT_SEGMENT / 2 : OPT_SEGMENT;     // MEASURED: 0.86 of the time at one state, no less at two
+    static const int k8[] = { /*13*/ 32, 64, 128, 128, 256, 512, 1024, 1024, 2048, 4096 };
+    static const int k4[] = { /*13*/ 32, 64,  64,  64, 256, 256,  256,  256,  256, 1024 };
+    static const int states[] = { /*13*/ 1, 1, 1, 2, 2, 2, 4, 4, 4, 8 };
+    p.k8 = k8[level - 13]; p.k4 = k4[level - 13]; p.states = states[level - 13];
+    p.S = p.states == 1 ? OPT_SEGMENT / 2 : OPT_SEGMENT;   // MEASURED: 0.86 of the time at one state, no less at two
     if (level == 22 && g_deep.load(std::memory_order_relaxed)) { p.deep = true; p.k8 = p.k4 = DEEP_K; }
   }
   return true;
@@ -1898,8 +1630,10 @@ struct Sizes {
   size_t device = 0, pinned = 0;
   // the frames' writing on the card (gzlv_encode.h), in the parse's buffers
   gzle::Room room;
-  gzle::RegularRoom regular;
+  gzle::AgainRoom again;
   size_t spanBytes = 0;
+  // The frames to be written again: in the sort buffers, or where the candidates were, if that is more.
+  size_t again_bytes(bool lazy) const { return std::max(16 * spos, lazy ? B * fpos * 4 : listBytes); }
 };
 
 static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_t tileBytes = 0, size_t hist = 0, size_t window = 0)
@@ -1974,23 +1708,26 @@ static bool size_for(const Plan & p, size_t B, size_t maxChunk, Sizes & z, size_
   }
   d += 2 * (size_t)z.nsegMax * z.maxPer * sizeof(gzo::Seq);   // per-segment sequences, packed
   const size_t offsets = ((size_t)z.nsegMax + 1) * 4;
-  d += offsets + offset_bytes(z.nsegMax);      // counts, offsets and runs
-  // The writing's own: a span a segment and one more a frame, then six words a frame.  Its
+  d += 2 * offsets;                            // counts and offsets
+  // The writing's own: a span a segment and one more a frame, then five words a frame,
+  // and what gzlv_rows.h finds in each cell.  Its
   // bytes go in the sort buffers (16 F) and its sequences (8 + 6 bytes each) in the
   // candidates: 4 F a frame at the lazy levels, whose matches cover 4 bytes or more; 5 F at
   // the others, of 3 or more, from lists of 64 F a frame, or 8 F in all when tiled.
   static_assert(BLK == gzle::Block);
-  z.spanBytes = B * ((size_t)(z.segMax + 1) * sizeof(gzle::Span) + 6 * 4);
+  z.spanBytes = B * ((size_t)(z.segMax + 1) * sizeof(gzle::Span) + 5 * 4
+                     + (size_t)gzle::cells_of(z.segMax, z.S) * sizeof(gzle::Found));
   d += z.spanBytes;
-  z.room.steps = z.room.blocks = (u32)((F + gzle::Step - 1) / gzle::Step);
+  z.room.steps = (u32)((F + gzle::Step - 1) / gzle::Step);
+  z.room.blocks = 2 * z.room.steps;
   z.room.stride = z.room.bytes();
   z.room.seqStride = (p.fam == FAM_LAZY ? 4 : 5) * F;
   z.room.seqCap = (u32)(z.room.seqStride / 14);
   const size_t seqRoom = (p.fam == FAM_LAZY ? B * F * 4 : z.listBytes) / z.room.seqStride;
   z.room.waveFrames = maxChunk < MIN_GPU_FRAME ? 0 : (u32)std::min({ B, 16 * A / z.room.stride, seqRoom, (size_t)1024 });
-  // A regular frame's further encodings: all in the sort buffers, 14 F a frame.
-  z.regular.size(F, z.S, z.segMax);
-  z.regular.room.waveFrames = (u32)std::min<size_t>(B, 16 * A / z.regular.stride);
+  // One to be written again takes 14 F.
+  z.again.size(F, z.S, z.segMax);
+  z.again.room.waveFrames = (u32)std::min<size_t>(B, z.again_bytes(p.fam == FAM_LAZY) / z.again.stride);
   z.device = d;
   // host: the frames, the offsets, the starts (pinned); the sequences start at 1/16 of the worst
   z.pinned = B * maxChunk + offsets + (size_t)z.nsegMax * 4 + B * VIEW
@@ -2182,11 +1919,12 @@ static void parse_regions(gzlv_ctx & x, u32 nb, u32 fi, u32 first, u32 end)
   };
   CK(cudaMemsetAsync(x.dlow + reg0, 0x7f, (size_t)nreg * 4, cudaStreamPerThread));   // 3e38
   a.first = seg0; a.part = OPT_SAMPLE; a.stride = OPT_EVERY / z.S;
-  for (const bool flat : { false, true }) {
-    k_start<<<G, 32>>>(nreg, flat, x.dhist + (size_t)reg0 * 256, x.dprices + reg0);
-    for (int i = 0; i < (flat ? 5 : 4); ++i) {
+  for (const Start & from : starts) {
+    if (K == 1 && !from.lit) continue;                    // (one state: 0.03% at most, for 6% more time)
+    k_start<<<G, 32>>>(nreg, from, x.dhist + (size_t)reg0 * 256, x.dprices + reg0);
+    for (int i = 0; i < from.passes; ++i) {
       pass(std::min(K, 2u), nb * ((segs + a.stride - 1) / a.stride));
-      k_prices<<<G, 32>>>(nreg, flat && i < 2 ? 1.3f : 1.f, x.dcol + (size_t)reg0 * STATS, x.dprices + reg0, x.dbest + reg0, x.dlow + reg0);
+      k_prices<<<G, 32>>>(nreg, i < from.sharp ? 1.3f : 1.f, x.dcol + (size_t)reg0 * STATS, x.dprices + reg0, x.dbest + reg0, x.dlow + reg0);
     }
   }
   a.prices = x.dbest; a.part = z.S; a.stride = 1; a.end = x.dend; a.rep = x.drep; a.lits = x.dlits;
@@ -3327,8 +3065,11 @@ extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chun
       x->window = (u32)F;
       x->wlog = std::max<u32>(10, ceil_log2(F));
     } else {
-      x->wlog = p.cp.windowLog;
-      x->window = 1u << p.cp.windowLog;
+      // the level's window, or the frame where that is larger, as above (v0.19.19: -16 took
+      // zstd's 4 MiB of its 16, -17 to -19 took 8).  MEASURED, 2 GB of system files: -16 2.7%
+      // smaller and -17 to -19 0.9%, 26% and 13% on a library of GPU code, in the same time.
+      x->window = (u32)std::max(F, (size_t)1 << p.cp.windowLog);
+      x->wlog = ceil_log2(x->window);
       x->minMatch = p.cp.minMatch == 3 ? 3 : 4;
       x->lencap = 1024;
     }
@@ -3371,7 +3112,7 @@ extern "C" gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chun
     dmalloc(*x, x->dseqs, (size_t)z.nsegMax * z.maxPer * sizeof(gzo::Seq));
     dmalloc(*x, x->dpack, (size_t)z.nsegMax * z.maxPer * sizeof(gzo::Seq));
     dmalloc(*x, x->dcounts, ((size_t)z.nsegMax + 1) * 4);
-    dmalloc(*x, x->doffs, offset_bytes(z.nsegMax));
+    dmalloc(*x, x->doffs, ((size_t)z.nsegMax + 1) * 4);
     dmalloc(*x, x->dspans, z.spanBytes);
     dmalloc(*x, x->dscan, z.scanBytes);
     // hsrc and hseqs: at the first fetch that needs them (most batches need no fetch)
@@ -3475,8 +3216,6 @@ extern "C" int gzlv_parse_after_async(gzlv_ctx * x, const void * d_in_base, size
     size_t sb = z.scanBytes;
     CK(cub::DeviceScan::ExclusiveSum(x->dscan, sb, x->dcounts, x->doffs, (int)(nseg + 1)));
     k_pack<<<nseg, 64>>>(nseg, z.maxPer, x->dseqs, x->dcounts, x->doffs, (size_t)z.nsegMax * z.maxPer, x->dpack);
-    k_record_runs<<<nseg, 32>>>(x->dsrc, x->dat, x->dnf, x->dnh, z.segMax, z.S, x->window,
-                                (RecordRun *)(x->doffs + nseg + 1), x->dseqs, x->dcounts, z.maxPer);
     CK(cudaGetLastError());
     CK(cudaEventRecord(x->evOut, cudaStreamPerThread));
     CK(cudaStreamWaitEvent(stream, x->evOut, 0));
@@ -3502,7 +3241,8 @@ extern "C" int gzlv_parse_after_async(gzlv_ctx * x, const void * d_in_base, size
 }
 
 // The batch as parsed, for its writing.  The spans' block ends with the frames' words: their
-// bad, block count and what more to try, then three lists of frames (gzlv_encode_more).
+// bad, block count and whether to write it again, then a list of those (gzlv_encode_more); and
+// with what the cells find.
 static gzle::Args writer_args(const gzlv_ctx & x)
 {
   const Sizes & z = x.z;
@@ -3510,13 +3250,13 @@ static gzle::Args writer_args(const gzlv_ctx & x)
   gzle::Args a{};
   a.src = x.dsrc; a.word = x.dat; a.nf = x.dnf; a.nh = x.dnh; a.nframes = x.nb;
   a.counts = x.dcounts; a.offs = x.doffs; a.starts = opt ? x.dstart : nullptr;
-  a.runs = x.doffs + (size_t)x.nb * z.segMax + 1;
   a.hits = x.dseqs;
-  a.S = z.S; a.segMax = z.segMax; a.maxPer = z.maxPer; a.window = x.window; a.minKeep = opt ? 3 : 4;
+  a.S = z.S; a.segMax = z.segMax; a.maxPer = z.maxPer; a.window = x.window; a.minKeep = opt ? 3 : 4; a.worth = opt ? 0 : 250;
   a.spans = x.dspans;
   a.bad = (u32 *)(x.dspans + x.batch * (z.segMax + 1)); a.nblk = a.bad + x.batch; a.more = a.nblk + x.batch;
+  a.found = (gzle::Found *)(a.more + 2 * x.batch);
   a.room = z.room;
-  a.splitLevel = x.splitLevel; a.wlog = x.wlog;
+  a.wlog = x.wlog;
 #if GZLV_HAVE_SEQUENCES   // (without, no level reaches the cards: gzlv_level_supported)
   a.oneFrame = g_one_frame.load(std::memory_order_relaxed);
 #endif
@@ -3554,24 +3294,18 @@ extern "C" int gzlv_encode_async(gzlv_ctx * x, void * d_out_base, size_t out_str
   }
 }
 
-extern "C" int gzlv_encode_more(gzlv_ctx * x, const unsigned * frames, const int * want, size_t count,
+extern "C" int gzlv_encode_more(gzlv_ctx * x, const unsigned * frames, size_t count,
                                 void * d_out_base, size_t out_stride, size_t * d_sizes, cudaStream_t stream)
 {
-  if (!x || !x->nb || !frames || !want || count > x->nb || !d_out_base || !d_sizes) return (int)cudaErrorInvalidValue;
-  if (!count || !x->z.regular.room.waveFrames) return 0;
+  if (!x || !x->nb || !frames || count > x->nb || !d_out_base || !d_sizes) return (int)cudaErrorInvalidValue;
+  if (!count || !x->z.again.room.waveFrames) return 0;
   bool on_parse_stream = false;
   std::vector<u32> list;   // keep the upload source alive through error cleanup
   (void)cudaGetLastError();   // as gzlv_parse_async: only this call's errors from here
   try {
     CK(cudaSetDevice(x->dev));
-    u32 counts[3] = { 0, 0, 0 };
-    list.reserve(3 * count);
-    for (u32 v = 0; v < 3; ++v)
-      for (size_t i = 0; i < count; ++i) {
-        if (frames[i] >= x->nb) return (int)cudaErrorInvalidValue;
-        if (want[i] & (1 << v)) { list.push_back(frames[i]); ++counts[v]; }
-      }
-    if (list.empty()) return 0;
+    list.assign(frames, frames + count);
+    for (const u32 f : list) if (f >= x->nb) return (int)cudaErrorInvalidValue;
     CK(cudaEventRecord(x->evIn, stream));
     CK(cudaStreamWaitEvent(cudaStreamPerThread, x->evIn, 0));
     on_parse_stream = true;
@@ -3579,7 +3313,10 @@ extern "C" int gzlv_encode_more(gzlv_ctx * x, const unsigned * frames, const int
     u32 * dlist = a.more + x->batch;
     CK(cudaMemcpyAsync(dlist, list.data(), list.size() * 4, cudaMemcpyHostToDevice, cudaStreamPerThread));
     a.out = (u8 *)d_out_base; a.outStride = out_stride; a.sizes = d_sizes;
-    gzle::encode_more(a, x->z.regular, (u8 *)x->dkey, dlist, counts);
+    const Sizes & z = x->z;
+    const bool lazy = x->p.fam == FAM_LAZY;
+    u8 * const room = z.again_bytes(lazy) == 16 * z.spos ? (u8 *)x->dkey : lazy ? (u8 *)x->dcand : (u8 *)x->dlist;
+    gzle::encode_again(a, z.again, room, dlist, (u32)count);
     CK(cudaEventRecord(x->evOut, cudaStreamPerThread));
     CK(cudaStreamWaitEvent(stream, x->evOut, 0));
     // Finish the pageable upload before releasing its source.

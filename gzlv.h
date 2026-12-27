@@ -26,6 +26,10 @@ typedef struct gzlv_ctx gzlv_ctx;
 // 1 when this build serves `level` on the card: libzstd 1.5.0 or later, and a level this
 // encoder has a parse for (4 to 22).  0 otherwise; the caller keeps its own policy.
 int gzlv_level_supported(int level);
+// To this level the card's parse is the lazy one, about 2 GB/s on an H100, and small; past it
+// (-13 since v0.19.19, -16 before) the optimal one, a quarter of that and slower, with about
+// 1.2 GiB of workspace per 16 MiB frame, unless in tiles.
+#define GZLV_LAZY_LEVEL_MAX 12
 // The largest frame, in bytes, a context at `level` takes (0: the level is not served).
 // No CUDA call: the caller asks before its devices start.
 size_t gzlv_frame_max(int level);
@@ -46,7 +50,7 @@ size_t gzlv_frame_bound(size_t bytes);
 // On the current device.  NULL with *err set (a cudaError_t, or cudaErrorInvalidValue for
 // an unsupported request) on failure.
 gzlv_ctx * gzlv_create(int level, size_t batch, size_t max_chunk, int * err);
-// Optional low-memory parse for levels 16-22. Pass the same tile_bytes to
+// Optional low-memory parse for levels past GZLV_LAZY_LEVEL_MAX. Pass the same tile_bytes to
 // sizing and creation. Zero selects the ordinary batch parse. Otherwise use
 // at least 256 KiB, rounded down to whole 256 KiB price regions. One eighth
 // of max_chunk (16 MiB at 128 MiB) is enough to reuse the sort key storage.
@@ -57,7 +61,7 @@ size_t gzlv_device_bytes_tiled(int level, size_t batch, size_t max_chunk, size_t
 // history, window (v0.19.14, both or neither): for the segments of one frame
 // (gzlv_set_one_frame).  Each frame may copy from the `history` bytes before it (a multiple
 // of 8, at most 128 MiB), at distances to `window` (a power of two, at most 128 MiB: 16 MiB
-// serves levels 4-15 fully), which its header then says.  VRAM grows with (history +
+// serves levels 4-19 fully), which its header then says.  VRAM grows with (history +
 // max_chunk) / max_chunk, but for the match lists; the parse's time by its sorts.
 gzlv_ctx * gzlv_create_tiled(int level, size_t batch, size_t max_chunk, size_t tile_bytes,
                              size_t history, size_t window, int * err);
@@ -81,18 +85,17 @@ int gzlv_parse_after_async(gzlv_ctx * ctx, const void * d_in_base, size_t in_str
 // host's to write (one under 64 KiB, or a parse out of bounds), by gzlv_fetch and
 // gzlv_write_frame, which serve any frame of the batch until the next parse.
 #define GZLV_FRAME_HOST 2
-// This bit with others below it: the frame is whole and in place, and its data regular
-// enough (records, long runs of one sequence) for another encoding to be smaller.
-// gzlv_encode_more tries those the bits name.
+// The frame is whole and in place, and has rows in it (counters, columns, records):
+// gzlv_encode_more should make it smaller.
 #define GZLV_FRAME_MORE 16
 int gzlv_encode_async(gzlv_ctx * ctx, void * d_out_base, size_t out_stride, size_t * d_sizes,
                       int * d_status, cudaStream_t stream);
 
 // After gzlv_encode_async's work completes, and before the next parse: encode `count` frames
-// of the batch again, frames[i] with the encodings of its status want[i], in the same places.
-// A frame it makes smaller is replaced, and its size in d_sizes; the statuses stay.  On the
-// calling thread, with the work ordered on `stream` as gzlv_parse_async's.
-int gzlv_encode_more(gzlv_ctx * ctx, const unsigned * frames, const int * want, size_t count,
+// of the batch again, from their rows (gzlv_rows.h), in the same places.  A frame that makes
+// smaller is replaced, and its size in d_sizes; the statuses stay.  On the calling thread, with
+// the work ordered on `stream` as gzlv_parse_async's.
+int gzlv_encode_more(gzlv_ctx * ctx, const unsigned * frames, size_t count,
                      void * d_out_base, size_t out_stride, size_t * d_sizes, cudaStream_t stream);
 
 // Waits for `stream`, then copies the batch's sequences and its frames to the host.

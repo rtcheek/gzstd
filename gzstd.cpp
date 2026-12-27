@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.18";
+static constexpr const char * GZSTD_VERSION = "0.19.19";
 //
 // Architecture overview:
 //
@@ -2807,7 +2807,7 @@ static constexpr int GZENC_MAX_LEVEL = 3;
 #ifdef GZSTD_GPU
 // What one card parses at a level above 3 (gzlv.cu), GB/s.  MEASURED, one H100,
 // --gpu-only on a cached 768 MiB file, startup taken out: 0.5 at 16, 0.27 at 19; 17,
-// 18 and 20-22 placed between and past them.  At 4-15, ~1.0 on two streams; on the
+// 18 and 20-22 placed between and past them.  At the lazy levels, ~1.0 on two streams; on the
 // six they now take, one card's batches ran at 3.1 GB/s at -6 (16 GiB), its kernels'
 // rate, and 2.0 is the planner's fit: MEASURED, 8-H100 server, --gpu-only, two
 // rotated rounds, wall s, a 16 GiB tar at -6, cards 2 / 3 / 5: 5.89-6.18 / 5.82-6.01
@@ -2817,10 +2817,11 @@ static constexpr int GZENC_MAX_LEVEL = 3;
 // price (gz_lv_engage_price) read it.  Kept in v0.19.11, whose cards also write the
 // frames: at 1 and 4 GiB, -6 to -19, the counts it picks are still the fastest or within
 // noise of it.  And in v0.19.16, whose parser from -16 takes 17-42% longer: at 1 and 4 GiB,
-// -16, -19 and -22, on one to four H100s, the same.
+// -16, -19 and -22, on one to four H100s, the same.  v0.19.19: -13 to -15 have that parser
+// too, at 0.5 (2 GB, one card, less its start: 13 to 15 0.49, 16 0.40, 17 0.39, 18 0.33, 19 0.26).
 static inline double gz_lv_card_gbs(int level)
 {
-  return level <= 15 ? 2.0 : level == 16 ? 0.5 : level == 17 ? 0.4
+  return level <= GZLV_LAZY_LEVEL_MAX ? 2.0 : level <= 15 ? 0.5 : level <= 17 ? 0.4
        : level == 18 ? 0.33 : level == 19 ? 0.27 : 0.22;
 }
 // What one CPU core compresses at a level from 4, MiB/s: MEASURED, zstd -T1, a
@@ -5955,20 +5956,21 @@ static void print_help_long()
 "       gzstd --max FILE            writes FILE.zst\n"
 "       tar c DIR | gzstd --max > DIR.tar.zst\n"
 "     THIS IS NOT zstd's --max (v0.19.15).  The GPUs search for matches\n"
-"     up to 128 MiB back. The CPUs start from two sets of prices and\n"
-"     make twelve passes, keeping up to 32 ways to reach each byte; where\n"
-"     rows repeat, they start a third time, from the rows (v0.19.18).\n"
+"     up to 128 MiB back. The CPUs start from four sets of prices and\n"
+"     make up to 32 passes, keeping up to 32 ways to reach each byte;\n"
+"     where rows repeat, they start once more, from the rows, and may\n"
+"     make the wider passes again.\n"
 "     The output is one frame (or, with --tar, 128 MiB frames)\n"
 "     that any zstd decodes with no option, in 128 MiB of memory.\n"
 "     MEASURED against `zstd --max` (1.6.0), 8 MiB of each: a tar of\n"
 "     system files 5% smaller, programs 3.6%, text 2.8%, JSON 2%, source\n"
 "     code the same; numeric columns and records, 4 MiB of each, from\n"
 "     4.5% smaller to 0.3% larger; lists of random words 0.9% larger;\n"
-"     line numbers, counters and rows with one in them 1.3 to 290 times\n"
-"     smaller, but a CSV whose rows change width 13% larger.\n"
+"     line numbers, counters and rows with one or two in them 1.3 to 290\n"
+"     times smaller, a CSV of counters half the size (v0.19.19).\n"
 "     512 MiB of system files, part of them compressed already: 0.6%\n"
-"     smaller, in about a minute on 128 cores and two H100s, where zstd\n"
-"     took 389 s.\n"
+"     smaller, in 134 s on 128 cores and two H100s (v0.19.19), where\n"
+"     zstd took 389 s.\n"
 "     It takes about 1 GiB of memory a thread, half of what is free at\n"
 "     most.  Every GPU option gives the same bytes: a frame is always the\n"
 "     work of both, so --hybrid means nothing more here.\n"
@@ -6008,20 +6010,22 @@ static void print_help_long()
 "Measured on 128 cores, 4 GiB tar, --cpu-only / --gpu-only / --hybrid,\n"
 "s: with 8 H100s (v0.19.12) -6 1.8-2.9 / 3.7-4.0 / 1.9-2.8 (the GPUs'\n"
 "output 4.1% smaller, smaller than the CPUs' -12); -12 3.5-4.0 /\n"
-"3.7-4.0 / 3.8-4.4 (1.5% smaller); with four (v0.19.16) -16 10.1-10.4 /\n"
-"5.5-5.7 / 5.4-5.5 (1.4% smaller); -19 17.9-18.1 / 7.3-7.5 / 7.2-7.6\n"
-"(0.4% smaller); -22 75 / 9.7 / 9.4 (0.5% smaller).\n"
+"3.7-4.0 / 3.8-4.4 (1.5% smaller); with four (v0.19.19) -13 5.4 /\n"
+"4.9-5.5 / 4.3-4.6 (3.6% smaller); -16 9.6 / 5.3-5.4 / 5.7-5.8 (2.9%\n"
+"smaller); -19 17.6 / 6.6-7.7 / 6.1-7.0 (0.6% smaller); (v0.19.16) -22\n"
+"75 / 9.7 / 9.4 (0.5% smaller).\n"
 "--hybrid stayed on the CPUs at -6 and -12, where they are as fast.\n"
 "About 1.5-2 s of each GPU run is CUDA's own start-up, which a larger\n"
 "input repays; --gpu-only starts only the cards the input repays (-v\n"
 "names them).  --ultra (-20 to -22) runs on the GPUs in the level's\n"
 "own window, frames of 32-128 MiB; a card that cannot hold a whole\n"
 "frame's matches parses it in tiles, the same bytes, slower.  Highly\n"
-"regular data (counters, numeric columns, timestamps) mostly comes out\n"
-"smaller on the cards, some of it by 60 to 85%.  Some comes out larger:\n"
-"a CSV of counters by 3-25%, 16-byte structs by 43% at -22, and at -15\n"
-"genes by 35% and lists of random words by 11%.  --cpu-only keeps the\n"
-"CPUs' ratio.\n"
+"regular data (counters, numeric columns, timestamps, CSV, structs)\n"
+"comes out smaller on the cards (v0.19.19): of a CSV with two counters a\n"
+"row they leave a fifth of the CPUs' size to -16 and half from -19.\n"
+"From -13 to -15 genes come out 20 to 23% smaller than the CPUs',\n"
+"programs 7% and random words 3 to 5%.  Up to 3% larger: a log at -16\n"
+"and -17, random words from -19, genes at -4.\n"
 "\n"
 "HYBRID DECIDES FOR ITSELF WHETHER THE GPUS ARE WORTH STARTING.  The\n"
 "CPU workers start at once.  A background thread measures how fast\n"
@@ -6206,7 +6210,7 @@ static void print_help_long()
 "     filesystem that accepts O_DIRECT.  -d, -t and a compress at -3\n"
 "     and below default to one GPU.  From -4 a compress takes the cards\n"
 "     --gpu-only would for the input and level (a --tar compress: two to\n"
-"     -15, every card from -16), since the cards' parse sets its pace:\n"
+"     -12, every card from -13), since the cards' parse sets its pace:\n"
 "     four GTX 1080 Ti took 268 s for 20 GiB at -19 on one card and 70 s\n"
 "     on four (-v names the count; --gpu-devices sets it).  Its GPU\n"
 "     batch starts and grows as the ordinary path's does; --gds-only\n"
@@ -48386,7 +48390,7 @@ struct StatsSink {
 // GZENC_MAX_LEVEL, every level this build's libzstd can write from a parse (4 to
 // 22, libzstd 1.5.0 on).  The "workspace" is then the parse's: a context per
 // stream holding the frames' match lists and sequences, 1.16 GiB per 16 MiB frame
-// at 16-17, 1.28 at 18-22 and 0.2 at 4-15, plus 1.77 / 0.5 GiB of shared scratch
+// at 13-17, 1.28 at 18-22 and 0.2 at 4-12, plus 1.77 / 0.5 GiB of shared scratch
 // (MEASURED, gzlv_device_bytes).
 static std::atomic<int> g_lv_level{0};
 // HISTORY ACROSS THE PIECES OF ONE FRAME (v0.19.14, --sliding-window from -4).  Bytes of the
@@ -48406,12 +48410,12 @@ static std::atomic<uint64_t> g_lv_frames_again{0}, g_lv_frames_smaller{0};
 // together.  MEASURED, one H100, 1 GiB of a tar of system files, parse seconds at
 // batch 1 / 2 / 4 / 8: -19 3.15 / 2.58 / 2.26 / 2.20 at 3.1 / 4.4 / 7.1 / 12.3 GiB of
 // VRAM a stream; -9 (4 KiB segments) 0.47 / 0.39 / 0.37 at batch 2 / 4 / 8.  Eight
-// buys 3% for 5 GiB more a stream at 16-22, and the mapping of that VRAM is what a
+// bought 3% for 5 GiB more a stream at 16-22, and the mapping of that VRAM is what a
 // card's start-up waits on while the others are up: eight cards came up in 6.5 s at
 // 8, where contexts alone take ~1.2.  --gpu-batch is the user's.
 static constexpr size_t GZLV_BATCH_MAX = 4;
 
-// THE GPU PARSE IN TILES (v0.19.4, gzlv_create_tiled).  From -16 a frame's
+// THE GPU PARSE IN TILES (v0.19.4, gzlv_create_tiled).  From -13 a frame's
 // candidate lists cost ~110 bytes a position: a 128 MiB --ultra -22 frame takes 14.8
 // GiB at batch 1 (2 more for each frame past it), which an 11 GiB card cannot hold.
 // A tiled parse sorts the whole frame once and builds the lists a tile at a time:
@@ -48434,12 +48438,12 @@ static size_t gz_lv_next_tile(size_t gpu_chunk, size_t tile)
   return 0;
 }
 
-// Where batch 1 does not fit: the next smaller tile (from -16), then half the history of a
+// Where batch 1 does not fit: the next smaller tile (from -13), then half the history of a
 // piece of one frame, to none.  A tile costs time and history costs size, and the history
 // was there to make the frame small.  False: nothing smaller.
 static bool gz_lv_smaller(int level, size_t gpu_chunk, size_t & tile, size_t & history)
 {
-  if (level >= 16)
+  if (level > GZLV_LAZY_LEVEL_MAX)
     if (const size_t next = gz_lv_next_tile(gpu_chunk, tile)) { tile = next; return true; }
   if (!history) return false;
   history = history / 2 / ONE_MIB * ONE_MIB;
@@ -50516,7 +50520,7 @@ static bool gz_debug_lv_host()
 // What is left of a gzlv batch once the card has parsed and written it (a posted job on
 // the writer pool, from the batch's launch on: gzlv_finish_post): the sizes and statuses
 // come back.  A frame of regular data (GZLV_FRAME_MORE) goes back to the card, which
-// encodes it in other ways too and keeps the smallest (gzlv_encode_more).  One the card
+// writes it again from its rows and keeps the smaller (gzlv_encode_more).  One the card
 // left to the host (GZLV_FRAME_HOST: under 64 KiB, or a parse out of bounds) is written
 // there by libzstd and sent up to its place in d_out_base.  So the drain finds every frame on the card, whoever wrote it, as
 // gzenc's.  If the CPU fallback also fails to write a frame, its nonzero status fails the
@@ -50530,19 +50534,17 @@ static void gzlv_finish_batch(StreamCtx & C, const Options & opt, GzlvWriters & 
   checkCuda(cudaStreamSynchronize(C.stream), "cudaStreamSynchronize(gzlv frames)");
   struct FarDone { StreamCtx & C; ~FarDone() { C.lv_far.clear(); } } far_done{C};   // written, or never to be
   std::vector<size_t> host;
-  std::vector<unsigned> again;     // regular data: the card tries other encodings of it
-  std::vector<int> want;
+  std::vector<unsigned> again;     // rows: the card writes the frame once more, from those
   for (size_t i = 0; i < C.filled; ++i) {
     if (C.h_stats[i] == GZLV_FRAME_HOST) host.push_back(i);
     if (C.h_stats[i] & GZLV_FRAME_MORE) {
       again.push_back((unsigned)i);
-      want.push_back(C.h_stats[i]);
       C.h_stats[i] = 0;
     }
   }
   if (!again.empty()) {
     const std::vector<size_t> first(C.h_comp_sizes.begin(), C.h_comp_sizes.begin() + C.filled);
-    checkCuda(static_cast<cudaError_t>(gzlv_encode_more(C.lv, again.data(), want.data(), again.size(),
+    checkCuda(static_cast<cudaError_t>(gzlv_encode_more(C.lv, again.data(), again.size(),
                   C.d_out_base, C.max_out_chunk, C.d_comp_sizes, C.stream)),
               "gzlv_encode_more (regular data)");
     checkCuda(cudaMemcpyAsync(C.h_comp_sizes.data(), C.d_comp_sizes, sizeof(size_t) * C.filled, cudaMemcpyDeviceToHost, C.stream),
@@ -51227,9 +51229,9 @@ static void gpu_worker(
     // WIDE_EXTRA_STREAM_MIN_BATCH frames: input, output and the encoder's workspace,
     // and --verify's slab.  The guard in the loop below stays as the backstop
     // for what this does not model (the peer-to-peer pack).
-    // Levels 4-15 use extra streams for concurrent host writes of small batches.
+    // Levels 4-12 use extra streams for concurrent host writes of small batches.
     const bool require_wide_batch = opt.gpu_streams_wide && !opt.gpu_streams_user_set
-                                 && !opt.gpu_batch_user_set && !(lv_level > 0 && lv_level < 16);
+                                 && !opt.gpu_batch_user_set && !(lv_level > 0 && lv_level <= GZLV_LAZY_LEVEL_MAX);
     if (require_wide_batch && stream_count > DEFAULT_GPU_STREAMS) {
       size_t free_b = 0, total_b = 0;
       bool fits = false;
@@ -51354,7 +51356,7 @@ static void gpu_worker(
         bool vram_rejected = false;
         bool verify_refused = false;
         std::string refused;            // ...and what it said when it did not
-        // The whole frame first; from -16, where batch 1 of it does not fit, the
+        // The whole frame first; from -13, where batch 1 of it does not fit, the
         // largest tile whose batch 1 does (gz_lv_next_tile), else the smallest.
         // A piece of one frame: with all its history, else the smallest tile with half
         // of it, and so on (gz_lv_smaller).
@@ -51617,7 +51619,7 @@ static void gpu_worker(
       }
       // A staged compress's streams past the second are kept only while each
       // fits a useful batch (see DEFAULT_GPU_WIDE_STREAMS).
-      // (Not at 4-15: a GPU parse's batch is 4 frames at most, GZLV_BATCH_MAX, and
+      // (Not at 4-12: a GPU parse's batch is 4 frames at most, GZLV_BATCH_MAX, and
       // its extra streams are what keep the host's frame writes in flight.)
       if (s >= 2 && require_wide_batch && C.per_stream_batch < WIDE_EXTRA_STREAM_MIN_BATCH) {
         free_stream_buffers_only(C, opt);
@@ -71784,8 +71786,8 @@ static void apply_backend_defaults(Options & opt)
     // default (a small CPU budget) is out above (!opt.direct_stage).
     const bool hybrid_file_compress = (known || tar_hybrid_compress) && !opt.gpu_only
         && !opt.list_mode && opt.mode == Mode::COMPRESS;
-    // For levels 4-22 (gzlv.cu), one H100 parses ~2 GB/s at 4-15 and
-    // 0.22-0.5 GB/s at 16-22. At -3 the reader, copies and writer set the
+    // For levels 4-22 (gzlv.cu), one H100 parses ~2 GB/s at 4-12 and
+    // 0.22-0.5 GB/s at 13-22. At -3 the reader, copies and writer set the
     // rate behind the usual two-card ceiling. For a known-size high-level
     // compress, including hybrid, count from the level's parse rate instead.
     // MEASURED, 8-H100 server, cached 4 GiB tar, -19 --gpu-only: one card 11.3 s.
@@ -71802,7 +71804,7 @@ static void apply_backend_defaults(Options & opt)
     //   -16     --   6.01  5.64  5.81-6.02 --  --   7.24      (3; it was 8)
     //   -19     --   7.35   --   6.27-6.69 6.63 6.80 7.76     (4; it was 8)
     //   -22     --    --    --   7.01    --   7.48  8.09      (5; it was 8)
-    // A card's rate is gz_lv_card_gbs (4-15 refit on six streams there).
+    // A card's rate is gz_lv_card_gbs (the lazy levels use the six-stream fit).
     const bool lv_compress = opt.mode == Mode::COMPRESS && opt.level > GZENC_MAX_LEVEL
                              && gzlv_level_supported(opt.level);
     const double lv_card_gbs = lv_compress ? gz_lv_card_gbs(opt.level) : 0.0;
@@ -71918,8 +71920,8 @@ static void apply_backend_defaults(Options & opt)
                                     std::max<uint64_t>(1, total / PER_DEVICE + (total % PER_DEVICE != 0)));
       bool cold = false;
 #ifndef _WIN32
-      // (Not at 16-22: two cards parse ~1 GB/s there, under any drive's rate.)
-      if (n > 2 && !(lv_compress && opt.level >= 16)) {
+      // (Not from -13: two cards parse ~1 GB/s there, under any drive's rate.)
+      if (n > 2 && !(lv_compress && opt.level > GZLV_LAZY_LEVEL_MAX)) {
         // A staged read is O_DIRECT, from the drive whatever the page cache holds.
         if (opt.cold_read || opt.direct_stage) {
           cold = true;
@@ -71993,13 +71995,13 @@ static void apply_backend_defaults(Options & opt)
   }
   // A --direct-stage --tar COMPRESS FROM -4 IS COUNTED BY ITS LEVEL (v0.19.8).  A tree
   // has no size before its walk, so the planner above cannot count it (--gpu-only
-  // --tar starts every card).  Two from -4 to -15, where two parse ~4 GB/s, past
-  // most drives -- the planner's cold count; every card from -16, where one parses
+  // --tar starts every card).  Two from -4 to -12, where two parse ~4 GB/s, past
+  // most drives -- the planner's cold count; every card from -13 (v0.19.19), where one parses
   // 0.2-0.5 GB/s.  (Through -3 it keeps one card: gz_dstage_one_card.)  MEASURED,
   // four GTX 1080 Ti, 20 GiB of .tar.gz data at -19 --tar: one card 268 s, four
   // 69.6.  The default's staging counts the same.
   if (opt.direct_stage && opt.tar_mode && opt.mode == Mode::COMPRESS && !opt.list_mode
-      && opt.gpu_devices == 0 && opt.level < 16 && !gz_dstage_one_card(opt)
+      && opt.gpu_devices == 0 && opt.level <= GZLV_LAZY_LEVEL_MAX && !gz_dstage_one_card(opt)
       && !opt.gds_only && !opt.calibrate && !opt.gpu_order_ranked
       && !::getenv("CUDA_VISIBLE_DEVICES")) {
     const int devices = gz_precuda_gpu_count();
@@ -72008,13 +72010,14 @@ static void apply_backend_defaults(Options & opt)
       opt.gpu_devices_auto = true;
       vlog(V_VERBOSE, opt, "[GPU] devices: 2 of " + std::to_string(devices)
            + " for a --direct-stage --tar compress at level " + std::to_string(opt.level)
-           + " (two cards parse past most drives there; every card from -16; "
+           + " (two cards parse past most drives there; every card from -13; "
              "--gpu-devices sets the count)\n");
     }
   }
   // A ONE-GPU COMPRESS OF 4 GiB OR MORE takes up to six streams (v0.18.36; see
   // DEFAULT_GPU_WIDE_STREAMS) -- staged (the default's or --direct-stage's) and
-  // --gpu-only -- decided here, where the device count is final: the user's
+  // --gpu-only -- through the lazy levels. The optimal parse uses two by default.
+  // The device count here is final: the user's
   // --gpu-devices, --adapt's choice above or staging's one, else the cards the
   // driver lists (a caller's mask can only make it fewer, so it errs to two).
   // The extra streams cost ~80 ms to set up: MEASURED, 1 GiB staged 0.74 s
@@ -72050,6 +72053,7 @@ static void apply_backend_defaults(Options & opt)
       && final_device_count() > GZ_DEC_PIPELINE_MAX_CARDS)
     opt.gpu_streams = 1;
   if (opt.mode == Mode::COMPRESS && opt.gpu_only && !opt.gds_only && !opt.tar_mode
+      && !(opt.level > GZLV_LAZY_LEVEL_MAX && gzlv_level_supported(opt.level))
       && !opt.gpu_streams_user_set && !opt.gpu_streams_wide) {
     int ndev = final_device_count();
     uint64_t total = 0;
@@ -72074,19 +72078,20 @@ static void apply_backend_defaults(Options & opt)
       }
     }
   }
-  // LEVELS 4-15 ON THE GPUS TAKE SIX STREAMS (v0.19.4), at ~1.2 GiB of VRAM a stream.
+  // LEVELS 4-12 ON THE GPUS TAKE SIX STREAMS (v0.19.4; to -15 until v0.19.19), at ~1.2 GiB
+  // of VRAM a stream.
   // They were for the frames the host wrote, ~40 ms each; since v0.19.12 the cards write
   // every one, and six are kept for being no slower: MEASURED, 8-H100 server, --gpu-only,
   // one card, 6.4 GB, wall s, 2 / 3 / 6 streams: regular data at -6 5.4 / 5.3-5.8 /
   // 3.8-5.2, at -13 5.4 / 4.9-5.6 / 4.5-5.3; ordinary data the same within noise.
-  // (At 16-22 the parse is the cards' limit and two streams are as fast as four or
+  // (From -13 the parse is the cards' limit and two streams are as fast as four or
   // faster: -16 on three cards 5.74 / 6.06, -19 on four 6.13 / 7.01.)
   // Set here, with the count every consumer sizes from (the watchdog's per-stream
   // slots, the throttle): a worker that took more than this wrote past the
   // watchdog's.  The one-GPU wide streams keep them all (gpu_worker's cut is for
   // batches the encoder would fill).  --gpu-streams is the user's.
   if (opt.mode == Mode::COMPRESS && !opt.cpu_only && !opt.gpu_streams_user_set
-      && opt.level > GZENC_MAX_LEVEL && opt.level < 16 && gzlv_level_supported(opt.level)
+      && opt.level > GZENC_MAX_LEVEL && opt.level <= GZLV_LAZY_LEVEL_MAX && gzlv_level_supported(opt.level)
       && opt.gpu_streams < DEFAULT_GPU_WIDE_STREAMS)
     opt.gpu_streams = DEFAULT_GPU_WIDE_STREAMS;
   // An explicit count can still name the FULL fleet.  In that case there is
