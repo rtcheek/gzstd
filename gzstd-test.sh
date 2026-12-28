@@ -689,8 +689,11 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=663
-$EXTENSIVE && EXPECTED_TESTS=1072
+EXPECTED_TESTS=667
+$EXTENSIVE && EXPECTED_TESTS=1077
+# v0.19.20: +4 GPU cells in both modes (GPU fast levels: shuffle, wrap and the size against
+# zstd's; the registered slots) and +1 -e GPU cell (the number of cards by level): 663 -> 667,
+# -e 1072 -> 1077, no-GPU deltas +4 and +5.  CONFIRMED on the 8-GPU server, -e.
 # v0.19.17: +1 source guard and +1 GPU cell in both modes: glibc 2.29 to 2.31, and one frame
 # with a read held back.  DERIVED.
 # v0.19.16: +1 GPU cell in both modes: the optimal levels against the CPUs'.  DERIVED.
@@ -1216,8 +1219,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=218   # + one v0.19.17 (a slow read, one frame); + one v0.19.16 (the optimal levels); + three v0.19.15 (--max, --long on the GPUs, a fault on a quiet pipe); + one v0.19.14 (one frame's history); + one v0.19.12 (the short last block); + two v0.19.11 (the hard blocks, the -4 price); - 32 moved to -e in v0.19.10; + two v0.19.10 (one frame, staged); + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=342   # MEASURED v0.19.17 (728 ran); + one v0.19.17; + one v0.19.16; + four v0.19.15; + one v0.19.12; + two v0.19.11; + two v0.19.10; + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=222   # + four v0.19.20 (shuffle, wrap, the size, the registered slots); + one v0.19.17 (a slow read, one frame); + one v0.19.16 (the optimal levels); + three v0.19.15 (--max, --long on the GPUs, a fault on a quiet pipe); + one v0.19.14 (one frame's history); + one v0.19.12 (the short last block); + two v0.19.11 (the hard blocks, the -4 price); - 32 moved to -e in v0.19.10; + two v0.19.10 (one frame, staged); + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=347   # + five v0.19.20; MEASURED v0.19.17 (728 ran); + one v0.19.17; + one v0.19.16; + four v0.19.15; + one v0.19.12; + two v0.19.11; + two v0.19.10; + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -8681,15 +8684,22 @@ for e in d.get("entries",{}).values():
         && (( bh_lead >= (bh_pool_n < 225 ? bh_pool_n : 225) && bh_lead <= bh_pool_n )) \
         && (( bh_pool_n <= 417 || bh_lead < bh_pool_n )); } \
       || bh_why+=" pool-behind:[$(bh_err) $(bh_pool_said)]"
-    # --gpu-only keeps the whole pool: its cards are the only consumer, and held to
-    # a hybrid's lead two cards ran 11.68 -> 16.55 s (97 GiB, 16 MiB frames).
-    timeout --foreground -k 10 120 \
-      "$GZSTD" --gpu-only --chunk-size 1 --no-mmap -vv -k -f "$TMPDIR/bh.b64" -o "$TMPDIR/bhc.zst" \
-      2>"$TMPDIR/bh.err" || bh_why+=" pool-gpu-only:rc=$?"
-    "$GZSTD" --cpu-only -d -q -c "$TMPDIR/bhc.zst" 2>/dev/null | cmp -s - "$TMPDIR/bh.b64" \
-      || bh_why+=" pool-gpu-only:bytes"
-    grep -qaE 'GPU window opens: ([0-9]+) of \1 buffers' "$TMPDIR/bh.err" \
-      || bh_why+=" pool-gpu-only:[$(bh_pool_said)]"
+    # --gpu-only is not held to a hybrid's lead: its cards are the only consumer, and two
+    # ran 11.68 -> 16.55 s so (97 GiB, 16 MiB frames). Its readers have the whole pool,
+    # or since v0.19.20 the block registered with the card when that was ready: all of
+    # what was offered, no less. The second arm makes no block (GZSTD_DEBUG_COMP_WARM).
+    # MUTATION-TESTED: a hybrid's lead under --gpu-only fails both.
+    for bh_warm in "" 0,0; do
+      env ${bh_warm:+GZSTD_DEBUG_COMP_WARM=$bh_warm} timeout --foreground -k 10 120 \
+        "$GZSTD" --gpu-only --chunk-size 1 --no-mmap -vv -k -f "$TMPDIR/bh.b64" -o "$TMPDIR/bhc.zst" \
+        2>"$TMPDIR/bh.err" || bh_why+=" pool-gpu-only${bh_warm:+-no-block}:rc=$?"
+      "$GZSTD" --cpu-only -d -q -c "$TMPDIR/bhc.zst" 2>/dev/null | cmp -s - "$TMPDIR/bh.b64" \
+        || bh_why+=" pool-gpu-only${bh_warm:+-no-block}:bytes"
+      read -r bh_lead bh_pool_n <<< "$(grep -aoE 'GPU window opens: [0-9]+ of [0-9]+ buffers' "$TMPDIR/bh.err" | tail -1 | grep -oE '[0-9]+' | tr '\n' ' ')"
+      bh_offer=$(grep -aoE "the readers' block registered.*ready, [0-9]+ offered" "$TMPDIR/bh.err" | tail -1 | grep -oE '[0-9]+ offered$' | grep -oE '[0-9]+')
+      [[ -n "$bh_lead" ]] && { (( bh_lead == bh_pool_n )) || [[ -z "$bh_warm" && "$bh_lead" == "$bh_offer" ]]; } \
+        || bh_why+=" pool-gpu-only${bh_warm:+-no-block}:[$(bh_pool_said) offered ${bh_offer:-none}]"
+    done
     rm -f "$TMPDIR/bhc.zst" "$TMPDIR/bh.rss"
     # A FULL QUEUE IS FRAMES WAITING (v0.18.49): the waiting test read a check that saw
     # the queue at its cap as no reading, so a window spent at the cap "kept up".  The
@@ -8728,10 +8738,10 @@ for e in d.get("entries",{}).values():
   # (GZSTD_DEBUG_GPU_SAMPLER_SIGNAL=waiting: ~9.75 s left at its first window, a pool
   # behind its reader, a virtual clock) makes each decision independent of the host,
   # and the suite's global guard override is UNSET: it wins over any price.  A
-  # planted record: 20 s declines; 5 s engages; 2.5 s applies to /dev/null and lifts
-  # to 4.0 for a regular-file output (a lower price measured to /dev/null may not
-  # make another sink engage more); another -T, --no-profile, another driver and the
-  # guard override keep the legacy price.  And the fit's arithmetic, by its hook.
+  # planted record: 20 s declines; 5 s engages; 1.2 s applies to /dev/null and lifts
+  # to the level's own price for a regular-file output (a lower price measured to
+  # /dev/null may not make another sink engage more); another -T, --no-profile and
+  # another driver keep the level's own price (the legacy 4.0 s until v0.19.20).  And the fit's arithmetic, by its hook.
   if $EXTENSIVE; then   # the calibrated compress price: moved to -e in v0.19.10
   hp_t="a hybrid compress takes this machine's calibrated GPU price, and only for its own key"
   if command -v python3 >/dev/null 2>&1; then
@@ -8759,30 +8769,35 @@ for e in d.get("entries",{}).values():
         -k -f "$@" "$TMPDIR/large.bin" -o "$out" 2>"$HP/err" || hp_why+=" $name:rc=$?"
     }
     hp_line() { tr '\r' '\n' < "$HP/err" | grep -aE 'bringup (guard|sample)' | tr '\n' ' '; }
-    hp_plant() {   # hp_plant PRICE [DRIVER]: the record under $hp_key, in this machine's entry
-      python3 - "$HP/x/gzstd/profile.json" "$hp_key" "$1" "${2:-}" <<'PYEOF'
+    hp_plant() {   # hp_plant PRICE [DRIVER [EPOCH]]: the record under $hp_key, in this machine's entry
+      python3 - "$HP/x/gzstd/profile.json" "$hp_key" "$1" "${2:-}" "${3:-2}" <<'PYEOF'
 import json, sys
 p, key, price, drv = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
 j = json.load(open(p))
 for e in j['entries'].values():
     e.setdefault('compress', {})['hybrid_price'] = {key: {
         'price_s': price, 'r_early_s': 6, 'saved_early_s': 0.5, 'r_late_s': 3, 'saved_late_s': -0.4,
-        'bringup_s': 1, 'rule': 'planted', 'epoch': 1}}
+        'bringup_s': 1, 'rule': 'planted', 'epoch': int(sys.argv[5])}}
     if drv: e['driver'] = drv
 json.dump(j, open(p, 'w'))
 PYEOF
     }
-    # No record: the legacy price, and the key a record would need.
-    hp_run legacy /dev/null -- -T 1
+    # No record: the level's own price, and the key a record would need.
+    hp_own="guard [0-9.]* s, this level's start-up price"
+    hp_run own /dev/null -- -T 1
     hp_key=$(tr '\r' '\n' < "$HP/err" | grep -aoE 'no calibrated price for [^:]+' | head -1 | sed 's/.* for //')
     [[ "$hp_key" == mmap_w1_a* || "$hp_key" == pread_w1_a* ]] || hp_why+=" key=[$hp_key]:[$(hp_line)]"
-    grep -qa 'bringup sample:.*(guard 4.0 s) -> engage' "$HP/err" || hp_why+=" legacy:[$(hp_line)]"
+    grep -qa "bringup sample:.*($hp_own) -> engage" "$HP/err" || hp_why+=" own:[$(hp_line)]"
     if [[ -n "$hp_key" && -s "$HP/x/gzstd/profile.json" ]]; then
       hp_plant 20
       hp_run p20 /dev/null -- -T 1
       { grep -qa "bringup guard: 20.00 s; $hp_key" "$HP/err" \
           && grep -qa "bringup sample:.*(guard 20.0 s, this machine's calibrated price) -> skip" "$HP/err"; } \
         || hp_why+=" p20:[$(hp_line)]"
+      hp_plant 20 "" 1   # measured by a gzstd before v0.19.20: no record at all (HPRICE_EPOCH)
+      hp_run stale /dev/null -- -T 1
+      { grep -Fqa "no calibrated price for $hp_key: none measured" "$HP/err" \
+          && grep -qa "bringup sample:.*($hp_own) -> engage" "$HP/err"; } || hp_why+=" stale:[$(hp_line)]"
       hp_plant 5
       hp_run p5 /dev/null -- -T 1
       grep -qa "bringup sample:.*(guard 5.0 s, this machine's calibrated price) -> engage" "$HP/err" \
@@ -8790,25 +8805,25 @@ PYEOF
       # Another allowance's key (-T 2) has no record.
       hp_run p5-T2 /dev/null -- -T 2
       { grep -qa 'no calibrated price for [a-z]*_w2_a[^:]*: none measured' "$HP/err" \
-          && grep -qa 'bringup sample:.*(guard 4.0 s) -> engage' "$HP/err"; } || hp_why+=" p5-T2:[$(hp_line)]"
+          && grep -qa "bringup sample:.*($hp_own) -> engage" "$HP/err"; } || hp_why+=" p5-T2:[$(hp_line)]"
       hp_run p5-noprof /dev/null -- -T 1 --no-profile
-      grep -qa 'bringup guard: 4.0 s (the legacy price); --no-profile' "$HP/err" || hp_why+=" noprof:[$(hp_line)]"
+      grep -qa "bringup guard: [0-9.]* s; --no-profile.*; -3's own" "$HP/err" || hp_why+=" noprof:[$(hp_line)]"
       # The test hook wins over a record: no lookup at all.
       hp_run p5-hook /dev/null GZSTD_DEBUG_GPU_GUARD_SEC=0.05 -- -T 1
       ! grep -qaE "bringup guard:|calibrated price" "$HP/err" || hp_why+=" hook:[$(hp_line)]"
-      hp_plant 2.5
-      hp_run p2.5-null /dev/null -- -T 1
-      grep -qa "bringup sample:.*(guard 2.5 s, this machine's calibrated price) -> engage" "$HP/err" \
-        || hp_why+=" p2.5-null:[$(hp_line)]"
-      hp_run p2.5-file "$HP/o.zst" -- -T 1
-      { grep -qa 'bringup guard: 4.00 s; .*this run writes elsewhere, so the legacy 4.0 s' "$HP/err" \
-          && grep -qa "bringup sample:.*(guard 4.0 s, this machine's calibrated price) -> engage" "$HP/err"; } \
-        || hp_why+=" p2.5-file:[$(hp_line)]"
-      "$GZSTD" --cpu-only -d -q -c "$HP/o.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || hp_why+=" p2.5-file:bytes"
+      hp_plant 1.2
+      hp_run p1.2-null /dev/null -- -T 1
+      grep -qa "bringup sample:.*(guard 1.2 s, this machine's calibrated price) -> engage" "$HP/err" \
+        || hp_why+=" p1.2-null:[$(hp_line)]"
+      hp_run p1.2-file "$HP/o.zst" -- -T 1
+      { grep -qa "this run writes elsewhere, so the level's own [0-9.]* s" "$HP/err" \
+          && grep -qa "bringup sample:.*($hp_own) -> engage" "$HP/err"; } \
+        || hp_why+=" p1.2-file:[$(hp_line)]"
+      "$GZSTD" --cpu-only -d -q -c "$HP/o.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || hp_why+=" p1.2-file:bytes"
       hp_plant 20 not-this-driver
       hp_run p20-driver /dev/null -- -T 1
-      { grep -qa 'bringup guard: 4.0 s (the legacy price); no calibrated price for .*: the GPU driver has changed' \
-          "$HP/err" && grep -qa 'bringup sample:.*(guard 4.0 s) -> engage' "$HP/err"; } \
+      { grep -qa "bringup guard: [0-9.]* s; no calibrated price for .*: the GPU driver has changed.*; -3's own" \
+          "$HP/err" && grep -qa "bringup sample:.*($hp_own) -> engage" "$HP/err"; } \
         || hp_why+=" driver:[$(hp_line)]"
     else
       hp_why+=" [no key or no profile to plant in]"
@@ -8860,7 +8875,7 @@ for a in sys.argv[2:]:
         drv = v
     else:
         recs[k] = {'price_s': float(v), 'r_early_s': 6, 'saved_early_s': 0.5, 'r_late_s': 3,
-                   'saved_late_s': -0.4, 'bringup_s': 1, 'rule': 'planted', 'epoch': 1}
+                   'saved_late_s': -0.4, 'bringup_s': 1, 'rule': 'planted', 'epoch': 2}
 j = json.load(open(p))
 for e in j['entries'].values():
     e.setdefault('decompress', {})['hybrid_price'] = recs
@@ -9453,7 +9468,7 @@ PYEOF_GM
       env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$gm_x" timeout --foreground -k 10 120 "$GZSTD" \
         --gpu-only -v "$@" 2>"$TMPDIR/gm.err" || gm_why+=" $name:rc=$?"
     }
-    gm_plant 0 1
+    gm_plant 0 2
     gm_run model -k -f "$TMPDIR/large.bin" -o "$TMPDIR/gm.zst"
     "$GZSTD" -d -q -c "$TMPDIR/gm.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || gm_why+=" model:bytes"
     { grep -qaE "\[GPU\] devices: 2 of $gm_n for .*measured compress model" "$TMPDIR/gm.err" \
@@ -9463,15 +9478,15 @@ PYEOF_GM
     grep -qaE "\[GPU\] devices: 2 of $gm_n for .*measured decompress model" "$TMPDIR/gm.err" \
       || gm_why+=" model-d:[$(gm_err)]"
     gm_run no-profile --no-profile -k -f "$TMPDIR/large.bin" -o "$TMPDIR/gm.zst"
-    { grep -qaE "\[GPU\] devices: 1 of $gm_n for .*one per 8 GiB" "$TMPDIR/gm.err" \
+    { grep -qaE "\[GPU\] devices: 1 of $gm_n for .*one per (8|32) GiB" "$TMPDIR/gm.err" \
         && grep -qa '1 device worker online' "$TMPDIR/gm.err"; } || gm_why+=" no-profile:[$(gm_err)]"
-    gm_plant 1 1
+    gm_plant 1 2
     gm_run partial -k -f "$TMPDIR/large.bin" -o "$TMPDIR/gm.zst"
-    { grep -qaE "\[GPU\] devices: 1 of $gm_n for .*one per 8 GiB" "$TMPDIR/gm.err" \
+    { grep -qaE "\[GPU\] devices: 1 of $gm_n for .*one per (8|32) GiB" "$TMPDIR/gm.err" \
         && grep -qa '1 device worker online' "$TMPDIR/gm.err"; } || gm_why+=" partial:[$(gm_err)]"
-    gm_plant 0 0
+    gm_plant 0 1
     gm_run stale -k -f "$TMPDIR/large.bin" -o "$TMPDIR/gm.zst"
-    { grep -qaE "\[GPU\] devices: 1 of $gm_n for .*one per 8 GiB" "$TMPDIR/gm.err" \
+    { grep -qaE "\[GPU\] devices: 1 of $gm_n for .*one per (8|32) GiB" "$TMPDIR/gm.err" \
         && grep -qa '1 device worker online' "$TMPDIR/gm.err"; } || gm_why+=" stale:[$(gm_err)]"
     # --adapt with nothing measured takes the same rule, both ways (v0.18.43; it
     # started every card): its count is unsettled, so the rule must RUN.
@@ -9479,13 +9494,13 @@ PYEOF_GM
     env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$gm_ax" timeout --foreground -k 10 120 "$GZSTD" \
       --adapt --gpu-only -v -k -f "$TMPDIR/large.bin" -o "$TMPDIR/gm.zst" 2>"$TMPDIR/gm.err" \
       || gm_why+=" adapt:rc=$?"
-    { grep -qaE "\[GPU\] devices: 1 of $gm_n for .*one per 8 GiB" "$TMPDIR/gm.err" \
+    { grep -qaE "\[GPU\] devices: 1 of $gm_n for .*one per (8|32) GiB" "$TMPDIR/gm.err" \
         && grep -qa '1 device worker online' "$TMPDIR/gm.err"; } || gm_why+=" adapt:[$(gm_err)]"
     env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$gm_ax" timeout --foreground -k 10 120 "$GZSTD" \
       --adapt --gpu-only -v -d -c "$TMPDIR/gm.zst" 2>"$TMPDIR/gm.err" > "$TMPDIR/gm.out" \
       || gm_why+=" adapt-d:rc=$?"
     cmp -s "$TMPDIR/gm.out" "$TMPDIR/large.bin" || gm_why+=" adapt-d:bytes"
-    grep -qaE "\[GPU\] devices: 1 of $gm_n for .*one per 8 GiB" "$TMPDIR/gm.err" \
+    grep -qaE "\[GPU\] devices: 1 of $gm_n for .*one per (8|32) GiB" "$TMPDIR/gm.err" \
       || gm_why+=" adapt-d:[$(gm_err)]"
     rm -rf "$gm_ax"
     # A learned ONE-USABLE-CARD count must not truncate an old,new caller mask
@@ -9500,7 +9515,7 @@ for e in j['entries'].values():
     D = e.setdefault('decompress', {})
     for k in list(D):
         if k.startswith('gpu_devices_'): del D[k]
-    D.update(gpu_devices_1_overhead_s=0.1, gpu_devices_1_gibs=1.0, gpu_devices_1_epoch=1)
+    D.update(gpu_devices_1_overhead_s=0.1, gpu_devices_1_gibs=1.0, gpu_devices_1_epoch=2)
 json.dump(j, open(path, 'w'))
 PYEOF_GM_MASK
     env XDG_CACHE_HOME="$gm_x" CUDA_VISIBLE_DEVICES="${mg_cards[0]},${mg_cards[1]}" \
@@ -9562,7 +9577,7 @@ PYEOF_GM_MASK
     }
     gp_run coldflag --cold; gp_cold coldflag
     GZSTD_DEBUG_MINCORE_FAIL=1 gp_run cached ""
-    { grep -qaE "\[GPU\] devices: 2 of $gp_n for .*one per 8 GiB, two at most: each costs" "$TMPDIR/gpd.err" \
+    { grep -qaE "\[GPU\] devices: 2 of $gp_n for .*one per [0-9]+ MiB, two at most: each costs" "$TMPDIR/gpd.err" \
         && gp_vis && grep -qa '2 device workers online' "$TMPDIR/gpd.err" \
         && ! grep -qa 'from a cold input' "$TMPDIR/gpd.err"; } || gp_why+=" cached:[$(gp_err)]"
     gp_evicted=""
@@ -9608,7 +9623,7 @@ PYEOF_GM_MASK
     px_log=$(tr '\r' '\n' < "$px/err" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
     if [[ $px_rc -ne 0 ]]; then
       fail "$px_t" "rc=$px_rc: $(grep -a 'decode pool\|rror' <<< "$px_log" | tail -3 | tr '\n' ' ')"
-    elif ! grep -qaE '\[GPU\] devices: 2 of [0-9]+ for .*one per 8 GiB, two at most' <<< "$px_log"; then
+    elif ! grep -qaE '\[GPU\] devices: 2 of [0-9]+ for .*one per 1 MiB, two at most' <<< "$px_log"; then
       fail "$px_t" "no pre-CUDA two-card line: $(grep -a 'GPU\] devices\|decode pool' <<< "$px_log" | head -3 | tr '\n' ' ')"
     elif ! grep -qaF '[GPU] CUDA enumerated 2 device(s)' <<< "$px_log"; then
       fail "$px_t" "the mask let more through: $(grep -a 'CUDA enumerated' <<< "$px_log" || echo 'no CUDA count line')"
@@ -9778,15 +9793,16 @@ PYEOF_GM_MASK
     # eight against 4.5 on two and 5.0 for --cpu-only).  The decision and the bytes:
     # this file is compressed before any card comes up, and the arms above prove the
     # mask starts exactly two.  --hybrid, the implicit default, and --gpu-devices wins.
+    # ONE at this size since v0.19.20 (to 24 GiB at -3, 32 below it): the cell after this.
     hf_comp() {   # hf_comp NAME ARGS... : compress large.bin, then a CPU round trip
       local name=$1; shift
-      env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$TMPDIR/hf-xdg" timeout --foreground -k 10 120 \
+      env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$TMPDIR/hf-xdg" GZSTD_DEBUG_LINK_GEN=5 timeout --foreground -k 10 120 \
         "$GZSTD" "$@" -vv -k -f "$TMPDIR/large.bin" -o "$TMPDIR/hfc.zst" 2>"$TMPDIR/hf.err" \
         || hf_why+=" $name:rc=$?"
       "$GZSTD" --cpu-only -d -q -c "$TMPDIR/hfc.zst" 2>/dev/null | cmp -s - "$TMPDIR/large.bin" || hf_why+=" $name:bytes"
     }
     hf_comp_capped() {
-      grep -qaE "\[GPU\] devices: 2 of [0-9]+ for a regular-file hybrid compress" "$TMPDIR/hf.err" \
+      grep -qaE "\[GPU\] devices: 1 of [0-9]+ for a regular-file hybrid compress \(one card carries" "$TMPDIR/hf.err" \
         || hf_why+=" $1:[$(hf_err)]"
     }
     hf_comp compress --hybrid; hf_comp_capped compress
@@ -9838,6 +9854,52 @@ PYEOF_GM_MASK
     skip_host "$hf_t" "a caller's CUDA_VISIBLE_DEVICES, or fewer than 3 GPUs with ${mg_min_mib} MiB free"
   fi
   fi   # $EXTENSIVE (a retired selection; two GPUs for a hybrid run)
+
+  # THE CARD COUNT GOES BY THE LEVEL (v0.19.20): a card takes --fast and -1 at twice
+  # the rate the host feeds them, so a second one pays from 64 GiB there and 32 at -3;
+  # a default run, whose cards take only what the CPU pool leaves, starts one to 24 GiB
+  # at -3 and to 64 below. On PCIe 4 and up only (GZSTD_DEBUG_LINK_GEN stands in for the
+  # driver's list): an older card is about a third as fast, and a second one won there at
+  # every size. A file of holes, residency unknown (a hole is not in
+  # the page cache, and a cold input takes two at most), into /dev/full: the count is
+  # printed before CUDA starts, and the first write ends the run. MUTATION-TESTED: 8 GiB
+  # at every level, or the default's flat two, fails.
+  dl_t="the number of cards goes by the level as well as the size"
+  if ! $EXTENSIVE; then :
+  elif [[ "${GPU_ALL_DEVICES:-}" == *,* && "${GPU_ALL_DEVICES:-}" == "${GPU_HOST_UUIDS:-}" ]] \
+       && (( ${#mg_cards[@]} >= 2 )) && [[ -w /dev/full ]] && truncate -s 65G "$TMPDIR/dl.bin" 2>/dev/null \
+       && (( $(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | sort -u | wc -l) == 1 )); then   # one generation: all usable
+    dl_why=""
+    IFS=, read -r -a dl_host <<< "$GPU_HOST_UUIDS"
+    while IFS='|' read -r dl_size dl_gen dl_a dl_want; do
+      (( ${#dl_host[@]} > 2 )) || [[ $dl_want == "1 of "* ]] || continue   # two of two: no line
+      truncate -s "$dl_size" "$TMPDIR/dl.bin"
+      rc=0
+      env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$TMPDIR/dl-xdg" GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_MINCORE_FAIL=1 \
+        GZSTD_DEBUG_LINK_GEN=$dl_gen timeout --foreground -k 10 60 "$GZSTD" -vv $dl_a -c "$TMPDIR/dl.bin" 2>"$TMPDIR/dl.err" >/dev/full || rc=$?
+      if [[ $rc -eq 2 ]] && grep -qaF "older than this build supports" "$TMPDIR/dl.err"; then dl_why=older; break; fi
+      [[ $rc -eq 3 ]] || dl_why+=" [$dl_size Gen$dl_gen $dl_a: exit $rc]"
+      grep -qaE "\[GPU\] devices: $dl_want" "$TMPDIR/dl.err" \
+        || dl_why+=" [$dl_size Gen$dl_gen $dl_a: $(tr '\r' '\n' < "$TMPDIR/dl.err" | grep -m1 -ao '\[GPU\] devices: .*' | cut -c1-110)]"
+    done <<'DL'
+40G|5|--gpu-only -3|2 of [0-9]+ for .*one per 32 GiB
+40G|5|--gpu-only -2|1 of [0-9]+ for .*one per 64 GiB
+40G|5|--gpu-only -1|1 of [0-9]+ for .*one per 64 GiB
+40G|4|--gpu-only --fast=7|1 of [0-9]+ for .*one per 64 GiB
+40G|3|--gpu-only -1|2 of [0-9]+ for .*one per 8 GiB, two at most
+40G|5|--hybrid -3|2 of [0-9]+ for a regular-file hybrid compress
+40G|5|--hybrid -1|1 of [0-9]+ for a regular-file hybrid compress
+40G|3|--hybrid -1|2 of [0-9]+ for a regular-file hybrid compress
+64G|5|--hybrid -1|1 of [0-9]+ for a regular-file hybrid compress
+65G|5|--hybrid -1|2 of [0-9]+ for a regular-file hybrid compress
+DL
+    if [[ "$dl_why" == older ]]; then skip_host "$dl_t" "no GPU here meets this build's compute floor"
+    elif [[ -z "$dl_why" ]]; then pass "$dl_t"
+    else fail "$dl_t" "$dl_why"; fi
+  else
+    skip_host "$dl_t" "fewer than two GPUs with room, a caller's mask, cards of two generations, or no 65 GiB sparse file here"
+  fi
+  rm -rf "$TMPDIR/dl.bin" "$TMPDIR/dl.err" "$TMPDIR/dl-xdg"
 
   # THE ALL-DEVICE RANKING RUNS AFTER CUDA, AND ONLY AT GPU BRINGUP (v0.17.63),
   # AND ONLY WHEN ASKED FOR (--gpu-order=ranked, v0.17.74: by default CUDA's own
@@ -10567,7 +10629,7 @@ for e in j['entries'].values():
     for c in cand:
         D['gpu_devices_%d_overhead_s' % c] = 0.1
         D['gpu_devices_%d_gibs' % c] = 1000.0 if c == win else 0.001
-        D['gpu_devices_%d_epoch' % c] = 1
+        D['gpu_devices_%d_epoch' % c] = 2
 json.dump(j, open(path, 'w'))
 PYEOF_AU
       }
@@ -15071,11 +15133,16 @@ PYGATES
   else fail "$gf_name" "$(tail -c 600 "$gf_dir/why")"; fi
 fi
 
-# Mutants: drop the previous window, omit the carry, trust a prefix tag
-# without checking the bytes, reset the row offset at every segment, or
-# allow only a single changing column. The sparse size band also kills
-# a dense row walk at --fast=32.
-for gf_shape in gap rows pairs; do
+# gap: v0.19.20's one table in shared memory reaches the 128 KiB before its
+# block, and the window's index further back is -2's alone. shuffle: every
+# 128 KiB the same records in another order, no distance twice, so each match
+# comes from that table; MUTATION-TESTED: no warm-up from the block before, and
+# the negative levels without their odd probe. wrap: 16-bit counters, which repeat after
+# 128 KiB and no sooner, so only the part of the table kept for one prefix in 128 still
+# holds the copy; MUTATION-TESTED: without that part no match at all. Mutants of rows and pairs: trust a tag without checking the bytes, reset the row offset
+# at every segment, or allow only a single changing column. The sparse size
+# band also kills a dense row walk at --fast=32.
+for gf_shape in gap shuffle wrap rows pairs; do
   gf_name="GPU fast levels: $gf_shape, size and stock zstd round trip"
   if ! has_gpu; then skip "$gf_name" "no GPU"; continue; fi
   if ! command -v zstd >/dev/null || ! command -v python3 >/dev/null; then
@@ -15088,12 +15155,24 @@ exe, wd, shape = sys.argv[1:]
 os.chdir(wd)
 src, dst = pathlib.Path('records'), pathlib.Path('records.zst')
 if shape == 'gap':
-    # A copy exactly one window back needs the previous prefix row
-    # (-1/-2) or a carry through empty regions. Exercise one seed per
-    # pair, both seeds in a tile, and a region wider than the tile.
+    # A copy exactly as far back as every position of a block can look:
+    # the window at -2, 128 KiB below it.
     rng = random.Random(51)
     blob = bytes(rng.randrange(256) for i in range(4096))
     flags = ['-1', '-2', '--fast', '--fast=2', '--fast=7', '--fast=32']
+elif shape == 'shuffle':
+    rng = random.Random(7)
+    recs = [rng.getrandbits(512).to_bytes(64, 'little') for i in range(2048)]
+    with src.open('wb') as f:
+        for i in range(64):
+            rng.shuffle(recs)
+            f.write(b''.join(recs))
+    most = {'-1': 87, '-2': 10, '--fast': 90, '--fast=2': 89, '--fast=7': 93}   # % of the input
+    flags = list(most)
+elif shape == 'wrap':
+    src.write_bytes(b''.join(i.to_bytes(2, 'little') for i in range(65536)) * 64)
+    most = {'-1': 6, '-2': 6, '--fast': 6, '--fast=2': 6, '--fast=7': 20}
+    flags = list(most)
 else:
     args = ['1', '8000000'] if shape == 'rows' else ['0', '7', '33856928']
     with src.open('wb') as f:
@@ -15103,7 +15182,7 @@ else:
         flags.append('--fast=32')
 for flag in flags:
     if shape == 'gap':
-        window = 1 << (20 if flag == '-2' else 19)
+        window = 1 << (20 if flag == '-2' else 17)
         src.write_bytes(blob + bytes(window - len(blob)) + blob)
     size = src.stat().st_size
     subprocess.run([exe, '--gpu-only', '--gpu-devices=1', '--chunk-size=16',
@@ -15114,6 +15193,8 @@ for flag in flags:
     n = stats['output_bytes'] - stats['skippable_bytes']
     if shape == 'gap':
         assert 4096 <= n < 6144, (flag, n)
+    elif shape in ('shuffle', 'wrap'):
+        assert n * 100 < size * most[flag], (flag, n)
     elif flag == '--fast=32':
         assert size // 2 < n < size * 3 // 4, (flag, n)
     # Reject both the cold search (too large on pairs) and using
@@ -15135,6 +15216,82 @@ PYROWS
   then pass "$gf_name"
   else fail "$gf_name" "$(tail -c 600 "$gf_dir/why")"; fi
 done
+
+# THE FAST LEVELS' SIZE STAYS BY ZSTD'S (v0.19.20: speed first, but close). Code, 26
+# MiB of this binary: 0.92 to 1.03 of zstd's when written; the search before it 1.22 at
+# --fast=7, which this fails.
+gf_name="GPU fast levels: within 8% of zstd's size on code at -1, -2, -3, --fast and --fast=7"
+if ! has_gpu; then skip "$gf_name" "no GPU"
+elif ! command -v zstd >/dev/null; then skip_host "$gf_name" "needs zstd"
+else
+  mkdir -p "$gf_dir"; gf_why=""; gf_note=""
+  while cat "$GZSTD"; do :; done 2>/dev/null | head -c $((26*1048576)) > "$gf_dir/code" || true
+  for gf_l in -1 -2 -3 --fast --fast=7; do
+    if ! gf_g=$("$GZSTD" -q --no-profile --gpu-only "$gf_l" -c "$gf_dir/code" 2>/dev/null | wc -c) \
+       || ! gf_z=$(zstd -q "$gf_l" -c "$gf_dir/code" 2>/dev/null | wc -c); then
+      gf_why+=" [$gf_l: a compressor failed]"; continue
+    fi
+    (( gf_g > 1000 && gf_z > 1000 && gf_g * 100 <= gf_z * 108 )) || gf_why+=" [$gf_l: $gf_g, zstd $gf_z]"
+    gf_note+=" $gf_l:$(( gf_z ? gf_g * 100 / gf_z : 0 ))%"
+  done
+  [[ -z "$gf_why" ]] && pass "$gf_name" "($gf_note )" || fail "$gf_name" "$gf_why"
+fi
+
+# REGISTERED OUTPUT SLOTS AND THE READERS' BLOCK (v0.19.20, GzCompWarm). They change
+# where bytes land, never the bytes: the same archive with both, with neither (0,0: the
+# older paths), with two slots, and with a block cut short as a stall cuts it. Frames
+# that grow, shrink and do not compress take turns, so a buffer is reused at every size.
+# Whether the block is ready in time is the host's business; that slots are used is not.
+# A redirect into a regular file starts CUDA before the compress does, and must start
+# the warm-up with it. MUTATION-TESTED: an upload that does not wait for a registered
+# buffer (caught at 40,8: four buffers, reused at once), and the warm-up left to
+# compress_gpu, after CUDA is up.
+gf_name="GPU compress: registered slots and the readers' block leave the bytes alone, and a redirect uses them"
+if ! has_gpu; then skip "$gf_name" "no GPU"
+elif ! command -v zstd >/dev/null; then skip_host "$gf_name" "needs zstd"
+else
+  mkdir -p "$gf_dir"; gf_why=""
+  ( set +o pipefail
+    while cat "$GZSTD"; do :; done 2>/dev/null | head -c $((24*1048576)) > "$gf_dir/a"
+    for gf_i in $(seq 0 95); do
+      case $((gf_i % 4)) in
+        0) head -c 1048576 /dev/urandom ;;
+        2) head -c 1048576 /dev/zero ;;
+        *) tail -c +$((gf_i % 24 * 1000000 + 1)) "$gf_dir/a" | head -c 1048576 ;;
+      esac
+    done > "$gf_dir/mix"; head -c 300001 "$gf_dir/a" >> "$gf_dir/mix"
+    truncate -s 300M "$gf_dir/mix" ) || true   # room for a part of the block: 512 MiB at 2 a frame
+  gf_ref=""; gf_block=true
+  for gf_w in 768,768 0,0 2,0 40,8 768,768,260; do
+    rc=0; GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_SLOT_THP=1 GZSTD_DEBUG_COMP_WARM=$gf_w \
+      timeout --foreground -k 10 120 "$GZSTD" -vv --no-profile --gpu-only -1 --chunk-size=1 --direct --no-mmap \
+      --no-direct-read -c "$gf_dir/mix" > "$gf_dir/mix.zst" 2>"$gf_dir/err" || rc=$?
+    gf_sum=$(md5sum < "$gf_dir/mix.zst"); : "${gf_ref:=$gf_sum}"
+    [[ $rc == 0 && "$gf_sum" == "$gf_ref" ]] || gf_why+=" [$gf_w: exit $rc, or other bytes]"
+    zstd -dcq "$gf_dir/mix.zst" 2>/dev/null | cmp -s - "$gf_dir/mix" || gf_why+=" [$gf_w: zstd -d differs]"
+    gf_n=$(tr '\r' '\n' < "$gf_dir/err" | sed -n 's/.*\[SLOTS\] \([0-9]*\) frame(s) landed in registered slots.*/\1/p')
+    case $gf_w in
+      0,0) [[ -z "$gf_n" ]] || gf_why+=" [$gf_w: $gf_n frames in slots]" ;;
+      *)   (( ${gf_n:-0} > 0 )) || gf_why+=" [$gf_w: no frame in a slot]" ;;
+    esac
+    if [[ $gf_w == 768,768 ]]; then   # made while CUDA started, not after it
+      gf_r=$(tr '\r' '\n' < "$gf_dir/err" | grep -aoE '\[SLOTS\] making|CUDA enumerated' | head -1)
+      [[ "$gf_r" == '[SLOTS] making' ]] || gf_why+=" [the warm-up did not start before CUDA behind a redirect]"
+    fi
+    case $gf_w in   # the arms that must have read into the block: whole, and its first part
+      40,8) tr '\r' '\n' < "$gf_dir/err" | grepq "the readers' block registered" || gf_block=false ;;
+      768,768,260)
+        gf_planned=$(tr '\r' '\n' < "$gf_dir/err" | sed -n 's/.*\[SLOTS\] making .* and \([0-9]*\) reader buffer(s).*/\1/p' | head -1)
+        gf_ready=$(tr '\r' '\n' < "$gf_dir/err" | sed -n 's/.*block registered.*(\([0-9]*\) buffer(s) ready.*/\1/p' | head -1)
+        if (( ${gf_planned:-0} <= 260 )) || [[ -z "$gf_ready" ]]; then gf_block=false
+        elif ! grepq -F "($gf_ready buffer(s) ready, $gf_ready offered;" < "$gf_dir/err"; then gf_why+=" [$gf_w: not the ready buffers offered]"
+        elif (( gf_ready < 256 || gf_ready > 260 )); then gf_why+=" [$gf_w: not the first 256 to 260 buffers: $gf_ready of $gf_planned]"; fi ;;
+    esac
+  done
+  if [[ -n "$gf_why" ]]; then fail "$gf_name" "$gf_why"
+  elif ! $gf_block; then skip_host "$gf_name" "the bytes agree, but the readers' block was not ready in time here"
+  else pass "$gf_name"; fi
+fi
 rm -rf "$gf_dir"
 
 section "GPU compression at the level named (v0.19.4)"
@@ -19741,7 +19898,7 @@ if [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
     lp_guard=""
     env -u GZSTD_DEBUG_GPU_GUARD_SEC XDG_CACHE_HOME="$TMPDIR/lp-x" GZSTD_DEBUG_NO_FEW_FRAMES_CPU=1 \
       GZSTD_DEBUG_GPU_SAMPLER_SIGNAL="${lp_signal:-}" \
-      timeout --foreground -k 10 180 "$GZSTD" --hybrid -vv -T "$workers" -f "$@" -o "$TMPDIR/lp.zst" "$TMPDIR/lp.bin" \
+      timeout --foreground -k 10 180 ${lp_on:-} "$GZSTD" --hybrid -vv -T "$workers" -f "$@" -o "$TMPDIR/lp.zst" "$TMPDIR/lp.bin" \
       2> "$TMPDIR/lp.raw" || rc=$?
     tr '\r' '\n' < "$TMPDIR/lp.raw" > "$TMPDIR/lp.err"
     [[ $rc -eq 0 ]] && "$GZSTD" --cpu-only -q -dc "$TMPDIR/lp.zst" | cmp -s - "$TMPDIR/lp.bin" \
@@ -19750,7 +19907,7 @@ if [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
   lp_price() {   # lp_price LEVEL MIB_PER_S_A_CORE WORKERS [CARDS]
     lp_guard=$(sed -n "s/.*bringup guard: \([0-9.]*\) s; .*-$1's own, \([0-9]*\) GPUs* beside \([0-9]*\) CPU worker.*/\1 \2 \3/p" "$TMPDIR/lp.err" | head -1)
     awk -v core="$2" -v workers="$3" -v cards="${4:-0}" '
-      { if (NF != 3 || $2 < 1 || $3 != workers || (cards > 0 && $2 != cards)) exit 1
+      { if (NF != 3 || $2 < 1 || $3 < 1 || $3 > workers || (cards > 0 && $2 != cards)) exit 1   # fewer CPUs than -T: those
         want = 1.95 + 0.4*$2 + 0.9 * $3*core*1.048576e-3 / ($2*2.0)
         d = $1 - want; exit !(d < 0.00501 && d > -0.00501) }' <<< "${lp_guard:-none}" \
       || lp_why+=" [-$1 with $3 CPU workers: wrong price or counts: ${lp_guard:-none printed}]"
@@ -19793,8 +19950,28 @@ if [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
   # one card so the extra CPUs' contribution survives rounding on any host.
   lp_signal=empty lp_run 16 -12 --gpu-devices=1
   lp_price 12 25 16 1
-  lp_run 1 -3
-  ! grep -q "this level's start-up price\|from the frames done" "$TMPDIR/lp.err" || lp_why+=" [-3: priced as a level above it]"
+  # -3 and below have their own since v0.19.20 (the legacy 4.0 s before).
+  # A card adds 9.5 - 0.6 x the pool's own GB/s, a third of it on PCIe 3; from ~15 it
+  # adds nothing, and the price is out of any run's reach (a flat price lost 40% at 64
+  # CPUs). The pool is the CPUs there are when -T asks for more: the last arm, on one.
+  for lp_l in "3 0.32 5 16" "1 0.62 4 8" "-1 0.78 5 8" "3 0.32 3 16" "1 0.62 5 62" "1 0.62 5 62 one"; do
+    read -r lp_l lp_core lp_gen lp_w lp_one <<< "$lp_l"
+    if (( lp_l < 0 )); then lp_flag=--fast=$((-lp_l)); else lp_flag=-$lp_l; fi
+    lp_on=""; lp_max=$lp_w
+    if [[ -n "$lp_one" ]]; then
+      command -v taskset >/dev/null || continue
+      lp_cpu=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*\([0-9]*\).*/\1/p' /proc/self/status)
+      lp_on="taskset -c $lp_cpu"; lp_max=1
+    fi
+    GZSTD_DEBUG_LINK_GEN=$lp_gen lp_signal=empty lp_run $lp_w "$lp_flag" --gpu-devices=1
+    lp_on=""
+    lp_got=$(sed -n "s/.*bringup guard: \([0-9.]*\) s; .*${lp_flag}'s own, 1 GPU beside \([0-9]*\) CPU workers.*/\1 \2/p" "$TMPDIR/lp.err" | head -1)
+    awk -v max="$lp_max" -v core="$lp_core" -v gen="$lp_gen" '{
+          if (NF != 2 || $2 < 1 || $2 > max) exit 1
+          pool = $2*core; card = 9.5 - 0.6*pool; if (card < 0.02) card = 0.02; if (gen < 4) card /= 3
+          d = $1 - (0.9 + 0.3 + 0.5*(1 + pool/card)); exit !(d < 0.00501 && d > -0.00501) }' <<< "${lp_got:-none}" \
+      || lp_why+=" [Gen$lp_gen $lp_flag, $lp_w workers${lp_one:+ on one CPU}: wrong price: $(grep -m1 -o 'bringup guard:.*' "$TMPDIR/lp.err" | cut -c1-200)]"
+  done
   lp_run 1 -13
   grep -q '\[HYBRID\] -13: a CPU worker takes a frame only while' "$TMPDIR/lp.err" || lp_why+=" [-13: the gate was not armed]"
   rm -rf "$TMPDIR"/lp.bin "$TMPDIR"/lp.zst "$TMPDIR"/lp.err "$TMPDIR"/lp.raw "$TMPDIR/lp-x"

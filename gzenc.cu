@@ -7,10 +7,11 @@
 // the batch.  Developed as experiment E10. GZENC_HOST_REFERENCE builds
 // the same parser and entropy coder for scalar tests without CUDA.
 //
-// Level 3 uses the original sampled search and 2 MiB window. At 1, 2 and
-// --fast=N the card uses the frame's fast/dfast policy, raw literals at
-// negative levels. A verified record run can replace the independent
-// segment search. Only the policy lookup runs on the host.
+// Level 3 uses the original sampled search and 2 MiB window. Levels 1, 2 and
+// --fast=N search one table in shared memory (k_tile, v0.19.20), 1 and 2 with
+// level 3's parse, the negative levels with zstd's accelerated walk and raw
+// literals. A verified record run can replace the independent segment search.
+// Only the policy lookup runs on the host.
 // Format constants and FSE conventions follow the Zstandard format (RFC 8878).
 #include "gzenc.h"
 #define ZSTD_STATIC_LINKING_ONLY
@@ -21,8 +22,12 @@ namespace gzenc {
 constexpr u32 Frame = 16u << 20, Window = 2u << 20;
 constexpr u32 Segment = 4096;
 constexpr u32 Parts = Block / Segment, MaxSeq = Block / 4;
-constexpr u32 Wave = 8, Local = 2048;
+// Frames launched together: 256 MiB of them (v0.19.20; eight frames of any size before).
+// A launch of eight leaves a large card idle at its tail: 10.9 GB/s for 15.4 at sixteen on
+// an H100 at -1.  Frames of 1 MiB went eight MiB at a time.
+constexpr u32 WaveBytes = 256u << 20, WaveMax = 256, Local = 2048;
 constexpr u32 LongSpan = 1u << 20, HistoryTile = 32768;
+constexpr u32 Span = 256u << 10, FarRowLog = 16;   // levels 1, 2 and --fast=N
 constexpr u32 Warps = Threads / 32;
 constexpr u32 Rows = 1u << 17, MapWords = 4 * Rows;
 static_assert(Warps * Local * sizeof(u32) <= 32768, "shared history budget");
@@ -101,6 +106,10 @@ struct Layout {
     HD u32 *candidates(void *p, u32 i) const { return (u32 *)(slot(p, i) + left); }
     HD Symbols *symbols(void *p, u32 i) const { return (Symbols *)candidates(p, i); }
 };
+inline u32 wave(size_t maxBytes) {
+    size_t n = WaveBytes / (maxBytes ? maxBytes : 1);
+    return n < 1 ? 1 : n > WaveMax ? WaveMax : u32(n);
+}
 inline u32 mapWords(u32 n) { return ceilDiv(n, LongSpan) * MapWords; }
 inline Layout layout(u32 n) {
     u32 nb = blocks(n);
@@ -323,8 +332,17 @@ HD void parseSegment(const u8 *src, u32 n, u32 base, const u32 *cand, Parse &out
             if (r) rl = extend(src, p, r, end, 0);
         }
         if (len < 4 || (len == 4 && d > 4096 && d != r)) len = 0;
-        if (r != d && len < 16 && rl >= 4 && rl + 1 >= len) { len = rl; d = r; }
+        if (r != d && len < 16 && rl >= 4 && rl + 2 >= len) { len = rl; d = r; }
         if (!len) { ++p; continue; }
+        // A repeat one byte on, no shorter than this match: a new distance costs two
+        // bytes or more and loses the row's.  MEASURED, size over zstd's at 1, 2 and 3 on
+        // rows with two counters (index,3*index,ok): 1.33, 1.73, 3.28 -> 1.08, 0.88, 1.18;
+        // system files 0.1 to 0.4% smaller; 2 ms a GiB.
+        if (len < 16 && d != r && d != rep.a && rep.a && p + 9 <= end) {
+            u32 ahead = equalBytes(word(src, p + 1, n) ^ word(src, p + 1 - rep.a, n));
+            if (ahead == 8 && len > 8) ahead = extend(src, p + 1, rep.a, smaller(end, p + 25), 8);
+            if (ahead >= 4 && ahead >= len) { ++p; continue; }
+        }
         // Look through one or two bytes to recover sampled starts.
         // An unverified hint can only defer a match. On the next loop
         // the parser verifies from byte zero before emitting anything.
@@ -351,37 +369,14 @@ HD void parseSegment(const u8 *src, u32 n, u32 base, const u32 *cand, Parse &out
     out.count = count;
 }
 
-// ---- Fast and double-fast. Use the library's policy for this frame (even
-// the short last one), not the stream's allocation size or a batch maximum.
-// A region has at least one segment and room for both tables in the later
-// Work arena, one word per input byte. No new device workspace.
-static_assert(sizeof(Work) >= Block * sizeof(u32), "fast history");
+// ---- Levels 1, 2 and --fast=N. The window and the acceleration are the library's
+// policy for this frame (even the short last one), not the stream's allocation size
+// or a batch maximum.
 struct Fast {
-    u32 wlog, hlog, slog, prefix, step, span;
-    u32 rowLog, sampleMask;
-    HD u32 rows() const { return (1u << hlog) + (slog ? 1u << slog : 0); }
-    HD u32 table(u32 p) const { return (p >> high(span)) * rows(); }
-    HD bool tiled() const { return !sampleMask && !slog && span <= HistoryTile; }
-    HD u32 phase(u32 p) const {
-        // Restart the probe pairs at each region. Avoid a variable
-        // division in the inner loop for strides of three or 2^k.
-        u32 pos = p & (span - 1);
-        if (!(step & (step + 1))) return pos & step;
-        return step == 2 ? pos % 3 : pos % (step + 1);
-    }
-    HD u32 hashPrefix(u64 x, u32 bits) const {
-        // zstd's multiplicative hashes, discarding bytes past minMatch.
-        if (prefix == 4) return hash4(x) >> (32 - bits);
-        u64 prime = prefix == 5 ? 889523592379ull : prefix == 6 ? 227718039650203ull
-                                                               : 58295818150454627ull;
-        return u32(((x << (64 - 8 * prefix)) * prime) >> (64 - bits));
-    }
-    HD u32 key(u64 x, u32 h) const {
-        return slog ? hash8(x) >> (32 - hlog) : h >> (24 - hlog);
-    }
-    HD u32 shortKey(u32 h) const { return (1u << hlog) + (h >> (24 - slog)); }
+    u32 wlog, step;
+    u32 rowLog;            // of the far index, level 2 only; 0 for none
 };
-// A negative-level probe needs step + 8 bytes in its region and the
+// A negative-level probe needs step + 8 bytes in its block and the
 // first segment starts at byte one. Record proposals need another
 // segment and a step smaller than that segment.
 HD bool fastRawOnly(u32 n, int level) {
@@ -391,30 +386,12 @@ HD bool fastRawOnly(u32 n, int level) {
 }
 inline Fast fastPlan(int level, size_t n) {
     const auto c = ZSTD_getCParams(level, n, 0);
-    const bool dual = c.strategy == ZSTD_dfast;
-    // One block has Block slots, split between the tables for double-fast.
-    const u32 h = smaller(c.hashLog, high(Block) - u32(dual));
-    const u32 s = dual ? smaller(c.chainLog, high(Block) - 1) : 0;
-    Fast f{smaller(c.windowLog, high(Window)), h, s, c.minMatch,
-           level < 0 ? u32(-level) : 1u, Segment, 0, 0};
-    if (level > 0 && !dual) {
-        f.rowLog = smaller(f.hlog + 1, f.wlog - 3);
-        // One in four prefix hashes at -1, one in two at -2. Every
-        // position remains eligible in the ordered local table.
-        f.sampleMask = level == 1 ? 3 : 1;
-    }
-    // A power of two divides Block. Grow the region with the probe stride
-    // to keep about a table of probes even at sparse levels, up to Block.
-    u64 target = u64(f.rows()) * (f.step + 1) / 2;
-    // Within a tile the global index publishes at most half the positions.
-    // Allow at least two bytes per row when that still fits one tile.
-    if (level < 0 && !dual && 2 * f.rows() <= HistoryTile && target < 2 * f.rows())
-        target = 2 * f.rows();
-    while (f.span < Block && f.span < target) f.span *= 2;
-    return f;
+    // A frame of one tile has all of its history in the table.
+    return {smaller(c.windowLog, high(Window)), level < 0 ? u32(-level) : 1u,
+            level == 2 && n > Span ? FarRowLog : 0};
 }
 
-// Publish a sample in input order, independently of warp scheduling.
+// Publish in input order, independently of warp scheduling.
 HD void seedSlot(u32 *slot, u32 entry) {
 #ifdef __CUDA_ARCH__
     atomicMax(slot, entry);
@@ -422,23 +399,20 @@ HD void seedSlot(u32 *slot, u32 entry) {
     if (*slot < entry) *slot = entry;
 #endif
 }
-// The positive single-hash search samples by content. Each sampled prefix
-// has one row per window, with four time slices. Two vector reads cover
-// the whole legal history, including gaps, without a carry between slices.
-// A row takes four words. At most one word per two input bytes leaves room
-// for the partial last window in the block-rounded first arena.
+// Level 2 also looks past its table: one prefix in eight, chosen by content, has a
+// row per window with four time slices. Two vector reads cover the whole legal
+// history, including gaps, without a carry between slices.
+constexpr u32 FarMask = 7;
+HD u32 farHash(u64 x) { return u32(((x << 16) * 227718039650203ull) >> 32); }   // six bytes, zstd's prime
 inline u32 fastMapWords(u32 n, Fast f) {
-    // Pack snapshots together. rows() <= span and span divides Block,
-    // so even the last partial region has space for all of its rows.
-    if (!f.sampleMask) return ceilDiv(n, f.span) * f.rows();
-    return ceilDiv(n, 1u << f.wlog) * (4u << f.rowLog);
+    return f.rowLog ? ceilDiv(n, 1u << f.wlog) * (4u << f.rowLog) : 0;
 }
 HD u32 prefixRow(Fast f, u32 h, u32 epoch) {
     return ((epoch << f.rowLog) | (h >> (32 - f.rowLog))) * 4;
 }
 HD u32 prefixTag(u32 h) { return (h >> 2) & 1023; }
 HD void seedPrefix(u32 *map, Fast f, u32 p, u32 h) {
-    if ((h & f.sampleMask) != 1) return;
+    if ((h & FarMask) != 1) return;
     u32 row = prefixRow(f, h, p >> f.wlog);
     u32 slice = (p >> (f.wlog - 2)) & 3;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -468,159 +442,100 @@ HD u32 prefixHit(History::Row row, u32 base, u32 tag, u32 p, u32 window) {
     return best;
 }
 
-// Use the same shared-memory budget as level 3. An independent warp
-// scans a tile in order. Only the parser reads a candidate's source bytes.
-HD void prefixHints(const u8 *src, u32 n, u32 base, Fast f, const u32 *map,
-                    u32 *cand, u32 *local) {
-    constexpr u32 bits = 17; // 15-bit position in a 32 KiB tile
-    u32 lane = tid() % Lanes;
-    for (u32 j = lane; j < Local; j += Lanes) local[j] = ~0u;
-    syncWarp();
-    u32 end = smaller(base + HistoryTile, n), window = 1u << f.wlog;
-    for (u32 i = base; i < end; i += Lanes) {
-        u32 p = i + lane;
-        bool valid = p + 8 <= n;
-        u32 h = valid ? f.hashPrefix(word(src, p, n), 32) : 0;
-        u32 entry = (p << bits) | (h & mask(bits));
-        u32 prev = predecessor<Local, false>(local, h >> (32 - high(Local)), entry, lane, true);
-        u32 last = base + (prev >> bits) + 1;
-        bool hit = !((prev ^ entry) & mask(bits)) && p - last < window;
-        u32 best = hit ? last : 0;
-        if (!hit && (h & f.sampleMask) == 1) {
-            u32 epoch = p >> f.wlog, start = epoch << f.wlog, tag = prefixTag(h);
-            History::Row here = History::read(map + prefixRow(f, h, epoch)), prior{};
-            if (epoch) prior = History::read(map + prefixRow(f, h, epoch - 1));
-            best = prefixHit(here, start, tag, p, window);
-            if (epoch) {
-                u32 older = prefixHit(prior, start - window, tag, p, window);
-                if (older > best) best = older;
-            }
-        }
-        // A distance with length zero still needs verification.
-        u32 hint = skipHint(valid && best ? (p + 1 - best) << 8 : 0, lane);
-        if (p < end) cand[p] = hint;
-    }
-#ifndef __CUDA_ARCH__
-    scalarSkips(cand, base, end);
-#endif
+// ---- The table search. One block of 128 threads walks a 256 KiB tile in order, 128
+// positions a step: every thread reads the slot of its own position, then the even
+// ones publish. The table is a shared one of 32 KiB, so a step costs no global read but
+// the bytes of the hint it proves. (The sampled global tables this replaces, v0.19.5,
+// spent the search waiting on random reads of the card's memory: 35 of the 100 ms a
+// GiB took at -1.) A tile starts with the last 128 KiB before it in the table.
+// A position's own group is not visible to it: a period under 128 bytes is found one
+// period or more further back, at the cost of the first group of a run.
+// AN EIGHTH OF THE TABLE IS KEPT for one prefix in 128, chosen by content, so a few
+// entries outlive the tile's 65,536 publishing positions: without it a period near the
+// table's reach was always overwritten (16-bit counters, 128 KiB: no match at all at -1,
+// now 60 to 1), for 0.2 to 0.6% on real files.  Level 2 has the far index instead.
+// The order inside a group does not matter (every read is before every write, and a
+// slot keeps the latest), so the scalar reference walks the same groups in a loop.
+constexpr u32 Group = 128, Prime = 128u << 10, TileSlots = 8192, TileKept = 1024, TileTag = 13;
+static_assert(TileSlots * sizeof(u32) <= 32768, "shared table budget");
+static_assert(((Prime + Span + Group) >> (32 - TileTag)) == 0, "a position plus one above the tag");
+struct Probe { u32 key, entry, hint; };   // entry 0: nothing to publish
+HD u32 tileHash(u64 x) { return u32(((x << 24) * 0x9e3779b185ebca87ull) >> 32); }   // five bytes
+// The sample's bits are above the tag's and below the kept part's key.
+HD u32 tileKey(u32 h, bool keep) {
+    if (!keep) return h >> (32 - high(TileSlots));
+    if (((h >> TileTag) & 127) == 1) return TileSlots - TileKept + (h >> (32 - high(TileKept)));
+    return u32((u64(h) * (TileSlots - TileKept)) >> 32);
 }
-
-HD void seedFast(const u8 *src, u32 n, u32 p, Fast f, u32 *map) {
-    if (p + 8 > n) return;
-    // Keep the later probe of a pair where publishing both would index
-    // more than half the input. A match can extend back over the first.
-    if (f.tiled() && f.step + 1 < 4) {
-        if (f.phase(p) != 1) return;
-    } else if (f.step > 1 && f.phase(p) > 1) return;
-    u64 x = word(src, p, n);
-    if (f.sampleMask) {
-        seedPrefix(map, f, p, f.hashPrefix(x, 32));
-        return;
-    }
-    // Accelerated and double-fast tables keep the last position plus
-    // one in the top 24 bits (p+8 <= Frame), with a one-byte prefix tag.
-    u32 h = f.hashPrefix(x, 24), entry = ((p + 1) << 8) | (h & 255);
-    u32 *tab = map + f.table(p);
-    seedSlot(tab + f.key(x, h), entry);
-    if (f.slog) seedSlot(tab + f.shortKey(h), entry);
-}
-// Each thread owns one hash slot across regions. Carry the latest seed
-// through gaps, with the window check deferred to the actual lookup.
-HD void carryFast(u32 *tables, u32 n, Fast f, u32 slot) {
-    u32 latest = 0;
-#ifdef __CUDA_ARCH__
-#pragma unroll 4
-#endif
-    for (u32 base = 0; base < n; base += f.span, slot += f.rows()) {
-        u32 &entry = tables[slot];
-        if (entry) latest = entry;
-        else entry = latest;
+HD u32 tileEntry(u32 p, u32 from, u32 h) { return ((p - from + 1) << TileTag) | (h & mask(TileTag)); }
+HD u32 tileFrom(u32 base) { return base > Prime ? base - Prime : 0; }
+// Thread t's share of the bytes before the tile. No group order: atomicMax.
+HD void tileWarm(const u8 *src, u32 n, u32 base, u32 *tab, u32 t, bool keep) {
+    const u32 from = tileFrom(base);
+    for (u32 p = from + 2 * t; p < base && p + 8 <= n; p += 2 * Group) {
+        u32 h = tileHash(word(src, p, n));
+        seedSlot(tab + tileKey(h, keep), tileEntry(p, from, h));
     }
 }
-// Verify once in the warp, including the distance and the frame window.
-// The parser may consume the equal-byte count directly.
-HD u32 checkFast(const u8 *src, u32 n, u32 p, u64 x, u32 h, u32 entry, u32 window, u32 minLen) {
-    u32 d = p + 1 - (entry >> 8);
-    if (!entry || !d || d > window || ((entry ^ h) & 255)) return 0;
+// The far index's latest position plus one, or 0.
+HD u32 farLookup(const u32 *map, Fast f, u32 p, u64 x) {
+    u32 h = farHash(x);
+    if ((h & FarMask) != 1) return 0;
+    const u32 window = 1u << f.wlog, epoch = p >> f.wlog, start = epoch << f.wlog, tag = prefixTag(h);
+    History::Row here = History::read(map + prefixRow(f, h, epoch)), prior{};
+    if (epoch) prior = History::read(map + prefixRow(f, h, epoch - 1));
+    u32 best = prefixHit(here, start, tag, p, window);
+    if (epoch) {
+        u32 older = prefixHit(prior, start - window, tag, p, window);
+        if (older > best) best = older;
+    }
+    return best;
+}
+// The distance to `last` (a position plus one) and up to eight equal bytes, or 0.
+HD u32 proveHint(const u8 *src, u32 n, u32 p, u64 x, u32 last, Fast f) {
+    u32 d = p + 1 - last;
+    if (d > (1u << f.wlog)) return 0;
     u32 len = equalBytes(x ^ word(src, p - d, n));
-    return len >= minLen ? (d << 8) | len : 0;
+    return len >= 4 ? (d << 8) | len : 0;
 }
-
-// Position plus one, or zero for a miss. An unsigned difference of
-// distance minus one accepts the full window and rejects future writers.
-HD u32 taggedPosition(u32 p, u32 h, u32 entry, u32 window) {
-    u32 last = entry >> 8;
-    return !((entry ^ h) & 255) && p - last < window ? last : 0;
+// The hint for position p.
+// Far selects the lookup past the table once per launch, not per position.
+template<bool Far>
+HD Probe tileProbe(const u8 *src, u32 n, u32 base, u32 p, Fast f, const u32 *tab, const u32 *map, bool keep) {
+    Probe s{0, 0, 0};
+    if (p + 8 > n) return s;
+    const u32 from = tileFrom(base);
+    u64 x = word(src, p, n);
+    u32 h = tileHash(x);
+    s.key = tileKey(h, keep);
+    s.entry = tileEntry(p, from, h);
+    u32 prev = tab[s.key];
+    if (prev && !((prev ^ s.entry) & mask(TileTag))) s.hint = proveHint(src, n, p, x, from + (prev >> TileTag), f);
+    if (Far && !s.hint && f.rowLog)
+        if (u32 last = farLookup(map, f, p, x)) s.hint = proveHint(src, n, p, x, last, f);
+    if (p & 1) s.entry = 0;
+    return s;
 }
-
-// A power-of-two region no larger than a tile lies wholly within one
-// warp's ordered walk. Its local table sees every probe we publish, so
-// spend one global lookup on the preceding region. For wider regions
-// another warp can hold the start. Keep both snapshots there and for
-// double-fast, which needs verified lengths to choose between tables.
-template<u32 Slots, bool Tiled>
-HD void fastHintLoop(const u8 *src, u32 n, u32 base, Fast f, const u32 *map,
-                     u32 *cand, u32 *local) {
-    u32 lane = tid() % Lanes;
-    for (u32 j = lane; j < Slots; j += Lanes) local[j] = 0;
-    syncWarp();
-    const u32 end = smaller(base + HistoryTile, n), window = 1u << f.wlog;
-    // At sparse levels, budget one more local insertion per doubling
-    // beyond the first skipped byte, to cover shifts of the probe grid
-    // after a match. Thinning the global index never thins this walk.
-    u32 probes = f.step > 2 ? 2 + high(f.step) : 2;
-    for (u32 i = base; i < end; i += Lanes) {
-        u32 p = i + lane, start = p & ~(f.span - 1);
-        bool valid = p + 8 <= n;
-        u64 x = valid ? word(src, p, n) : 0;
-        u32 h = f.hashPrefix(x, 24), key = f.key(x, h);
-        const u32 *tab = map + f.table(p);
-        u32 here = valid && !Tiled ? tab[key] : 0;
-        u32 prior = valid && start ? (tab - f.rows())[key] : 0;
-        bool publish = valid && (f.step == 1 || f.phase(p) < probes);
-        u32 entry = ((p + 1) << 8) | (h & 255);
-        u32 prev = predecessor<Slots, true>(local, h >> (24 - high(Slots)), entry, lane, publish);
-        u32 hint = 0;
-        if (Tiled) {
-            u32 last = taggedPosition(p, h, prev, window);
-            if (!last) last = taggedPosition(p, h, prior, window);
-            // A tag collision can lose a candidate. It cannot produce a
-            // copy. Length zero makes parseFast verify the bytes first.
-            if (valid && last) hint = (p + 1 - last) << 8;
-        } else if (valid) {
-            u32 need = f.slog ? 8 : 4;
-            hint = checkFast(src, n, p, x, h, prev, window, need);
-            if (!hint) hint = checkFast(src, n, p, x, h, here, window, need);
-            if (!hint) hint = checkFast(src, n, p, x, h, prior, window, need);
-            if (!hint && f.slog) {
-                u32 k = f.shortKey(h);
-                hint = checkFast(src, n, p, x, h, prev, window, 4);
-                if (!hint) hint = checkFast(src, n, p, x, h, tab[k], window, 4);
-                if (!hint && start)
-                    hint = checkFast(src, n, p, x, h, (tab - f.rows())[k], window, 4);
-            }
-        }
-        hint = skipHint(hint, lane);
-        if (p < end) cand[p] = hint;
-    }
-#ifndef __CUDA_ARCH__
-    scalarSkips(cand, base, end);
-#endif
+// Only even positions publish, and the walk of a negative level probes in pairs: on
+// records of an even size it can meet the start of a match at an odd position for a long
+// way.  An odd position without a hint takes its neighbour's distance when its own byte
+// agrees.  MEASURED at --fast=7, size over zstd's: 16-bit samples 1.19 -> 0.74, 8-byte
+// counters 5.5 -> 1.6, files 0.4 to 2% smaller.  The other levels' parse looks back itself.
+HD bool oddLane(u32 t) { return (t & 1) && t % 32 != 31; }   // its neighbour is in its warp (Lanes is 1 on the host)
+HD u32 oddHint(const u8 *src, u32 p, u32 hint, u32 next) {
+    u32 d = next >> 8;
+    if (hint || !d || d > p || src[p] != src[p - d]) return hint;
+    return (d << 8) | smaller((next & 255) + 1, 8);
 }
-
-// Select once per warp so the tiled loop contains neither the second
-// snapshot load nor the code to verify and rank double-fast candidates.
-template<u32 Slots>
-HD void fastHints(const u8 *src, u32 n, u32 base, Fast f, const u32 *map,
-                  u32 *cand, u32 *local) {
-    if (Slots == Local && f.tiled())
-        fastHintLoop<Slots, true>(src, n, base, f, map, cand, local);
-    else
-        fastHintLoop<Slots, false>(src, n, base, f, map, cand, local);
+HD void tilePublish(u32 *tab, Probe s) {
+    if (s.entry) seedSlot(tab + s.key, s.entry);
+}
+HD void seedFar(const u8 *src, u32 n, u32 p, Fast f, u32 *map) {
+    if (p + 8 <= n) seedPrefix(map, f, p, farHash(word(src, p, n)));
 }
 
 HD void parseFast(const u8 *src, u32 n, u32 base, Fast f, const u32 *cand, Parse &out, Seed seed) {
-    u32 stop = smaller((base & ~(f.span - 1)) + f.span, n);
+    u32 stop = smaller((base & ~(Block - 1)) + Block, n);
     u32 end = smaller(base + Segment, n), anchor = base, count = 0, lits = 0;
     u32 p = base + (base == 0), run = p;
     // Search history can be inferred. Decoder history cannot: a previous
@@ -645,21 +560,9 @@ HD void parseFast(const u8 *src, u32 n, u32 base, Fast f, const u32 *cand, Parse
             }
             continue;
         }
-        if (d && !len) {
-            len = equalBytes(word(src, p, n) ^ word(src, p - d, n));
-            if (len < 4) len = 0;
-        }
-        if (f.slog && len && len < 8 && p + 9 <= end) {
-            u32 next = cand[p + 1];
-            if ((next >> 8) && (next & 255) == 8) {
-                d = next >> 8;
-                len = 8;
-                ++p;
-            }
-        }
         // Catch up just one byte on a repeat, preserving acceleration.
-        u32 probe = p + 1 + (f.slog ? 0 : stride);
-        if (!len && (!second || f.slog) && rep.a && probe + 8 <= end &&
+        u32 probe = p + 1 + stride;
+        if (!len && !second && rep.a && probe + 8 <= end &&
             u32(word(src, probe, n)) == u32(word(src, probe - rep.a, n))) {
             p = probe;
             limit = p - 1;
@@ -1062,7 +965,7 @@ extern "C" size_t gzenc_max_output_bytes(size_t n) {
 
 extern "C" size_t gzenc_temp_bytes(size_t batch, size_t n) {
     if (!batch || n > gzenc::Frame) return 0;
-    size_t slots = batch < gzenc::Wave ? batch : gzenc::Wave;
+    size_t slots = batch < gzenc::wave(n) ? batch : gzenc::wave(n);
     return slots * gzenc::layout(uint32_t(n)).stride;
 }
 
@@ -1085,14 +988,23 @@ extern "C" size_t gzenc_compress_reference(const void *input, size_t bytes, void
     const bool rawOnly = fastRawOnly(n, level);
     if (level < 3 && !rawOnly) {
         for (u32 i = 0; i < fastMapWords(n, f); ++i) map[i] = 0;
-        for (u32 p = 0; p < n; ++p) seedFast(src, n, p, f, map);
-        if (!f.sampleMask)
-            for (u32 j = 0; j < f.rows(); ++j) carryFast(map, n, f, j);
-        u32 local[2 * Local];
-        for (u32 p = 0; p < n; p += HistoryTile) {
-            if (f.sampleMask) prefixHints(src, n, p, f, map, cand, local);
-            else if (level > 0) fastHints<2 * Local>(src, n, p, f, map, cand, local);
-            else fastHints<Local>(src, n, p, f, map, cand, local);
+        if (f.rowLog) for (u32 p = 0; p < n; ++p) seedFar(src, n, p, f, map);
+        u32 tab[TileSlots];
+        for (u32 base = 0; base < n; base += Span) {
+            for (u32 j = 0; j < TileSlots; ++j) tab[j] = 0;
+            for (u32 t = 0; t < Group; ++t) tileWarm(src, n, base, tab, t, !f.rowLog);
+            const u32 end = smaller(base + Span, n);
+            for (u32 q = base; q < end; q += Group) {
+                Probe s[Group];
+                for (u32 t = 0; t < Group; ++t) s[t] = tileProbe<true>(src, n, base, q + t, f, tab, map, !f.rowLog);
+                for (u32 t = 0; t < Group; ++t) {
+                    u32 hint = s[t].hint;
+                    if (level < 0 && oddLane(t)) hint = oddHint(src, q + t, hint, s[t + 1].hint);
+                    if (q + t < end) cand[q + t] = hint;
+                    tilePublish(tab, s[t]);
+                }
+            }
+            scalarSkips(cand, base, end);
         }
     } else if (level == 3) {
         for (u32 i = 0; i < mapWords(n); ++i) map[i] = ~0u;
@@ -1116,7 +1028,7 @@ extern "C" size_t gzenc_compress_reference(const void *input, size_t bytes, void
                 Seed seed{};
                 if (keepRecord(part[k], records, np, seed)) continue;
                 u32 p = base + k * Segment;
-                if (level < 3) parseFast(src, n, p, f, cand, part[k], seed);
+                if (level < 0) parseFast(src, n, p, f, cand, part[k], seed);
                 else parseSegment(src, n, p, cand, part[k]);
             }
         }
@@ -1146,7 +1058,7 @@ struct Batch {
     Layout layout;
     u32 maxBytes;
     int level;
-    Fast fast[Wave];
+    Fast fast[WaveMax];
     __device__ bool valid(u32 i) const {
         return sizes[i] <= maxBytes && (in[i] || !sizes[i]) && out[i];
     }
@@ -1157,6 +1069,7 @@ struct Batch {
         return (const u8 *)(sizes[i] ? in[i] : out[i]); // never read for n == 0
     }
 };
+static_assert(sizeof(Batch) <= 4096, "kernel parameters, every architecture");
 static __global__ void k_anchors(Batch b) {
     u32 i = blockIdx.y;
     if (!b.valid(i)) return;
@@ -1186,7 +1099,7 @@ static __global__ void k_records(Batch b) {
     recordParse(b.src(i), u32(b.sizes[i]), k * Segment, window,
                 b.level, b.layout.work(b.temp, i)[k / Parts].part[k % Parts]);
 }
-template<bool FastLevel>
+template<bool Accelerated>
 static __global__ void k_parse(Batch b) {
     static_assert(Parts == 32 && Threads % Parts == 0, "one warp votes on one block");
     u32 i = blockIdx.y, k = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1201,40 +1114,49 @@ static __global__ void k_parse(Batch b) {
     Seed seed{};
     if (keepRecord(part, records, parts, seed)) return;
     u32 *cand = b.layout.candidates(b.temp, i);
-    if (FastLevel) parseFast(b.src(i), n, p, b.fast[i], cand, part, seed);
+    if (Accelerated) parseFast(b.src(i), n, p, b.fast[i], cand, part, seed);
     else parseSegment(b.src(i), n, p, cand, part);
 }
-static __global__ void k_seed_fast(Batch b) {
+static __global__ void k_seed_far(Batch b) {
     u32 i = blockIdx.y;
-    if (!b.valid(i) || b.rawOnly(i)) return;
+    if (!b.valid(i) || !b.fast[i].rowLog) return;
     u32 n = u32(b.sizes[i]);
     for (u32 j = 0; j < 4; ++j) {
         u32 p = (4 * blockIdx.x + j) * blockDim.x + threadIdx.x;
         if (p >= n) break;
-        seedFast(b.src(i), n, p, b.fast[i], (u32 *)b.layout.slot(b.temp, i));
+        seedFar(b.src(i), n, p, b.fast[i], (u32 *)b.layout.slot(b.temp, i));
     }
 }
-static __global__ void k_carry_fast(Batch b) {
-    u32 i = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (!b.valid(i) || b.rawOnly(i) || b.fast[i].sampleMask || j >= b.fast[i].rows()) return;
-    carryFast((u32 *)b.layout.slot(b.temp, i), u32(b.sizes[i]), b.fast[i], j);
-}
-static __global__ void k_prefix_hints(Batch b) {
-    __shared__ u32 local[Warps][Local];
-    u32 i = blockIdx.y, warp = threadIdx.x / 32;
-    u32 base = (blockIdx.x * Warps + warp) * HistoryTile;
-    if (!b.valid(i) || !b.fast[i].sampleMask || base >= b.sizes[i]) return;
-    prefixHints(b.src(i), u32(b.sizes[i]), base, b.fast[i],
-                (const u32 *)b.layout.slot(b.temp, i), b.layout.candidates(b.temp, i), local[warp]);
-}
-template<u32 Slots>
-static __global__ void k_hints_fast(Batch b) {
-    __shared__ u32 local[Warps * Local / Slots][Slots];
-    u32 i = blockIdx.y, warp = threadIdx.x / 32;
-    u32 base = (blockIdx.x * (Warps * Local / Slots) + warp) * HistoryTile;
-    if (!b.valid(i) || b.rawOnly(i) || b.fast[i].sampleMask || base >= b.sizes[i]) return;
-    fastHints<Slots>(b.src(i), u32(b.sizes[i]), base, b.fast[i],
-                     (const u32 *)b.layout.slot(b.temp, i), b.layout.candidates(b.temp, i), local[warp]);
+template<bool Far, bool Odd>
+static __global__ void k_tile(Batch b) {
+    __shared__ u32 tab[TileSlots];
+    const u32 i = blockIdx.y, base = blockIdx.x * Span, t = threadIdx.x;
+    if (!b.valid(i) || b.rawOnly(i) || base >= b.sizes[i]) return;
+    const u32 n = u32(b.sizes[i]), end = smaller(base + Span, n);
+    const u8 *src = b.src(i);
+    const Fast f = b.fast[i];
+    const u32 *map = (const u32 *)b.layout.slot(b.temp, i);
+    const bool keep = !Far || !f.rowLog;   // by the frame: a launch at level 2 can hold one without a far index
+    u32 *cand = b.layout.candidates(b.temp, i);
+    for (u32 j = t; j < TileSlots; j += Group) tab[j] = 0;
+    __syncthreads();
+    tileWarm(src, n, base, tab, t, keep);
+    __syncthreads();
+    for (u32 q = base; q < end; q += Group) {
+        const u32 p = q + t;
+        const Probe s = tileProbe<Far>(src, n, base, p, f, tab, map, keep);
+        __syncthreads();   // every read of the table is done, and the warp whole for skipHint
+        u32 hint = s.hint;
+        if (Odd) {
+            const u32 next = __shfl_sync(~0u, s.hint, (t + 1) % 32);
+            if (oddLane(t)) hint = oddHint(src, p, hint, next);
+            syncWarp();
+        }
+        hint = skipHint(hint, t % Lanes);
+        if (p < end) cand[p] = hint;
+        tilePublish(tab, s);
+        __syncthreads();
+    }
 }
 static __global__ void k_encode(Batch b) {
     __shared__ Scratch shared;
@@ -1272,7 +1194,7 @@ static __global__ void k_assemble(Batch b) {
 enum Stage { Clear, Index, Carry, Find, Records, ParseStage, Encode, Assemble, StageCount };
 #ifdef GZENC_TIMING
 #define GZENC_MARK(stage) do { if (marks) { \
-    err = cudaEventRecord(marks[(first / Wave) * StageCount + (stage)], stream); \
+    err = cudaEventRecord(marks[(first / perWave) * StageCount + (stage)], stream); \
     if (err != cudaSuccess) { cudaGetLastError(); return err; } \
 } } while (0)
 #else
@@ -1289,13 +1211,14 @@ static cudaError_t submit(const void *const *in, const size_t *sizes, size_t max
         !in || !sizes || !out || !written || !statuses) return cudaErrorInvalidValue;
     u32 n = u32(maxBytes);
     Layout l = layout(n);
+    const u32 perWave = wave(maxBytes);
     for (size_t first = 0; first < batch; ) {
         const size_t left = batch - first;
-        const u32 count = left < Wave ? u32(left) : Wave;
+        const u32 count = left < perWave ? u32(left) : perWave;
         Batch b{in + first, sizes + first, out + first, written + first,
                 statuses + first, temp, l, n, level, {}};
         cudaError_t err;
-        u32 searchBytes = n, rows = 0, prefixTiles = 0, otherTiles = 0, clearWords = 0;
+        u32 searchBytes = n, clearWords = 0;
         if (level < 3) {
             searchBytes = 0;
             // Only launch dimensions are shared. Pass each policy by value
@@ -1306,15 +1229,8 @@ static cudaError_t submit(const void *const *in, const size_t *sizes, size_t max
                 b.fast[i] = fastPlan(level, size);
                 if (!size || fastRawOnly(size, level)) continue;
                 if (searchBytes < size) searchBytes = size;
-                u32 tiles = ceilDiv(size, HistoryTile);
                 u32 words = fastMapWords(size, b.fast[i]);
                 if (clearWords < words) clearWords = words;
-                if (b.fast[i].sampleMask) {
-                    if (prefixTiles < tiles) prefixTiles = tiles;
-                } else {
-                    if (otherTiles < tiles) otherTiles = tiles;
-                    if (rows < b.fast[i].rows()) rows = b.fast[i].rows();
-                }
             }
         }
         const bool search = searchBytes != 0;
@@ -1326,26 +1242,17 @@ static cudaError_t submit(const void *const *in, const size_t *sizes, size_t max
                 if (err != cudaSuccess) { cudaGetLastError(); return err; }
             }
             GZENC_MARK(Clear);
-            k_seed_fast<<<dim3(ceilDiv(searchBytes, 256 * 4), count), 256, 0, stream>>>(b);
-            if ((err = cudaGetLastError()) != cudaSuccess) return err;
+            if (clearWords) {
+                k_seed_far<<<dim3(ceilDiv(searchBytes, 256 * 4), count), 256, 0, stream>>>(b);
+                if ((err = cudaGetLastError()) != cudaSuccess) return err;
+            }
             GZENC_MARK(Index);
-            if (rows) {
-                k_carry_fast<<<dim3(ceilDiv(rows, 256), count), 256, 0, stream>>>(b);
-                if ((err = cudaGetLastError()) != cudaSuccess) return err;
-            }
             GZENC_MARK(Carry);
-            if (prefixTiles) {
-                dim3 grid(ceilDiv(prefixTiles, Warps), count);
-                k_prefix_hints<<<grid, Threads, 0, stream>>>(b);
-                if ((err = cudaGetLastError()) != cudaSuccess) return err;
-            }
-            if (otherTiles) {
-                if (level > 0)
-                    k_hints_fast<2 * Local><<<dim3(ceilDiv(otherTiles, Warps / 2), count), Threads / 2, 0, stream>>>(b);
-                else
-                    k_hints_fast<Local><<<dim3(ceilDiv(otherTiles, Warps), count), Threads, 0, stream>>>(b);
-                if ((err = cudaGetLastError()) != cudaSuccess) return err;
-            }
+            dim3 tiles(ceilDiv(searchBytes, Span), count);
+            if (clearWords)     k_tile<true, false><<<tiles, Group, 0, stream>>>(b);
+            else if (level > 0) k_tile<false, false><<<tiles, Group, 0, stream>>>(b);
+            else                k_tile<false, true><<<tiles, Group, 0, stream>>>(b);
+            if ((err = cudaGetLastError()) != cudaSuccess) return err;
         } else {
             size_t bytes = mapWords(n) * sizeof(u32);
             err = cudaMemset2DAsync(temp, l.stride, 255, bytes, count, stream);
@@ -1367,7 +1274,7 @@ static cudaError_t submit(const void *const *in, const size_t *sizes, size_t max
             if ((err = cudaGetLastError()) != cudaSuccess) return err;
             GZENC_MARK(Records);
             dim3 grid(ceilDiv(searchBytes, Segment * Threads), count);
-            if (level < 3)
+            if (level < 0)
                 k_parse<true><<<grid, Threads, 0, stream>>>(b);
             else
                 k_parse<false><<<grid, Threads, 0, stream>>>(b);

@@ -1410,7 +1410,7 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     frame).  Byte-exact through zstd and gzstd at every level; the bytes do not depend on the card, stream or
     batch.  A card parses ~3 GB/s at -6 (and delivers it, with six streams), 0.5 at -16, 0.38 at -19, 0.29
     at -22: from -16 the cards' kernels are the limit (per 100 MB, -19: match finding 105 ms, DP passes 38 and
-    111).  Levels 1, 2 and --fast=N still run gzenc's one policy (-3's ratio) -- see (v): they are next.
+    111).  Levels 1, 2 and --fast=N: a search of their own since v0.19.5, and v0.19.20's in shared memory, 11-25 GB/s a card.
     **The cards write the frames too since v0.19.11** (gzlv_encode.h): the host's 4-5 core-seconds a GB of
     entropy coding are gone at every level, for at most 0.05% in size (CHANGELOG).  **Frames of
     regular records too since v0.19.12** (gzlv_rows.h since v0.19.19): the card writes such a frame again from its
@@ -1505,8 +1505,7 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     reversed in v0.19.4.
     (c) ~~**The start-up price (GPU_INIT_GUARD_SEC, the legacy 4.0 s, 17 sites)**~~ **DONE v0.19.11**: from -4 to
     -12 the sampler asks gz_lv_engage_price, and counts frames; from -13 the CPU gate, armed only from -16 before.
-    Kept at -3 and below, where gzenc breaks even at 3.3-3.7 s of CPU time left (a guard of 2.0 loses 0.4-0.9 s at
-    12-32 CPUs).  Open: data that packs to almost nothing pays the cards' start from -13 up (~1.5 s for 0.2), since
+    **-3 and below since v0.19.20**: 1.8-2.3 s beside 4-8 CPUs, out of reach from ~15 GB/s of CPU pool.  Open: data that packs to almost nothing pays the cards' start from -13 up (~1.5 s for 0.2), since
     the gate starts them before a frame has been compressed.  The original: priced on -3, where a frame is
     cheap for a core; at -12 on 8 CPUs it keeps hybrid on the CPUs for 3.8 s where --gpu-only takes 1.74.  A
     calibrated price exists (--calibrate, 42a); a per-level one does not.
@@ -1585,13 +1584,24 @@ stat-visible stability rather than content identity.
 
 ---
 
-## OPEN QUESTION: is GPU compress worth another round? — read this before touching staging
+## SETTLED (v0.19.20): GPU compress was worth another round — the staging history
 
-**This section replaces the old "ACTIVE: GPU staging" one, which survived from v0.16.1 (2026-08-12)
-to v0.17.68 (2026-09-21) on numbers its own successor had retracted a day later, and proposed as
-its next step a change that had already been built and measured as a loss in that same successor.**
-It cost at least one session a false start, working from the ROADMAP rather than the CHANGELOG.
-What follows is what is actually known.
+**The fourth staging design won, and answers the question this section was written to force.**  One H100, --gpu-only
+at -3, 48 GiB cached: 8.2-8.4 s to 4.6-4.7; at -1, 8.4-8.9 to 3.2-3.4, where all 256 CPU threads take 2.8-3.0.
+The table below is right about what it measured.  Page-locking memory costs about what the copy does, and it did not pay.
+What was different:
+
+- **Huge pages.**  Registering 2 MiB pages costs about a tenth of registering 4 KiB ones.
+- **Time nobody waits for.**  Helper threads fault the memory in while cuInit runs, a second every run pays, and the drain
+  thread registers it while it has nothing to drain.  Nothing waits for it: until it is ready the old path carries the frames.
+- **Few slots, used many times**, not the frame buffers of the whole run: 1.7 GB of memory at 16 GiB, where it was 13.5.
+- **Both directions.**  The readers write into registered memory too, so the driver copies nothing on the way in.
+
+Left: on four CPUs the default is 1 to 2 s behind --gpu-only, because its CPU workers take the CPUs that feed the
+card (a nice of 10 for them gained 4-9% there and nothing elsewhere; holding them back lost); two cards are hardly fed faster than one, so the
+next limit is the readers' copy out of the page cache; and the per-card sizes, prices and rates were measured on H100s only.
+
+The rest of this section is the history, kept for its numbers and its measurement rules.
 
 ### The headline that framed this chapter was an artefact, and is withdrawn
 
@@ -1684,7 +1694,7 @@ split one PCIe link).
 - The kernel was nvCOMP's, so chunk size and batch shape were the only levers we owned.  Since
   v0.18.74 the compress kernel is gzstd's own (gzenc.cu), and since v0.18.75 the decode kernel (gzdec.cu).
 
-### The decision this section exists to force
+### The decision this section existed to force (settled in v0.19.20, above)
 
 The cheap work is done and the expensive work has lost three times. Before another round, answer:
 **is a GPU compress path that runs at 42% of the CPU pool's throughput worth more engineering on

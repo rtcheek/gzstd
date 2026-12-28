@@ -1,11 +1,83 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.19
+**Covers:** v0.9.50 → v0.19.20
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
 - **Workstation 2 (from v0.18.36):** 61 GiB RAM, 16-core / 32-thread CPU, 1× NVIDIA RTX 5090 (32 GiB VRAM, PCIe Gen5), Gen4 NVMe ~5.9 GiB/s O_DIRECT read
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
+
+---
+
+## v0.19.20 — -1, -2 and --fast=N on the GPUs in a third of the time, -3 in half; the CPUs prepare the memory while CUDA starts; the default starts the cards by what they save at the level
+
+- **-1, -2 and --fast=N take a third of the time on a card, and -3 half.**  MEASURED, 8-H100 server, one H100 NVL,
+  cached system files, --gpu-only to /dev/null, wall s, three rounds in turn, v0.19.19 / now:
+
+  | level | 4 GiB | 16 GiB | 48 GiB |
+  |---|---|---|---|
+  | --fast=7 | 2.7-2.9 / 1.3-1.5 | 5.2-5.3 / 1.7-1.9 | |
+  | --fast=1 | 2.6-2.8 / 1.4-1.5 | 5.1-5.3 / 1.8-1.9 | |
+  | -1 | 2.6-2.7 / 1.4-1.5 | 4.7-4.9 / 1.9-2.2 | 8.4-8.9 / 3.2-3.4 |
+  | -2 | 2.7-2.8 / 1.4-1.5 | 4.7-5.0 / 2.1-2.2 | |
+  | -3 | 2.6-3.0 / 1.4-1.5 | 4.5-4.8 / 2.3-2.4 | 8.2-8.4 / 4.6-4.7 |
+
+  About 1 s of each is CUDA's start and end.  48 GiB at -1 on one card is 15 GB/s, against 2.8-3.0 s on all of that
+  server's CPUs.  Into a file on NVMe the drive is the limit: 4 GiB at -1, 2.6-3.0 s to 1.9-2.1.  Peak memory of
+  16 GiB at -1: 13.5 GB to 1.7.
+- **Most of it was the host's.**  The card took 16 GiB at 5 to 7 GB/s because every frame crossed ordinary memory: the
+  readers wrote into it, the driver copied it, and the output came back the same way.  Memory registered with the card
+  has none of that, and had lost each time it was tried (v0.16.2), since registering costs as much as the copy it
+  saves.  It costs a tenth of that on huge pages, and nothing where nobody waits: helper threads make a few output slots
+  and one block for the readers while cuInit runs (1 s that every run pays), the drain thread registers them while it
+  has nothing to drain, and each is used many times.  A frame that comes before they are ready takes the old path, and
+  so does a machine without the memory.
+- **The search for -1, -2 and --fast=N is one pass over shared memory.**  A block of 128 threads walks 256 KiB with a
+  table of 8,192 positions that never leaves the chip.  v0.19.5's tables were in the card's memory, and the search spent
+  its time on random reads of them.  One H100's kernels: --fast=1 18-25 GB/s, -1 16-22, -2 11-14, -3 8.4 (7.1 before).
+  -2 keeps an index of one prefix in eight for its whole window; -1 and --fast=N now copy from 128 to 256 KiB back.
+- **Sizes, one 4 GiB tar of system files, bytes, v0.19.19 / now / the CPUs':**
+
+  | level | v0.19.19 | now | zstd | now / zstd |
+  |---|---|---|---|---|
+  | --fast=7 | 3,158,309,970 | 3,083,086,963 | 3,146,170,206 | 0.980 |
+  | --fast=1 | 2,866,018,005 | 2,867,476,671 | 2,866,631,401 | 1.000 |
+  | -1 | 2,729,604,808 | 2,751,874,353 | 2,741,568,371 | 1.004 |
+  | -2 | 2,678,544,081 | 2,693,029,575 | 2,679,506,372 | 1.005 |
+  | -3 | 2,634,358,779 | 2,629,828,847 | 2,626,357,930 | 1.001 |
+
+  Of 40 other kinds, mostly regular data, the sum at each level is at or under zstd's (0.97 to 1.00).  A CSV with two counters is 3.3 times
+  zstd's at -3 before and 1.2 now, 2.1 and 0.88 at -2.  **Larger than zstd's by more than a tenth:** that CSV at --fast=1 (1.26) and -3;
+  a picture of 192 bytes a color, 1.6 to 1.8 at --fast=1 to -2 (107 KB of 8 MB); 16-bit counters (2.8), 8-byte ones (1.6 to 2.9), doubles (2.4) and
+  numbers of nine digits (1.4) at --fast=7; rows of 20 bytes (1.4) and a hex dump (1.9) at -3, as before.  A copy
+  from 256 to 512 KiB back is found at -2 and -3, and no longer at -1.
+- **The default starts the cards by what they save at the level.**  Up to -3 it waited for 4.0 s of CPU work left, at any
+  level and on any number of CPUs.  Now the price is the level's own: the start, and what a card adds, which falls as the CPUs' own rate grows
+  (they share the memory, the reader and the CPUs that feed the card), to nothing from about 15 GB/s.  And one card
+  carries the surplus, not two, up to 24 GiB at -3 and 64 below.  MEASURED, 16 GiB cached, the default, v0.19.19 / now, s:
+
+  | CPUs | --fast=1 | -1 | -2 | -3 |
+  |---|---|---|---|---|
+  | 4 | 4.8 / 3.5 | 5.0 / 3.8 | 5.1 / 3.9 | 5.3 / 4.7 |
+  | 8 | 3.6 / 2.6 | 4.6 / 2.9 | 5.4 / 3.2 | 4.5 / 3.5 |
+  | 16 | 1.7 / 1.7 | 2.1 / 2.1 | 2.4 / 2.4 | 3.9 / 2.9 |
+
+  48 GiB at -3 on 24 and 32 CPUs, 5.5-5.8 / 4.7-5.3; from 64 CPUs both leave the work to the CPUs.  On four CPUs --gpu-only is
+  still 1 to 2 s faster, since there the CPUs that compress are the ones that feed the card.
+- **--gpu-only takes fewer cards.**  Compressing, one per 32 GiB at -3 and one per 64 below it, where it took one per 8 GiB
+  and two at most: a second card costs 0.6 s and the readers feed two hardly faster.  On PCIe 4 and newer only, which is what
+  was measured; an older card keeps the old rule.
+- **Calibrated prices and card counts from before this version are not used** (--calibrate measures them again): they timed the old encoder.
+- **-4 to -22 gain 0.3 s, and -13 to -19 10 to 15%,** from the same memory: 4 GiB at -13 / -16 / -19 on one card, 11.8 / 15.3 / 20.3 s to
+  10.0 / 13.2 / 18.4.  The tuner no longer changes their batch while they run: it followed noise there.
+- CHECKED: 174,000 random frames at 16 levels against a scalar copy of the encoder, byte for byte, and through zstd, on three cards
+  and in the build for older ones; 46 combinations of options (levels, --tar, several files, pipes, one frame, small VRAM, a slow
+  reader, a full disk, --verify, --adapt), all decoded by zstd; a card failing in the middle of a run.  **A fault caught before any commit:**
+  the output could hold a stale piece of the input when the card still read a buffer that a reader had been given again, and the frame's
+  own checksum agreed, being the card's.  A test that delays the card shows it, and shows it gone.  Five rounds of
+  Codex found no wrong output after that, and among other things a price that kept the cards out of any run with -T64 on 8 CPUs.
+  New in the suite: sizes within 8% of zstd's at five levels, 16-bit counters, reshuffled records, the registered memory in five
+  states, the prices, and the number of cards by level, size and link.
 
 ---
 

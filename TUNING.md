@@ -71,16 +71,28 @@ work they have left. Starting GPUs costs about one to two seconds before they he
 tear them down when the program exits, so they are only worth it when enough work is left. Without a
 measurement for your machine, gzstd's rule depends on the level:
 
-- **up to -3**, it starts them when the CPUs have more than **4.0 s** of work left;
-- **from -4 to -12** (v0.19.11), it estimates the point from the level's usual speed on this many CPUs
-  and GPUs, 2.4 s in one case on one CPU core and one GPU. `-vv` prints the figure used;
+- **up to -12**, it estimates the point from the level's usual speed on this many CPUs and GPUs. `-vv`
+  prints the figure used. At -3 with one GPU (v0.19.20) it's 1.8 s of work left on 4 CPUs, 1.9 s on 8
+  and 2.1 s on 16;
 - **from -13**, it doesn't wait for a measurement. If the GPUs would finish the job first they start
   at once, and the CPUs leave them the frames they would finish first.
 
-For the first of these, that one number is too high on a few CPUs and too low on many. Measured on a host with 8 H100 GPUs,
-compressing a cached file to `/dev/null` with two GPUs, the remaining work above which starting
-them pays off was about 2.5–3.1 s on 4–8 CPUs, but about 13 s on 24 CPUs. There, a 97 GiB file had
-5 s of work left, so the 4.0 s rule started the GPUs, and the run took 6.1–6.2 s instead of 5.4.
+Up to -3, a GPU adds less the more the CPUs do by themselves, because they share the memory, the
+reader and the CPUs that feed the GPU. Measured on a host with 8 H100 GPUs, compressing a cached 48 GiB
+file to `/dev/null`:
+
+| CPUs | level | CPUs only | with one GPU |
+|---|---|---|---|
+| 8 | -3 | 25.5 s | 7.4 s |
+| 8 | -1 | 13.2 s | 5.3 s |
+| 16 | -3 | 11.1 s | 5.9 s |
+| 16 | -1 | 5.8 s | 4.4 s |
+| 32 | -3 | 5.5 s | 4.7 s |
+| 32 | -1 | 3.1 s | 3.5 s |
+| 64 | -3 | 3.5 s | 4.3 s |
+
+So from about 15 GB/s of CPU compression, the default leaves the GPUs alone at these levels. Before
+v0.19.20 it started them whenever more than 4.0 s of work was left.
 
 `gzstd --calibrate FILE` measures that point on your machine, at the number of CPUs it runs with (so
 use the `-T` or CPU limit you use for real work). It compresses FILE several times in separate
@@ -89,7 +101,7 @@ Then it repeats that with `--no-mmap` and with `--tar`. It prints one price per 
 input (from -13 there is no price to measure, and it says so):
 
 ```
-[CALIBRATE] hybrid price (FILE as named): start the GPUs above 7.34 s of CPU work left (the legacy guard: 4.0 s) -- above both measured points (extrapolated)
+[CALIBRATE] hybrid price (FILE as named): start the GPUs above 7.34 s of CPU work left (in place of the level's own price) -- above both measured points (extrapolated)
 ```
 
 A later compress uses a price only when it runs the same way: the same way of reading, number of CPU
@@ -107,7 +119,8 @@ FILE has to keep the CPUs busy for a few seconds: about 25 GiB of typical data o
 100 GiB on 24. If it's too small, gzstd says so and records nothing for that way of reading. On a
 host with many cores, the default CPU count (up to 96 workers) needs more data than a calibration
 can reasonably use, so a price is mostly useful at a limited CPU count. Prices are dropped when the
-GPU driver changes, and replaced by the next calibration.
+GPU driver changes, and replaced by the next calibration. Prices measured before v0.19.20 are no longer
+used, because the GPUs compress faster now: calibrate again.
 
 ## When a hybrid decode starts its GPUs
 
@@ -171,8 +184,9 @@ needed for something else.)
 ### Without `--adapt`
 
 A `--gpu-only` run on regular files starts one GPU per 8 GiB of input (for `-d` and `-t`, of the
-archive), and two at most when most of the input isn't in the page cache, because the drive then
-sets the speed. That rule was fitted on H100s. A slower card wants more GPUs sooner: on a
+archive), and two at most. To compress up to -3 on PCIe 4 or newer (v0.19.20), it starts one per
+32 GiB at -3 and one per 64 GiB below that: on the H100 host, one GPU compressed 48 GiB at -1 in
+3.2–3.4 s and two took 3.9–4.2. That rule was fitted on H100s. A slower card wants more GPUs sooner: on a
 workstation with two RTX 2080 Ti cards, each about five times slower than an H100 and quicker to
 start, two cards beat one from 512 MiB up. The rule's one card lost by 38% on a 6 GiB compress
 (7.5–8.2 s against 4.9–5.0) and by 25% on a 4.5 GiB archive (3.3–3.8 s against 2.5–2.7).
