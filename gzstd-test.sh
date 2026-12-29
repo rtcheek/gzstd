@@ -690,7 +690,7 @@ human_size() {
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
 EXPECTED_TESTS=669
-$EXTENSIVE && EXPECTED_TESTS=1081
+$EXTENSIVE && EXPECTED_TESTS=1082
 # v0.19.21: +1 cell in both modes (a directory swapped mid-walk) and +1 -e GPU cell (a --tar's
 # cards by its size): 667 -> 668, -e 1077 -> 1079, the -e no-GPU delta +1.
 # v0.19.20: +4 GPU cells in both modes (GPU fast levels: shuffle, wrap and the size against
@@ -1222,7 +1222,7 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
 EXPECTED_NOGPU_DELTA=223   # + one v0.19.21 (--max on the cards alone); + four v0.19.20 (shuffle, wrap, the size, the registered slots); + one v0.19.17 (a slow read, one frame); + one v0.19.16 (the optimal levels); + three v0.19.15 (--max, --long on the GPUs, a fault on a quiet pipe); + one v0.19.14 (one frame's history); + one v0.19.12 (the short last block); + two v0.19.11 (the hard blocks, the -4 price); - 32 moved to -e in v0.19.10; + two v0.19.10 (one frame, staged); + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=350   # + three v0.19.21 (a --tar's cards by its size, --max on the cards alone, the read-ahead); + five v0.19.20; MEASURED v0.19.17 (728 ran); + one v0.19.17; + one v0.19.16; + four v0.19.15; + one v0.19.12; + two v0.19.11; + two v0.19.10; + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=351   # + one v0.19.22 (a full card's rank); + three v0.19.21 (a --tar's cards by its size, --max on the cards alone, the read-ahead); + five v0.19.20; MEASURED v0.19.17 (728 ran); + one v0.19.17; + one v0.19.16; + four v0.19.15; + one v0.19.12; + two v0.19.11; + two v0.19.10; + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -9504,7 +9504,7 @@ PYEOF_GM
     gm_err() { tr '\r' '\n' < "$TMPDIR/gm.err" | grep -ah 'GPU\] devices\|online' | tr '\n' ' '; }
     gm_run() {   # gm_run NAME ARGS... -> $TMPDIR/gm.err
       local name=$1; shift
-      env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$gm_x" timeout --foreground -k 10 120 "$GZSTD" \
+      env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$gm_x" GZSTD_DEBUG_LINK_GEN=5 timeout --foreground -k 10 120 "$GZSTD" \
         --gpu-only -v "$@" 2>"$TMPDIR/gm.err" || gm_why+=" $name:rc=$?"
     }
     gm_plant 0 2
@@ -9860,7 +9860,7 @@ PYEOF_GM_MASK
     mkdir -p "$TMPDIR/hf-tar" && cp "$TMPDIR/large.bin" "$TMPDIR/hf-tar/large.bin"
     hf_tarc() {   # hf_tarc NAME ARGS... : archive hf-tar/large.bin, then a CPU round trip
       local name=$1; shift
-      env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$TMPDIR/hf-xdg" timeout --foreground -k 10 120 \
+      env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$TMPDIR/hf-xdg" GZSTD_DEBUG_LINK_GEN=5 timeout --foreground -k 10 120 \
         "$GZSTD" "$@" -vv -f --tar -C "$TMPDIR/hf-tar" -o "$TMPDIR/hfc.tzst" large.bin \
         2>"$TMPDIR/hf.err" || hf_why+=" $name:rc=$?"
       "$GZSTD" --cpu-only -d -q -c "$TMPDIR/hfc.tzst" 2>/dev/null | tar -xOf - large.bin 2>/dev/null \
@@ -9897,26 +9897,39 @@ PYEOF_GM_MASK
   # THE CARD COUNT GOES BY THE LEVEL (v0.19.20): a card takes --fast and -1 at twice
   # the rate the host feeds them, so a second one pays from 64 GiB there and 32 at -3;
   # a default run, whose cards take only what the CPU pool leaves, starts one to 24 GiB
-  # at -3 and to 64 below. On PCIe 4 and up only (GZSTD_DEBUG_LINK_GEN stands in for the
-  # driver's list): an older card is about a third as fast, and a second one won there at
-  # every size. A file of holes, residency unknown (a hole is not in
+  # at -3 and to 64 below. That is PCIe 4 and up (GZSTD_DEBUG_LINK_GEN stands in for the
+  # driver's list). Behind PCIe 3 --gpu-only takes about the square root of the input over
+  # a card's rate times its start (v0.19.22), four at most to -3, by the kind of card
+  # (GZSTD_DEBUG_GPU_CC: 6.1 is Pascal), and -d a second one from 2 GiB; the default does
+  # not. A file of holes, residency unknown (a hole is not in
   # the page cache, and a cold input takes two at most), into /dev/full: the count is
-  # printed before CUDA starts, and the first write ends the run. MUTATION-TESTED: 8 GiB
-  # at every level, or the default's flat two, fails.
+  # printed before CUDA starts, and the first write ends the run. The archive is a frame and
+  # a skippable one of holes. MUTATION-TESTED: 8 GiB at every level, the default's flat two,
+  # one kind of card behind PCIe 3, no ceiling of four, the old rule there, no limit for --long,
+  # or its count dropped when it is every card, each fails.
   dl_t="the number of cards goes by the level as well as the size"
   if ! $EXTENSIVE; then :
   elif [[ "${GPU_ALL_DEVICES:-}" == *,* && "${GPU_ALL_DEVICES:-}" == "${GPU_HOST_UUIDS:-}" ]] \
        && (( ${#mg_cards[@]} >= 2 )) && [[ -w /dev/full ]] && truncate -s 65G "$TMPDIR/dl.bin" 2>/dev/null \
        && (( $(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | sort -u | wc -l) == 1 )); then   # one generation: all usable
     dl_why=""
+    head -c 100000 "$TMPDIR/large.bin" | "$GZSTD" -q --cpu-only -c > "$TMPDIR/dl.zst"
     IFS=, read -r -a dl_host <<< "$GPU_HOST_UUIDS"
     while IFS='|' read -r dl_size dl_gen dl_a dl_want; do
-      (( ${#dl_host[@]} > 2 )) || [[ $dl_want == "1 of "* ]] || continue   # two of two: no line
+      dl_cc=99.0; [[ $dl_gen == *p ]] && dl_cc=6.1; dl_gen=${dl_gen%p}   # 99.0: not Pascal, and above any build's floor
+      [[ ${GZ_ZSTD_VER:-} == 1.4.* && $dl_a =~ -(9|19) ]] && continue      # no level from -4 on the GPUs there
+      if [[ $dl_want == *cards* ]]; then      # behind PCIe 3: no more than the host has
+        dl_n=${dl_want%% *}; (( dl_n <= ${#dl_host[@]} )) || dl_n=${#dl_host[@]}
+        dl_want="$dl_n of [0-9]+ for .*about the square root"
+      fi
+      (( ${#dl_host[@]} > 2 )) || [[ $dl_want == "1 of "* || $dl_want == *root ]] || continue   # two of two: no line
+      truncate -s 0 "$TMPDIR/dl.bin"
+      if [[ $dl_a == *-d ]]; then { cat "$TMPDIR/dl.zst"; printf '\x50\x2a\x4d\x18\xff\xff\xff\xff'; } > "$TMPDIR/dl.bin"; fi
       truncate -s "$dl_size" "$TMPDIR/dl.bin"
       rc=0
       env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$TMPDIR/dl-xdg" GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_MINCORE_FAIL=1 \
-        GZSTD_DEBUG_LINK_GEN=$dl_gen timeout --foreground -k 10 60 "$GZSTD" -vv $dl_a -c "$TMPDIR/dl.bin" 2>"$TMPDIR/dl.err" >/dev/full || rc=$?
-      if [[ $rc -eq 2 ]] && grep -qaF "older than this build supports" "$TMPDIR/dl.err"; then dl_why=older; break; fi
+        GZSTD_DEBUG_GPU_CC=$dl_cc GZSTD_DEBUG_LINK_GEN=$dl_gen timeout --foreground -k 10 60 "$GZSTD" -vv $dl_a -c "$TMPDIR/dl.bin" 2>"$TMPDIR/dl.err" >/dev/full || rc=$?
+      if [[ $dl_cc == 6.1 && $rc -eq 2 ]] && grep -qaF "older than this build supports" "$TMPDIR/dl.err"; then continue; fi
       [[ $rc -eq 3 ]] || dl_why+=" [$dl_size Gen$dl_gen $dl_a: exit $rc]"
       grep -qaE "\[GPU\] devices: $dl_want" "$TMPDIR/dl.err" \
         || dl_why+=" [$dl_size Gen$dl_gen $dl_a: $(tr '\r' '\n' < "$TMPDIR/dl.err" | grep -m1 -ao '\[GPU\] devices: .*' | cut -c1-110)]"
@@ -9925,20 +9938,89 @@ PYEOF_GM_MASK
 40G|5|--gpu-only -2|1 of [0-9]+ for .*one per 64 GiB
 40G|5|--gpu-only -1|1 of [0-9]+ for .*one per 64 GiB
 40G|4|--gpu-only --fast=7|1 of [0-9]+ for .*one per 64 GiB
-40G|3|--gpu-only -1|2 of [0-9]+ for .*one per 8 GiB, two at most
+40G|3p|--gpu-only -1|4 cards
+2G|3p|--gpu-only -3|4 cards
+2G|3|--gpu-only -3|2 cards
+512M|3|--gpu-only -3|1 cards
+2G|3p|--gpu-only -9|6 cards
+2G|3|--gpu-only -9|2 cards
+256M|3|--gpu-only -19|2 cards
+2G|5|--gpu-only -9|1 of [0-9]+ for .*about the square root
+40G|5|--gpu-only -9 --long=27|2 of [0-9]+ for .*--long takes fewer
+3G|3|--gpu-only -d|2 of [0-9]+ for .*one per 2 GiB
+3G|5|--gpu-only -d|1 of [0-9]+ for .*one per 8 GiB
 40G|5|--hybrid -3|2 of [0-9]+ for a regular-file hybrid compress
 40G|5|--hybrid -1|1 of [0-9]+ for a regular-file hybrid compress
 40G|3|--hybrid -1|2 of [0-9]+ for a regular-file hybrid compress
 64G|5|--hybrid -1|1 of [0-9]+ for a regular-file hybrid compress
 65G|5|--hybrid -1|2 of [0-9]+ for a regular-file hybrid compress
 DL
-    if [[ "$dl_why" == older ]]; then skip_host "$dl_t" "no GPU here meets this build's compute floor"
-    elif [[ -z "$dl_why" ]]; then pass "$dl_t"
+    # --long where the rule gives every card: that many run, not the two of a run without a
+    # count. (A card for each byte, at a level where one parses so little that --long takes all.)
+    if (( ${#dl_host[@]} > 2 )) && [[ ${GZ_ZSTD_VER:-} != 1.4.* ]]; then
+      rc=0
+      env -u CUDA_VISIBLE_DEVICES XDG_CACHE_HOME="$TMPDIR/dl-xdg" GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_GPU_BYTES_PER_DEVICE=1 \
+        timeout --foreground -k 10 120 "$GZSTD" -v --no-profile --gpu-only --max --long=30 -c "$TMPDIR/medium.txt" \
+        2>"$TMPDIR/dl.err" >/dev/null || rc=$?
+      [[ $rc -eq 0 ]] && grep -qaF "[GPU] ${#dl_host[@]} device workers online" "$TMPDIR/dl.err" \
+        || dl_why+=" [--long on every card: exit $rc, $(tr '\r' '\n' < "$TMPDIR/dl.err" | grep -m1 -ao '[0-9]* device workers* online')]"
+    fi
+    if [[ -z "$dl_why" ]]; then pass "$dl_t"
     else fail "$dl_t" "$dl_why"; fi
   else
     skip_host "$dl_t" "fewer than two GPUs with room, a caller's mask, cards of two generations, or no 65 GiB sparse file here"
   fi
-  rm -rf "$TMPDIR/dl.bin" "$TMPDIR/dl.err" "$TMPDIR/dl-xdg"
+  rm -rf "$TMPDIR/dl.bin" "$TMPDIR/dl.zst" "$TMPDIR/dl.err" "$TMPDIR/dl-xdg"
+
+  # A CARD THAT CANNOT HOLD ONE FRAME IS RANKED LAST (v0.19.22). The rank adds a card's place
+  # by use and its place by free memory; one that another job has filled reads 0% busy, and the
+  # empty ones a few percent for ~14 s after each run, so the full one came first, its context
+  # failed and the run was a card short. The figures here are the hook's: the first card idle
+  # with little free, the others busier with much. What a frame needs goes by the level: 1.5 GiB
+  # is room at -3, where that card keeps its place, and not at -19. MUTATION-TESTED: without
+  # the rule, with one figure for every level, or with the last of the table chosen, this fails.
+  fl_t="a card too full for one frame is ranked after every card with room"
+  if ! $EXTENSIVE; then :
+  elif [[ "${GPU_ALL_DEVICES:-}" == *,* && "${GPU_ALL_DEVICES:-}" == "${GPU_HOST_UUIDS:-}" ]] && (( ${#mg_cards[@]} >= 2 )); then
+    fl_why=""
+    IFS=, read -r -a fl_host <<< "$GPU_HOST_UUIDS"
+    head -c 100000 "$TMPDIR/large.bin" > "$TMPDIR/fl.bin"
+    while read -r fl_mib fl_want fl_l; do
+      fl_load="0:$fl_mib"
+      for ((fl_i=1; fl_i<${#fl_host[@]}; fl_i++)); do fl_load+=",$((10 + fl_i)):$((60000 - fl_i))"; done
+      for fl_try in 1 2 3; do       # a driver busy for 0.5 s leaves the cards unranked: no table
+        env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_GPU_RANK=1 GZSTD_DEBUG_GPU_LOAD=$fl_load \
+          timeout --foreground -k 10 60 "$GZSTD" -v --stats-json="$TMPDIR/fl.json" --no-profile --gpu-only --gpu-devices=1 $fl_l -c "$TMPDIR/fl.bin" \
+          2>"$TMPDIR/fl.err" >/dev/null || { fl_rc=$?; grep -qa 'bringup failed' "$TMPDIR/fl.err" || fl_why+=" [$fl_l: exit $fl_rc]"; }
+        ! grep -qa '^\[RANK\]' "$TMPDIR/fl.err" || break
+      done
+      if grep -qaF "older than this build supports" "$TMPDIR/fl.err"; then fl_why=older; break; fi
+      fl_o=$(grep -a '^\[RANK\] [0-9]' "$TMPDIR/fl.err" | head -"${#fl_host[@]}" | awk '{printf "%s%s ", $2, /full$/ ? "F" : ""}')
+      case $fl_want in
+        last)  [[ " $fl_o" == *" 0F " && $fl_o != 0* ]] || fl_why+=" [$fl_mib MiB $fl_l: order ${fl_o:-none}]" ;;
+        room)  [[ -n $fl_o && $fl_o != *"0 " && $fl_o != *F* ]] || fl_why+=" [$fl_mib MiB $fl_l: order ${fl_o:-none}]" ;;
+      esac
+      # The card chosen is the table's first, and it is the one that ran.  (A card another job
+      # has really filled cannot run, whatever the hook says of it.)
+      fl_c=$(tr '\r' '\n' < "$TMPDIR/fl.err" | sed -n 's/^\[GPU\] selected \(GPU-[0-9a-f-]*\).*/\1/p' | head -1)
+      read -r -a fl_names <<< "$(sed -n 's/^\[RANK\] cards: //p' "$TMPDIR/fl.err" | head -1)"
+      fl_first=${fl_o%% *}; fl_first=${fl_first%F}
+      [[ -n $fl_c && $fl_c == "${fl_names[${fl_first:-0}]:-}" ]] || fl_why+=" [$fl_mib MiB $fl_l: chose ${fl_c:-no card}, not row ${fl_first:-?}]"
+      grep -qaE "\"uuid\": *\"${fl_c:-none}\"" "$TMPDIR/fl.json" || grep -qa 'bringup failed' "$TMPDIR/fl.err" || fl_why+=" [$fl_mib MiB $fl_l: another card ran]"
+    done <<'FL'
+26 last -3
+1500 room -3
+1500 last -19
+4000 room -19
+4000 last --ultra -22
+FL
+    if [[ "$fl_why" == older ]]; then skip_host "$fl_t" "no GPU here meets this build's compute floor"
+    elif [[ -z "$fl_why" ]]; then pass "$fl_t"
+    else fail "$fl_t" "$fl_why"; fi
+    rm -f "$TMPDIR/fl.bin" "$TMPDIR/fl.err" "$TMPDIR/fl.json"
+  else
+    skip_host "$fl_t" "fewer than two GPUs with room, or a caller's mask"
+  fi
 
   # A --tar COMPRESS IS COUNTED BY THE SIZE OF ITS TREE (v0.19.21): --gpu-only, and a hybrid from
   # -4. A tree has no size before its walk, so both started every card: 5.3 s for 1.6 GiB on eight,
@@ -9962,7 +10044,7 @@ DL
     while IFS='|' read -r ts_ms ts_a ts_want; do
       [[ $ts_a != *-9\ * && $ts_a != *-19\ * ]] || gz_lib_at_least 1.5.0 || continue   # the CPUs' levels there
       rc=0
-      env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_MINCORE_FAIL=1 GZSTD_DEBUG_TAR_SIZE_MS=$ts_ms \
+      env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_MINCORE_FAIL=1 GZSTD_DEBUG_TAR_SIZE_MS=$ts_ms GZSTD_DEBUG_LINK_GEN=5 \
         timeout --foreground -k 10 60 "$GZSTD" -vv --no-profile -C "$TMPDIR/ts" $ts_a -c 2>"$TMPDIR/ts/err" >/dev/full || rc=$?
       if [[ $rc -eq 2 ]] && grep -qaF "older than this build supports" "$TMPDIR/ts/err"; then ts_why=older; break; fi
       [[ $rc -eq 3 ]] || ts_why+=" [$ts_a: exit $rc]"
@@ -19346,6 +19428,17 @@ PYEOF
       "$GZSTD" --direct-stage --gpu-devices=2 --chunk-size=1 -v -f "$dsc_src" -o "$dsc_zst" \
       2>"$dsc_log" || rc=$?
     dsc_p2=$(dsc_pool "$dsc_log"); dsc_have=$(dsc_got "$dsc_log")
+    # The first card filled by another job: the pool is pinned on the next (v0.19.22), where
+    # the run ended with exit 5 and that card idle. MUTATION-TESTED: the first card only.
+    # (Where both came up: the second may be full too, or too old for this build.)
+    dsc_f=0
+    if grep -qa '\[GPU\] 2 device workers online' "$dsc_log" && ! grep -qa 'bringup failed' "$dsc_log"; then
+      env CUDA_VISIBLE_DEVICES="${dsc_cards[0]},${dsc_cards[1]}" GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_FAIL_GPU_BRINGUP=0 \
+        timeout --foreground -k 10 120 "$GZSTD" --direct-stage --gpu-devices=2 --chunk-size=1 -v -f "$dsc_src" \
+        -o "$dsc_zst.f" 2>"$dsc_log" || dsc_f=$?
+      { grep -qa '\[GPU0\] bringup failed' "$dsc_log" && files_match "$dsc_ord" "$dsc_zst.f"; } || dsc_f+=" or other bytes"
+    fi
+    rm -f "$dsc_zst.f"
     if [[ $rc -ne 0 || -z "$dsc_p1" || -z "$dsc_p2" ]]; then
       fail "--direct-stage pins one pool however many GPUs share it" \
            "exit $rc; pools '${dsc_p1:-none}' and '${dsc_p2:-none}'"
@@ -19355,6 +19448,8 @@ PYEOF
     elif [[ "$dsc_have" != "$dsc_want" ]] || ! files_match "$dsc_ord" "$dsc_zst"; then
       fail "--direct-stage pins one pool however many GPUs share it" \
            "two GPUs staged '${dsc_have:-nothing}', expected '$dsc_want', or the archive differs"
+    elif [[ $dsc_f != 0 ]]; then
+      fail "--direct-stage pins one pool however many GPUs share it" "a first card that cannot come up: exit $dsc_f"
     else
       pass "--direct-stage pins one pool however many GPUs share it" "($dsc_p1 slots)"
     fi

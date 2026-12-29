@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.21
+**Covers:** v0.9.50 → v0.19.22
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,57 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.22 — --gpu-only on PCIe 3 cards (GTX 10xx, RTX 20xx, V100) starts the number of them that finishes soonest, up to 2.8 times as fast; a card another job has filled is no longer picked before an empty one
+
+- **`--gpu-only` compress starts more cards, sooner, behind PCIe 3.**  Up to -3 such a run took one card per 8 GiB, and
+  from -4 the count that suits an H100, 2 to 8 times as fast and four times as slow to start.  v0.19.20 left them that
+  way because none had been measured.  Now four GTX 1080 Ti (12 CPUs) and four Tesla V100 (64 CPUs) have been, with one
+  to four cards at 16 sizes and levels each.  The count is the square root of the input over a card's rate times
+  its start-up, four at most up to -3, with the figures of the two kinds (gz_slow_card): Pascal, by its PCI ID, and
+  anything newer, taken for a V100.  MEASURED, /usr from the page cache to /dev/null, wall s with the start, old
+  count / new (cards):
+
+  | input | GTX 1080 Ti | Tesla V100 |
+  |---|---|---|
+  | 8 GiB at -1 | 4.65 (1) / 1.86 (4) | 2.31 (1) / 1.26 (4) |
+  | 8 GiB at -3 | 8.25 (1) / 2.74 (4) | 3.38 (1) / 1.75 (4) |
+  | 1 GiB at -3 | 1.35 (1) / 0.97 (3) | 0.77 (1) / 0.78 (2) |
+  | 512 MiB at -1 | 0.65 (1), the same | 0.39 (1), the same |
+  | 4 GiB at -9 | 7.96 (2) / 4.81 (4) | 3.21 (2) / 3.57 (3) |
+  | 2 GiB at -9 | 7.97 (1) / 2.95 (4) | 3.07 (1) / 1.98 (2) |
+  | 256 MiB at -19 | 8.42 (1) / 2.99 (4) | 3.70 (1) / 2.39 (2) |
+
+  These are the times of runs told the count (--gpu-devices), on v0.19.21.  Over all 38 rows, -d too, the old counts
+  take 103.3 s, the new 61.7 and the best 61.0; the figures were fitted to the same rows.  The one real loss is
+  the V100s' 4 GiB at -9.
+  - -d and -t of a plain file take a second card there for an archive over 2 GiB, not 8: 8 GiB of /usr 2.16 to 1.70 s
+    on 1080 Tis, 1.66 to 1.47 on V100s (whose two runs on two cards were 1.47 and 1.84).
+  - A cold input takes more than two cards wherever two parse no more than 1 GB/s: until now from -13, now from -4 on a 1080 Ti.
+  - Not changed: PCIe 4 and newer, the default, --hybrid, pipes, -d --tar, --gpu-devices, and a machine whose --calibrate
+    measured every count.  An RTX 2080 Ti was not measured with this rule (on v0.18 two beat one from 512 MiB up).
+- **A card that cannot hold one frame is ranked after every card that can.**  The ranking adds two places, how busy a
+  card has been and how much memory it has free.  A card another job has filled reads 0% busy, while the empty ones read
+  a few percent for ~14 s after each run (the driver's own window), a place apiece, so the full one could come first.
+  Its context then failed (cudaSetDevice: out of memory) and the run went on a card short; the output was right.
+  MEASURED, 8-H100 server, one card with 0.5 GiB free, 12 runs of three and four cards one after another: v0.19.21
+  took the full card in 6, this in none.  What a frame needs (gz_card_need): 1 GiB, and from -4 48 bytes more for each
+  byte of a frame, from the least that worked at five levels.  Where no card has that, the order is the old one.
+  Found by the script that timed the cards, which prints what gzstd warned of.
+- **--direct-stage no longer fails on the first card another job has filled.**  Its staging pool is ordinary memory,
+  pinned through one card, always the first: with that one full a compress on several cards ended with exit 5 and the
+  others idle.  It now goes through the first card that comes up.  Reproduced on a full card and an empty one: exit 5
+  before, exit 0 and the right bytes now.  The counts above would have met it more often.
+- **--gpu-only --long starts the cards the search can keep busy.**  The host searches the history for one piece after
+  another, about 0.24 GB/s here, but the count went by the cards alone, up to seven of eight; and where the rule gave
+  every card, two ran, at any level.  Now it takes no more than parse 0.5 GB/s between them, two at least, and all of
+  those.  MEASURED, one H100 to seven, 2 GiB, --long=27, wall s: -9 9.2 on one, 8.9-9.5 on two, 12.3-12.4 on four,
+  14.2-14.8 on seven; -19 14.8, 11.4-13.2, 12.8-13.7, 16.0-16.4.
+- The link speed the counts go by is that of the cards this build can use: an old display card beside new ones made
+  them count as PCIe 3.  Not tested, for want of such a machine.
+- The last three were found by Codex's review of this change; its second and third rounds found weaknesses in the new cells.
+- An -e cell checks the count at 11 more sizes, levels and kinds of card, and another the full card's place (new hook
+  GZSTD_DEBUG_GPU_LOAD); the staging pool's cell has a first card that cannot come up.
 
 ## v0.19.21 — a --tar archive starts the GPUs its size repays, where it started every one; --max with --gpu-only is the GPUs' alone, and smaller than zstd's; --gpu-only from -20 holds 5 GiB of memory where it held 128
 

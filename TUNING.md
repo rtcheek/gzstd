@@ -188,12 +188,28 @@ archive), and two at most. To compress up to -3 on PCIe 4 or newer (v0.19.20), i
 32 GiB at -3 and one per 64 GiB below that: on the H100 host, one GPU compressed 48 GiB at -1 in
 3.2–3.4 s and two took 3.9–4.2. A `--tar` archive counts the size of its files, added up before
 CUDA starts, at one GPU per 8 GiB and two at most (v0.19.21; until then it started every GPU). From
--4 the count goes by the level's speed as well. That rule was fitted on H100s. A slower card wants more GPUs sooner: on a
-workstation with two RTX 2080 Ti cards, each about five times slower than an H100 and quicker to
-start, two cards beat one from 512 MiB up. The rule's one card lost by 38% on a 6 GiB compress
-(7.5–8.2 s against 4.9–5.0) and by 25% on a 4.5 GiB archive (3.3–3.8 s against 2.5–2.7).
+-4 the count goes by the level's speed as well.
 
-Neither a card's speed nor its startup cost can be read before CUDA starts, so gzstd uses what it
+Those rules were fitted on H100s. A card on PCIe 3 is slower and quicker to start, so it is worth
+adding more of them, sooner. Since v0.19.22 a compress there takes about the square root of the input
+divided by one card's speed times its start-up time, four at most up to -3. gzstd knows two kinds of
+card there, by their PCI ID: Pascal (GTX 10xx), and everything newer, for which it uses a V100's
+figures. Wall seconds with `--gpu-only`, the old count and the new one:
+
+| Input | four GTX 1080 Ti, old | new | four Tesla V100, old | new |
+|---|---|---|---|---|
+| 8 GiB at -1 | 4.65 (1 GPU) | 1.86 (4) | 2.31 (1) | 1.26 (4) |
+| 8 GiB at -3 | 8.25 (1) | 2.74 (4) | 3.38 (1) | 1.75 (4) |
+| 1 GiB at -3 | 1.35 (1) | 0.97 (3) | 0.77 (1) | 0.78 (2) |
+| 2 GiB at -9 | 7.97 (1) | 2.95 (4) | 3.07 (1) | 1.98 (2) |
+| 256 MiB at -19 | 8.42 (1) | 2.99 (4) | 3.70 (1) | 2.39 (2) |
+
+`-d` and `-t` of a plain file take a second GPU there for an archive over 2 GiB, where a faster card
+takes it from 8. The default and `--hybrid` keep the counts they had. An RTX 2080 Ti was not measured
+with this rule; on v0.18, two of them beat one from 512 MiB up, by 38% on a 6 GiB compress and by 25% on a
+4.5 GiB archive.
+
+A card's own speed and startup cost cannot be read before CUDA starts, so gzstd prefers what it
 has measured on this machine. Once the profile has an overhead and a rate for **every** candidate
 number of GPUs in a direction, `--gpu-only` uses the number with the lowest predicted time instead
 of the rule, exactly as `--adapt` does, but it never runs a slower count to measure it. A profile

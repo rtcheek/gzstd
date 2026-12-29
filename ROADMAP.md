@@ -1419,7 +1419,12 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     **What is left:** (i) ~~the default~~ DONE v0.19.4: -4 to -19 hybrid, 50(a) above; its priors (one core's
     rate a level, a card's, a card's start) are this server's H100s -- per-host pricing, as --adapt's, is
     open, and a slower card (the fleet's 2080 Ti and 1080 Ti) makes the size rule start cards a small input
-    does not repay; (ii) the optimal family's kernels (before v0.19.16, DP pass 2 was 45% of -16's card
+    does not repay.  **v0.19.22:** --gpu-only's COUNT has figures for cards behind PCIe 3 (gz_slow_card: 1080 Ti
+    and V100 measured, 2080 Ti taken for a V100).  Still the H100's there: the default's and --hybrid's counts
+    from -4, the size rule and the sampler's price (gz_lv_size_call, gz_lv_engage_price).  Also seen: at -9 a
+    third and fourth V100 made 2 to 4 GiB slower (4 GiB 3.21 s on two, 3.57, 4.33), where four 1080 Ti scale;
+    not explained (the VRAM each maps, or the six streams a card beside 64 CPUs).  And a pipe takes two cards at
+    every level, though from -13 (from -4 on a 1080 Ti) two parse less than most pipes bring; (ii) the optimal family's kernels (before v0.19.16, DP pass 2 was 45% of -16's card
     time, the three radix sorts most of the match finding's 38%; the parse takes more since); (iii) ~~--ultra in its own 32-128 MiB
     frames~~ DONE v0.19.4 (52(a)): -22 4 GiB on four cards 6.3 s at +0.29% against 78 on 128 cores; (iv) CUDA's start-up, ~0.9 s of cuInit (two driver ioctls, measured) plus ~0.15-0.3 s a card,
     serialized in the driver -- the planner starts only the cards an input repays, and --hybrid hides it
