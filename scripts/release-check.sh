@@ -92,7 +92,7 @@ one() { # name, compress options...
     "$(stat -c%s "$Z") bytes of $(stat -c%s "$F"), $(((t1-t0)/1000000)) ms${dec:+, failed reader:$dec}"
   if [[ -z $dec ]]; then size=$(stat -c%s "$Z"); fi
 }
-for l in --fast=3 -1 -3 -4 -5 -6 -9 -12 -13 -16 -17 -18 -19; do one "gpu-only $l" --gpu-only $l; done
+for l in --fast=7 --fast=3 --fast=1 -1 -2 -3 -4 -5 -6 -9 -12 -13 -16 -17 -18 -19; do one "gpu-only $l" --gpu-only $l; done
 for l in -20 -21 -22; do one "gpu-only --ultra $l" --gpu-only --ultra $l; done
 one "default" ; one "hybrid -T2 -6" --hybrid -T2 -6; one "hybrid -16" --hybrid -16; one "hybrid -T2 -9" --hybrid -T2 -9; one "cpu-only -3" --cpu-only -3
 one "gpu-only -9 --sliding-window" --gpu-only -9 --sliding-window; one "gpu-only -19 --sliding-window" --gpu-only -19 --sliding-window; one "-9 --direct-stage" --gpu-only -9 --direct-stage
@@ -102,18 +102,22 @@ gpu_expect='a ([0-9]+) MiB window; each frame copies from up to \1 MiB before it
 F=$W/far gpu_expect='[1-9][0-9]* frame\(s\) smaller with them' \
   one "gpu-only -9 --long=27" -v --gpu-only -9 --long=27
 F=$W/part gpu_expect='[1-9][0-9]* by libzstd from the cards' \
-  one "--max" -v --max --gpu-only
+  one "--max" -v --max --hybrid
+F=$W/part gpu_expect='the cards alone' \
+  one "--max --gpu-only" -v --max --gpu-only
 # Counters: --max took three times what -22 does until v0.19.18.
 F=$W/count gpu_expect='[1-9][0-9]* of [0-9]+ GPU frames written on the cards|[1-9][0-9]* by libzstd from the cards' \
   one "--ultra -22, counters" -v --gpu-only --ultra -22
 s22=$size
 F=$W/count gpu_expect='[1-9][0-9]* by libzstd from the cards' \
-  one "--max, counters" -v --max --gpu-only
+  one "--max, counters" -v --max --hybrid
 if [[ -n $size && -n $s22 ]] && (( size < s22 )); then
   ck "--max below -22 on counters" ok "$size, $s22"
 else
   ck "--max below -22 on counters" FAIL "${size:-no --max size}, ${s22:-no -22 size}"
 fi
+F=$W/count gpu_expect='the cards alone' \
+  one "--max --gpu-only, counters" -v --max --gpu-only
 if "$G" --gpu-only -9 -f -o t.zst --tar tree 2>"$W/err" && ! grep -aqE "$gave_up" "$W/err" && mkdir x &&
    "$G" -d --tar -C x t.zst 2>>"$W/err" && diff -r tree x/tree >/dev/null; then
   ck "tar -9 of 3000 files" ok

@@ -1459,6 +1459,9 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     (iii) the last tile's worth of --max: one 4 MiB tile is one thread for 20-30 s, so a run ends on few
     cores.  MEASURED and not worth it: a deeper search (0.004%), short repeats from past 128 MiB (0.004%),
     a 2 GiB window on system files (0.03%, zstd's --max with and without).
+    **After v0.19.21** (`--max --gpu-only`, parse_max): the cards' parse is 0.2 to 0.6% larger than --max's on the
+    CPUs, and up to half on rows of counters, where gzdeep.h starts a parse from the rows themselves (turns) and the cards
+    only replace what gzlv_rows.h finds, after the parse.  Open: the parse to know the rows' price before it keeps one.
     **After v0.19.16, open:** (i) ~~-13 to -15 on the cards (the lazy family) against zstd's btlazy2~~ DONE v0.19.19:
     k_parse at one state, smaller than the CPUs' on all measured; and the whole frame as the window to -19;
     (ii) ~~the pieces of one frame after the first, in what the host writes (--max, --long), with one distance or two~~
@@ -4105,6 +4108,52 @@ CPU advantage may compress into the noise.
   gives you none of that.
 - **Round-trip compatibility becomes a REQUIREMENT, not a nicety:** users can now produce `.tar.zst` from
   Explorer, so an Explorer-made archive is an adversarial fixture the suite must read. Add one.
+
+## FUTURE: the default level, -3, closer to zstd's size on the cards (rtcheek, 2026-12-27)
+
+**The goal:** what the cards write at -3 as close as possible in size to zstd's -3 on every kind of data,
+since -3 is what a user gets who names no level. **The limit:** not at a major cost in speed; if that is
+the price, leave -3 as it is. Levels 1, 2 and --fast stay as they are: whoever names those wants speed.
+
+**Where v0.19.20 stands.** MEASURED, one H100, --gpu-only -3 against zstd 1.6.0's -3, 40 kinds of data of
+4 to 16 MiB, a 512 MiB tar of system files and 512 MiB of text:
+
+| data | card / zstd |
+|---|---|
+| system files, programs, libraries, source, logs, JSON | 0.90 to 1.02 |
+| text | 1.01 to 1.04 |
+| genes, random-walk samples, sorted keys, one page repeated | 1.06 to 1.10 |
+| 24-bit counters | 1.12 |
+| CSV | 1.20 to 1.23 |
+| 20-byte rows | 1.44 |
+| a hex dump | 1.87 |
+| 64-bit counters, records with constant fields, 9-digit numbers | 0.08 to 0.74 |
+
+The CPUs' -3 is within 6% of zstd's on all but two of these, so a hybrid run falls between the two.
+The other kinds are within 5%. The time to keep: 16 GiB of cached system files in 2.3-2.7 s on an H100 NVL
+and 3.0-3.1 on an H100 PCIe, ~1 s of it CUDA's start and end.
+
+**Where to start:**
+1. **The rows (CSV, 20-byte rows, hex dump).** The cards' own -4 already writes these at 0.26, 0.26 and 0.05
+   of zstd's -3 size: it finds the rows and writes such a frame a second time from them (gzlv_rows.h).
+   -3 (gzenc.cu) has only its record runs. Bring the rows' search to -3, on frames that a cheap test calls
+   regular, so that ordinary data does not pay for it.
+2. **Genes, walks and sorted keys.** Probably short matches that -3's sampled search passes over (not checked). Measure what a denser
+   sample costs in kernel time first: a card's -3 is bound by the host on most machines, so there may be room.
+3. **Not -4's search as the default's.** Its files are smaller than zstd's -3 on 37 of the 40 kinds and within 0.7%
+   on the others, but MEASURED on one H100 PCIe, 16 GiB: 8.6-8.9 s, against 3.0-3.1 at -3.
+
+**The bar:** no kind above 1.05 of zstd's, and 16 GiB on one card no more than ~10% slower. Measure both on
+a PCIe 3 card too.
+
+## FUTURE: --tar's frames in the memory registered with the card (found 2026-12-27)
+
+v0.19.20 reads a plain file into huge-page memory registered with the card, which is where most of its speed at
+-3 and below came from. A --tar compress still puts its frames together in ordinary memory (tarx::assemble), so it
+reaches one card at 8-9 GB/s. MEASURED, 16 GiB at -1, --gpu-only: a plain file 1.8-2.1 s on one H100, the same file
+as a --tar 3.3-4.2 on one and 2.7-3.9 on two. Giving assemble the readers' registered block (GzCompWarm) should
+bring one card close to the plain file's time; the count rule's 8 GiB a card for --tar (gzstd_main) is then to be
+measured again.
 
 ## FUTURE: AMD, Intel and older GPUs, through Vulkan beside CUDA (rtcheek, 2026-12-23)
 

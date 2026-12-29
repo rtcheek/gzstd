@@ -121,8 +121,13 @@ size_t gzlv_write_frame(gzlv_ctx * ctx, size_t i, void * dst, size_t cap,
 // when the lists are on the host, and every frame is the host's (GZLV_FRAME_HOST).  Before
 // gzlv_write_frame(i), run gzlv_deep_part for each of frame i's gzlv_deep_parts, on any
 // threads, each with a ZSTD_CCtx of its own.  gzlv_deep_supported: libzstd 1.5.4 or later.
+//
+// GZLV_MAX_CARDS (v0.19.21), in place of 1, is --gpu-only --max: the cards parse too, as hard as
+// they can (gzlv.cu's parse_max), and write the frames as at any level.  Not a word of the above
+// goes for it, but that it is process-wide, for level 22, and set and cleared when that is.
+enum { GZLV_MAX_CARDS = 2 };
 int gzlv_deep_supported(void);
-void gzlv_set_deep(int on);
+void gzlv_set_deep(int how);
 size_t gzlv_deep_parts(gzlv_ctx * ctx, size_t i);
 void gzlv_deep_part(gzlv_ctx * ctx, size_t i, size_t part, void * zstd_cctx);
 // --long (v0.19.15).  For frame i of the next parse: its bytes at `at` on the host, with the

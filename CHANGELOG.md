@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.20
+**Covers:** v0.9.50 → v0.19.21
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,83 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.21 — a --tar archive starts the GPUs its size repays, where it started every one; --max with --gpu-only is the GPUs' alone, and smaller than zstd's; --gpu-only from -20 holds 5 GiB of memory where it held 128
+
+- **`--max --gpu-only` has the GPUs do all of it**, as have `--max` with --direct-stage, --gds-only and --cpu-share 0.
+  Until now --max was the same under every GPU flag: the cards found the matches and the CPUs parsed, on every core, with
+  the cards idle beside them.  That is now --max alone, or with --hybrid, and its bytes are unchanged; `--max
+  --cpu-only` is zstd's own, as before.  MEASURED, one H100, --gpu-only, wall s with the start:
+
+  | input | --ultra -22 | --max --gpu-only | --max | zstd's --max (1.6.0) |
+  |---|---|---|---|---|
+  | system files, 32 MiB | 9,369,280 | 9,322,836 in 4.6 | 9,246,970 in 46 | 9,497,434 in 25 |
+  | source code, 32 MiB | 5,290,414 | 5,254,483 in 4.3 | | 5,274,647 in 39 |
+  | JSON, 14.6 MB | 1,664,311 | 1,645,142 in 2.6 | | 1,671,814 in 69 |
+  | programs, 32 MiB | 9,042,745 | 8,956,627 in 4.5 | | 9,176,887 in 29 |
+  | ten kinds of rows, 8 MiB each | 10,171,256 | 10,030,959 | 9,930,789 | 13,340,168 |
+  | system files, 512 MiB | 131,675,894 in 10 | 130,925,105 in 73, two cards 36 | | 109,171,535 in 327 |
+  | the same, --long=31 | | 107,703,787 in 81 | | the same: its window is 2 GiB |
+
+  The CPUs spend about a second on it, for ~70 at --max on 8 MiB.
+- **How:** eight ways kept to each byte where -22 keeps four; a search of 8,192 candidates; and prices for each block,
+  not for each 256 KiB.  After every pass each 128 KiB is cut into blocks where that is smallest, each block's own
+  counts price the next pass, and the prices that gave the cheapest parse are kept: 11 passes in all.  The writer takes
+  the last pass's cuts.  MEASURED and left out: 16 ways (0.12% at most, three times as long); more starting prices (ten
+  passes more, 0.06% at most on real data, and worse on mixed data).  On 144 files spliced of unlike rows, text and
+  noise it is 1% smaller than -22 together; 7 are more than 0.2% larger, by up to 1.1%.
+- **The same bytes** from any number of cards, streams and batches, whole or in tiles (from 8.5 GiB of free VRAM; whole
+  takes 20 GiB a stream), from a file, a pipe or --tar's reader.  An illegal memory access was found by that check
+  before it was ever committed: a match only the 3-byte search finds, longer than the parse looks ahead.
+- **`--gpu-only` with large frames read far ahead of the cards.**  From -20, with --sliding-window and at --max, the
+  frames are 128 MiB, and the read-ahead was a number of frames chosen for 16 MiB ones, up to a quarter of the memory.
+  It is now two batches a card and stream.  MEASURED, 130 GiB tar, eight cards, resident memory 20 s in: --ultra -22
+  128 GiB, now 5.0; with --sliding-window the same; --max --gpu-only 110, now 4.8.  The same time.
+- **With --ultra from -13, a frame's bytes depended on how many pieces a card took at once** (since v0.19.14, one frame,
+  2 to 8 MiB pieces): the 3-byte search did not stop at a piece's own end, so the last region's prices moved.  Every
+  such output was right.  Now as from a batch of one.
+- --max with a GPU flag beside --zstd= or --long under 27 is refused, as before, and the message now says why.
+- A cell, its larger half in -e, checks all of this, and an -e cell the read-ahead; the five broken builds tried
+  each fail.  scripts/release-check.sh has two rows more (37).  Codex review: a data race on the number of cards
+  in the new read-ahead, and two gaps in the cell.
+- **`--gpu-only --tar` started every card, whatever the archive's size, and so did the default's from -4.**  The
+  number of cards is fixed before CUDA starts, and a tree's size is known only after its walk, which runs later.
+  Each card costs ~0.5 s to start, and since v0.19.20 one is often enough.  gzstd now adds the file sizes up first
+  and counts the cards by the total.  MEASURED, 8-H100 server, cached, to /dev/null, wall s, v0.19.20 / now, three
+  rounds in turn (the cards in brackets):
+
+  | archive | run | v0.19.20 (8) | now |
+  |---|---|---|---|
+  | 1.6 GiB, 100,000 files | --gpu-only -3 | 4.8-5.2 | 1.6-1.8 (1) |
+  | the same | --gpu-only -9 | 5.1-5.6 | 2.0-2.3 (1) |
+  | the same | --gpu-only -19 | 4.9-5.6 | 4.1-4.6 (3) |
+  | 16 GiB, one file | --gpu-only -1 | 4.8-5.6 | 2.7-3.0 (2) |
+  | 4 GiB, one file | the default at -9, 4 CPUs | 6.0-6.2 | 3.2-3.6 (2) |
+
+- **The rule:** through -3 one card per 8 GiB and two at most; from -4 by the level's speed, as for a file.  Not the
+  32 and 64 GiB a card that v0.19.20 gave plain files: a --tar's frames are put together in ordinary memory and reach
+  one card at 8-9 GB/s, so a second one pays from about 8 GiB (16 GiB at -3: 3.8-4.2 s on one, 3.4-3.6 on two).
+- **The sizes cost ~30 ms for 100,000 files** the kernel has in memory, on up to eight threads, and 0.3 s at most.  A
+  tree that takes longer gets two cards to -12 and every card from -13, the rule --direct-stage --tar had.  The pass
+  follows the walk's rules: --exclude, --one-file-system, --sparse, and a file with several links once.  Nothing in the
+  archive depends on it.  NOT MEASURED: a tree whose metadata is not in memory (it takes root to drop it here).
+- The default at -3 and below keeps its own ceiling (two cards, one below -3) and is not sized.  --gpu-devices, a
+  caller's CUDA_VISIBLE_DEVICES, --gpu-order=ranked and --gds-only are unchanged.
+- **Found by** the release's round trips on real data: 5.1 s for a 1.6 GiB tree that one card takes in 1.6.  An -e cell
+  checks eight cases, and four broken builds each fail it.  Codex review, six rounds.  On the
+  sizing: --sparse with linked files was undercounted; the time limit was checked too rarely for a cold hard disk, and
+  not after the last file; a directory replaced by a symlink meanwhile was followed, which led to the next item; the
+  page-cache probe could wait on a pipe that had replaced a file; and the cell let one fault through.
+- **A directory swapped for a symlink while --tar walked the tree led out of it, in every version.**  The link
+  target's files were archived under the tree's names, with exit 1 and a message about the directory alone; with
+  --xattrs or --acls the target's attributes were stored, with exit 0.  Where root archives a tree others can write
+  to, they could choose what root read.  The walk now opens each directory without following a link and checks its
+  parent; an entry is looked up in the directory the walk read, as GNU tar does; and attributes are read from the
+  entry the walk recorded.  Everything left out is named, and the run exits 1.  A file's data was always checked.
+  The same bytes as v0.19.20 on 13 tree shapes and on trees with attributes and ACLs.  MEASURED, /usr, 817,000
+  entries, cached, 256 threads: the walk 2.0 s, was 1.9; --xattrs --acls add 0.46 s, was 0.12.  A cell in both suites
+  swaps at four moments.
+- scripts/release-check.sh covers --fast=7, --fast=1 and -2.
 
 ## v0.19.20 — -1, -2 and --fast=N on the GPUs in a third of the time, -3 in half; the CPUs prepare the memory while CUDA starts; the default starts the cards by what they save at the level
 

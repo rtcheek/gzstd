@@ -186,7 +186,9 @@ needed for something else.)
 A `--gpu-only` run on regular files starts one GPU per 8 GiB of input (for `-d` and `-t`, of the
 archive), and two at most. To compress up to -3 on PCIe 4 or newer (v0.19.20), it starts one per
 32 GiB at -3 and one per 64 GiB below that: on the H100 host, one GPU compressed 48 GiB at -1 in
-3.2–3.4 s and two took 3.9–4.2. That rule was fitted on H100s. A slower card wants more GPUs sooner: on a
+3.2–3.4 s and two took 3.9–4.2. A `--tar` archive counts the size of its files, added up before
+CUDA starts, at one GPU per 8 GiB and two at most (v0.19.21; until then it started every GPU). From
+-4 the count goes by the level's speed as well. That rule was fitted on H100s. A slower card wants more GPUs sooner: on a
 workstation with two RTX 2080 Ti cards, each about five times slower than an H100 and quicker to
 start, two cards beat one from 512 MiB up. The rule's one card lost by 38% on a 6 GiB compress
 (7.5–8.2 s against 4.9–5.0) and by 25% on a 4.5 GiB archive (3.3–3.8 s against 2.5–2.7).

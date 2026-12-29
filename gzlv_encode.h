@@ -114,6 +114,7 @@ struct Args {
   const u32 * counts, * offs, * starts;
   Seq * hits;
   u32 S, segMax, maxPer, window, minKeep;
+  const uint16_t * cut; u32 cells;           // --max: each 4 KiB's block, its first and end (k_cell_cuts)
   u32 worth;                                 // what cutting a block has to save, in bits (k_find_cuts)
   Span * spans; u32 * bad, * nblk;
   u32 * more; struct Found * found;          // gzlv_rows.h's, one a frame and one a cell
@@ -745,7 +746,15 @@ __global__ void k_find_cuts(Args a)
     __syncthreads();
     u32 top = 0;
     while ((1u << top) < atoms) ++top;
-    for (u32 k = 0; k < 1u << top; ++k) {
+    // --max on the cards has cut it already, as its prices took it to be (gzlv.cu's parse_max).
+    const uint16_t * given = a.cut && !a.again && Atom == gzo::CELL ? a.cut + (size_t)f * a.cells + (size_t)b * gzo::CELLS : nullptr;
+    if (given && !t) {
+      u32 n = 0;
+      for (u32 k = 0; k < atoms; ++k)
+        if ((given[k] & 255) == k && s.atom[k].pos < w.size && (!n || s.atom[k].pos > s.atom[s.piece[n - 1]].pos)) s.piece[n++] = (u8)k;
+      s.piece[n] = (u8)atoms; s.pieces = n;
+    }
+    if (!given) for (u32 k = 0; k < 1u << top; ++k) {
       const Cut from = s.atom[smaller(k, atoms)], to = s.atom[smaller(k + 1, atoms)];
       const bool some = to.pos > from.pos;
       if (some) count_stretch(v, lit, from, to, s.now); else clear(s.now);
@@ -770,7 +779,7 @@ __global__ void k_find_cuts(Args a)
       }
       __syncthreads();
     }
-    if (!t) {                                              // the largest that stay whole, from the left
+    if (!t && !given) {                                    // the largest that stay whole, from the left
       u32 n = 0;
       for (u32 k = 0; k < atoms;) {
         u32 L = 0;
@@ -789,7 +798,7 @@ __global__ void k_find_cuts(Args a)
       count_stretch(v, lit, from, to, s.now);
       const u32 own = block_bits(s.now, s.totals, to.pos - from.pos);
       bool join = false;
-      if (k) {
+      if (k && !given) {
         add(s.held[1], s.held[0], s.now);
         const u32 both = block_bits(s.held[1], s.totals, to.pos - start);
         __syncthreads();

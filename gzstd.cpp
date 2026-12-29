@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.20";
+static constexpr const char * GZSTD_VERSION = "0.19.21";
 //
 // Architecture overview:
 //
@@ -2819,6 +2819,9 @@ static constexpr int GZENC_MAX_LEVEL = 3;
 // noise of it.  And in v0.19.16, whose parser from -16 takes 17-42% longer: at 1 and 4 GiB,
 // -16, -19 and -22, on one to four H100s, the same.  v0.19.19: -13 to -15 have that parser
 // too, at 0.5 (2 GB, one card, less its start: 13 to 15 0.49, 16 0.40, 17 0.39, 18 0.33, 19 0.26).
+// --max on the cards alone (max_cards) takes 11 passes over everything where -22 takes two:
+// MEASURED, 256 MiB of system files, one H100, less its start, 0.009.
+static constexpr double GZ_MAX_CARD_GBS = 0.009;
 static inline double gz_lv_card_gbs(int level)
 {
   return level <= GZLV_LAZY_LEVEL_MAX ? 2.0 : level <= 15 ? 0.5 : level <= 17 ? 0.4
@@ -3026,6 +3029,8 @@ struct Options {
   bool max_flag = false;   // --max (v0.18.72): zstd's every-search-parameter-at-its-limit
   bool max_deep = false;   // ...answered with gzstd's own hardest parse (v0.19.15, gzdeep.h): the
                            // GPUs find the matches and the CPUs choose among them
+  bool max_cards = false;  // ...or, with --gpu-only, --direct-stage or --gds-only named, by the GPUs
+                           // alone (v0.19.21, gzlv.cu's parse_max)
   bool max_tar_auto = false;   // --max --tar with no GPU flag: gpu_only is set, and no GPU is no error
   bool zparam_named = false;   // a --zstd= beside it: zstd's own frame, then
   int  long_named = 0;         // the --long=N beside it: its window
@@ -5972,12 +5977,29 @@ static void print_help_long()
 "     smaller, in 134 s on 128 cores and two H100s (v0.19.19), where\n"
 "     zstd took 389 s.\n"
 "     It takes about 1 GiB of memory a thread, half of what is free at\n"
-"     most.  Every GPU option gives the same bytes: a frame is always the\n"
-"     work of both, so --hybrid means nothing more here.\n"
+"     most.  --hybrid gives the same bytes: a frame is the work of both.\n"
+"       --max --gpu-only   the GPUs alone (v0.19.21), as with\n"
+"                          --direct-stage, --gds-only or --cpu-share 0:\n"
+"                          they parse too, in 11 passes where -22 makes\n"
+"                          two, each block at prices of its own, and the\n"
+"                          CPUs only read and write.  MEASURED, one H100,\n"
+"                          32 MiB of each, against `zstd --max`: system\n"
+"                          files 1.8% smaller, programs 2.4%, JSON 1.6%,\n"
+"                          source code 0.4%, in 3 to 5 s for its 25 to 69;\n"
+"                          ten kinds of rows and counters, 8 MiB of\n"
+"                          each, 25% together.  0.2 to 0.6% larger than\n"
+"                          --max alone, rows of counters by up to half.\n"
+"                          512 MiB took 73 s, and 36 on two cards.  It\n"
+"                          takes 20 GiB of VRAM a stream, or, with less\n"
+"                          free, goes in tiles: 8.5 GiB is enough.\n"
 "       --max --long=N     N = 28 to 31: also copies long repeats from up\n"
 "                          to 2^N bytes back.  Worth it where the input\n"
-"                          repeats itself more than 128 MiB apart;\n"
-"                          decoding then needs --long=N, in zstd too.\n"
+"                          repeats itself more than 128 MiB apart, which\n"
+"                          zstd's --max looks for by itself: 512 MiB of\n"
+"                          system files with such repeats were 17%\n"
+"                          smaller for it, and 1.3% smaller than zstd's,\n"
+"                          in 81 s on one H100 for zstd's 327.  Decoding\n"
+"                          then needs --long=N, in zstd too.\n"
 "       --max --cpu-only   zstd's own --max, byte for byte from a file:\n"
 "                          every search parameter at its limit, a 2 GiB\n"
 "                          window, long-distance matching.  Well under\n"
@@ -6683,8 +6705,10 @@ static void print_help_long()
 "     is not cached: the drive sets the rate), else one per 8 GiB of\n"
 "     input (to compress on PCIe 4 at -3 32 GiB, below it 64) and two at\n"
 "     most (since v0.19.3: past two, each card cost more than it added,\n"
-"     in every mode measured).  --no-profile keeps\n"
-"     to that rule.  --gpu-order=ranked\n"
+"     in every mode measured).  A --tar archive is counted by the size of\n"
+"     its files, added up first (at most 0.3 s): one per 8 GiB, two at\n"
+"     most.  From -4 a compress's count goes by the level's speed too.\n"
+"     --no-profile keeps to that rule.  --gpu-order=ranked\n"
 "     keeps them all, a caller's CUDA_VISIBLE_DEVICES is used as given, and\n"
 "     --adapt decides for itself: a single-file --gpu-only compress, -d or\n"
 "     -t uses the count its profile predicts is fastest -- see --adapt.\n"
@@ -6915,7 +6939,8 @@ static void print_help_long()
 "  --ultra also asks for the smallest output from -4 up, with\n"
 "     --sliding-window on the GPUs.  In zstd it only unlocks -20 to -22.\n"
 "  --max is gzstd's own, on the GPUs and CPUs together, and smaller than\n"
-"     zstd's on most data.  --max --cpu-only is zstd's, byte for byte.\n"
+"     zstd's on most data; with --gpu-only it is the GPUs' alone.\n"
+"     --max --cpu-only is zstd's, byte for byte.\n"
 "  --long with a GPU option (--gpu-only, --direct-stage, --gds-only) writes\n"
 "     one frame on the GPUs.  Alone it is zstd's matching, on the CPUs.\n"
 "  LEVELS past -22 are refused; zstd takes the highest it allows.\n"
@@ -12579,7 +12604,7 @@ static GzLvSizeCall gz_lv_size_call(const Options & opt, uint64_t work, bool fra
   // two 1.87 / 2.26, three 2.31 / 2.40; one card at -16 1.38-1.46, -17 1.48-1.50,
   // -18 1.36-1.37.  (The gate's own 1.5 + 0.3 is when the cards are READY inside a
   // run already started, which pays no exit.)
-  const double gb = double(work) / 1e9, rate = gz_lv_card_gbs(opt.level);
+  const double gb = double(work) / 1e9, rate = opt.max_cards ? GZ_MAX_CARD_GBS : gz_lv_card_gbs(opt.level);
   const double cards = cards_given > 0 ? double(cards_given)
                      : std::max(1.0, std::round(std::sqrt(gb / (rate * 0.8))));
   c.gpu_s = 1.05 + 0.4 * cards + gb / (cards * rate);
@@ -29118,6 +29143,10 @@ static bool needs_stream_decode(int64_t ff) {
 //                               name is removed
 //   GZSTD_DEBUG_STATS_WRITE_GATE   -d --tar: after the record's check, before its open
 //   GZSTD_DEBUG_TAR_OPEN_GATE   -d/-t --tar: before each archive is opened
+//   GZSTD_DEBUG_TAR_DIR_GATE    --tar: before the walk opens the directory named
+//                               GZSTD_DEBUG_TAR_DIR_GATE_AT (proves a directory swapped
+//                               for a symlink meanwhile does not lead out of the tree)
+//   GZSTD_DEBUG_TAR_META_GATE   --tar --xattrs/--acls: the same, before the attributes are read
 //   GZSTD_DEBUG_INSTALL_GATE    before the temp is checked for the install's rename
 //   GZSTD_DEBUG_INSTALL_RENAME_GATE  between that check and the rename
 //   GZSTD_DEBUG_STATS_ARM_GATE  after --stats-json's name is resolved and held, before
@@ -36753,16 +36782,25 @@ static std::string pax_record(const std::string & key, const std::string & val) 
   return std::to_string(len) + " " + key + "=" + val + "\n";
 }
 
+// `held`: the path is /proc/thread-self/fd/N, an entry held by an O_PATH descriptor, whose link
+// must be followed to reach it; otherwise a path, whose last component is not followed.
+static ssize_t xattr_get(const std::string & p, bool held, const char * name, void * v, size_t n) {
+  return held ? ::getxattr(p.c_str(), name, v, n) : ::lgetxattr(p.c_str(), name, v, n);
+}
+static ssize_t xattr_list(const std::string & p, bool held, char * v, size_t n) {
+  return held ? ::listxattr(p.c_str(), v, n) : ::llistxattr(p.c_str(), v, n);
+}
+
 // Append SCHILY.xattr.* records for `path` to `recs` (nofollow — the member's
 // own xattrs, not a symlink target's).  When ACLs are stored separately, the
 // system.posix_acl_* attributes are skipped here (they ride in the ACL records
 // instead) to avoid duplication, exactly as GNU tar does.
-static void gather_xattrs(const std::string & path, bool acls_separate,
+static void gather_xattrs(const std::string & path, bool held, bool acls_separate,
                           bool selinux_separate, std::string & recs) {
-  ssize_t ln = ::llistxattr(path.c_str(), nullptr, 0);
+  ssize_t ln = xattr_list(path, held, nullptr, 0);
   if (ln <= 0) return;
   std::vector<char> names((size_t)ln);
-  ln = ::llistxattr(path.c_str(), names.data(), names.size());
+  ln = xattr_list(path, held, names.data(), names.size());
   if (ln <= 0) return;
   for (size_t p = 0; p < (size_t)ln; ) {
     std::string name(&names[p]);
@@ -36771,10 +36809,10 @@ static void gather_xattrs(const std::string & path, bool acls_separate,
     if (acls_separate && (name == "system.posix_acl_access" ||
                           name == "system.posix_acl_default")) continue;
     if (selinux_separate && name == "security.selinux") continue;  // rides RHT.security.selinux
-    ssize_t vl = ::lgetxattr(path.c_str(), name.c_str(), nullptr, 0);
+    ssize_t vl = xattr_get(path, held, name.c_str(), nullptr, 0);
     if (vl < 0) continue;
     std::string val((size_t)vl, '\0');
-    vl = ::lgetxattr(path.c_str(), name.c_str(), val.data(), val.size());
+    vl = xattr_get(path, held, name.c_str(), val.data(), val.size());
     if (vl < 0) continue;
     val.resize((size_t)vl);
     recs += pax_record("SCHILY.xattr." + name, val);
@@ -36787,7 +36825,7 @@ static void gather_xattrs(const std::string & path, bool acls_separate,
 // and simply finds nothing on hosts without SELinux labeling.  The kernel
 // stores the context NUL-terminated; the pax record carries it as text
 // (stripped), exactly like GNU tar's lgetfilecon-based record.
-static void gather_selinux(const std::string & path, std::string & recs) {
+static void gather_selinux(const std::string & path, bool held, std::string & recs) {
   // One syscall for the ~100% case (real contexts are 30–60 bytes; this runs
   // per member in the parallel gather pool, so syscall count matters at
   // scale).  ERANGE falls back to probe-and-fetch, retried a few times so a
@@ -36796,14 +36834,14 @@ static void gather_selinux(const std::string & path, std::string & recs) {
   // would lose the context entirely, strictly worse than --xattrs alone.
   char sbuf[256];
   std::string ctx;
-  ssize_t vl = ::lgetxattr(path.c_str(), "security.selinux", sbuf, sizeof sbuf);
+  ssize_t vl = xattr_get(path, held, "security.selinux", sbuf, sizeof sbuf);
   if (vl > 0) ctx.assign(sbuf, (size_t)vl);
   else if (vl < 0 && errno == ERANGE) {
     for (int tries = 0; ; ++tries) {
-      ssize_t n = ::lgetxattr(path.c_str(), "security.selinux", nullptr, 0);
+      ssize_t n = xattr_get(path, held, "security.selinux", nullptr, 0);
       if (n <= 0) return;
       ctx.assign((size_t)n, '\0');
-      n = ::lgetxattr(path.c_str(), "security.selinux", ctx.data(), ctx.size());
+      n = xattr_get(path, held, "security.selinux", ctx.data(), ctx.size());
       if (n > 0) { ctx.resize((size_t)n); break; }
       if (n < 0 && errno == ERANGE && tries < 4) continue;  // grew again: re-probe
       return;
@@ -36818,8 +36856,8 @@ static void gather_selinux(const std::string & path, std::string & recs) {
 // are stored (a trivial ACL just mirrors the mode bits — storing it would bloat
 // every file), matching GNU tar.  Default ACLs apply to directories only.  Text
 // is the comma-separated long form, which GNU tar's acl_from_text() reads.
-static void gather_acls(const std::string & path, bool is_dir, std::string & recs) {
-  if (::acl_extended_file_nofollow(path.c_str()) > 0) {
+static void gather_acls(const std::string & path, bool held, bool is_dir, std::string & recs) {
+  if ((held ? ::acl_extended_file(path.c_str()) : ::acl_extended_file_nofollow(path.c_str())) > 0) {
     acl_t acc = ::acl_get_file(path.c_str(), ACL_TYPE_ACCESS);
     if (acc) {
       char * txt = ::acl_to_any_text(acc, nullptr, ',', 0);
@@ -36987,6 +37025,139 @@ static bool tar_create_reads(const Options & opt, const std::string & path,
   return false;
 }
 
+#ifdef GZSTD_GPU
+// ---- How much a --tar create will read, asked before CUDA starts (v0.19.21). ----
+// gzstd_main fixes the number of GPUs before CUDA starts, the walk below runs after
+// that, and a run without a size started every card.  This adds up the sizes and
+// nothing else: directories shared out among a few threads, one fstatat a file, for
+// at most `limit_s`.  The walk's --exclude and --one-file-system; a file with several
+// links counts once and in full, another sparse file (--sparse) its blocks.  It reports no error -- the walk
+// meets the same one and says it -- and nothing in the archive depends on it.
+// The metadata it brings in is the walk's next read, so a cold tree gets most of the
+// time back.  `largest`: a few of the largest files, for the page-cache question.
+struct SourceSize {
+  uint64_t bytes = 0, files = 0;
+  bool complete = false;          // false: the time ran out, `bytes` is a lower bound
+  double seconds = 0;
+  std::vector<std::pair<uint64_t, std::string>> largest;
+};
+static SourceSize source_size(const Options & opt, double limit_s)
+{
+  constexpr size_t KEEP = 8;
+  using clk = std::chrono::steady_clock;
+  const auto t0 = clk::now();
+  const auto deadline = t0 + std::chrono::duration_cast<clk::duration>(std::chrono::duration<double>(limit_s));
+  struct Dir { std::string path; dev_t dev; };
+  std::mutex mx;
+  std::condition_variable cv;
+  std::vector<Dir> todo;          // under mx, as are busy and out
+  size_t busy = 0;
+  std::atomic<bool> late{false};
+  std::mutex links_mx;
+  std::set<std::pair<uint64_t, uint64_t>> links;   // (dev, ino) of the files with several, under links_mx
+  SourceSize out;
+  // Asked at every entry: on a cold hard disk each is a seek.
+  auto stop = [&] {
+    if (!late.load(std::memory_order_relaxed) && clk::now() >= deadline) late.store(true, std::memory_order_relaxed);
+    return late.load(std::memory_order_relaxed);
+  };
+  auto count = [&](SourceSize & mine, const struct stat & st, const std::string & path) {
+    mine.bytes += TAR_BLK;
+    ++mine.files;
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0) return;
+    uint64_t n = (uint64_t)st.st_size;
+    if (st.st_nlink <= 1) {   // stat_pending looks for holes in these alone
+      if (opt.sparse_mode == 1) n = std::min<uint64_t>(n, (uint64_t)st.st_blocks * 512);
+    } else {
+      std::lock_guard<std::mutex> lk(links_mx);
+      if (!links.emplace((uint64_t)st.st_dev, (uint64_t)st.st_ino).second) return;
+    }
+    mine.bytes += tar_round_up(n, TAR_BLK);
+    auto & big = mine.largest;
+    if (big.size() == KEEP && n <= big.back().first) return;
+    if (big.size() == KEEP) big.pop_back();
+    const auto at = std::find_if(big.begin(), big.end(), [n](const auto & b) { return b.first < n; });
+    big.insert(at, { n, path });
+  };
+  for (size_t si = 0; si < opt.tar_sources.size() && !stop(); ++si) {
+    const std::string path = tar_source_fspath(opt, si);
+    struct stat st {};
+    if (path.empty() || tar_path_excluded(opt, path) || ::lstat(path.c_str(), &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) todo.push_back({ path, st.st_dev });
+    else count(out, st, path);
+  }
+  auto scan = [&] {
+    SourceSize mine;
+    std::vector<Dir> found;
+    std::unique_lock<std::mutex> lk(mx);
+    for (;;) {
+      cv.wait(lk, [&] { return !todo.empty() || busy == 0 || late.load(std::memory_order_relaxed); });
+      if (todo.empty() || late.load(std::memory_order_relaxed)) break;
+      const Dir d = std::move(todo.back());
+      todo.pop_back();
+      ++busy;
+      lk.unlock();
+      // As the walk spells a path: "/" plus "proc" is "/proc", what --exclude is matched against.
+      const std::string pre = d.path.back() == '/' ? d.path : d.path + "/";
+      // Not opendir: a directory replaced by a symlink since is a link to the walk, whatever it leads to.
+      const int dfd = ::open(d.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+      DIR * h = dfd >= 0 ? ::fdopendir(dfd) : nullptr;
+      if (!h && dfd >= 0) ::close(dfd);
+      if (h) {
+        for (struct dirent * de; !stop() && (de = ::readdir(h)); ) {
+          const char * name = de->d_name;
+          if (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))) continue;
+          if (!opt.tar_excludes.empty() && tar_path_excluded(opt, pre + name)) continue;
+          struct stat st {};
+          const bool dir = de->d_type == DT_DIR;
+          if (!dir || opt.tar_one_file_system) {
+            if (::fstatat(::dirfd(h), name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+            if (opt.tar_one_file_system && st.st_dev != d.dev) continue;
+          }
+          if (dir || S_ISDIR(st.st_mode)) found.push_back({ pre + name, d.dev });
+          else count(mine, st, pre + name);
+        }
+        ::closedir(h);
+      }
+      stop();
+      lk.lock();
+      --busy;
+      for (Dir & f : found) todo.push_back(std::move(f));
+      const bool wake = found.size() > 1 || (todo.empty() && busy == 0) || late.load(std::memory_order_relaxed);
+      found.clear();
+      if (wake) cv.notify_all();
+    }
+    out.bytes += mine.bytes;
+    out.files += mine.files;
+    for (auto & b : mine.largest) out.largest.push_back(std::move(b));
+  };
+  auto work = [&] {
+    try {
+      scan();
+    } catch (const std::bad_alloc &) {   // an estimate is not worth the run: the tree is unsized
+      std::lock_guard<std::mutex> lk(mx);
+      late.store(true, std::memory_order_relaxed);
+      cv.notify_all();
+    }
+  };
+  if (!todo.empty()) {
+    std::vector<std::thread> ths;
+    const int extra = std::min(8, resolve_cpu_threads(opt.cpu_threads)) - 1;
+    if (extra > 0) {
+      ths.reserve((size_t)extra);
+      gz_try_pool(ths, extra, [&](int) { ths.emplace_back(work); });   // this thread works too
+    }
+    work();
+    for (auto & t : ths) t.join();
+  }
+  std::sort(out.largest.begin(), out.largest.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+  if (out.largest.size() > KEEP) out.largest.resize(KEEP);
+  out.complete = !stop();   // the last call may be the one that took too long
+  out.seconds = std::chrono::duration<double>(clk::now() - t0).count();
+  return out;
+}
+#endif
+
 // ---- Phase 1: walk the source tree and lay out the virtual tar stream. ----
 struct LayoutBuilder {
   const Options & opt;
@@ -37010,10 +37181,12 @@ struct LayoutBuilder {
     dev_t       parent_dev;
     ino_t       parent_ino;
     std::string entry_base;
+    bool        walked;          // found in a directory of the walk (not a named source)
     // filled by Pass B (all default-initialized so partial aggregate-init is clean):
     struct stat st {};
     std::string link {};         // readlink target (symlinks)
     int         stat_err = 0;    // 0 ok, else errno from lstat
+    bool        moved = false;   // its directory is not the one the walk read
     int         link_err = 0;    // 0 ok, else errno from readlink
     std::vector<std::pair<uint64_t, uint64_t>> sparse_map {};  // --sparse: data segments
   };
@@ -37094,10 +37267,12 @@ struct LayoutBuilder {
   // Pass B.  An lstat happens in Pass A only when unavoidable: DT_UNKNOWN (to
   // learn dir-ness) or --one-file-system on a directory (st_dev drives the
   // mount-crossing / descent decision, which must be known before recursing).
+  static constexpr const char * MOVED = "a directory above it was replaced while the tree was being read";
   void enumerate(const std::string & fspath, const std::string & member,
                  dev_t boundary_dev, int dtype,
                  bool parent_id_ok = false, dev_t parent_dev = 0,
-                 ino_t parent_ino = 0, const std::string & entry_base = {}) {
+                 ino_t parent_ino = 0, const std::string & entry_base = {},
+                 bool walked = false) {
     if (excluded(fspath)) return;
 
     bool is_dir;
@@ -37116,7 +37291,7 @@ struct LayoutBuilder {
       // is on its parent's filesystem unless it is itself a bind-mount, the rare
       // case Pass C still catches via the parallel-lstat st_dev).  No lstat here.
       pending_.push_back({fspath, member, boundary_dev, false,
-                          parent_id_ok, parent_dev, parent_ino, entry_base});
+                          parent_id_ok, parent_dev, parent_ino, entry_base, walked});
       return;
     }
 
@@ -37138,12 +37313,31 @@ struct LayoutBuilder {
     // entry, matching GNU tar (`/` → `proc/`, `home/...`, not `./proc`).
     if (!member.empty())
       pending_.push_back({fspath, member, boundary_dev, true,
-                          parent_id_ok, parent_dev, parent_ino, entry_base});
+                          parent_id_ok, parent_dev, parent_ino, entry_base, walked});
 
     if (cross) return;  // mount-point stub recorded; do not descend
 
-    DIR * d = ::opendir(fspath.c_str());
-    if (!d) { warn_skip(fspath, std::strerror(errno)); return; }
+    // A LIVE TREE'S DIRECTORY CAN BECOME A SYMLINK before the walk reaches it, and opendir would
+    // follow it: the target's files went into the archive under the tree's names (v0.19.21; whoever
+    // may write in a tree root archives chose what root read).  O_NOFOLLOW for the directory, its
+    // ".." for everything above it.  No ".." without search permission: Pass B finds nothing there.
+    static const char * const gate_at = ::getenv("GZSTD_DEBUG_TAR_DIR_GATE_AT");
+    if (gate_at && entry_base == gate_at) gz_fifo_gate("GZSTD_DEBUG_TAR_DIR_GATE");
+    const int dfd = ::open(fspath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    DIR * d = dfd >= 0 ? ::fdopendir(dfd) : nullptr;
+    if (!d) {
+      const int e = errno;
+      if (dfd >= 0) ::close(dfd);
+      warn_skip(fspath, std::strerror(e));
+      return;
+    }
+    struct stat up;
+    if (walked && parent_id_ok && ::fstatat(dfd, "..", &up, 0) == 0
+        && (up.st_dev != parent_dev || up.st_ino != parent_ino)) {
+      ::closedir(d);
+      warn_skip(fspath, MOVED);
+      return;
+    }
     struct stat dir_st;
     const bool dir_id_ok = (::fstat(::dirfd(d), &dir_st) == 0);
     std::vector<std::pair<std::string, int>> kids;  // (name, d_type)
@@ -37163,7 +37357,7 @@ struct LayoutBuilder {
     for (const auto & k : kids)
       enumerate(fspath + sep + k.first, cpre + k.first, child_boundary, k.second,
                 dir_id_ok, dir_id_ok ? dir_st.st_dev : 0,
-                dir_id_ok ? dir_st.st_ino : 0, k.first);
+                dir_id_ok ? dir_st.st_ino : 0, k.first, true);
   }
 
   // --sparse: build a regular file's data-segment map from filesystem hole
@@ -37233,6 +37427,18 @@ struct LayoutBuilder {
     }
   }
 
+  // For a helper thread that only looks things up: a descriptor table of its own, a copy, because in
+  // the shared one every open and close takes its lock.  Refused, the thread keeps the shared one.
+  // The signals that end a run stay with the other threads: the handler removes an unfinished
+  // output through descriptor numbers, which must mean what they mean in the shared table.
+  static void own_descriptors() {
+    sigset_t ends;
+    sigemptyset(&ends);
+    for (const int sig : { SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE, SIGXCPU, SIGXFSZ, SIGALRM, SIGUSR1, SIGUSR2 })
+      sigaddset(&ends, sig);
+    if (::pthread_sigmask(SIG_BLOCK, &ends, nullptr) == 0) (void)::unshare(CLONE_FILES);
+  }
+
   // ---- Pass B: lstat (+ readlink) every pending entry IN PARALLEL. ----
   // Disjoint slots, no shared state, so no locking — the cold-inode storm runs
   // concurrently.  errno is captured per-slot for Pass C's ordered warnings.
@@ -37242,17 +37448,48 @@ struct LayoutBuilder {
     int nthreads = std::max(1, resolve_cpu_threads(opt.cpu_threads));
     nthreads = std::min<int>(nthreads, (int)n);
     std::atomic<size_t> idx{0};
+    // Neighbours share a directory, which each thread opens once for the entries it takes.
+    const size_t chunk = std::min<size_t>(64, n / ((size_t)nthreads * 4) + 1);
     auto worker = [&] {
-      for (size_t i = idx.fetch_add(1); i < n; i = idx.fetch_add(1)) {
+      // The entries of a directory are looked up IN the directory the walk read, held by a
+      // descriptor of the same identity.  By its whole path an entry was looked up through
+      // whatever stood there now: see enumerate().
+      struct Held {
+        int fd = -1; int err = 0; bool moved = false;
+        dev_t dev = 0; ino_t ino = 0; std::string path;
+        ~Held() { if (fd >= 0) ::close(fd); }
+      } dir;
+      for (size_t i0 = idx.fetch_add(chunk); i0 < n; i0 = idx.fetch_add(chunk))
+      for (size_t i = i0; i < std::min(n, i0 + chunk); ++i) {
         Pending & p = pending_[i];
-        if (::lstat(p.fspath.c_str(), &p.st) != 0) { p.stat_err = errno; continue; }
+        int at = AT_FDCWD;
+        const char * name = p.fspath.c_str();
+        if (p.walked && p.parent_id_ok && p.fspath.size() > p.entry_base.size()) {
+          size_t len = p.fspath.size() - p.entry_base.size();
+          while (len > 1 && p.fspath[len - 1] == '/') --len;
+          if (dir.path.size() != len || p.fspath.compare(0, len, dir.path) != 0
+              || dir.dev != p.parent_dev || dir.ino != p.parent_ino) {
+            if (dir.fd >= 0) ::close(dir.fd);
+            dir.path.assign(p.fspath, 0, len);
+            dir.dev = p.parent_dev; dir.ino = p.parent_ino; dir.err = 0; dir.moved = false;
+            dir.fd = ::open(dir.path.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            struct stat ds;
+            if (dir.fd < 0) { dir.err = errno; dir.moved = dir.err == ENOTDIR || dir.err == ELOOP; }
+            else if (::fstat(dir.fd, &ds) != 0) dir.err = errno;
+            else if (ds.st_dev != dir.dev || ds.st_ino != dir.ino) { dir.err = ENOTDIR; dir.moved = true; }
+          }
+          if (dir.err != 0) { p.stat_err = dir.err; p.moved = dir.moved; continue; }
+          at = dir.fd;
+          name += p.fspath.size() - p.entry_base.size();
+        }
+        if (::fstatat(at, name, &p.st, AT_SYMLINK_NOFOLLOW) != 0) { p.stat_err = errno; continue; }
         if (S_ISLNK(p.st.st_mode)) {
           // Pin the link itself, make that descriptor's identity the Pass B
           // record, then read its target from the same descriptor.  A pathname
           // readlink here lets an A->B->A exchange archive B's target while
           // --rm records A.  The preliminary lstat only selected this branch;
           // it is not used as the identity after the held lookup succeeds.
-          const int lfd = ::open(p.fspath.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+          const int lfd = ::openat(at, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
           if (lfd < 0) {
             p.link_err = errno;
           } else {
@@ -37301,7 +37538,10 @@ struct LayoutBuilder {
       // thread takes them all (ROADMAP 46: a refused start aborted the scan).
       std::vector<std::thread> ths;
       ths.reserve((size_t)nthreads);
-      if (gz_try_pool(ths, nthreads, [&](int) { ths.emplace_back(worker); }) == 0) worker();
+      // MEASURED, /usr (817,000 entries, 75,500 directories), 256 threads: 0.06 s, with one table 0.32,
+      // by whole paths 0.12; 16 threads 0.21, 0.28 and 0.24.
+      auto helper = [&] { own_descriptors(); worker(); };
+      if (gz_try_pool(ths, nthreads, [&](int) { ths.emplace_back(helper); }) == 0) worker();
       for (auto & t : ths) t.join();
     }
   }
@@ -37318,7 +37558,7 @@ struct LayoutBuilder {
       // wrongly deleted, but a directory it sits in would then never go either.
       cur_fspath_ = &p.fspath;
       cur_st_     = &p.st;
-      if (p.stat_err != 0) { warn_skip(p.fspath, std::strerror(p.stat_err)); continue; }
+      if (p.stat_err != 0) { warn_skip(p.fspath, p.moved ? MOVED : std::strerror(p.stat_err)); continue; }
       const struct stat & st = p.st;
 
       // Never archive the archive.  Done HERE, in Pass C, and not in Pass A's
@@ -37380,7 +37620,9 @@ struct LayoutBuilder {
         if (e.path.empty() || e.path.back() != '/') e.path += '/';
         e.mode = st.st_mode; e.uid = st.st_uid; e.gid = st.st_gid; e.mtime = st.st_mtime;
         e.typeflag = '5';
-        if (opt.tar_xattrs || opt.tar_acls || opt.tar_selinux) e.src = p.fspath;
+        if (opt.tar_xattrs || opt.tar_acls || opt.tar_selinux) {
+          e.src = p.fspath; e.src_dev = st.st_dev; e.src_ino = st.st_ino;   // src_id_ok is for data
+        }
         resolve_owner(e.uid, e.gid); add(std::move(e));
         continue;
       }
@@ -37393,7 +37635,9 @@ struct LayoutBuilder {
       TarEntry e;
       e.path = p.member; e.mode = st.st_mode; e.uid = st.st_uid; e.gid = st.st_gid;
       e.mtime = st.st_mtime;
-      if (opt.tar_xattrs || opt.tar_acls || opt.tar_selinux) e.src = p.fspath;
+      if (opt.tar_xattrs || opt.tar_acls || opt.tar_selinux) {
+          e.src = p.fspath; e.src_dev = st.st_dev; e.src_ino = st.st_ino;   // src_id_ok is for data
+        }
 
       if (S_ISREG(st.st_mode)) {
         if (st.st_nlink > 1) {
@@ -37458,6 +37702,12 @@ struct LayoutBuilder {
     int nthreads = std::max(1, resolve_cpu_threads(opt.cpu_threads));
     nthreads = std::min<int>(nthreads, (int)n);
     std::atomic<size_t> idx{0};
+    std::mutex lost_mx;
+    std::vector<size_t> lost;   // entries that are not the ones the walk recorded, under lost_mx
+    const bool wanted = opt.tar_xattrs || opt.tar_acls || opt.tar_selinux;
+    gz_fifo_gate("GZSTD_DEBUG_TAR_META_GATE");
+    struct stat ps;             // no /proc, no way through a descriptor: by path, as before v0.19.21
+    const bool proc = wanted && ::stat("/proc/thread-self/fd", &ps) == 0;
     auto worker = [&] {
       for (size_t i = idx.fetch_add(1); i < n; i = idx.fetch_add(1)) {
         TarEntry & e = lay.entries[i];
@@ -37479,11 +37729,39 @@ struct LayoutBuilder {
           recs += pax_record("GNU.sparse.name", e.path);
           recs += pax_record("GNU.sparse.realsize", std::to_string(e.real_size));
         }
-        if (opt.tar_xattrs)  gather_xattrs(e.src, opt.tar_acls, opt.tar_selinux, recs);
-        if (opt.tar_selinux) gather_selinux(e.src, recs);
+        if (wanted) {
+          // Hold the entry and read through the descriptor: by its path, a directory replaced
+          // since gave another file's attributes to this member (see enumerate()).
+          int fd = -1;
+          bool ok = true, any = true;
+          std::string at = e.src;
+          if (proc) {
+            // Most entries have nothing to read, and the way through /proc is slow: ask by path
+            // first.  MEASURED, --xattrs --acls on /usr (817,000 entries), 256 threads: 0.83 s
+            // without this, 0.44 with.  A label may not be listed, a directory may have a default
+            // ACL.  BEFORE the entry is held, so that one replaced by then fails the comparison.
+            any = opt.tar_selinux || ::llistxattr(e.src.c_str(), nullptr, 0) != 0;
 #ifdef GZSTD_HAVE_ACL
-        if (opt.tar_acls)    gather_acls(e.src, e.typeflag == '5', recs);
+            any = any || (opt.tar_acls && (e.typeflag == '5' || ::acl_extended_file_nofollow(e.src.c_str()) != 0));
 #endif
+            struct stat now;
+            fd = ::open(e.src.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0) ok = false;
+            else if (::fstat(fd, &now) != 0 || now.st_dev != e.src_dev || now.st_ino != e.src_ino) ok = false;
+            else at = "/proc/thread-self/fd/" + std::to_string(fd);
+          }
+          if (ok && any) {
+            if (opt.tar_xattrs)  gather_xattrs(at, proc, opt.tar_acls, opt.tar_selinux, recs);
+            if (opt.tar_selinux) gather_selinux(at, proc, recs);
+#ifdef GZSTD_HAVE_ACL
+            if (opt.tar_acls)    gather_acls(at, proc, e.typeflag == '5', recs);
+#endif
+          } else if (!ok) {
+            std::lock_guard<std::mutex> lk(lost_mx);
+            lost.push_back(i);
+          }
+          if (fd >= 0) ::close(fd);
+        }
         e.pax = std::move(recs);
       }
     };
@@ -37493,8 +37771,16 @@ struct LayoutBuilder {
       // thread takes them all (ROADMAP 46: a refused start aborted the scan).
       std::vector<std::thread> ths;
       ths.reserve((size_t)nthreads);
-      if (gz_try_pool(ths, nthreads, [&](int) { ths.emplace_back(worker); }) == 0) worker();
+      auto helper = [&] { own_descriptors(); worker(); };
+      if (gz_try_pool(ths, nthreads, [&](int) { ths.emplace_back(helper); }) == 0) worker();
       for (auto & t : ths) t.join();
+    }
+    std::sort(lost.begin(), lost.end());
+    for (const size_t i : lost) {
+      lay.had_errors = true;
+      g_tar_had_errors.store(true, std::memory_order_relaxed);
+      vlog(V_ERROR, opt, "gzstd: tar: " + lay.entries[i].src
+           + ": removed or replaced while the tree was being read; its extended attributes are not archived\n");
     }
     // Serial recompute: insert each entry's PAX block ahead of its header.
     uint64_t o = 0;
@@ -53952,7 +54238,7 @@ static void compress_gpu(FILE * in, FILE * out, const Options & given, Meter * m
   FrameMem::get().set_draining(false);   // until this run's last read (gz_last_read)
   // --max: before the encoder is asked for any size (gzlv_set_deep).
   struct DeepScope { ~DeepScope() { gzlv_set_deep(0); } } deep_scope;
-  gzlv_set_deep(opt.max_deep ? 1 : 0);
+  gzlv_set_deep(opt.max_deep ? 1 : opt.max_cards ? GZLV_MAX_CARDS : 0);
   // Before ANY task is queued -- see the function's own note for why the order
   // is the point rather than a detail.
   // GPU initialization on this thread (cuFile's driver starts CUDA): timed in a
@@ -54195,7 +54481,8 @@ static void compress_gpu(FILE * in, FILE * out, const Options & given, Meter * m
   if (opt.verbosity >= V_VERBOSE && opt.level_user_set) {
     if (g_lv_level.load(std::memory_order_relaxed))
       vlog(V_VERBOSE, opt, "[GPU] the GPUs compress at level " + std::to_string(opt.level)
-           + ": the cards parse each frame and write it\n");
+           + (opt.max_cards ? ", --max: the cards alone, each block at its own prices, in 11 passes\n"
+                            : ": the cards parse each frame and write it\n"));
     else if (opt.level > GZENC_MAX_LEVEL)
       vlog(V_VERBOSE, opt, "note: this libzstd is older than 1.5.0, so the GPUs compress at "
            "a fixed level 3; CPU frames honor level " + std::to_string(opt.level) + "\n");
@@ -54224,7 +54511,7 @@ static void compress_gpu(FILE * in, FILE * out, const Options & given, Meter * m
     size_t ultra_min = ultra_min_chunk_mib(opt.level, opt.ultra);
     if (ultra_min > 0 && chosen_mib < ultra_min && !opt.chunk_user_set && gpu_cap_mib >= ultra_min) {
       vlog(V_VERBOSE, opt, "[ULTRA] -" + std::to_string(opt.level) + ": " + std::to_string(ultra_min)
-           + " MiB frames, the level's window, on the GPUs and the CPUs\n");
+           + " MiB frames, the level's window, on the GPUs" + (opt.gpu_only ? "" : " and the CPUs") + "\n");
       chosen_mib = ultra_min;
     } else if (ultra_min > 0 && chosen_mib < ultra_min && !opt.gpu_only) {
       if (!opt.chunk_user_set) {
@@ -54328,6 +54615,18 @@ static void compress_gpu(FILE * in, FILE * out, const Options & given, Meter * m
                   tune_prior_budget(tune_frame_bytes,
                                     size_t(std::max(1, device_count))
                                       * std::max<size_t>(1, opt.gpu_streams), opt)});
+  // THE CEILING IS A COUNT, OF 16 MIB FRAMES (v0.19.21).  At -20 to -22, and in --max's one frame,
+  // a frame is 32 to 128 MiB and a stream takes one or two: counted at 256, the queue and the
+  // readers' pool held an eighth and a quarter of the free memory in frames no card could take.
+  // MEASURED, a 130 GiB file, one H100, --gpu-only --ultra -22: 128 GiB of memory.
+  const bool large_frames = host_chunk > 16 * ONE_MIB;
+  const size_t large_batch = std::max<size_t>(2, TUNE_COMPRESS_START_BYTES / tune_frame_bytes);   // the tuner's start
+  if (large_frames && !opt.gpu_batch_user_set)
+    per_stream_budget = std::max(2 * large_batch,
+                                 tune_prior_budget(tune_frame_bytes, size_t(std::max(1, device_count))
+                                                                       * std::max<size_t>(1, opt.gpu_streams), opt));
+  // The CPU workers that take frames from the queue: none in --gpu-only.
+  const int cpu_takers = large_frames && opt.gpu_only && !opt.stage_cpu ? 0 : cpu_threads_est;
   if (!defer_detect && opt.throttle_frames < 0) {
     per_stream_budget = gz_mem_fit_gpu_batch(&device_count, opt.gpu_streams, per_stream_budget,
                                              host_chunk,
@@ -54520,7 +54819,7 @@ static void compress_gpu(FILE * in, FILE * out, const Options & given, Meter * m
   const int comp_gpu_batch_floor = gpu_count_early
       * (int)std::max<size_t>(1, opt.gpu_streams)
       * (int)per_stream_budget;
-  const int comp_parallelism = cpu_threads_est + comp_gpu_batch_floor;
+  const int comp_parallelism = cpu_takers + comp_gpu_batch_floor;
   // THE THROTTLE A GPU JOINS (v0.18.30).  The budget used to count the GPU batch
   // floor of the provisional device count from the start, so while the GPUs were
   // still being considered (and on the many runs whose bringup then skips them)
@@ -56125,6 +56424,11 @@ gds_cout_declined:
     size_t pool_n = std::min<size_t>(
         (size_t)cpu_threads + 32 * (size_t)n_readers + 1024,  // CPU pool + reader lead + GPU window
         file_chunks + 1);
+    // Large frames (see large_frames): the CPU pool's, two batches a stream, one a reader.
+    if (large_frames)
+      pool_n = std::min(pool_n, (size_t)cpu_threads + (size_t)n_readers
+                                    + 2 * (size_t)std::max(1, gpu_count_early) * std::max<size_t>(1, opt.gpu_streams)
+                                        * (opt.gpu_batch_user_set ? std::max<size_t>(1, opt.gpu_batch_cap) : large_batch));
     // The floor yields to a known limit as the generic pooled reader's does.
     const uint64_t ram_avail = get_available_ram_bytes();
     const size_t pool_floor = ram_avail
@@ -71046,8 +71350,9 @@ static double adapt_path_residency(const std::string & path)
   if (!path.empty()) {
     // stat before open: a named FIFO must not get a blocking open + close
     // (a zero-reader window a fast producer could die in) just to be probed.
+    // O_NONBLOCK for a file replaced by one in between (a --tar's live tree, v0.19.21).
     if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return -1.0;
-    fd = ::open(path.c_str(), O_RDONLY);
+    fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -1.0;
     close_fd = true;
   } else {
@@ -72116,8 +72421,8 @@ static void apply_backend_defaults(Options & opt)
   // A slower card than an H100 wants more: SINCE v0.18.43 a machine whose profile
   // measures every candidate count takes the count that model predicts fastest
   // (gpuc_default_choice; see the branch below), else this rule.  The total of
-  // regular input files; a tree, a
-  // caller's CUDA_VISIBLE_DEVICES, --gpu-order=ranked or a staged run (one device
+  // regular input files, or of a
+  // --tar's tree (v0.19.21); a caller's CUDA_VISIBLE_DEVICES, --gpu-order=ranked or a staged run (one device
   // already) is left alone.
   // --gpu-order=ranked asks for the whole set in an order, so it keeps it (review).
   //
@@ -72170,8 +72475,17 @@ static void apply_backend_defaults(Options & opt)
   // ceiling needs none.  MEASURED, 8-H100 server, two cached 12 GiB files as one
   // archive, 8 CPUs, to /dev/null: every card 8.57-9.44 s and two 7.86-8.57 (v0.18.50,
   // ROADMAP 44); with v0.18.51's queue repairs, one card 5.15-5.62, two 5.18-5.39,
-  // four 5.93-5.99 (four of the eight were another user's).  --tar --gpu-only sizes
-  // its count by the input, which a tree cannot give here: it still starts every card.
+  // four 5.93-5.99 (four of the eight were another user's).
+  //
+  // ANY OTHER --tar COMPRESS IS COUNTED BY ITS SIZE (v0.19.21): --gpu-only at every level,
+  // and a hybrid from -4, whose rule needs one.  A tree has no size before its walk, which
+  // runs after this, so both started every card.  tarx::source_size adds the sizes up first:
+  // 100,000 files in ~20 ms when the kernel has them, 0.3 s at most, and the walk then
+  // finds that metadata in memory.  A tree it cannot finish takes two cards to -12, where
+  // two parse past what its files are read at, and every card from -13.
+  // MEASURED, 8-H100 server, cached, to /dev/null, wall s, every card / one / two:
+  //   --gpu-only, 1.6 GiB in 100,000 files   -3 5.35 / 1.53 / 2.36   -9 5.33 / 2.37 / 2.59   -19 5.26 / 5.79 / 4.53
+  //   the default at -9, 4 CPUs, 4 GiB       6.27 / 4.37 / 3.67      (--cpu-only 11.4)
   //
   // A --gpu-only -d OR -t --tar TAKES THE RULE HERE (v0.19.3), sized by its archives
   // (tar_sources: opt.inputs holds a placeholder there).  Until then only its decode
@@ -72184,23 +72498,23 @@ static void apply_backend_defaults(Options & opt)
   // one; a count the profile's measured model gave it keeps (gpu_devices_measured).
   // A hybrid extract (--cpu-share, --adapt) keeps the pool's own count: the
   // measurements that set it were --gpu-only's.
-  const bool tar_hybrid_compress = opt.tar_mode && opt.mode == Mode::COMPRESS
-                                   && !opt.gpu_only && !opt.list_mode;
+  const bool tar_compress = opt.tar_mode && opt.mode == Mode::COMPRESS && !opt.list_mode;
+  const bool tar_hybrid_compress = tar_compress && !opt.gpu_only;
   const bool tar_gpu_only_decode = opt.tar_mode && opt.gpu_only && !opt.list_mode
                                    && (opt.mode == Mode::DECOMPRESS || opt.mode == Mode::TEST);
   const std::vector<std::string> & sized_inputs = tar_gpu_only_decode ? opt.tar_sources : opt.inputs.get();
   if (!opt.cpu_only && (!opt.adapt || !adapt_counted)
       && !opt.calibrate && opt.gpu_devices == 0 && !opt.gds_only
       && (!opt.direct_stage || opt.mode == Mode::COMPRESS) && !opt.gpu_order_ranked
-      && (!opt.tar_mode || tar_hybrid_compress || tar_gpu_only_decode)
-      && (!sized_inputs.empty() || tar_hybrid_compress) && !::getenv("CUDA_VISIBLE_DEVICES")
+      && (!opt.tar_mode || tar_compress || tar_gpu_only_decode)
+      && (!sized_inputs.empty() || tar_compress) && !::getenv("CUDA_VISIBLE_DEVICES")
       && (opt.mode == Mode::COMPRESS || opt.mode == Mode::DECOMPRESS || opt.mode == Mode::TEST)) {
     uint64_t total = 0;
     // A --tar compress reads opt.tar_sources, not opt.inputs (which holds stdin there),
-    // and its ceiling needs no size: neither a known file nor a stream.
-    bool known = !tar_hybrid_compress;    // every input a named regular file: its size plans the count
-    bool streams = !tar_hybrid_compress;  // every input a pipe, FIFO, socket or terminal: no size at all
-    if (!tar_hybrid_compress) for (const std::string & in : sized_inputs) {
+    // and is sized below where its rule needs a size: neither a known file nor a stream.
+    bool known = !tar_compress;    // every input a named regular file: its size plans the count
+    bool streams = !tar_compress;  // every input a pipe, FIFO, socket or terminal: no size at all
+    if (!tar_compress) for (const std::string & in : sized_inputs) {
       struct stat st {};
       // stat, never open: a named FIFO must not be opened just to be classified.
       const int r = in == "-" ? ::fstat(STDIN_FILENO, &st) : ::stat(in.c_str(), &st);
@@ -72250,11 +72564,26 @@ static void apply_backend_defaults(Options & opt)
     // A card's rate is gz_lv_card_gbs (the lazy levels use the six-stream fit).
     const bool lv_compress = opt.mode == Mode::COMPRESS && opt.level > GZENC_MAX_LEVEL
                              && gzlv_level_supported(opt.level);
-    const double lv_card_gbs = lv_compress ? gz_lv_card_gbs(opt.level) : 0.0;
+    const double lv_card_gbs = !lv_compress ? 0.0 : opt.max_cards ? GZ_MAX_CARD_GBS : gz_lv_card_gbs(opt.level);
     constexpr double LV_CARD_START_S = 0.8;
     const int devices = (streams || (known && opt.gpu_only) || hybrid_file_decode
-                         || hybrid_file_compress)
+                         || hybrid_file_compress || tar_compress)
                         ? gz_precuda_gpu_count() : 0;
+    // A --tar compress's size (v0.19.21).  Not a hybrid's at -3 and below: its ceiling needs none.
+    // GZSTD_DEBUG_TAR_SIZE_MS: the time limit, for the suite (0: no tree is ever sized).
+    tarx::SourceSize tree;
+    const bool tree_sized = tar_compress && (opt.gpu_only || lv_compress) && devices > 1;
+    if (tree_sized) {
+      const char * ms = ::getenv("GZSTD_DEBUG_TAR_SIZE_MS");
+      tree = tarx::source_size(opt, ms ? std::strtod(ms, nullptr) / 1000.0 : 0.3);
+      total = tree.bytes;
+      known = tree.complete;
+      char tb[32]; human_bytes(double(tree.bytes), tb, sizeof(tb));
+      char ln[160];
+      std::snprintf(ln, sizeof ln, "[TAR] sized before CUDA starts: %s%s in %llu entries, %.0f ms\n",
+                    tree.complete ? "" : "at least ", tb, (unsigned long long)tree.files, tree.seconds * 1e3);
+      vlog(V_DEBUG, opt, ln);
+    }
     int n = 0;
     std::string why;
     // A count makes the mask code below place a guess, ranked at the first CUDA
@@ -72274,7 +72603,7 @@ static void apply_backend_defaults(Options & opt)
     // One card carries a default compress's surplus at -3 and below to these sizes (below).
     const bool one_card = hybrid_file_compress && !lv_compress && gz_fast_link()
         && (known ? total <= (uint64_t(opt.level < 3 ? 64 : 24) << 30) : opt.level < 3);
-    if (streams && !opt.adapt && devices > 2 && (mask_is_free || opt.gpu_only)) {
+    if (streams && !opt.adapt && devices > 2 && (mask_is_free || opt.gpu_only) && !opt.max_cards) {
       n = 2;
       why = "a pipe (one stream: two carry it, and each costs ~0.5 s to start; "
             "--gpu-devices sets the count)";
@@ -72337,6 +72666,18 @@ static void apply_backend_defaults(Options & opt)
                       "--gpu-devices sets the count)"
                     : " hybrid compress (the automatic two-card ceiling: each "
                       "costs ~0.5 s to start; --gpu-devices sets the count)");
+    } else if (tree_sized && !tree.complete) {
+      // From -13 a card parses 0.2-0.5 GB/s, and every one of them is worth its start on a
+      // tree this large.  MEASURED, four GTX 1080 Ti, 20 GiB of .tar.gz data at -19 --tar:
+      // one card 268 s, four 69.6.
+      const bool all = lv_compress && opt.level > GZLV_LAZY_LEVEL_MAX;
+      n = all ? devices : std::min(2, devices);
+      why = std::string("a --tar too large to size before CUDA starts (")
+          + (all ? "every card from -13" : "two cards parse past what its files are read at")
+          + "; --gpu-devices sets the count)";
+      if (n == devices)   // the rule below reports a smaller count
+        vlog(V_VERBOSE, opt, "[GPU] devices: " + std::to_string(n) + " of " + std::to_string(devices)
+             + " for " + why + "\n");
     } else if (known && (opt.gpu_only || (lv_compress && hybrid_file_compress)) && devices > 1) {
       // GZSTD_DEBUG_GPU_BYTES_PER_DEVICE=N plans N bytes per device, so the suite
       // reaches the cold cap (more than two devices) with small files.  Set, it
@@ -72355,7 +72696,13 @@ static void apply_backend_defaults(Options & opt)
         const unsigned long long v = pd_hook ? std::strtoull(pd_hook, nullptr, 10) : 0ULL;
         if (v > 0) return (uint64_t)v;
         // PCIe 4 and up only: on two RTX 2080 Ti a second card won at every size (below).
-        const int gib = opt.mode != Mode::COMPRESS || !gz_fast_link() ? 8 : opt.level >= 3 ? 32 : 64;
+        // Nor a --tar (v0.19.21), whose frames are put together in ordinary memory and reach
+        // one card at 8-9 GB/s.  MEASURED, the same server, one card / two:
+        //           1.6 GiB, 100,000 files     4 GiB                  16 GiB                 48 GiB
+        //   -1    1.88-2.02 / 2.20-2.30   1.87-1.98 / 2.07   3.32-4.23 / 2.94-3.88   5.97-6.85 / 4.79-4.87
+        //   -3    1.53-1.81 / 2.11-2.51   2.30-2.36 / 2.16-2.22   3.79-4.18 / 3.43-3.64   8.38-9.34 / 5.46-6.74
+        const int gib = opt.mode != Mode::COMPRESS || tar_compress || !gz_fast_link() ? 8
+                      : opt.level >= 3 ? 32 : 64;
         return uint64_t(gib) << 30;
       }();
       // THIS MACHINE'S MEASURED MODEL FIRST (v0.18.43), when it covers every
@@ -72374,6 +72721,9 @@ static void apply_backend_defaults(Options & opt)
         const AdaptPriors pr = adapt_load_priors();
         model = gpuc_default_choice(devices, double(total) / double(uint64_t(1) << 30),
                                     pr.dir[opt.mode == Mode::COMPRESS ? 0 : 1]);
+        // It measured plain files, which reach one fast card at nearly twice a --tar's
+        // rate: where the rule for a --tar asks for a second card, the rule stands.
+        if (tar_compress && model.n == 1 && total > PER_DEVICE) model = GpucChoice{};
       }
       opt.gpu_devices_measured = model.n > 0;   // the extract pool keeps a measured count
       n = model.n > 0
@@ -72392,14 +72742,22 @@ static void apply_backend_defaults(Options & opt)
           cold = true;
         } else {
           double out = 0.0;   // bytes outside the page cache
-          for (const std::string & in : sized_inputs) {
+          double of = double(total);
+          if (tree_sized) {   // a tree: a few of its largest files stand for it
+            of = 0.0;
+            for (const auto & f : tree.largest) {
+              const double r = adapt_path_residency(f.second);
+              of += double(f.first);
+              if (r >= 0.0) out += double(f.first) * (1.0 - r);
+            }
+          } else for (const std::string & in : sized_inputs) {
             struct stat st {};
             const bool redirect = in == "-";   // adapt_path_residency("") probes fd 0
             if ((redirect ? ::fstat(STDIN_FILENO, &st) : ::stat(in.c_str(), &st)) != 0) continue;
             const double r = adapt_path_residency(redirect ? std::string() : in);
             if (r >= 0.0) out += double(st.st_size) * (1.0 - r);   // unknown counts as cached
           }
-          cold = out >= 0.5 * double(total);
+          cold = of > 0.0 && out >= 0.5 * of;
         }
         if (cold) n = 2;
       }
@@ -72458,27 +72816,6 @@ static void apply_backend_defaults(Options & opt)
       opt.gpu_devices_auto = true;
       vlog(V_VERBOSE, opt, "[GPU] devices: " + std::to_string(n) + " of " + std::to_string(devices)
            + " for " + why + "\n");
-    }
-  }
-  // A --direct-stage --tar COMPRESS FROM -4 IS COUNTED BY ITS LEVEL (v0.19.8).  A tree
-  // has no size before its walk, so the planner above cannot count it (--gpu-only
-  // --tar starts every card).  Two from -4 to -12, where two parse ~4 GB/s, past
-  // most drives -- the planner's cold count; every card from -13 (v0.19.19), where one parses
-  // 0.2-0.5 GB/s.  (Through -3 it keeps one card: gz_dstage_one_card.)  MEASURED,
-  // four GTX 1080 Ti, 20 GiB of .tar.gz data at -19 --tar: one card 268 s, four
-  // 69.6.  The default's staging counts the same.
-  if (opt.direct_stage && opt.tar_mode && opt.mode == Mode::COMPRESS && !opt.list_mode
-      && opt.gpu_devices == 0 && opt.level <= GZLV_LAZY_LEVEL_MAX && !gz_dstage_one_card(opt)
-      && !opt.gds_only && !opt.calibrate && !opt.gpu_order_ranked
-      && !::getenv("CUDA_VISIBLE_DEVICES")) {
-    const int devices = gz_precuda_gpu_count();
-    if (devices > 2) {
-      opt.gpu_devices = 2;
-      opt.gpu_devices_auto = true;
-      vlog(V_VERBOSE, opt, "[GPU] devices: 2 of " + std::to_string(devices)
-           + " for a --direct-stage --tar compress at level " + std::to_string(opt.level)
-           + " (two cards parse past most drives there; every card from -13; "
-             "--gpu-devices sets the count)\n");
     }
   }
   // A ONE-GPU COMPRESS OF 4 GiB OR MORE takes up to six streams (v0.18.36; see
@@ -75551,28 +75888,34 @@ static Options parse_args(int argc, char ** argv)
   //
   // SINCE v0.19.15 THAT IS --max --cpu-only, and --max alone is gzstd's own hardest effort
   // (gzdeep.h): the GPUs search for matches up to 128 MiB back, and the CPUs refine the
-  // parse from two sets of starting prices.  Under every GPU flag alike: one frame, or
-  // --tar's indexed ones.  zstd's own parameters beside it (--zstd=, --long) are zstd's to
-  // follow, on the CPU, as are its other features.
+  // parse from two sets of starting prices: one frame, or --tar's indexed ones.  zstd's own
+  // parameters beside it (--zstd=, --long) are zstd's to follow, on the CPU, as are its other
+  // features.
+  //
+  // AND SINCE v0.19.21 A FLAG THAT NAMES THE GPUs ALONE MEANS THAT (the owner's call: "GPUs only"):
+  // --gpu-only, --direct-stage, --gds-only and --cpu-share 0 have the cards parse too (max_cards),
+  // which until then sat idle beside a hundred busy CPUs.  --hybrid is --max alone: both.
   if (opt.max_flag && opt.mode == Mode::COMPRESS) {
 #ifdef GZSTD_GPU
     // --long=N: the same with a window of 1 << N, for N past 27; zstd's for a smaller one.
-    opt.max_deep = !opt.cpu_only && !(opt.cpu_share >= 1.0) && !opt.zparam_named && gzlv_deep_supported()
+    const bool ours = !opt.cpu_only && !(opt.cpu_share >= 1.0) && !opt.zparam_named
                    && (!opt.long_named || opt.long_named >= 27)
                    && opt.dict_path.empty() && opt.patch_from.empty() && !opt.rsyncable && !opt.single_thread
                    && !opt.train_block_size && opt.zstd_literal_mode == GZ_ZSTD_AUTO
                    && opt.zstd_row_match == GZ_ZSTD_AUTO && !opt.zstd_src_hint_seen && !opt.zstd_target_cblock_seen;
+    opt.max_cards = ours && (opt.cpu_share == 0.0 || (opt.gpu_only && !opt.hybrid)) && gzlv_level_supported(22);
+    opt.max_deep = ours && !opt.max_cards && gzlv_deep_supported();
 #endif
-    if (opt.max_deep || opt.tar_mode) {
+    if (opt.max_deep || opt.max_cards || opt.tar_mode) {
       opt.level = 22;
       opt.level_user_set = true;
     }
-    if (opt.max_deep) {
+    if (opt.max_deep || opt.max_cards) {
       for (auto & z : opt.zparams) z = 0;
       opt.zparams_set = false;
       opt.wlog_from.clear();
       opt.long_wlog = 0;
-      opt.max_tar_auto = opt.tar_mode && !(opt.gpu_only || opt.hybrid || opt.gds_only || opt.direct_stage);
+      opt.max_tar_auto = opt.tar_mode && !opt.max_cards && !(opt.gpu_only || opt.hybrid || opt.gds_only || opt.direct_stage);
       opt.far_wlog = opt.long_named > 27 && !opt.tar_mode ? opt.long_named : 0;
       if (opt.long_named > 27 && opt.tar_mode)
         vlog(V_DEFAULT, opt, "gzstd: note: --long=" + std::to_string(opt.long_named) + " adds nothing to --max --tar: "
@@ -75825,6 +76168,7 @@ static Options parse_args(int argc, char ** argv)
                           ? opt.hybrid ? ": the GPUs take it with --gpu-only, from -4 (one frame cannot mix them and the CPU)"
                           : opt.tar_mode ? " with --tar (its frames are 16 to 128 MiB, and no match leaves one)"
                                          : " here (the GPUs take --long=27 to 31, from -4)"
+                          : opt.max_flag ? " beside --zstd=, --long under 27 or another option only zstd has: that is zstd's own --max, on the CPUs"
                           : " (the GPU encoder takes none of zstd's parameters)";
     if (opt.gds_only)     die_usage(flag + " is incompatible with --gds-only" + why);
     if (opt.direct_stage) die_usage(flag + " is incompatible with --direct-stage" + why);
