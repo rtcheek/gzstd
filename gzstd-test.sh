@@ -555,6 +555,14 @@ gpu_uuids_by_free() {
     | sort -s -k1,1nr | awk '{ print $2 }'
 }
 
+# Is there a card for a cell that needs $1 MiB of VRAM free?  Asked as the cell starts: on a
+# shared machine the card the suite chose can be full by then (v0.19.25: two cells failed so).
+# Yes where the cards were not chosen by UUID, as nothing can be said.
+gpu_has_room() {
+  local visible=${CUDA_VISIBLE_DEVICES-${GPU_HOST_UUIDS:-}}
+  [[ ! $visible =~ ^GPU-[^,]+(,GPU-[^,]+)*$ ]] || [[ -n $(gpu_uuids_by_free "$1" "$visible") ]]
+}
+
 if command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null; then
   GPU_HOST_UUIDS=$(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null | paste -sd, -)
   if [[ -n "${GZSTD_TEST_ALL_GPUS:-}" ]]; then
@@ -9007,8 +9015,12 @@ PYEOF
       || wk_why+=" rc=$?"
     wk_n=$(tr '\r' '\n' < "$TMPDIR/wk.err" | grep -ao '\[GPU0/S0\] output buffers: [0-9]* allocated' | grep -o '[0-9]*' | tail -1)
     wk_b=$(tr '\r' '\n' < "$TMPDIR/wk.err" | grep -ac 'done batch=16 ')
-    [[ -n "$wk_n" ]] && (( wk_n > 0 && wk_b >= 3 )) \
+    # A card that others have filled makes the batches smaller, and says so (v0.19.25: this
+    # cell failed there).  Batches of 16 are then not to be had, and the rest is still checked.
+    wk_s=$(tr '\r' '\n' < "$TMPDIR/wk.err" | grep -aoE 'VRAM (insufficient|headroom).*reducing batch.*' | tail -1)
+    [[ -n "$wk_n" ]] && (( wk_n > 0 )) && { (( wk_b >= 3 )) || [[ -n "$wk_s" ]]; } \
       || wk_why+=" buffers/batches:${wk_n:-none}/${wk_b}b"
+    (( wk_b >= 3 )) || [[ -z "$wk_s" ]] || echo "  note: the card is short of memory, full batches not checked: $wk_s"
     wk_rl=$(tr '\r' '\n' < "$TMPDIR/wk.err" | grep -a '\[GPU0/S0\] registered output slots: ' | tail -1)
     wk_r=$(echo "$wk_rl" | grep -o 'slots: [0-9]*' | grep -o '[0-9]*')
     if [[ "$wk_rl" == *"storage moved"* ]]; then
@@ -20806,7 +20818,8 @@ PYEOF
   # not depend on the batch, as one batch's first chunk copies from the last batch's end
   # and the others from their own.  A card short of VRAM takes less of the window, and one
   # that takes no frame at all leaves the CPU's own frame: until v0.19.14 that ended in an
-  # internal error, exit 1.  MUTATION-TESTED: the wrong
+  # internal error, exit 1.  Streams go before history does (v0.19.25): with 5300 MiB free six
+  # had none of it at -9, and two have it all.  MUTATION-TESTED: v0.19.24 there, the wrong
   # bytes brought to a batch, a match let past its chunk's end, no smaller history, and no
   # rebuild without VRAM each fail their own check.
   sw_name="--sliding-window from -4: a chunk copies from the one before it, at any batch size, in the VRAM there is"
@@ -20841,7 +20854,8 @@ PYEOF
   # Without --ultra, half the window: 8 MiB, which 10 MiB repeats mostly escape.
   sw_hist "-9, no --ultra" 28000000 11000000 'copies from up to 8 MiB before it' -- -9
   sw_hist "-9, none" 99999999 28000000 'one frame of the GPU' GZSTD_DEBUG_SW_HISTORY_MIB=0 -- -9 --ultra
-  sw_hist "-19, 3500 MiB free" 42000000 10485760 'a piece copies from' GZSTD_DEBUG_GPU_FREE_MIB=3500 -- -19 --ultra
+  sw_hist "-9, 5300 MiB free" 10600000 10485760 'stream(s), not 6: more would' GZSTD_DEBUG_GPU_FREE_MIB=5300 -- -9 --ultra
+  sw_hist "-19, 1500 MiB free" 42000000 10485760 'a piece copies from' GZSTD_DEBUG_GPU_FREE_MIB=1500 -- -19 --ultra
   sw_hist "-19, no VRAM" 42000000 10485760 'no GPU could take the one frame' GZSTD_DEBUG_GPU_FREE_MIB=100 -- -19
   # The GPUs picked by the default, not by --gpu-only, and --verify: the frame is decoded
   # whole there too.  Chunks checked one by one refuse a good frame, and into a pipe the
@@ -20852,7 +20866,10 @@ PYEOF
       && grep -aq 'round-trip OK' "$TMPDIR/sw-h.err" \
       && zstd -d -q -c "$TMPDIR/sw-h.zst" 2>/dev/null | cmp -s - "$TMPDIR/sw-h.bin"; } \
     || sw_why+=" [default with --verify, into a pipe: exit $sw_rc: $(grep -a ERROR "$TMPDIR/sw-h.err" | head -c 120)]"
-  [[ -z "$sw_why" ]] && pass "$sw_name" || fail "$sw_name" "$sw_why"
+  if [[ -z "$sw_why" ]]; then pass "$sw_name"
+  elif [[ ! $sw_why =~ differs|depend|"exit "[1-9] ]] && ! gpu_has_room 3072; then   # sizes alone, and no room
+    skip_host "$sw_name" "needs 3072 MiB free on one visible card"
+  else fail "$sw_name" "$sw_why"; fi
 
   # A SLOW READ OF ONE PIECE (v0.19.17, GzInOrderPush): the readers finish out of order, and
   # a card that is already up must not be given the pieces after it.  The program opens the
@@ -20886,7 +20903,8 @@ PYEOF
   # the filter on the first piece, one start for the prices, and the small file's settings
   # left in place each fail here (the third and fourth in -e).
   dm_name="--max on the GPUs: smaller than -22's frame and zstd's --max, and plain zstd decodes it"
-  if gz_lib_at_least 1.5.4; then
+  if ! gpu_has_room 6144; then skip_host "$dm_name" "needs 6144 MiB free on one visible card"
+  elif gz_lib_at_least 1.5.4; then
     t0=$(now_ms); dm_why=""
     head -c 1000000 "$GZSTD" > "$TMPDIR/dm.bin"          # a program: zstd's --max leaves the most there
     head -c 4096 /dev/urandom > "$TMPDIR/dm-r.bin"
@@ -21010,7 +21028,8 @@ sys.stdout.buffer.write(a.tobytes())' > "$TMPDIR/dm-u.bin"
   # MUTATION-TESTED: v0.19.20 (the CPUs parse), the match let past the ring, and (-e) the next
   # tile's prices read before they are there and the 3-byte search past a piece's end, each fail.
   mc_name="--max with --gpu-only: the cards alone, smaller than -22's frame and zstd's --max, the same bytes any way"
-  if command -v python3 >/dev/null 2>&1; then
+  if ! gpu_has_room 11264; then skip_host "$mc_name" "needs 11264 MiB free on one visible card"
+  elif command -v python3 >/dev/null 2>&1; then
     t0=$(now_ms); mc_why=""
     head -c 1000000 "$GZSTD" > "$TMPDIR/mc.bin"
     python3 -c 'import random, sys

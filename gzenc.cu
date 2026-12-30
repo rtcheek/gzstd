@@ -308,7 +308,7 @@ HD void parseSegment(const u8 *src, u32 n, u32 base, const u32 *cand, Parse &out
         }
         if (len < 4 || (len == 4 && d > 4096 && d != r)) len = 0;
         // A repeat costs next to nothing, a new distance its bits: a byte of match for four.
-        if (r != d && len < 16 && rl >= 4 && rl + 1 + high(d) / 4 >= len) { len = rl; d = r; }
+        if (r != d && len < 16 && rl >= 4 && rl + 1 + high(d | 1) / 4 >= len) { len = rl; d = r; }
         if (!len) { ++p; continue; }
         // A repeat one byte on, no shorter than this match: a new distance costs two
         // bytes or more and loses the row's.  MEASURED, size over zstd's at 1, 2 and 3 on

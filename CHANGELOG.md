@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.24
+**Covers:** v0.9.50 → v0.19.25
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,32 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.25 — --sliding-window at -4 to -12 keeps its history on a GPU with less than about 12 GiB free, where it gave it up; three tests that failed on full cards
+
+- **--sliding-window lost what makes it small on most cards (since v0.19.14).**  From -4 a piece of the one frame copies
+  from the piece before it, and the card holds that history.  -4 to -12 set up six streams a card, each with a sixth of
+  what gzstd takes of the free memory, and a piece whose history did not fit in its share went with less, or
+  none.  Of 16 MiB, -9 --ultra had 8 with 12,000 MiB free, 4 with 10,000, and none with 7,500.  gzstd now sets up fewer streams first, and -v says so.  An
+  explicit --gpu-streams is kept.  --long, which chooses two streams itself, gives one up too, and so do the levels
+  from -13, which lost history under 3 GiB.  MEASURED on an H100 held to that much free memory, 512 MiB of system files:
+
+  | free | level | v0.19.24 | v0.19.25 | smaller by |
+  |---|---|---|---|---|
+  | 5.2 GiB | -4 | 157,533,664 bytes, 2.27-2.37 s | 156,181,956, 2.02-2.12 | 0.9% |
+  | | -9 | 153,032,460, 1.62-1.89 | 151,324,906, 1.57 | 1.1% |
+  | | -9 --ultra | 153,032,460, 1.61-1.66 | 151,157,530, 1.66-1.70 | 1.2% |
+
+  Four copies of 10 MiB of random bytes: 29.4 MB, now 10.5.  Every archive was right before too, only larger.
+- **Three extensive tests failed on cards that other programs had filled**, and the first led to the above.  Each now
+  asks for the memory it needs when it starts, and is skipped with the reason without it; wrong bytes still fail.  A
+  batched GPU decode wanted batches of 16 frames, where gzstd had made them 8 for want of memory and said so.
+- **gzenc.cu's parse took the logarithm of a distance of 0** where only a repeat had been found (Codex review).  A card
+  answers that, and any answer led to the right choice.  In the plain C++ build of the same code, which the tests
+  compare the cards with and gzstd does not contain, it is undefined.  Every archive is the same: 43 kinds of data, which now also
+  pass the compiler's check for undefined behaviour, and -1, -2, -3 and --fast=5 on a card.  The review found nothing else in
+  the new -3: it replayed 34.7 million sequences against the format's rules for repeated distances, and asked the index
+  400,000 questions both ways.
 
 ## v0.19.24 — -3 on older cards takes back what v0.19.23, never released, had lost there: a V100 is faster than with v0.19.22, a GTX 1080 Ti within 2% of it
 

@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.24";
+static constexpr const char * GZSTD_VERSION = "0.19.25";
 //
 // Architecture overview:
 //
@@ -3229,6 +3229,7 @@ struct Options {
   // Internal: gpu_batch_user_set is --max's or --long's doing (compress_gpu), so the
   // batch is fixed as a user's is, and the user never asked for it (gz_batch_note).
   bool gpu_batch_by_run = false;
+  bool gpu_streams_by_run = false;  // ...and a stream count: fewer may be set up, for a piece's history
   // Internal, not a flag (v0.18.8): the frames this compress will produce when
   // the input size is known (0 = unknown, e.g. a pipe).  Set on the workers'
   // copy only; caps the batch a GPU pre-allocates for (see gpu_worker).
@@ -52055,7 +52056,9 @@ static void gpu_worker(
     if (!opt.gpu_batch_user_set && opt.input_frames_hint > 0
         && opt.input_frames_hint < per_stream_cap)
       per_stream_cap = (size_t)opt.input_frames_hint;
-    double per_stream_frac = std::max(0.05, std::min(0.95, opt.gpu_mem_fraction / double(stream_count)));
+    const auto stream_share = [&] { return std::max(0.05, std::min(0.95, opt.gpu_mem_fraction / double(stream_count))); };
+    double per_stream_frac = stream_share();
+    const size_t streams_asked = stream_count;
 
     ctxs_ptr = std::make_shared<std::vector<StreamCtx>>(stream_count);
     auto & ctxs = *ctxs_ptr;
@@ -52091,6 +52094,7 @@ static void gpu_worker(
         // A piece of one frame: with all its history, else the smallest tile with half
         // of it, and so on (gz_lv_smaller).
         size_t lv_tile = 0, lv_history = g_lv_history.load(std::memory_order_relaxed);
+        bool no_room = false;           // for this stream beside the ones before it
         for (;;) {
         while (lo <= hi) {
           size_t mid = lo + (hi - lo) / 2;
@@ -52161,6 +52165,17 @@ static void gpu_worker(
           if (fit_any || !sized_any || !lv_level) break;
           const size_t prev = lv_tile, prev_history = lv_history;
           if (!gz_lv_smaller(lv_level, gpu_chunk, lv_tile, lv_history)) break;
+          // FEWER STREAMS BEFORE LESS HISTORY (v0.19.25).  Each stream may take its share of
+          // the free VRAM, and -4 to -12 ask for six: with 5.3 GiB free a sixth did not hold
+          // the history, and every piece went without, where two streams hold it all.  So the
+          // shares grow first, and a stream that has no room beside the others is left out.
+          // --gpu-streams is the user's.
+          if (lv_history < prev_history && (!opt.gpu_streams_user_set || opt.gpu_streams_by_run) && stream_count > 1) {
+            if (stream_count == s + 1) { no_room = true; break; }
+            --stream_count;
+            per_stream_frac = stream_share();
+            lv_tile = 0; lv_history = prev_history;
+          }
           lo = 1; hi = std::min(per_stream_cap, HARD_BATCH_CAP); best = 1;
           sized_any = false;
           refused.clear();
@@ -52171,6 +52186,13 @@ static void gpu_worker(
             catch (const std::exception &) {}
           }
           if (!tiled_sized) { lv_tile = prev; lv_history = prev_history; sized_any = true; break; }
+        }
+        if (no_room) {
+          if (C.ck_done)   { cudaEventDestroy(C.ck_done);    C.ck_done = nullptr; }
+          if (C.ck_stream) { cudaStreamDestroy(C.ck_stream); C.ck_stream = nullptr; }
+          if (C.stream)    { cudaStreamDestroy(C.stream);    C.stream = nullptr; }
+          ctxs.resize(stream_count = s);
+          break;
         }
         C.per_stream_batch = best;
         C.lv_tile = lv_tile;
@@ -52374,6 +52396,11 @@ static void gpu_worker(
         vlog(V_DEBUG, opt, os.str() + "\n");
       }
     }
+
+    if (ctxs.size() > stream_count) ctxs.resize(stream_count);   // fewer were set up, for the history's sake
+    if (stream_count < streams_asked && opt.verbosity >= V_VERBOSE)
+      vlog(V_VERBOSE, opt, "[GPU" + std::to_string(device_id) + "] --sliding-window: " + std::to_string(ctxs.size())
+           + " stream(s), not " + std::to_string(streams_asked) + ": more would leave a piece less history\n");
 
     // Every stream of this device packs into stream 0's buffer.  The vector is
     // final now (a failed stream shrank it above; nothing grows it), so the
@@ -54322,7 +54349,7 @@ static void compress_gpu(FILE * in, FILE * out, const Options & given, Meter * m
     deep = given;
     const int frames = gz_deep_shape(given).frames;
     if (!given.gpu_batch_user_set) { deep.gpu_batch_cap = 1; deep.gpu_batch_user_set = deep.gpu_batch_by_run = true; }
-    if (!given.gpu_streams_user_set) { deep.gpu_streams = frames > 1 ? 2 : 1; deep.gpu_streams_user_set = true; }
+    if (!given.gpu_streams_user_set) { deep.gpu_streams = frames > 1 ? 2 : 1; deep.gpu_streams_user_set = deep.gpu_streams_by_run = true; }
     vlog(V_VERBOSE, given, "[MAX] the GPUs find the matches, the CPUs parse them: " + std::to_string(frames)
          + " frame(s) in flight, " + std::to_string(gz_deep_shape(given).threads) + " parsing thread(s)\n");
   }
@@ -54331,7 +54358,7 @@ static void compress_gpu(FILE * in, FILE * out, const Options & given, Meter * m
   if (given.far_wlog && !given.max_deep) {
     deep = given;
     const size_t mib = std::max<size_t>(given.chunk_mib, given.chunk_user_set ? 1 : ultra_min_chunk_mib(given.level, true));
-    if (!given.gpu_streams_user_set) { deep.gpu_streams = 2; deep.gpu_streams_user_set = true; }
+    if (!given.gpu_streams_user_set) { deep.gpu_streams = 2; deep.gpu_streams_user_set = deep.gpu_streams_by_run = true; }
     if (!given.gpu_devices) deep.gpu_devices = 2;
     if (!given.gpu_batch_user_set) { deep.gpu_batch_cap = std::max<size_t>(1, 128 / mib); deep.gpu_batch_user_set = deep.gpu_batch_by_run = true; }
   }
