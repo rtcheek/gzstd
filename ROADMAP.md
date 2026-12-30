@@ -1420,8 +1420,9 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     rate a level, a card's, a card's start) are this server's H100s -- per-host pricing, as --adapt's, is
     open, and a slower card (the fleet's 2080 Ti and 1080 Ti) makes the size rule start cards a small input
     does not repay.  **v0.19.22:** --gpu-only's COUNT has figures for cards behind PCIe 3 (gz_slow_card: 1080 Ti
-    and V100 measured, 2080 Ti taken for a V100).  Still the H100's there: the default's and --hybrid's counts
-    from -4, the size rule and the sampler's price (gz_lv_size_call, gz_lv_engage_price).  Also seen: at -9 a
+    and V100 measured, 2080 Ti taken for a V100).  **v0.19.23:** the default's and --hybrid's counts, the size
+    rule, the sampler's price and the CPU gate have them too (gz_card_cost, gz_core_gbs); measured beside 12 CPUs on
+    1080 Tis, not on V100s.  Also seen: at -9 a
     third and fourth V100 made 2 to 4 GiB slower (4 GiB 3.21 s on two, 3.57, 4.33), where four 1080 Ti scale;
     not explained (the VRAM each maps, or the six streams a card beside 64 CPUs).  And a pipe takes two cards at
     every level, though from -13 (from -4 on a 1080 Ti) two parse less than most pipes bring; (ii) the optimal family's kernels (before v0.19.16, DP pass 2 was 45% of -16's card
@@ -4114,42 +4115,25 @@ CPU advantage may compress into the noise.
 - **Round-trip compatibility becomes a REQUIREMENT, not a nicety:** users can now produce `.tar.zst` from
   Explorer, so an Explorer-made archive is an adversarial fixture the suite must read. Add one.
 
-## FUTURE: the default level, -3, closer to zstd's size on the cards (rtcheek, 2026-12-27)
+## DONE v0.19.23: the default level, -3, close to zstd's size on the cards (asked for by rtcheek, 2026-12-27)
 
-**The goal:** what the cards write at -3 as close as possible in size to zstd's -3 on every kind of data,
-since -3 is what a user gets who names no level. **The limit:** not at a major cost in speed; if that is
-the price, leave -3 as it is. Levels 1, 2 and --fast stay as they are: whoever names those wants speed.
+System files 1.010 -> 1.001 of zstd's -3, and 10% faster on one H100 with it (CHANGELOG). 35 of the 43 kinds of data
+tried are within 5% of zstd's size or smaller. The bar was every kind. The eight that are not, card / zstd:
 
-**Where v0.19.20 stands.** MEASURED, one H100, --gpu-only -3 against zstd 1.6.0's -3, 40 kinds of data of
-4 to 16 MiB, a 512 MiB tar of system files and 512 MiB of text:
+| data | v0.19.22 | v0.19.23 | why |
+|---|---|---|---|
+| a hex dump | 1.87 | 1.61 | (1) |
+| CSV of two counters | 1.20 to 1.23 | 1.23 to 1.28 | (1) |
+| 20-byte rows | 1.44 | 1.19 | (1) |
+| 24-bit counters, sorted keys | 1.12, 1.06 | the same | (2) |
+| random-walk samples | 1.08 to 1.10 | 1.06 to 1.08 | (3) |
 
-| data | card / zstd |
-|---|---|
-| system files, programs, libraries, source, logs, JSON | 0.90 to 1.02 |
-| text | 1.01 to 1.04 |
-| genes, random-walk samples, sorted keys, one page repeated | 1.06 to 1.10 |
-| 24-bit counters | 1.12 |
-| CSV | 1.20 to 1.23 |
-| 20-byte rows | 1.44 |
-| a hex dump | 1.87 |
-| 64-bit counters, records with constant fields, 9-digit numbers | 0.08 to 0.74 |
-
-The CPUs' -3 is within 6% of zstd's on all but two of these, so a hybrid run falls between the two.
-The other kinds are within 5%. The time to keep: 16 GiB of cached system files in 2.3-2.7 s on an H100 NVL
-and 3.0-3.1 on an H100 PCIe, ~1 s of it CUDA's start and end.
-
-**Where to start:**
-1. **The rows (CSV, 20-byte rows, hex dump).** The cards' own -4 already writes these at 0.26, 0.26 and 0.05
-   of zstd's -3 size: it finds the rows and writes such a frame a second time from them (gzlv_rows.h).
-   -3 (gzenc.cu) has only its record runs. Bring the rows' search to -3, on frames that a cheap test calls
-   regular, so that ordinary data does not pay for it.
-2. **Genes, walks and sorted keys.** Probably short matches that -3's sampled search passes over (not checked). Measure what a denser
-   sample costs in kernel time first: a card's -3 is bound by the host on most machines, so there may be room.
-3. **Not -4's search as the default's.** Its files are smaller than zstd's -3 on 37 of the 40 kinds and within 0.7%
-   on the others, but MEASURED on one H100 PCIe, 16 GiB: 8.6-8.9 s, against 3.0-3.1 at -3.
-
-**The bar:** no kind above 1.05 of zstd's, and 16 GiB on one card no more than ~10% slower. Measure both on
-a PCIe 3 card too.
+1. zstd goes through its frame in one pass, and comes to a distance (100,000 rows back in one of them) where the one digit
+   that differs is the same for a long time. Segments parsed apart cannot. The cards' own -4 writes these at 0.05 to 0.26
+   of zstd's -3, from their rows (gzlv_rows.h), and that is the way if -3 should: a frame most of whose copies repeat a
+   distance, written again so. It needs gzlv's workspace beside gzenc's on the card.
+2. zstd splits a block where its statistics change, and gzenc's blocks are always 128 KiB. Not tried.
+3. By five bytes and not four the near search gives 1.02 to 1.04 here, and system files 1.012.
 
 ## FUTURE: --tar's frames in the memory registered with the card (found 2026-12-27)
 

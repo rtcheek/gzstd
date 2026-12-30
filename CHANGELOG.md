@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.22
+**Covers:** v0.9.50 → v0.19.23
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,81 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.23 — the default level, -3, is zstd's size on the GPUs and faster than it was; a default run on PCIe 3 cards starts the number of them that suits those cards; --long and --max no longer report a GPU batch nobody asked for
+
+- **-3 on the GPUs writes system files at zstd's own size, in less time.**  They were 1% larger, and some kinds of data up
+  to 1.9 times.  MEASURED, 512 MiB of system files, one H100 PCIe: 174.7 -> 173.2 MB (zstd 1.6.0 -3: 173.1), the
+  kernels 123 -> 105 ms a GiB.  16 GiB, --gpu-only to /dev/null, wall s with the start, five rounds in turn:
+  3.17-3.48 -> 2.92-2.97; on an H100 NVL 2.45-2.61 -> 2.43-2.48; the default run, and -1, the same as before.  Size over
+  zstd's -3, 43 kinds of data, 4 to 16 MiB of each:
+
+  | data | v0.19.22 | v0.19.23 |
+  |---|---|---|
+  | programs, libraries, a tar of both | 1.00 to 1.02 | 0.99 to 1.00 |
+  | source code, logs, text, JSON | 1.00 to 1.06 | 0.98 to 1.00 |
+  | DNA | 1.08 | 1.02 |
+  | one page again and again | 1.09 | 1.03 |
+  | random-walk samples | 1.08 to 1.10 | 1.06 to 1.08 |
+  | 20-byte rows | 1.44 | 1.19 |
+  | a hex dump | 1.87 | 1.61 |
+  | event records of 32 bytes | 1.01 | 1.03 |
+  | CSV of two counters | 1.20 to 1.23 | 1.23 to 1.28 |
+
+  The last two are larger than they were.  -4 writes the rows, the hex dump and the CSV 5 to 30 times smaller than -3
+  does, on the cards.
+  - **The search is in two passes.**  The first (k_near) is one table in the block's shared memory, by four bytes, over
+    128 KiB and the 32 before it; every position enters it, and sees those before it in its own warp.  It proves nothing
+    and reads no memory of the card but the input, because its 128 threads wait for each other at each step.  The second (k_far) has
+    no order: it measures the near match, and where that is under eight bytes looks in the index of the 2 MiB window.
+    The two in one pass took 73 ms a GiB, apart 31, and the old search, over 32 KiB, 52.
+  - **The index's rows lie by key.**  A lookup reads three rows, one for each MiB back: they were 2 MiB apart, and are now
+    side by side.  That alone took 16 ms a GiB off the old search, with the same bytes.  Two keys in three are in it, not
+    two in five.  And a slot is read before it is updated: in a log most positions come too late to be a slot's
+    earliest, and the updates alone took 48 ms a GiB (11 now).
+  - **A segment starts with a guess.**  Each 4 KiB is parsed alone, so its first copies did not know the distance the ones
+    before them repeat.  The parse now runs through the 512 bytes before the segment first.  Then, before the entropy coder,
+    link gives the first copies of a segment their short codes, and joins a copy that only goes on with the last one of
+    the segment before.  That step is for -1 and -2 as well (up to 5% on such a page, 0.0 to 0.1% on files).
+  - A copy at a repeated distance is no longer given up for a longer one that starts a byte or two later: the 20-byte rows.
+  - Tried and not taken: segments of 16 KiB (CSV 1.05 to 1.10, but a quarter of the threads); a tile of 128 KiB with 32,768 slots
+    (too much shared memory); the table by five bytes (walks 1.02 to 1.04, system files 1.012); two tables, by four and six
+    bytes (system files 0.3% smaller, 7 ms a GiB more).
+  - Checked: 45,731 random frames at every level, over a third of them by the code Pascal cards run; the card's bytes are the
+    scalar reference's, and zstd decodes them.  The first 37,206 passed with a defect in link, which Codex's review found
+    before any release had it: a copy with no literals before it, at the last distance less one, leaves the decoder with
+    that distance twice if an earlier segment had used it, and the next segment's short code then meant another
+    distance: a wrong frame, with exit 0.  Of frames made of neighbouring distances 1 in 390 was wrong; since the repair
+    none of 3.2 million (tested on the scalar reference), and the card's fuzzer makes such frames too.
+- **A default or --hybrid compress on PCIe 3 cards (GTX 10xx, RTX 20xx, V100) counts them as --gpu-only does since v0.19.22**,
+  less the cards that the CPU workers stand for: two at any size up to -3 until now, and from -4 an H100's count.  Whether
+  the cards pay, and from -13 which frames wait for them, went by an H100's speed and start as well.  All four now read
+  one table (gz_card_cost), and take a CPU beside such cards for 0.3 of the server's up to -3 and 0.6 from -4 (gz_core_gbs).
+  MEASURED with the released v0.19.22, 12 CPUs and four GTX 1080 Ti, /usr from the page cache to /dev/null, wall s with
+  the start:
+
+  | input | --cpu-only | v0.19.22 (cards) | the new count (cards) | the best count (cards) |
+  |---|---|---|---|---|
+  | 8 GiB at -1 | 2.77 | 1.89 (2) | 1.80 (4) | 1.76 (3) |
+  | 8 GiB at -3 | 8.24 | 3.67 (2) | 2.83 (4) | the same |
+  | 2 GiB at -3 | 2.02 | 1.53 (2) | 1.20 (3) | the same |
+  | 2 GiB at -9 | 5.85 | 3.67 (1) | 2.48 (4) | the same |
+  | 512 MiB at -9 | 1.95 | 1.98 (none started) | 1.32 (2) | the same |
+  | 2 GiB at -13 | 20.19 | 11.63 (2) | 8.03 (4) | the same |
+  | 512 MiB at -13 | 6.34 | 7.49 (1) | 2.77 (4) | the same |
+  | 512 MiB at -19 | 24.69 | 8.45 (2) | 5.14 (4) | the same |
+
+  The last two columns are runs whose cards started at once (a debug hook).  Up to -12 a default run times its CPUs first,
+  so it ends a little later than that, and leaves a small input to them: 512 MiB at -1 took 0.27 s on the CPUs and 0.42 with
+  a card.  The CPUs' 0.3 and 0.6 were fitted to the same runs, and none were made on V100s or an RTX 20xx.
+  With --cpu-share the cards' own part of the input counts.  PCIe 4 and newer: the same as before, but that the size rule
+  no longer reckons with more cards than there are.
+- **--long and --max no longer print `[GPU0/S0] VRAM-fit: batch=4 (requested 8, ...)`.**  They set the GPU batch themselves, and
+  where the card's free memory made it smaller the run said so as if --gpu-batch had asked, with -q and -qq too.  It is
+  now a line of -v; and for a --gpu-batch it is no longer shown with -q.
+- New cells: -3's size on four kinds of data (v0.19.22 fails three), copies at neighbouring distances at -1 to -3, and
+  those messages (v0.19.22 fails three of five).  The -e cell
+  of the counts has seven hybrid runs, and the one of the start-up price has PCIe 3 at -1 and -12 too.
 
 ## v0.19.22 — --gpu-only on PCIe 3 cards (GTX 10xx, RTX 20xx, V100) starts the number of them that finishes soonest, up to 2.8 times as fast; a card another job has filled is no longer picked before an empty one
 

@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.22";
+static constexpr const char * GZSTD_VERSION = "0.19.23";
 //
 // Architecture overview:
 //
@@ -3226,6 +3226,9 @@ struct Options {
   // snapshotted (gate falls back to gpu_batch_cap).
   size_t gpu_batch_cap_gate = 0;
   bool gpu_batch_user_set = false;
+  // Internal: gpu_batch_user_set is --max's or --long's doing (compress_gpu), so the
+  // batch is fixed as a user's is, and the user never asked for it (gz_batch_note).
+  bool gpu_batch_by_run = false;
   // Internal, not a flag (v0.18.8): the frames this compress will produce when
   // the input size is known (0 = unknown, e.g. a pipe).  Set on the workers'
   // copy only; caps the batch a GPU pre-allocates for (see gpu_worker).
@@ -6734,8 +6737,9 @@ static void print_help_long()
 "     Cards on PCIe 3 (GTX 10xx, RTX 20xx, V100) are slower and quicker to\n"
 "     start, so a compress takes more of them, sooner (v0.19.22): at -3 a\n"
 "     GTX 1080 Ti run takes two from 512 MiB and four from 2 GiB, a V100\n"
-"     run two from 1 GiB and four from 8.  -d and -t there take a second\n"
-"     card for an archive over 2 GiB.\n"
+"     run two from 1 GiB and four from 8.  The default and --hybrid count\n"
+"     them so too (v0.19.23), less what the CPUs do beside them.  -d and\n"
+"     -t there take a second card for an archive over 2 GiB.\n"
 "     --no-profile keeps to that rule.  --gpu-order=ranked\n"
 "     keeps them all, a caller's CUDA_VISIBLE_DEVICES is used as given, and\n"
 "     --adapt decides for itself: a single-file --gpu-only compress, -d or\n"
@@ -12574,6 +12578,46 @@ static uint64_t gpu_min_useful_bytes(const Options & opt)
 // `work` is in the gate's domain, uncompressed bytes, and must be KNOWN: a caller
 // that cannot size its input (a pipe) does not ask.
 #ifdef GZSTD_GPU
+// WHAT A CARD GIVES A COMPRESS HERE, AND WHAT IT COSTS ONE (v0.19.23).  Four rules price the
+// cards: the size rule (gz_lv_size_call), the sampler (gz_lv_engage_price), the CPU gate
+// (HybridSched::arm_lv_gate) and the count of cards.  Until v0.19.23 only --gpu-only's count
+// knew a card behind PCIe 3 (gz_slow_card); the other three took it for an H100, 2 to 8
+// times as fast and up to four times as slow to start.  A default run then waited longer
+// before it started them, started one or two whatever the size, and from -13 held the CPUs
+// off frames until it had seen the cards' real rate.
+struct GzSlowCard {
+  double gbs_1, gbs_3, start_s;     // to -2 and at -3, GB/s; a card's start
+  double lv_share, lv_start_s;      // from -4: of an H100's rate (gz_lv_card_gbs); a card's start
+};
+static const GzSlowCard * gz_slow_card();   // null: PCIe 4 and up
+struct GzCardCost {
+  double gbs;                 // what one card compresses at the level
+  double base_s, start_s;     // CUDA's own start and the run's end; each card's start
+  double tail_s;              // the last batches, after the CPU pool is done
+};
+static GzCardCost gz_card_cost(const Options & opt)
+{
+  const GzSlowCard * const slow = gz_slow_card();
+  if (opt.level <= GZENC_MAX_LEVEL)
+    return slow ? GzCardCost{ opt.level >= 3 ? slow->gbs_3 : slow->gbs_1, 0.2, slow->start_s, 0.3 }
+                : GzCardCost{ 9.5, 0.9, 0.3, 0.5 };
+  const double gbs = opt.max_cards ? GZ_MAX_CARD_GBS : gz_lv_card_gbs(opt.level);
+  return slow ? GzCardCost{ gbs * slow->lv_share, 0.2, slow->lv_start_s, 0.5 }
+              : GzCardCost{ gbs, 1.05, 0.4, 0.9 };
+}
+// What one CPU compresses at a level, GB/s, on the server the rules were measured on; and
+// less in a machine with PCIe 3 cards, whose CPUs are as old and mostly two to a core.
+// MEASURED, 12 CPUs of six cores beside four GTX 1080 Ti, --cpu-only, 0.5 to 8 GiB of /usr, a
+// CPU's part of the server's: -1 0.42, -3 0.27, -9 0.57, -13 0.65, -19 0.69.
+static double gz_core_gbs(int level)
+{
+  const double core = level > GZENC_MAX_LEVEL ? gz_lv_core_mibs(level) * 1048576.0 / 1e9
+                    : level < -4 ? 1.0 : level < 0 ? 0.78 : level == 1 ? 0.62 : level == 2 ? 0.53 : 0.32;
+  return core * (!gz_slow_card() ? 1.0 : level > GZENC_MAX_LEVEL ? 0.6 : 0.3);
+}
+static double gz_pool_gbs(int level, int cpus) { return std::max(1, cpus) * gz_core_gbs(level); }
+static int hprice_device_bound(const Options & opt);   // the cards this run could use
+
 // A HIGH LEVEL'S SIZE RULE IS THE GATE'S OWN QUESTION (v0.19.4; every level from -4
 // since v0.19.11).  The size rules of a default compress -- one GPU batch
 // (gpu_min_useful_bytes, here, in compress_gpu and in apply_backend_defaults) and one
@@ -12625,7 +12669,7 @@ static GzLvSizeCall gz_lv_size_call(const Options & opt, uint64_t work, bool fra
   // frames over 96 workers, 2.44-2.61 (modelled 2.2); over 32 CPUs 5.03-5.08
   // (5.0), over 8 17.8-18.0 (15); at -19 over 32 9.5-9.8 (15), over 8 33.8-34.0
   // (47) -- a /usr tar is faster at -19 than one frame of it.
-  const double mib = 1048576.0, core = gz_lv_core_mibs(opt.level) * mib;
+  const double core = gz_core_gbs(opt.level) * 1e9;
   const uint64_t fbytes = std::min<uint64_t>(std::max<uint64_t>(work, 1), frame);
   const uint64_t job = uint64_t(4) << 20, jobs = (fbytes + job - 1) / job;
   const uint64_t per = std::max<uint64_t>(1, std::min<uint64_t>({ 4, jobs, workers / std::min(c.frames, workers) }));
@@ -12645,10 +12689,14 @@ static GzLvSizeCall gz_lv_size_call(const Options & opt, uint64_t work, bool fra
   // two 1.87 / 2.26, three 2.31 / 2.40; one card at -16 1.38-1.46, -17 1.48-1.50,
   // -18 1.36-1.37.  (The gate's own 1.5 + 0.3 is when the cards are READY inside a
   // run already started, which pays no exit.)
-  const double gb = double(work) / 1e9, rate = opt.max_cards ? GZ_MAX_CARD_GBS : gz_lv_card_gbs(opt.level);
-  const double cards = cards_given > 0 ? double(cards_given)
-                     : std::max(1.0, std::round(std::sqrt(gb / (rate * 0.8))));
-  c.gpu_s = 1.05 + 0.4 * cards + gb / (cards * rate);
+  const GzCardCost card = gz_card_cost(opt);
+  const double gb = double(work) / 1e9;
+  double cards = double(cards_given);
+  if (cards_given <= 0) {     // the planner's, and no more than there are (0: unknown)
+    cards = std::max(1.0, std::round(std::sqrt(gb / (card.gbs * (gz_slow_card() ? card.start_s : 0.8)))));
+    if (const int most = hprice_device_bound(opt); most > 0) cards = std::min(cards, double(most));
+  }
+  c.gpu_s = card.base_s + card.start_s * cards + gb / (cards * card.gbs);
   c.cpu = c.cpu_s <= c.gpu_s;
   return c;
 }
@@ -12698,17 +12746,12 @@ static int gz_priced_cpus(int workers)
 }
 static double gz_lv_engage_price(const Options & opt, int cpus, int cards)
 {
-  const double n = std::max(1, cards);
-  if (opt.level <= GZENC_MAX_LEVEL) {
-    const double core = opt.level < -4 ? 1.0 : opt.level < 0 ? 0.78 : opt.level == 1 ? 0.62
-                      : opt.level == 2 ? 0.53 : 0.32;            // GB/s, the server's
-    const double pool = std::max(1, cpus) * core;
-    // A card on PCIe 3 (Turing, Volta, Pascal): about a third, by its compute; not measured.
-    const double card = std::max(0.02, 9.5 - 0.6 * pool) / (gz_fast_link() ? 1.0 : 3.0);
-    return 0.9 + 0.3 * n + 0.5 * (1.0 + pool / (n * card));
-  }
-  const double pool = std::max(1, cpus) * gz_lv_core_mibs(opt.level) * 1048576.0 / 1e9;
-  return 1.05 + 0.4 * n + 0.9 * (1.0 + pool / (n * gz_lv_card_gbs(opt.level)));
+  const double n = std::max(1, cards), pool = gz_pool_gbs(opt.level, cpus);
+  const GzCardCost card = gz_card_cost(opt);
+  // To -3 the host's memory leaves a card 9.5 - 0.6 P at most; a slow card's own rate is
+  // mostly less.
+  const double gbs = opt.level <= GZENC_MAX_LEVEL ? std::max(0.02, std::min(card.gbs, 9.5 - 0.6 * pool)) : card.gbs;
+  return card.base_s + card.start_s * n + card.tail_s * (1.0 + pool / (n * gbs));
 }
 static bool gz_input_below_gpu_batch(const Options & opt, uint64_t work,
                                      GzLvSizeCall * lv_out = nullptr)
@@ -48370,6 +48413,14 @@ static void tune_init_devices(DeviceTune * tunes, int n, const std::vector<int> 
   }
 }
 
+// The level of a message that a GPU batch came out smaller than was asked for.  To the user
+// that is news where they asked (--gpu-batch), and not with -q.  Until v0.19.23 it was
+// always shown, -qq included, and for the batches --max and --long choose as well.
+static int gz_batch_note(const Options & opt)
+{
+  return opt.gpu_batch_user_set && !opt.gpu_batch_by_run ? V_DEFAULT : V_VERBOSE;
+}
+
 // Initial allocations must honor the real device count's permit share too.
 // Deferred bringup can discover more devices than its provisional budget used.
 static size_t device_tune_limit_alloc(const DeviceTune * T, size_t requested,
@@ -48377,7 +48428,7 @@ static size_t device_tune_limit_alloc(const DeviceTune * T, size_t requested,
   if (!T) return requested;
   const size_t safe = T->run->explore_max.load(std::memory_order_relaxed);
   if (requested <= safe) return requested;
-  if (opt.gpu_batch_user_set)
+  if (opt.gpu_batch_user_set && !opt.gpu_batch_by_run)
     vlog(V_ERROR, opt, "warning: --gpu-batch exceeds this run's per-stream throttle "
          "share; using " + std::to_string(safe) + " on GPU" + std::to_string(device_id) + "\n");
   return safe;
@@ -52141,8 +52192,7 @@ static void gpu_worker(
           vlog(V_VERBOSE, opt, "[GPU" + std::to_string(device_id) + "/S" + std::to_string(s)
                + "] the GPU encoder could not size any batch (" + refused + ")\n");
         } else if (fit_any && best < per_stream_cap) {
-          // Always report when user explicitly set batch size; otherwise only at -v
-          int min_verb = opt.gpu_batch_user_set ? V_NORMAL : V_VERBOSE;
+          int min_verb = gz_batch_note(opt);
           if (opt.verbosity >= min_verb) {
             std::ostringstream os;
             os << "[GPU" << device_id << "/S" << s << "] "
@@ -52207,7 +52257,7 @@ static void gpu_worker(
           // A smaller tile, or less history, before a lost stream (gz_lv_smaller).
           const size_t history = C.lv_history;
           if (gz_lv_smaller(lv_level, gpu_chunk, C.lv_tile, C.lv_history)) {
-            vlog(opt.gpu_batch_user_set ? V_NORMAL : V_VERBOSE, opt,
+            vlog(gz_batch_note(opt), opt,
                  "[GPU" + std::to_string(device_id) + "/S" + std::to_string(s)
                  + "] VRAM insufficient at batch=1; the GPU parse takes each frame "
                  + (C.lv_history < history
@@ -52231,7 +52281,7 @@ static void gpu_worker(
         // fit at a smaller batch.
         C.per_stream_batch = std::max<size_t>(1, C.per_stream_batch/2);
         {
-          int min_verb = opt.gpu_batch_user_set ? V_NORMAL : V_VERBOSE;
+          int min_verb = gz_batch_note(opt);
           if (opt.verbosity >= min_verb) {
             std::ostringstream os;
             os << "[GPU" << device_id << "/S" << s << "] "
@@ -54271,7 +54321,7 @@ static void compress_gpu(FILE * in, FILE * out, const Options & given, Meter * m
   if (given.max_deep) {
     deep = given;
     const int frames = gz_deep_shape(given).frames;
-    if (!given.gpu_batch_user_set) { deep.gpu_batch_cap = 1; deep.gpu_batch_user_set = true; }
+    if (!given.gpu_batch_user_set) { deep.gpu_batch_cap = 1; deep.gpu_batch_user_set = deep.gpu_batch_by_run = true; }
     if (!given.gpu_streams_user_set) { deep.gpu_streams = frames > 1 ? 2 : 1; deep.gpu_streams_user_set = true; }
     vlog(V_VERBOSE, given, "[MAX] the GPUs find the matches, the CPUs parse them: " + std::to_string(frames)
          + " frame(s) in flight, " + std::to_string(gz_deep_shape(given).threads) + " parsing thread(s)\n");
@@ -54283,7 +54333,7 @@ static void compress_gpu(FILE * in, FILE * out, const Options & given, Meter * m
     const size_t mib = std::max<size_t>(given.chunk_mib, given.chunk_user_set ? 1 : ultra_min_chunk_mib(given.level, true));
     if (!given.gpu_streams_user_set) { deep.gpu_streams = 2; deep.gpu_streams_user_set = true; }
     if (!given.gpu_devices) deep.gpu_devices = 2;
-    if (!given.gpu_batch_user_set) { deep.gpu_batch_cap = std::max<size_t>(1, 128 / mib); deep.gpu_batch_user_set = true; }
+    if (!given.gpu_batch_user_set) { deep.gpu_batch_cap = std::max<size_t>(1, 128 / mib); deep.gpu_batch_user_set = deep.gpu_batch_by_run = true; }
   }
   const Options & opt = given.max_deep || given.far_wlog ? deep : given;
   g_compress_pass_stats = CompressPassStats{};
@@ -55259,8 +55309,8 @@ gds_cout_declined:
     cpu_pool.reserve((size_t)cpu_threads);
     // From GZ_LV_GATE_LEVEL up: the CPU gate (HybridSched::arm_lv_gate).  Its priors: one core's
     // rate at each level (MEASURED, zstd -T1, a 16 MiB frame of a /usr tar: MiB/s),
-    // a card's rate at the level (gz_lv_card_gbs), and the cards up after cuInit's
-    // ~0.9 s + ~0.3 s a device and a first context.  Only the adaptive hybrid that
+    // a card's rate at the level (gz_card_cost), and the cards up after cuInit's
+    // ~0.9 s + ~0.3 s a device and a first context (a quarter of it behind PCIe 3).  Only the adaptive hybrid that
     // brings its GPUs up behind the CPU pool: a fixed share is the user's split.
     const int lv = g_lv_level.load(std::memory_order_relaxed);
     if (defer_detect && lv >= GZ_LV_GATE_LEVEL && lv <= 22 && tick_thr.joinable()) {
@@ -55272,14 +55322,16 @@ gds_cout_declined:
       // -13 4.93 / 3.49, -16 7.09 / 4.86; 2 GiB 3.87 / 2.56 and 4.23 / 3.36; 8 GiB at -16
       // 7.49 / 6.93, for 3 s of CPU time and not 280.  What it costs: one card and a long
       // run, 8 GiB, -16 beside 32 CPUs 15.2 / 16.0, -19 beside 16 25.8 / 27.1.
-      const double cpu_frame_s = double(host_chunk) / (gz_lv_core_mibs(lv) * 1048576.0)
+      const double cpu_frame_s = double(host_chunk) / (gz_core_gbs(lv) * 1e9)
                                * (cpu_threads >= 8 ? 2.0 : 1.0);
       const bool device_limit = opt.gpu_devices > 0 || ::getenv("CUDA_VISIBLE_DEVICES");
       // With no selection, device_count is the throttle's eight-card allowance.
       lv_price_devices = std::max(1, device_limit ? device_count : gz_precuda_gpu_count());
       const uint64_t frames = total_in / host_chunk + (total_in % host_chunk != 0);
-      sched->arm_lv_gate(cpu_frame_s, gz_lv_card_gbs(lv), host_chunk, frames,
-                         lv_price_devices, 1.5 + 0.3 * lv_price_devices, cpu_threads, lv);
+      const GzCardCost card = gz_card_cost(opt);
+      const double ready_s = gz_slow_card() ? card.base_s + card.start_s * lv_price_devices
+                                            : 1.5 + 0.3 * lv_price_devices;
+      sched->arm_lv_gate(cpu_frame_s, card.gbs, host_chunk, frames, lv_price_devices, ready_s, cpu_threads, lv);
       if (opt.verbosity >= V_DEBUG) {
         char b[256];
         std::snprintf(b, sizeof b, "[HYBRID] -%d: a CPU worker takes a frame only while the GPUs "
@@ -58557,7 +58609,7 @@ static void gpu_decomp_worker(
               else hi = mid - 1;
             }
             if (lo < try_batch) {
-              int min_verb = opt.gpu_batch_user_set ? V_NORMAL : V_VERBOSE;
+              int min_verb = gz_batch_note(opt);
               if (opt.verbosity >= min_verb) {
                 std::ostringstream os;
                 os << "[GPU" << device_id << "/S" << s
@@ -58610,7 +58662,7 @@ static void gpu_decomp_worker(
           // it frees first, and did not check whether every shrink site does.
           C.free_device();
           {
-            int min_verb = opt.gpu_batch_user_set ? V_NORMAL : V_VERBOSE;
+            int min_verb = gz_batch_note(opt);
             if (opt.verbosity >= min_verb) {
               std::ostringstream os;
               os << "[GPU" << device_id << "/S" << s
@@ -58843,7 +58895,7 @@ static void gpu_decomp_worker(
         }
         per_stream_cap = reduced;
         {
-          int min_verb = opt.gpu_batch_user_set ? V_NORMAL : V_VERBOSE;
+          int min_verb = gz_batch_note(opt);
           if (opt.verbosity >= min_verb) {
             std::ostringstream os;
             os << "[GPU" << device_id
@@ -71323,7 +71375,7 @@ static bool gz_fast_link()
   return fast;
 }
 
-// WHAT A CARD BEHIND PCIe 3 DOES (v0.19.22), for --gpu-only's count of cards; null: PCIe 4 or
+// WHAT A CARD BEHIND PCIe 3 DOES (v0.19.22; GzSlowCard, read by gz_card_cost); null: PCIe 4 or
 // newer, whose rules were measured on H100s.  Such a card compresses 2 to 8 times as slowly
 // and starts in a quarter of the time, so the next one pays far sooner: until now these took
 // one card per 8 GiB up to -3, and from -4 the count an H100's speed asks for.  MEASURED,
@@ -71346,10 +71398,6 @@ static bool gz_fast_link()
 // two).  All 38 rows, -d too: 61.7 s, the old rule's counts 103.3, the best 61.0.  Two kinds
 // of card, told apart by the PCI ID; one not measured (an RTX 20xx, or a newer card in an old
 // slot) is taken for the faster, which starts fewer.
-struct GzSlowCard {
-  double gbs_1, gbs_3, start_s;     // to -2 and at -3, GB/s; a card's start
-  double lv_share, lv_start_s;      // from -4: of an H100's rate (gz_lv_card_gbs); a card's start
-};
 static const GzSlowCard * gz_slow_card()
 {
   static const GzSlowCard pascal{2.06, 1.05, 0.13, 0.12, 0.25}, newer{4.25, 2.8, 0.16, 0.45, 0.5};
@@ -72674,13 +72722,11 @@ static void apply_backend_defaults(Options & opt)
     // A card's rate is gz_lv_card_gbs (the lazy levels use the six-stream fit).
     const bool lv_compress = opt.mode == Mode::COMPRESS && opt.level > GZENC_MAX_LEVEL
                              && gzlv_level_supported(opt.level);
-    // Cards behind PCIe 3 have their own figures, for --gpu-only: at every level where the
-    // cards parse, and to -3 but for a staged read, whose drive sets the rate.
-    const GzSlowCard * const slow = opt.gpu_only && opt.mode == Mode::COMPRESS
-                                    && (lv_compress || !opt.direct_stage) ? gz_slow_card() : nullptr;
-    const double lv_card_gbs = !lv_compress ? 0.0
-        : (opt.max_cards ? GZ_MAX_CARD_GBS : gz_lv_card_gbs(opt.level)) * (slow ? slow->lv_share : 1.0);
-    const double LV_CARD_START_S = slow ? slow->lv_start_s : 0.8;
+    // Cards behind PCIe 3 have their own figures: at every level where the cards parse, and to
+    // -3 but for a staged read, whose drive sets the rate.  (--gpu-only's alone in v0.19.22.)
+    const bool slow = opt.mode == Mode::COMPRESS && (lv_compress || !opt.direct_stage) && gz_slow_card();
+    const GzCardCost card_cost = opt.mode == Mode::COMPRESS ? gz_card_cost(opt) : GzCardCost{};
+    const double lv_card_gbs = lv_compress ? card_cost.gbs : 0.0;
     // Two cards parse ~1 GB/s at most: under any drive's rate, so a cold input takes them all.
     const bool slow_parse = lv_compress && lv_card_gbs <= 0.5;
     const int devices = (streams || (known && opt.gpu_only) || hybrid_file_decode
@@ -72723,6 +72769,9 @@ static void apply_backend_defaults(Options & opt)
 #else
     const bool mask_is_free = true;
 #endif
+    // Behind PCIe 3 the cards add too little each for a flat one or two (v0.19.23).
+    const bool slow_hybrid = slow && known && hybrid_file_compress && !lv_compress && devices > 1
+        && mask_is_free && !::getenv("GZSTD_DEBUG_GPU_BYTES_PER_DEVICE");
     // One card carries a default compress's surplus at -3 and below to these sizes (below).
     const bool one_card = hybrid_file_compress && !lv_compress && gz_fast_link()
         && (known ? total <= (uint64_t(opt.level < 3 ? 64 : 24) << 30) : opt.level < 3);
@@ -72757,7 +72806,8 @@ static void apply_backend_defaults(Options & opt)
       why = "a regular-file hybrid decode (the reader's surplus over the CPU pool is what "
             "the cards share: two carry it, and each costs ~0.5 s to start; "
             "--gpu-devices sets the count)";
-    } else if (hybrid_file_compress && (devices > 2 || (devices == 2 && one_card)) && mask_is_free && !lv_compress) {
+    } else if (hybrid_file_compress && (devices > 2 || (devices == 2 && one_card)) && mask_is_free && !lv_compress
+               && !slow_hybrid) {
       // A HYBRID COMPRESS OF A NAMED FILE TAKES TWO AT MOST (v0.18.48, ROADMAP 42b) --
       // the last hybrid run without the rule: a pipe's compress already took two
       // (v0.18.40), a named file's -d and -t two (v0.18.46), and the same file
@@ -72782,7 +72832,8 @@ static void apply_backend_defaults(Options & opt)
       // surplus alone: MEASURED, the same server, 4 to 16 CPUs, wall s, one card / two:
       // the table at gz_lv_engage_price, and 48 GiB at -1 7.21 / 7.20, 5.34 / 5.87, 4.42
       // / 4.80; at -3 8.67 / 7.59, 7.40 / 6.76.  A --tar's size is not known here.
-      // On PCIe 4 and up (H100s measured it): a slower card leaves the pool's surplus to two.
+      // On PCIe 4 and up (H100s measured it): a slower card has the square root rule below,
+      // or, of a --tar whose size nobody knows, leaves the pool's surplus to two.
       n = one_card ? 1 : 2;
       why = std::string(opt.tar_mode ? "a --tar" : "a regular-file")
           + (n == 1 ? " hybrid compress (one card carries the CPU pool's surplus at this size and level; "
@@ -72801,7 +72852,7 @@ static void apply_backend_defaults(Options & opt)
       if (n == devices)   // the rule below reports a smaller count
         vlog(V_VERBOSE, opt, "[GPU] devices: " + std::to_string(n) + " of " + std::to_string(devices)
              + " for " + why + "\n");
-    } else if (known && (opt.gpu_only || (lv_compress && hybrid_file_compress)) && devices > 1) {
+    } else if (known && (opt.gpu_only || (lv_compress && hybrid_file_compress) || slow_hybrid) && devices > 1) {
       // GZSTD_DEBUG_GPU_BYTES_PER_DEVICE=N plans N bytes per device, so the suite
       // reaches the cold cap (more than two devices) with small files.  Set, it
       // also keeps the profile out: the cell is testing the rule.
@@ -72843,7 +72894,7 @@ static void apply_backend_defaults(Options & opt)
       // it out.  The cold cap below still applies: a measured rate is a cached one.
       GpucChoice model;
       // (Not at a gzlv level: the model measured -3's rates.)
-      if (!opt.no_profile && !pd_hook && !lv_compress) {
+      if (!opt.no_profile && !pd_hook && !lv_compress && !slow_hybrid) {
         const AdaptPriors pr = adapt_load_priors();
         model = gpuc_default_choice(devices, double(total) / double(uint64_t(1) << 30),
                                     pr.dir[opt.mode == Mode::COMPRESS ? 0 : 1]);
@@ -72854,15 +72905,23 @@ static void apply_backend_defaults(Options & opt)
       opt.gpu_devices_measured = model.n > 0;   // the extract pool keeps a measured count
       // The square root rule: the cards' parse, or any level behind PCIe 3.  To -3 four at most
       // there, all that was measured: past that the host sets the rate.
+      // Beside a CPU pool that does P of it, n cards of rate a finish W soonest at
+      // sqrt(W/(a x start)) - P/a: the pool stands for P/a of the cards.  (PCIe 3 only: the
+      // counts of the table above were measured with and without a pool on H100s.)  A split the
+      // user fixed (--cpu-share) leaves the cards their part of the input, whatever the pool does.
       const bool root = !pd_hook && (lv_compress || slow);
-      const double card_gbs = lv_compress ? lv_card_gbs : !slow ? 0.0 : opt.level >= 3 ? slow->gbs_3 : slow->gbs_1;
-      const double card_start = lv_compress || !slow ? LV_CARD_START_S : slow->start_s;
+      const double card_gbs = card_cost.gbs;
+      const double card_start = slow ? card_cost.start_s : 0.8;
       const int most = lv_compress ? devices : std::min(devices, 4);
+      const bool split = slow && !opt.gpu_only && opt.cpu_share >= 0.0;
+      const double cards_gb = double(total) / 1e9 * (split ? 1.0 - opt.cpu_share : 1.0);
+      const double pool_cards = !slow || opt.gpu_only || split ? 0.0
+          : gz_pool_gbs(opt.level, gz_priced_cpus(resolve_cpu_threads(opt.cpu_threads))) / card_gbs;
       n = model.n > 0
           ? model.n
           : root
           ? (int)std::min<double>(double(most), std::max(1.0, std::round(std::sqrt(
-                double(total) / 1e9 / (card_gbs * card_start)))))
+                cards_gb / (card_gbs * card_start)) - pool_cards)))
           : (int)std::min<uint64_t>((uint64_t)devices,
                                     std::max<uint64_t>(1, total / PER_DEVICE + (total % PER_DEVICE != 0)));
       bool cold = false;
@@ -72928,7 +72987,8 @@ static void apply_backend_defaults(Options & opt)
         std::snprintf(rb, sizeof rb, "a card %s ~%.2g GB/s here and takes ~%.2g s to start",
                       lv_compress ? "parses" : "behind PCIe 3 compresses", card_gbs, card_start);
         why = std::string(tb) + " of input at level " + std::to_string(opt.level) + " (" + rb
-            + ", so about the square root of input/(rate x start) cards finish soonest" + cold_why
+            + ", so about the square root of input/(rate x start) cards finish soonest"
+            + (pool_cards > 0.0 ? ", less what the CPU pool does" : "") + cold_why
             + "; --gpu-devices sets the count)";
       } else if (lv_compress)
         why = std::string(tb) + " of input at level " + std::to_string(opt.level) + " (one per "

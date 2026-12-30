@@ -689,8 +689,8 @@ human_size() {
 # management, Multi-file, Sparse, Threading, Stress, Help/version, Output
 # redirection, Sync output, Space-separated values, Thread option forms,
 # Verbose output validation, Completion summary format).
-EXPECTED_TESTS=669
-$EXTENSIVE && EXPECTED_TESTS=1082
+EXPECTED_TESTS=672
+$EXTENSIVE && EXPECTED_TESTS=1085
 # v0.19.21: +1 cell in both modes (a directory swapped mid-walk) and +1 -e GPU cell (a --tar's
 # cards by its size): 667 -> 668, -e 1077 -> 1079, the -e no-GPU delta +1.
 # v0.19.20: +4 GPU cells in both modes (GPU fast levels: shuffle, wrap and the size against
@@ -1221,8 +1221,8 @@ count_tests() { echo "$EXPECTED_TESTS"; }
 # 173 -> 139 (CPU-only 446 -> 380), GDS delta 17 -> 16; --extensive unchanged.
 # CONFIRMED 2026-10-09 on the 8-GPU host: default 518 ran of 519 (8m55s, against
 # 11m17s for v0.18.6's 619), CPU-only 380, --extensive 777 ran of 778 (13m39s).
-EXPECTED_NOGPU_DELTA=223   # + one v0.19.21 (--max on the cards alone); + four v0.19.20 (shuffle, wrap, the size, the registered slots); + one v0.19.17 (a slow read, one frame); + one v0.19.16 (the optimal levels); + three v0.19.15 (--max, --long on the GPUs, a fault on a quiet pipe); + one v0.19.14 (one frame's history); + one v0.19.12 (the short last block); + two v0.19.11 (the hard blocks, the -4 price); - 32 moved to -e in v0.19.10; + two v0.19.10 (one frame, staged); + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
-$EXTENSIVE && EXPECTED_NOGPU_DELTA=351   # + one v0.19.22 (a full card's rank); + three v0.19.21 (a --tar's cards by its size, --max on the cards alone, the read-ahead); + five v0.19.20; MEASURED v0.19.17 (728 ran); + one v0.19.17; + one v0.19.16; + four v0.19.15; + one v0.19.12; + two v0.19.11; + two v0.19.10; + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
+EXPECTED_NOGPU_DELTA=226   # + three v0.19.23 (-3's size, neighbouring distances, the batch messages); + one v0.19.21 (--max on the cards alone); + four v0.19.20 (shuffle, wrap, the size, the registered slots); + one v0.19.17 (a slow read, one frame); + one v0.19.16 (the optimal levels); + three v0.19.15 (--max, --long on the GPUs, a fault on a quiet pipe); + one v0.19.14 (one frame's history); + one v0.19.12 (the short last block); + two v0.19.11 (the hard blocks, the -4 price); - 32 moved to -e in v0.19.10; + two v0.19.10 (one frame, staged); + two v0.19.9 (one frame from -4, GPU one-frame decode); + nine v0.19.8 (staged headers, one read, prep deadline); + seven v0.19.5 (levels), + four v0.19.5 (regular rows, -9/-16/-19/-22); + five v0.19.4; + two v0.19.3 and two v0.19.2 GPU cells; + three v0.18.74 (the tuner window, halving and failed-share cells); + one v0.18.72 (the level-above-3 cell, no nvCOMP); + one v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60 (its GPU tuner cell; missed then: the note said 417 for 416); + one v0.18.58; + one v0.18.57; + one v0.18.54; + one v0.18.46; + one v0.18.44; + two v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + one v0.18.36 (not three: two are -e only); 142 MEASURED 2026-10-14 (527 - 385); + three v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, - twelve moved to -e in v0.18.32, + ten v0.18.33, + four v0.18.34
+$EXTENSIVE && EXPECTED_NOGPU_DELTA=354   # + three v0.19.23; + one v0.19.22 (a full card's rank); + three v0.19.21 (a --tar's cards by its size, --max on the cards alone, the read-ahead); + five v0.19.20; MEASURED v0.19.17 (728 ran); + one v0.19.17; + one v0.19.16; + four v0.19.15; + one v0.19.12; + two v0.19.11; + two v0.19.10; + two v0.19.9; + nine v0.19.8; + ten v0.19.5 (levels), + four v0.19.5 (regular rows); + five v0.19.4; + two v0.19.3, two v0.19.2; + two v0.19.1 (the reclaim cells 3b and 3c); + three v0.18.74; + one v0.18.72 (MEASURED 705 of 996 ran, 2026-12-11); + two v0.18.68; + five v0.18.67; + twelve v0.18.66; + sixteen v0.18.64; + one v0.18.63; + one v0.18.62; + one v0.18.60; + two v0.18.58; + two v0.18.57; + one v0.18.54; + one v0.18.48; + one v0.18.46; + one v0.18.44; + four v0.18.43; + one v0.18.40; + one v0.18.39; + two v0.18.37; + three v0.18.36; 207 MEASURED 2026-10-14 (824 - 617); + four v0.18.13 GPU cells, + one v0.18.14, + one v0.18.25, + one v0.18.26, + two v0.18.30, + three v0.18.31, + ten v0.18.33, + four v0.18.34
 # THE GDS DELTA, UNLIKE THE NO-GPU ONE, IS MODE-INDEPENDENT -- and that is now
 # MEASURED, not assumed.  It had only ever been measured in DEFAULT mode, so the
 # --extensive expectation of 607 - 11 = 596 was a derived guess of exactly the
@@ -9900,13 +9900,14 @@ PYEOF_GM_MASK
   # at -3 and to 64 below. That is PCIe 4 and up (GZSTD_DEBUG_LINK_GEN stands in for the
   # driver's list). Behind PCIe 3 --gpu-only takes about the square root of the input over
   # a card's rate times its start (v0.19.22), four at most to -3, by the kind of card
-  # (GZSTD_DEBUG_GPU_CC: 6.1 is Pascal), and -d a second one from 2 GiB; the default does
-  # not. A file of holes, residency unknown (a hole is not in
+  # (GZSTD_DEBUG_GPU_CC: 6.1 is Pascal), and -d a second one from 2 GiB. A default run does
+  # the same since v0.19.23, less what its CPU pool stands for. A file of holes, residency unknown (a hole is not in
   # the page cache, and a cold input takes two at most), into /dev/full: the count is
   # printed before CUDA starts, and the first write ends the run. The archive is a frame and
   # a skippable one of holes. MUTATION-TESTED: 8 GiB at every level, the default's flat two,
   # one kind of card behind PCIe 3, no ceiling of four, the old rule there, no limit for --long,
-  # or its count dropped when it is every card, each fails.
+  # or its count dropped when it is every card, the pool left out, or taken off a fixed
+  # --cpu-share too, each fails.
   dl_t="the number of cards goes by the level as well as the size"
   if ! $EXTENSIVE; then :
   elif [[ "${GPU_ALL_DEVICES:-}" == *,* && "${GPU_ALL_DEVICES:-}" == "${GPU_HOST_UUIDS:-}" ]] \
@@ -9918,6 +9919,7 @@ PYEOF_GM_MASK
     while IFS='|' read -r dl_size dl_gen dl_a dl_want; do
       dl_cc=99.0; [[ $dl_gen == *p ]] && dl_cc=6.1; dl_gen=${dl_gen%p}   # 99.0: not Pascal, and above any build's floor
       [[ ${GZ_ZSTD_VER:-} == 1.4.* && $dl_a =~ -(9|19) ]] && continue      # no level from -4 on the GPUs there
+      [[ $dl_a != *-T8* ]] || (( $(nproc) >= 8 )) || continue              # a pool is what CPUs it has
       if [[ $dl_want == *cards* ]]; then      # behind PCIe 3: no more than the host has
         dl_n=${dl_want%% *}; (( dl_n <= ${#dl_host[@]} )) || dl_n=${#dl_host[@]}
         dl_want="$dl_n of [0-9]+ for .*about the square root"
@@ -9951,7 +9953,13 @@ PYEOF_GM_MASK
 3G|5|--gpu-only -d|1 of [0-9]+ for .*one per 8 GiB
 40G|5|--hybrid -3|2 of [0-9]+ for a regular-file hybrid compress
 40G|5|--hybrid -1|1 of [0-9]+ for a regular-file hybrid compress
-40G|3|--hybrid -1|2 of [0-9]+ for a regular-file hybrid compress
+40G|3p|--hybrid -1 -T2|4 cards
+2G|3p|--hybrid -3 -T8|3 cards
+512M|3p|--hybrid -3 -T8|1 cards
+2G|3p|--hybrid -3 -T8 --cpu-share=0|4 cards
+2G|3p|--hybrid -3 -T8 --cpu-share=0.5|3 cards
+2G|3p|--hybrid -9 -T2|6 cards
+2G|3|--hybrid -9 -T2|2 cards
 64G|5|--hybrid -1|1 of [0-9]+ for a regular-file hybrid compress
 65G|5|--hybrid -1|2 of [0-9]+ for a regular-file hybrid compress
 DL
@@ -15404,6 +15412,84 @@ else
   [[ -z "$gf_why" ]] && pass "$gf_name" "($gf_note )" || fail "$gf_name" "$gf_why"
 fi
 
+# LEVEL 3, THE DEFAULT, IS CLOSER THAN THAT (v0.19.23): a hundredth of zstd's size either
+# way on files.  Percent of zstd's -3 when written, and before it: code 98 (100), the page
+# again and again, where a segment must repeat the distance of the one before it, 103 (109),
+# rows of 20 bytes with a counter, where a repeat must not be passed over, 119 (144), DNA,
+# which needs the index of the whole window, 99 (105).
+gf_name="GPU level 3: zstd's size on code and DNA, and near it on rows and a repeated page"
+if ! has_gpu; then skip "$gf_name" "no GPU"
+elif ! command -v zstd >/dev/null || ! command -v python3 >/dev/null; then skip_host "$gf_name" "needs zstd and python3"
+else
+  mkdir -p "$gf_dir"; gf_why=""; gf_note=""
+  while cat "$GZSTD"; do :; done 2>/dev/null | head -c $((26*1048576)) > "$gf_dir/code" || true
+  python3 - "$gf_dir" <<'PYEOF' || gf_why+=" [could not write the inputs]"
+import random, struct, sys
+r = random.Random(1923)
+n = 8 << 20
+def put(name, b): open(sys.argv[1] + '/' + name, 'wb').write(b[:n])
+put('page', b''.join(struct.pack('<I', x) * 1024 for x in range(n // 4096)))
+put('rows', b''.join(struct.pack('<IfffI', i, i % 1000, i // 1000, 0, 5) for i in range(n // 20 + 1)))
+letters = bytes(b'ACGT'[x & 3] for x in range(256))   # older stretches again, a letter in 50 changed
+def new(k): return bytes(r.getrandbits(8) for _ in range(k)).translate(letters)
+s = bytearray(new(1 << 20))
+while len(s) < n:
+    a = r.randrange(len(s) - 3000); c = s[a:a + r.randrange(200, 3000)]
+    for k in range(0, len(c), 50): c[r.randrange(k, min(k + 50, len(c)))] = b'ACGT'[r.randrange(4)]
+    s += c + new(r.randrange(2000))
+put('dna', b'\n'.join(bytes(s[i:i + 60]) for i in range(0, n, 60)))
+PYEOF
+  for gf_k in code:102 page:106 rows:130 dna:102; do
+    gf_f=$gf_dir/${gf_k%:*}
+    if ! gf_g=$("$GZSTD" -q --no-profile --gpu-only -3 -c "$gf_f" 2>/dev/null | tee "$gf_f.zst" | wc -c) \
+       || ! gf_z=$(zstd -q -3 -c "$gf_f" 2>/dev/null | wc -c); then
+      gf_why+=" [${gf_k%:*}: a compressor failed]"; continue
+    fi
+    (( gf_g > 1000 && gf_z > 1000 && gf_g * 100 <= gf_z * ${gf_k#*:} )) || gf_why+=" [${gf_k%:*}: $gf_g, zstd $gf_z]"
+    zstd -q -dc "$gf_f.zst" 2>/dev/null | cmp -s - "$gf_f" || gf_why+=" [${gf_k%:*}: zstd -d differs]"
+    gf_note+=" ${gf_k%:*}:$(( gf_z ? gf_g * 100 / gf_z : 0 ))%"
+    rm -f "$gf_f" "$gf_f.zst"
+  done
+  [[ -z "$gf_why" ]] && pass "$gf_name" "($gf_note )" || fail "$gf_name" "$gf_why"
+fi
+
+# COPIES AT NEIGHBOURING DISTANCES, ONE RIGHT AFTER THE OTHER (v0.19.23).  A copy with no
+# literals before it, at the last distance less one, has a short code, and the decoder then
+# holds that distance twice if it had it already.  Segments are parsed apart and joined
+# after (gzenc.cu, link), and the first version of that did not know: the next segment's
+# short code meant another distance, and the frame was wrong with exit 0.  No real file
+# here had shown it.  MUTATION-TESTED: without link's reset at 0xffff all three levels fail.
+gf_name="GPU -1 to -3: copies at neighbouring distances, with no literals between, decode right"
+if ! has_gpu; then skip "$gf_name" "no GPU"
+elif ! command -v zstd >/dev/null || ! command -v python3 >/dev/null; then skip_host "$gf_name" "needs zstd and python3"
+else
+  mkdir -p "$gf_dir"; gf_why=""
+  python3 - "$gf_dir/near" <<'PYEOF' || gf_why+=" [could not write the input]"
+import random, sys
+r = random.Random(23)
+out = bytearray()
+while len(out) < 8 << 20:                 # stretches of 32 KiB, each with distances of its own
+    o = bytearray(r.getrandbits(8 * 3200).to_bytes(3200, 'little'))
+    b = r.randrange(20, 3000)
+    ds = [b + r.randrange(4) if r.randrange(4) else r.randrange(20, 3000) for _ in range(r.randrange(2, 6))]
+    while len(o) < 32768:
+        d = r.choice(ds)
+        k = r.randrange(5, 65) if r.randrange(3) else r.randrange(60, 1500)
+        if not r.randrange(4): k = 4096 - len(o) % 4096                # up to a segment's edge
+        w = bytes(o[-d:])
+        o += (w * (k // d + 1))[:k]
+        if not r.randrange(3): o += r.getrandbits(8 * 20).to_bytes(20, 'little')[:r.randrange(1, 21)]
+    out += o[:32768]
+open(sys.argv[1], 'wb').write(out)
+PYEOF
+  for gf_l in -1 -2 -3; do
+    gf_rc=0; "$GZSTD" -q --no-profile --gpu-only $gf_l -c "$gf_dir/near" > "$gf_dir/near.zst" 2>/dev/null || gf_rc=$?
+    [[ $gf_rc -eq 0 ]] && zstd -q -dc "$gf_dir/near.zst" 2>/dev/null | cmp -s - "$gf_dir/near" || gf_why+=" [$gf_l: exit $gf_rc, zstd -d differs]"
+  done
+  rm -f "$gf_dir/near" "$gf_dir/near.zst"
+  [[ -z "$gf_why" ]] && pass "$gf_name" || fail "$gf_name" "$gf_why"
+fi
+
 # REGISTERED OUTPUT SLOTS AND THE READERS' BLOCK (v0.19.20, GzCompWarm). They change
 # where bytes land, never the bytes: the same archive with both, with neither (0,0: the
 # older paths), with two slots, and with a block cut short as a stall cuts it. Frames
@@ -20077,7 +20163,7 @@ if [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
     rc=0
     lp_guard=""
     env -u GZSTD_DEBUG_GPU_GUARD_SEC XDG_CACHE_HOME="$TMPDIR/lp-x" GZSTD_DEBUG_NO_FEW_FRAMES_CPU=1 \
-      GZSTD_DEBUG_GPU_SAMPLER_SIGNAL="${lp_signal:-}" \
+      GZSTD_DEBUG_GPU_SAMPLER_SIGNAL="${lp_signal:-}" GZSTD_DEBUG_LINK_GEN="${GZSTD_DEBUG_LINK_GEN:-5}" GZSTD_DEBUG_GPU_CC=99.0 \
       timeout --foreground -k 10 180 ${lp_on:-} "$GZSTD" --hybrid -vv -T "$workers" -f "$@" -o "$TMPDIR/lp.zst" "$TMPDIR/lp.bin" \
       2> "$TMPDIR/lp.raw" || rc=$?
     tr '\r' '\n' < "$TMPDIR/lp.raw" > "$TMPDIR/lp.err"
@@ -20086,9 +20172,10 @@ if [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
   }
   lp_price() {   # lp_price LEVEL MIB_PER_S_A_CORE WORKERS [CARDS]
     lp_guard=$(sed -n "s/.*bringup guard: \([0-9.]*\) s; .*-$1's own, \([0-9]*\) GPUs* beside \([0-9]*\) CPU worker.*/\1 \2 \3/p" "$TMPDIR/lp.err" | head -1)
-    awk -v core="$2" -v workers="$3" -v cards="${4:-0}" '
+    awk -v core="$2" -v workers="$3" -v cards="${4:-0}" -v gen="${GZSTD_DEBUG_LINK_GEN:-5}" '
       { if (NF != 3 || $2 < 1 || $3 < 1 || $3 > workers || (cards > 0 && $2 != cards)) exit 1   # fewer CPUs than -T: those
-        want = 1.95 + 0.4*$2 + 0.9 * $3*core*1.048576e-3 / ($2*2.0)
+        pool = $3*core*1.048576e-3
+        want = gen < 4 ? 0.7 + 0.5*$2 + 0.5 * pool*0.6 / ($2*2.0*0.45) : 1.95 + 0.4*$2 + 0.9 * pool / ($2*2.0)
         d = $1 - want; exit !(d < 0.00501 && d > -0.00501) }' <<< "${lp_guard:-none}" \
       || lp_why+=" [-$1 with $3 CPU workers: wrong price or counts: ${lp_guard:-none printed}]"
   }
@@ -20130,11 +20217,14 @@ if [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
   # one card so the extra CPUs' contribution survives rounding on any host.
   lp_signal=empty lp_run 16 -12 --gpu-devices=1
   lp_price 12 25 16 1
+  GZSTD_DEBUG_LINK_GEN=3 lp_signal=empty lp_run 16 -12 --gpu-devices=1
+  GZSTD_DEBUG_LINK_GEN=3 lp_price 12 25 16 1
   # -3 and below have their own since v0.19.20 (the legacy 4.0 s before).
-  # A card adds 9.5 - 0.6 x the pool's own GB/s, a third of it on PCIe 3; from ~15 it
-  # adds nothing, and the price is out of any run's reach (a flat price lost 40% at 64
-  # CPUs). The pool is the CPUs there are when -T asks for more: the last arm, on one.
-  for lp_l in "3 0.32 5 16" "1 0.62 4 8" "-1 0.78 5 8" "3 0.32 3 16" "1 0.62 5 62" "1 0.62 5 62 one"; do
+  # A card adds 9.5 - 0.6 x the pool's own GB/s; from ~15 it adds nothing, and the price is
+  # out of any run's reach (a flat price lost 40% at 64 CPUs). Behind PCIe 3 (v0.19.23) no
+  # more than its own rate, with its own start, and a CPU counts 0.3 (0.6 at -12 above).
+  # The pool is the CPUs there are when -T asks for more: the last arm, on one.
+  for lp_l in "3 0.32 5 16" "1 0.62 4 8" "-1 0.78 5 8" "3 0.32 3 16" "1 0.62 3 8" "1 0.62 5 62" "1 0.62 5 62 one"; do
     read -r lp_l lp_core lp_gen lp_w lp_one <<< "$lp_l"
     if (( lp_l < 0 )); then lp_flag=--fast=$((-lp_l)); else lp_flag=-$lp_l; fi
     lp_on=""; lp_max=$lp_w
@@ -20148,8 +20238,9 @@ if [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
     lp_got=$(sed -n "s/.*bringup guard: \([0-9.]*\) s; .*${lp_flag}'s own, 1 GPU beside \([0-9]*\) CPU workers.*/\1 \2/p" "$TMPDIR/lp.err" | head -1)
     awk -v max="$lp_max" -v core="$lp_core" -v gen="$lp_gen" '{
           if (NF != 2 || $2 < 1 || $2 > max) exit 1
-          pool = $2*core; card = 9.5 - 0.6*pool; if (card < 0.02) card = 0.02; if (gen < 4) card /= 3
-          d = $1 - (0.9 + 0.3 + 0.5*(1 + pool/card)); exit !(d < 0.00501 && d > -0.00501) }' <<< "${lp_got:-none}" \
+          pool = $2*core*(gen < 4 ? 0.3 : 1); card = 9.5 - 0.6*pool; if (card < 0.02) card = 0.02
+          own = core > 0.4 ? 4.25 : 2.8; if (gen < 4 && card > own) card = own
+          d = $1 - (gen < 4 ? 0.36 + 0.3*(1 + pool/card) : 1.2 + 0.5*(1 + pool/card)); exit !(d < 0.00501 && d > -0.00501) }' <<< "${lp_got:-none}" \
       || lp_why+=" [Gen$lp_gen $lp_flag, $lp_w workers${lp_one:+ on one CPU}: wrong price: $(grep -m1 -o 'bringup guard:.*' "$TMPDIR/lp.err" | cut -c1-200)]"
   done
   lp_run 1 -13
@@ -20301,6 +20392,36 @@ elif has_gpu 2>/dev/null; then
   skip_host "--ultra runs on the GPUs in the level's own window, tiled where it must be, and decodes there" "libzstd before 1.5.0"
 else
   skip "--ultra runs on the GPUs in the level's own window, tiled where it must be, and decodes there" "no GPU"
+fi
+
+# A BATCH THE RUN CHOSE IS NOT ONE THE USER ASKED FOR (v0.19.23).  --max and --long fix the
+# batch themselves, and where the card's free VRAM made it smaller the run said so, as it
+# does for a --gpu-batch it cannot hold: with nothing asked for, and with -q and -qq.  Now
+# it is -v's, and a --gpu-batch's is not -q's.  -v first: it proves that the batch shrank.
+bn_t="a GPU batch smaller than asked for is reported for --gpu-batch only, and not with -q"
+if [[ -n $lu_host_no ]]; then
+  skip_host "$bn_t" "$lu_host_no"
+elif [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
+  bn_why=""
+  head -c 2097152 "$GZSTD" > "$TMPDIR/bn.bin"
+  bn_run() {   # NAME WANTED(yes|no) FREE_MIB ARGS...
+    local rc=0 said=no
+    "${lu_device[@]}" GZSTD_DEBUG_GPU_FREE_MIB="$3" "$GZSTD" --gpu-only --gpu-streams=1 "${@:4}" -c "$TMPDIR/bn.bin" \
+      2> "$TMPDIR/bn.err" > "$TMPDIR/bn.zst" || rc=$?
+    grep -qa 'VRAM-fit: batch=\|batch limit: batch=' "$TMPDIR/bn.err" && said=yes
+    [[ $rc -eq 0 && $said == "$2" ]] || bn_why+=" [$1: exit $rc, reported: $said, want $2]"
+  }
+  bn_run "--long -v"       yes 3000 -9 --long=27 -v
+  bn_run "--long"          no  3000 -9 --long=27
+  bn_run "--long -q"       no  3000 -9 --long=27 -q
+  bn_run "--gpu-batch"     yes 2000 --gpu-batch=64
+  bn_run "--gpu-batch -q"  no  2000 --gpu-batch=64 -q
+  rm -f "$TMPDIR/bn.bin" "$TMPDIR/bn.zst" "$TMPDIR/bn.err"
+  [[ -z "$bn_why" ]] && pass "$bn_t" || fail "$bn_t" "$bn_why"
+elif has_gpu 2>/dev/null; then
+  skip_host "$bn_t" "libzstd before 1.5.0"
+else
+  skip "$bn_t" "no GPU"
 fi
 
 # NO GPU KERNEL NEEDS MORE STACK THAN A CONTEXT STARTS WITH (v0.19.4).  CUDA gives each
