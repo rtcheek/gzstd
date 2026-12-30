@@ -199,7 +199,7 @@ figures. Wall seconds with `--gpu-only`, the old count and the new one:
 | Input | four GTX 1080 Ti, old | new | four Tesla V100, old | new |
 |---|---|---|---|---|
 | 8 GiB at -1 | 4.65 (1 GPU) | 1.86 (4) | 2.31 (1) | 1.26 (4) |
-| 8 GiB at -3 | 8.25 (1) | 2.74 (4) | 3.38 (1) | 1.75 (4) |
+| 8 GiB at -3 | 8.25 (1) | 2.74 (4) | 3.38 (1) | 1.75 (4), 1.50 with v0.19.24 |
 | 1 GiB at -3 | 1.35 (1) | 0.97 (3) | 0.77 (1) | 0.78 (2) |
 | 2 GiB at -9 | 7.97 (1) | 2.95 (4) | 3.07 (1) | 1.98 (2) |
 | 256 MiB at -19 | 8.42 (1) | 2.99 (4) | 3.70 (1) | 2.39 (2) |
@@ -207,8 +207,8 @@ figures. Wall seconds with `--gpu-only`, the old count and the new one:
 `-d` and `-t` of a plain file take a second GPU there for an archive over 2 GiB, where a faster card
 takes it from 8. Since v0.19.23 the default and `--hybrid` count those cards the same way, less the
 cards that the CPU workers stand for: a 2 GiB compress at -3 beside 12 CPUs takes three GTX 1080 Ti,
-where `--gpu-only` takes four. On that machine, 8 GiB at -3 took 8.24 s on the CPUs alone, 3.67 with the two cards
-of older versions, and 2.83 with four. They also use these figures to decide whether the cards pay at all. An RTX 2080 Ti was not measured
+where `--gpu-only` takes four. On that machine, 8 GiB at -3 took 8.3 s on the CPUs alone, 3.67 with the two cards
+of older versions, and 2.97 with v0.19.24's four. They also use these figures to decide whether the cards pay at all. An RTX 2080 Ti was not measured
 with this rule; on v0.18, two of them beat one from 512 MiB up, by 38% on a 6 GiB compress and by 25% on a
 4.5 GiB archive.
 

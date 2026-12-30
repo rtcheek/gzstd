@@ -155,14 +155,18 @@ HD bool selectedKey(u64 x) {
 
 // Each hash row holds four quarter-MiB samples. Packing the position above
 // the tag makes atomic minimum select the earliest position in each slice.
-// The rows of one hash lie side by side, a row for each MiB of the frame, so that a
-// lookup's three are one read or two of the card's memory, not three.
+// The rows of one MiB lie side by side, 2 MiB of them, and the blocks at work are near
+// each other: the card's cache then holds most of what they write.  v0.19.23 laid the
+// rows of one HASH side by side, a row for each MiB, to look three up in one read or two;
+// the writes of a frame then went all over 32 MiB, more than an older card's cache.
+// MEASURED, k_anchors on system files, ms a GiB, by hash / by MiB: GTX 1080 Ti (2.75 MiB
+// of cache) 393 / 84, V100 (6 MiB) 123 / 23, H100 (50 MiB) 11.0 / 12.4.
 struct History {
-    HD static u32 offset(u32 epochs, u32 epoch, u32 h) {
-        return 4 * ((h >> 15) * epochs + epoch);
+    HD static u32 offset(u32 epoch, u32 h) {
+        return epoch * MapWords + 4 * (h >> 15);
     }
-    HD static void add(u32 *map, u32 n, u32 p, u32 h) {
-        u32 *slot = map + offset(ceilDiv(n, LongSpan), p / LongSpan, h) + ((p >> 18) & 3);
+    HD static void add(u32 *map, u32 p, u32 h) {
+        u32 *slot = map + offset(p / LongSpan, h) + ((p >> 18) & 3);
         const u32 entry = (p << 12) | ((h >> 2) & 4095);
         // In a repetitive file most positions come after the slot's own, and the read is
         // cheaper than the update: MEASURED on a log, 48 -> 11 ms a GiB.
@@ -197,15 +201,14 @@ struct History {
             best = best > rank ? best : rank;
         }
     }
-    HD static void lookup(const u32 *map, u32 n, u32 h, u32 p, u32 &best) {
-        const u32 epoch = p / LongSpan, epochs = ceilDiv(n, LongSpan);
-        Row a = read(map + offset(epochs, epoch, h)), b{}, c{};
-        if (epoch) b = read(map + offset(epochs, epoch - 1, h));
-        if (epoch >= 2) c = read(map + offset(epochs, epoch - 2, h));
-        u32 tag = (h >> 2) & 4095;
-        considerRow(a, epoch, tag, p, 0, best);
-        if (epoch) considerRow(b, epoch - 1, tag, p, 1, best);
-        if (epoch >= 2) considerRow(c, epoch - 2, tag, p, 2, best);
+    // From the row of p's own MiB back, to the first with a hit: a later position ranks
+    // higher (considerRow), so the older rows could not change it.  Most reads miss the
+    // cache: MEASURED, k_far, ms a GiB, all three / until a hit: 1080 Ti 348 / 325, V100
+    // 60 / 58, H100 14.3 / 13.6.  `best` is 0 on entry.
+    HD static void lookup(const u32 *map, u32 h, u32 p, u32 &best) {
+        const u32 epoch = p / LongSpan, tag = (h >> 2) & 4095;
+        for (u32 age = 0; age < 3 && age <= epoch && !best; ++age)
+            considerRow(read(map + offset(epoch - age, h)), epoch - age, tag, p, age, best);
     }
 };
 
@@ -540,7 +543,7 @@ HD u32 farHint(const u8 *src, u32 n, u32 p, u32 hint, const u32 *map) {
     }
     if (!selectedKey(x)) return hint;
     u32 best = 0;
-    History::lookup(map, n, hash8(x), p, best);
+    History::lookup(map, hash8(x), p, best);
     return best ? ((p - (best & 0xffffff)) << 8) | 8 : hint;
 }
 HD void tilePublish(u32 *tab, Probe s) {
@@ -1068,7 +1071,7 @@ extern "C" size_t gzenc_compress_reference(const void *input, size_t bytes, void
         for (u32 i = 0; i < mapWords(n); ++i) map[i] = ~0u;
         for (u32 p = 0; p + 8 <= n; ++p) {
             u64 x = word(src, p, n);
-            if (selectedKey(x)) History::add(map, n, p, hash8(x));
+            if (selectedKey(x)) History::add(map, p, hash8(x));
         }
         u32 tab[TileSlots];
         for (u32 base = 0; base < n; base += NearSpan) {
@@ -1155,7 +1158,7 @@ static __global__ void k_anchors(Batch b) {
         u32 p = (4 * blockIdx.x + j) * blockDim.x + threadIdx.x;
         if (p + 8 > n) break;
         u64 x = word(src, p, n);
-        if (selectedKey(x)) History::add(map, n, p, hash8(x));
+        if (selectedKey(x)) History::add(map, p, hash8(x));
     }
 }
 // The latest earlier lane of the warp with this lane's key, or the slot's own entry. Two

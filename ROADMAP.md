@@ -1421,8 +1421,9 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     open, and a slower card (the fleet's 2080 Ti and 1080 Ti) makes the size rule start cards a small input
     does not repay.  **v0.19.22:** --gpu-only's COUNT has figures for cards behind PCIe 3 (gz_slow_card: 1080 Ti
     and V100 measured, 2080 Ti taken for a V100).  **v0.19.23:** the default's and --hybrid's counts, the size
-    rule, the sampler's price and the CPU gate have them too (gz_card_cost, gz_core_gbs); measured beside 12 CPUs on
-    1080 Tis, not on V100s.  Also seen: at -9 a
+    rule, the sampler's price and the CPU gate have them too (gz_card_cost, gz_core_gbs); measured on both since
+    (v0.19.24): default runs within 6% of the best count's time on the 1080 Tis and 12% on the V100s, all rows together.  Left: -13 on
+    512 MiB beside 64 CPUs goes to the CPUs, 3.1 s, where two V100s take 2.0.  Also seen: at -9 a
     third and fourth V100 made 2 to 4 GiB slower (4 GiB 3.21 s on two, 3.57, 4.33), where four 1080 Ti scale;
     not explained (the VRAM each maps, or the six streams a card beside 64 CPUs).  And a pipe takes two cards at
     every level, though from -13 (from -4 on a 1080 Ti) two parse less than most pipes bring; (ii) the optimal family's kernels (before v0.19.16, DP pass 2 was 45% of -16's card
@@ -4117,7 +4118,8 @@ CPU advantage may compress into the noise.
 
 ## DONE v0.19.23: the default level, -3, close to zstd's size on the cards (asked for by rtcheek, 2026-12-27)
 
-System files 1.010 -> 1.001 of zstd's -3, and 10% faster on one H100 with it (CHANGELOG). 35 of the 43 kinds of data
+System files 1.010 -> 1.001 of zstd's -3, and 10% faster on one H100 with it (CHANGELOG); a V100 16% faster, a
+GTX 1080 Ti 8% slower, since v0.19.24. 35 of the 43 kinds of data
 tried are within 5% of zstd's size or smaller. The bar was every kind. The eight that are not, card / zstd:
 
 | data | v0.19.22 | v0.19.23 | why |

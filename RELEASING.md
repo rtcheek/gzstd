@@ -134,6 +134,11 @@ Use an O_DIRECT-capable work directory for the `--direct-stage` row.
 scripts/release-check.sh ./gzstd /path/to/workdir     # ends "37 ok, 0 failed"
 ```
 
+**When a kernel was rewritten for speed, time it on an older card too, BEFORE the commit:** `--gpu-only` at
+its level with `--gpu-devices=1`, against the last release's binary. v0.19.23's new -3 was 14% faster on
+H100s and 41% slower on a GTX 1080 Ti, whose cache is a twentieth of an H100's; every check was of its
+bytes, and it was committed and pushed before anyone timed it there.
+
 ## 4b. The released binary is not the one the suites test
 
 The suites run the dev builds, linked against conda's shared zstd. The release is built by

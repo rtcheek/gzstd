@@ -20239,7 +20239,7 @@ if [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
     awk -v max="$lp_max" -v core="$lp_core" -v gen="$lp_gen" '{
           if (NF != 2 || $2 < 1 || $2 > max) exit 1
           pool = $2*core*(gen < 4 ? 0.3 : 1); card = 9.5 - 0.6*pool; if (card < 0.02) card = 0.02
-          own = core > 0.4 ? 4.25 : 2.8; if (gen < 4 && card > own) card = own
+          own = core > 0.4 ? 4.25 : 3.3; if (gen < 4 && card > own) card = own
           d = $1 - (gen < 4 ? 0.36 + 0.3*(1 + pool/card) : 1.2 + 0.5*(1 + pool/card)); exit !(d < 0.00501 && d > -0.00501) }' <<< "${lp_got:-none}" \
       || lp_why+=" [Gen$lp_gen $lp_flag, $lp_w workers${lp_one:+ on one CPU}: wrong price: $(grep -m1 -o 'bringup guard:.*' "$TMPDIR/lp.err" | cut -c1-200)]"
   done

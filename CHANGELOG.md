@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.23
+**Covers:** v0.9.50 → v0.19.24
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -9,12 +9,54 @@
 
 ---
 
+## v0.19.24 — -3 on older cards takes back what v0.19.23, never released, had lost there: a V100 is faster than with v0.19.22, a GTX 1080 Ti within 2% of it
+
+- **The index of -3's search lies by MiB again.**  v0.19.23 put the rows of one key side by side, for a lookup to read
+  three at once; the writes of a 16 MiB frame then went all over its 32 MiB index.  An H100 has 50 MiB of cache and took
+  no notice.  A GTX 1080 Ti has 2.75 and a V100 6, and they took five to seven times as long to fill it.  v0.19.23's
+  speeds had been measured on H100s alone; the check on older cards before its release found this.  A lookup now also
+  stops at the first row with a hit, from the latest back, since an older one cannot beat it.  MEASURED, 512 MiB of
+  system files on one card, the kernels, ms a GiB:
+
+  | card | step | v0.19.22 | v0.19.23 | v0.19.24 |
+  |---|---|---|---|---|
+  | GTX 1080 Ti | fill the index | 59 | 393 | 84 |
+  | | all of -3 | 1080 | 1522 | 1165 |
+  | Tesla V100 | fill the index | 24 | 123 | 23 |
+  | | all of -3 | 402 | 473 | 339 |
+
+  The archives are v0.19.23's byte for byte, 0.7 to 1.1% smaller than v0.19.22's on those files.  A 1080 Ti pays
+  8% more kernel time for that: more keys in the index, and the parse.  An H100 takes the same time as with v0.19.23 (128 MiB: 136.7 ms a GiB, 136.8).  With the start, --gpu-only from the
+  page cache to /dev/null, wall s, the better of two, v0.19.22 / this, each its own count of cards:
+
+  | input at -3 | four GTX 1080 Ti, 12 CPUs | four Tesla V100, 64 CPUs |
+  |---|---|---|
+  | 8 GiB | 2.75 / 2.81 | 1.76 / 1.50 |
+  | 2 GiB | 1.24 / 1.25 | 1.02 / 0.90 |
+  | 512 MiB | 0.78 / 0.79 | 0.48 / 0.42 |
+
+- **A V100 is reckoned at 3.3 GB/s at -3, not 2.8** (gz_slow_card), for the count of cards and for whether they pay.
+- **The default run's count on PCIe 3 cards, measured as it runs.**  v0.19.23's table below is of cards started at once.  Eleven
+  runs, 512 MiB to 8 GiB at -1 to -19, wall s in all: 1080 Ti --cpu-only 73.2, v0.19.22 42.0, v0.19.23 29.0, the best
+  count of each 27.4; V100 --cpu-only 31.5, v0.19.23 22.0, the best 19.6.  With this version 8 GiB at -3 takes the 1080 Ti
+  machine 2.97 (v0.19.23 3.39, the CPUs 8.29).  What is left is the quarter second and more in which a run up to -12 times
+  its CPUs before it starts a card.  From -13 a run on V100s still leaves 512 MiB to its 64 CPUs, 3.1 to 3.2 s, where two
+  cards take 2.0 to 2.1.
+- Tried and not taken, on all three kinds of card: the search in one pass (1080 Ti +190 ms a GiB, V100 +160, H100 +50); a table of
+  4,096 slots (-50, -15, -6, and system files 0.4 to 0.5% larger); two keys in five in the index, not two in three (-110, -9,
+  -3, and 0.4 to 0.9% larger); the parse from 256 bytes before the segment, not 512 (-22, -7, -3; files the same, CSV up
+  to 0.9% larger).
+- Checked: 43 kinds of data, every byte v0.19.23's; 3,667 random frames, over half of them by the code Pascal cards run, the
+  scalar reference's bytes; on the 1080 Ti and the V100 machine a build with this index, the release check and 36 archives
+  of nine kinds of data.
+
 ## v0.19.23 — the default level, -3, is zstd's size on the GPUs and faster than it was; a default run on PCIe 3 cards starts the number of them that suits those cards; --long and --max no longer report a GPU batch nobody asked for
 
 - **-3 on the GPUs writes system files at zstd's own size, in less time.**  They were 1% larger, and some kinds of data up
   to 1.9 times.  MEASURED, 512 MiB of system files, one H100 PCIe: 174.7 -> 173.2 MB (zstd 1.6.0 -3: 173.1), the
   kernels 123 -> 105 ms a GiB.  16 GiB, --gpu-only to /dev/null, wall s with the start, five rounds in turn:
-  3.17-3.48 -> 2.92-2.97; on an H100 NVL 2.45-2.61 -> 2.43-2.48; the default run, and -1, the same as before.  Size over
+  3.17-3.48 -> 2.92-2.97; on an H100 NVL 2.45-2.61 -> 2.43-2.48; the default run, and -1, the same as before.  (Older cards
+  were 18 to 41% slower with it: v0.19.24.)  Size over
   zstd's -3, 43 kinds of data, 4 to 16 MiB of each:
 
   | data | v0.19.22 | v0.19.23 |
@@ -36,7 +78,7 @@
     and reads no memory of the card but the input, because its 128 threads wait for each other at each step.  The second (k_far) has
     no order: it measures the near match, and where that is under eight bytes looks in the index of the 2 MiB window.
     The two in one pass took 73 ms a GiB, apart 31, and the old search, over 32 KiB, 52.
-  - **The index's rows lie by key.**  A lookup reads three rows, one for each MiB back: they were 2 MiB apart, and are now
+  - **The index's rows lie by key** (undone in v0.19.24: too much for an older card's cache).  A lookup reads three rows, one for each MiB back: they were 2 MiB apart, and are now
     side by side.  That alone took 16 ms a GiB off the old search, with the same bytes.  Two keys in three are in it, not
     two in five.  And a slot is read before it is updated: in a log most positions come too late to be a slot's
     earliest, and the updates alone took 48 ms a GiB (11 now).

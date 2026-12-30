@@ -5,7 +5,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 // You may obtain a copy of the License at
 // http://www.apache.org/licenses/LICENSE-2.0
-static constexpr const char * GZSTD_VERSION = "0.19.23";
+static constexpr const char * GZSTD_VERSION = "0.19.24";
 //
 // Architecture overview:
 //
@@ -71385,22 +71385,22 @@ static bool gz_fast_link()
 //   -1   8 GiB  4.65 / 2.74 / 2.16 / 1.86       2.31 / 1.57 / 1.29 / 1.26
 //        2      1.45 / 1.06 / 1.01 / 1.00       0.89 / 0.73 / 0.82 / 0.94
 //        0.5    0.65 / 0.64 / 0.71 / 0.94       0.39 / 0.55 / 0.64 / 0.86
-//   -3   8      8.25 / 4.51 / 3.24 / 2.74       3.38 / 2.38 / 1.93 / 1.75
-//        2      2.17 / 1.40 / 1.24 / 1.21       1.30 / 0.98 / 0.99 / 1.04
-//        0.5    0.86 / 0.75 / 0.78 / 0.86       0.48 / 0.60 / 0.67 / 0.84
+//   -3   8      8.17 / 4.53 / 3.40 / 2.80       2.88 / 2.00 / 1.70 / 1.51     (v0.19.24)
+//        2      2.23 / 1.46 / 1.30 / 1.24       1.02 / 0.89 / 0.92 / 0.95
+//        0.5    0.92 / 0.80 / 0.82 / 0.87       0.45 / 0.54 / 0.68 / 0.83
 //   -9   4      15.1 / 7.96 / 5.84 / 4.81       5.33 / 3.21 / 3.57 / 4.33
 //        1      4.39 / 2.48 / 2.09 / 1.98       1.79 / 1.27 / 1.53 / 1.74
 //   -19  0.5    18.6 / 8.62 / 6.46 / 5.12       7.24 / 4.25 / 4.23 / 4.56
 //        0.25   8.42 / 5.23 / 3.71 / 2.99       3.70 / 2.39 / 2.40 / 2.86
 // The count that finishes soonest is the square root of the input over a card's rate times
-// its start.  With these figures, fitted to these runs, it is the fastest count in 26 of the 32
+// its start.  With v0.19.22's figures, fitted to its own runs, it was the fastest count in 26 of the 32
 // rows compressed, and within 10 ms in four more; the worst loses 0.37 s (-9, 4 GiB, three V100s for
 // two).  All 38 rows, -d too: 61.7 s, the old rule's counts 103.3, the best 61.0.  Two kinds
 // of card, told apart by the PCI ID; one not measured (an RTX 20xx, or a newer card in an old
 // slot) is taken for the faster, which starts fewer.
 static const GzSlowCard * gz_slow_card()
 {
-  static const GzSlowCard pascal{2.06, 1.05, 0.13, 0.12, 0.25}, newer{4.25, 2.8, 0.16, 0.45, 0.5};
+  static const GzSlowCard pascal{2.06, 1.05, 0.13, 0.12, 0.25}, newer{4.25, 3.3, 0.16, 0.45, 0.5};
   if (gz_fast_link()) return nullptr;
   const GzFloorPre & pre = gz_floor_precuda();
   return pre.usable > 0 && pre.pascal == pre.usable ? &pascal : &newer;
