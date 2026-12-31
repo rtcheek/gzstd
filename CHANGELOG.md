@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.25
+**Covers:** v0.9.50 → v0.19.26
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,30 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.26 — -2 on the GPUs searches in two passes: an H100's own work takes a fifth less time, for the same archives
+
+- **The table search of -1, -2 and --fast proves nothing on the way.**  Its block of 128 threads walked a tile in step,
+  and at every step waited for the slowest of up to 128 random reads of the card's memory, which proved the matches it
+  had just found.  It now writes down distances only, and a second pass (k_proof) proves them in no order, as -3 has
+  done since v0.19.23.  At -2 the second pass also asks the far index, for a frame longer than one 256 KiB tile.
+  MEASURED on an H100 (older cards not yet), 512 MiB of system files, the encoder alone, ms a GiB:
+
+  | level | v0.19.25 | v0.19.26 | |
+  |---|---|---|---|
+  | -2 | 96.1 | 77.4 | -19% |
+  | -1 | 69.7 | 67.4 | -3% |
+  | --fast=1 | 65.0 | 60.6 | -7% |
+  | --fast=5 | 56.6 | 52.4 | -7% |
+
+  The whole of gzstd gains less, since start-up and copying are in it too: 8 GiB on one H100, --gpu-only, output
+  discarded, took 1.06-1.15 s at -2 and now takes 1.00-1.02; -1 (0.92-0.95 s) and --fast=1 (0.88-0.90) did not change
+  beyond the noise.  -3 and up are as they were.  The idea came out of a review by Codex of an experimental Vulkan
+  version of the same encoder.
+- **The archives are the same bytes.**  6,044 random frames (8.5 GB) at every level to -3 against v0.19.25's scalar
+  reference, 5,271 against the new one, which now runs the cards' own two functions, and 2 GiB through both programs at
+  three levels.  Codex's review found no bug, and nothing different in 13,638 frames of its own between the two
+  versions' scalar references.
 
 ## v0.19.25 — --sliding-window at -4 to -12 keeps its history on a GPU with less than about 12 GiB free, where it gave it up; three tests that failed on full cards
 

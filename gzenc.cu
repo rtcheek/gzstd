@@ -8,10 +8,10 @@
 // the same parser and entropy coder for scalar tests without CUDA.
 //
 // Every level searches one table in shared memory (k_near at level 3, v0.19.23, k_tile
-// at the others, v0.19.20). Level 3 then looks past it in an index of its whole 2 MiB
-// window (k_far). Levels 1 and 2 have level 3's parse, the negative levels zstd's
-// accelerated walk and raw literals. A verified record run can replace the independent
-// segment search.
+// at the others, v0.19.20), and a second pass proves what it found (k_far, k_proof).
+// Level 3 then also looks in an index of its whole 2 MiB window. Levels 1 and 2 have
+// level 3's parse, the negative levels zstd's accelerated walk and raw literals. A
+// verified record run can replace the independent segment search.
 // Only the policy lookup runs on the host.
 // Format constants and FSE conventions follow the Zstandard format (RFC 8878).
 #include "gzenc.h"
@@ -426,22 +426,28 @@ HD u32 prefixHit(History::Row row, u32 base, u32 tag, u32 p, u32 window) {
 
 // ---- The table search. One block of 128 threads walks a 256 KiB tile in order, 128
 // positions a step: every thread reads the slot of its own position, then the even
-// ones publish. The table is a shared one of 32 KiB, so a step costs no global read but
-// the bytes of the hint it proves. (The sampled global tables this replaces, v0.19.5,
-// spent the search waiting on random reads of the card's memory: 35 of the 100 ms a
-// GiB took at -1.) A tile starts with the last 128 KiB before it in the table.
+// ones publish. The table is a shared one of 32 KiB, so a step reads nothing of the
+// card's memory but its own positions. (The sampled global tables this replaces, v0.19.5,
+// spent the search waiting on random reads of it: 35 of the 100 ms a GiB took at -1.)
+// A tile starts with the last 128 KiB before it in the table.
+// Nothing is proven here: 128 threads would wait at every step for the slowest random
+// read.  That is the second pass's, in no order.  MEASURED on an H100, system files, the
+// whole encoder, a GiB (v0.19.26): -2 96 -> 77 ms, --fast=1 65 -> 61, -1 70 -> 67, and
+// the same bytes.
 // A position's own group is not visible to it: a period under 128 bytes is found one
 // period or more further back, at the cost of the first group of a run.
 // AN EIGHTH OF THE TABLE IS KEPT for one prefix in 128, chosen by content, so a few
 // entries outlive the tile's 65,536 publishing positions: without it a period near the
 // table's reach was always overwritten (16-bit counters, 128 KiB: no match at all at -1,
-// now 60 to 1), for 0.2 to 0.6% on real files.  Level 2 has the far index instead.
+// now 60 to 1), for 0.2 to 0.6% on real files.  Level 2 has the far index instead, for a
+// frame of more than one tile.
 // The order inside a group does not matter (every read is before every write, and a
 // slot keeps the latest), so the scalar reference walks the same groups in a loop.
 constexpr u32 Group = 128, Prime = 128u << 10, TileSlots = 8192, TileKept = 1024, TileTag = 13;
 static_assert(TileSlots * sizeof(u32) <= 32768, "shared table budget");
 static_assert(((Prime + Span + Group) >> (32 - TileTag)) == 0, "a position plus one above the tag");
-struct Probe { u32 key, entry, hint; };   // entry 0: nothing to publish
+// entry 0: no whole word here.  hint: what the slot held, until tableHint.
+struct Probe { u32 key, entry, hint; };
 template<bool Near = false>
 HD u32 tileHash(u64 x) { return Near ? hash4(x) : u32(((x << 24) * 0x9e3779b185ebca87ull) >> 32); }   // or five bytes
 // The sample's bits are above the tag's and below the kept part's key.
@@ -452,6 +458,24 @@ HD u32 tileKey(u32 h, bool keep) {
 }
 HD u32 tileEntry(u32 p, u32 from, u32 h) { return ((p - from + 1) << TileTag) | (h & mask(TileTag)); }
 HD u32 tileFrom(u32 base) { return base > Prime ? base - Prime : 0; }
+template<bool Near>
+HD Probe tableProbe(const u8 *src, u32 n, u32 from, u32 p, const u32 *tab, bool keep) {
+    Probe s{0, 0, 0};
+    if (p + 8 > n) return s;
+    const u32 h = tileHash<Near>(word(src, p, n));
+    s.key = tileKey(h, keep);
+    s.entry = tileEntry(p, from, h);
+    s.hint = tab[s.key];
+    return s;
+}
+// A slot of this position's tag: its distance, unproven, over a length of 0; or 0.
+HD u32 tableHint(Probe s) {
+    if (!s.entry || !s.hint || ((s.hint ^ s.entry) & mask(TileTag))) return 0;
+    return ((s.entry >> TileTag) - (s.hint >> TileTag)) << 8;
+}
+HD void tilePublish(u32 *tab, Probe s) {
+    if (s.entry) seedSlot(tab + s.key, s.entry);
+}
 // Thread t's share of the bytes before the tile. No group order: atomicMax.
 template<bool Near = false>
 HD void tileWarm(const u8 *src, u32 n, u32 from, u32 base, u32 *tab, u32 t, bool keep) {
@@ -481,23 +505,18 @@ HD u32 proveHint(const u8 *src, u32 n, u32 p, u64 x, u32 last, Fast f) {
     u32 len = equalBytes(x ^ word(src, p - d, n));
     return len >= 4 ? (d << 8) | len : 0;
 }
-// The hint for position p.
-// Far selects the lookup past the table once per launch, not per position.
+// The second pass over position p: the length of the table's distance, or without four
+// equal bytes there the far index's.  Far selects that lookup once per launch, not per
+// position.
 template<bool Far>
-HD Probe tileProbe(const u8 *src, u32 n, u32 base, u32 p, Fast f, const u32 *tab, const u32 *map, bool keep) {
-    Probe s{0, 0, 0};
-    if (p + 8 > n) return s;
-    const u32 from = tileFrom(base);
-    u64 x = word(src, p, n);
-    u32 h = tileHash(x);
-    s.key = tileKey(h, keep);
-    s.entry = tileEntry(p, from, h);
-    u32 prev = tab[s.key];
-    if (prev && !((prev ^ s.entry) & mask(TileTag))) s.hint = proveHint(src, n, p, x, from + (prev >> TileTag), f);
-    if (Far && !s.hint && f.rowLog)
-        if (u32 last = farLookup(map, f, p, x)) s.hint = proveHint(src, n, p, x, last, f);
-    if (p & 1) s.entry = 0;
-    return s;
+HD u32 tileProof(const u8 *src, u32 n, u32 p, u32 hint, const u32 *map, Fast f) {
+    if (p + 8 > n) return 0;
+    const u64 x = word(src, p, n);   // before the test for a distance: 0.4-0.7 ms a GiB sooner on an H100
+    const u32 d = hint >> 8;
+    hint = d ? proveHint(src, n, p, x, p + 1 - d, f) : 0;
+    if (Far && !hint && f.rowLog)
+        if (const u32 last = farLookup(map, f, p, x)) hint = proveHint(src, n, p, x, last, f);
+    return hint;
 }
 // Only even positions publish, and the walk of a negative level probes in pairs: on
 // records of an even size it can meet the start of a match at an odd position for a long
@@ -513,24 +532,10 @@ HD u32 oddHint(const u8 *src, u32 p, u32 hint, u32 next) {
 // Level 3 fills the same table by four bytes, over tiles of 128 KiB, and every position
 // publishes and sees the ones before it in its own warp as well: a match of zstd's is
 // mostly a near one, and by five bytes or without the odd positions the system files came
-// out 1 to 2% larger.  Nothing is proven here, where 128 threads would wait for the slowest
-// read: that is k_far's.  MEASURED on an H100, the whole of level 3 on system files:
+// out 1 to 2% larger.  MEASURED on an H100, the whole of level 3 on system files:
 // 123 -> 105 ms a GiB, and 1.010 -> 1.001 of zstd's size.
 constexpr u32 NearSpan = 128u << 10, NearPrime = 32u << 10;
 HD u32 nearFrom(u32 base) { return base > NearPrime ? base - NearPrime : 0; }
-HD Probe nearProbe(const u8 *src, u32 n, u32 from, u32 p, const u32 *tab) {
-    Probe s{0, 0, 0};
-    if (p + 8 > n) return s;
-    const u32 h = tileHash<true>(word(src, p, n));
-    s.key = tileKey(h, false);
-    s.entry = tileEntry(p, from, h);
-    s.hint = tab[s.key];   // the slot's entry, until nearHint
-    return s;
-}
-HD u32 nearHint(Probe s) {
-    if (!s.entry || !s.hint || ((s.hint ^ s.entry) & mask(TileTag))) return 0;
-    return ((s.entry >> TileTag) - (s.hint >> TileTag)) << 8;
-}
 // The second pass, in no order: the near match's length, and where that is under eight
 // bytes a longer one from the index of the whole window (by its tag: the parse verifies).
 HD u32 farHint(const u8 *src, u32 n, u32 p, u32 hint, const u32 *map) {
@@ -545,9 +550,6 @@ HD u32 farHint(const u8 *src, u32 n, u32 p, u32 hint, const u32 *map) {
     u32 best = 0;
     History::lookup(map, hash8(x), p, best);
     return best ? ((p - (best & 0xffffff)) << 8) | 8 : hint;
-}
-HD void tilePublish(u32 *tab, Probe s) {
-    if (s.entry) seedSlot(tab + s.key, s.entry);
 }
 HD void seedFar(const u8 *src, u32 n, u32 p, Fast f, u32 *map) {
     if (p + 8 <= n) seedPrefix(map, f, p, farHash(word(src, p, n)));
@@ -1057,12 +1059,15 @@ extern "C" size_t gzenc_compress_reference(const void *input, size_t bytes, void
             const u32 end = smaller(base + Span, n);
             for (u32 q = base; q < end; q += Group) {
                 Probe s[Group];
-                for (u32 t = 0; t < Group; ++t) s[t] = tileProbe<true>(src, n, base, q + t, f, tab, map, !f.rowLog);
+                u32 hint[Group];
                 for (u32 t = 0; t < Group; ++t) {
-                    u32 hint = s[t].hint;
-                    if (level < 0 && oddLane(t)) hint = oddHint(src, q + t, hint, s[t + 1].hint);
-                    if (q + t < end) cand[q + t] = hint;
-                    tilePublish(tab, s[t]);
+                    s[t] = tableProbe<false>(src, n, tileFrom(base), q + t, tab, !f.rowLog);
+                    hint[t] = tileProof<true>(src, n, q + t, tableHint(s[t]), map, f);
+                }
+                for (u32 t = 0; t < Group; ++t) {
+                    if (level < 0 && oddLane(t)) hint[t] = oddHint(src, q + t, hint[t], hint[t + 1]);
+                    if (q + t < end) cand[q + t] = hint[t];
+                    if (!(t & 1)) tilePublish(tab, s[t]);
                 }
             }
             scalarSkips(cand, base, end);
@@ -1081,12 +1086,12 @@ extern "C" size_t gzenc_compress_reference(const void *input, size_t bytes, void
             for (u32 q = base; q < end; q += Group) {
                 Probe s[Group];
                 for (u32 t = 0; t < Group; ++t) {
-                    s[t] = nearProbe(src, n, from, q + t, tab);
+                    s[t] = tableProbe<true>(src, n, from, q + t, tab, false);
                     for (u32 j = t & ~31u; j < t; ++j)      // nearForward
                         if (s[t].entry && s[j].entry && s[j].key == s[t].key) s[t].hint = s[j].entry;
                 }
                 for (u32 t = 0; t < Group; ++t) {
-                    if (q + t < end) cand[q + t] = farHint(src, n, q + t, nearHint(s[t]), map);
+                    if (q + t < end) cand[q + t] = farHint(src, n, q + t, tableHint(s[t]), map);
                     tilePublish(tab, s[t]);
                 }
             }
@@ -1192,10 +1197,10 @@ static __global__ void k_near(Batch b) {
     __syncthreads();
     for (u32 q = base; q < end; q += Group) {
         const u32 p = q + t;
-        Probe s = nearProbe(src, n, from, p, tab);
+        Probe s = tableProbe<true>(src, n, from, p, tab, false);
         __syncthreads();   // every read of the table is done, and the warp whole for the votes
         s.hint = nearForward(s, t % 32);
-        if (p < end) cand[p] = nearHint(s);
+        if (p < end) cand[p] = tableHint(s);
         tilePublish(tab, s);
         __syncthreads();
     }
@@ -1250,35 +1255,47 @@ static __global__ void k_seed_far(Batch b) {
         seedFar(b.src(i), n, p, b.fast[i], (u32 *)b.layout.slot(b.temp, i));
     }
 }
-template<bool Far, bool Odd>
 static __global__ void k_tile(Batch b) {
     __shared__ u32 tab[TileSlots];
     const u32 i = blockIdx.y, base = blockIdx.x * Span, t = threadIdx.x;
     if (!b.valid(i) || b.rawOnly(i) || base >= b.sizes[i]) return;
-    const u32 n = u32(b.sizes[i]), end = smaller(base + Span, n);
+    const u32 n = u32(b.sizes[i]), end = smaller(base + Span, n), from = tileFrom(base);
     const u8 *src = b.src(i);
-    const Fast f = b.fast[i];
-    const u32 *map = (const u32 *)b.layout.slot(b.temp, i);
-    const bool keep = !Far || !f.rowLog;   // by the frame: a launch at level 2 can hold one without a far index
+    const bool keep = !b.fast[i].rowLog;   // by the frame: a launch at level 2 can hold one without a far index
     u32 *cand = b.layout.candidates(b.temp, i);
     for (u32 j = t; j < TileSlots; j += Group) tab[j] = 0;
     __syncthreads();
-    tileWarm(src, n, tileFrom(base), base, tab, t, keep);
+    tileWarm(src, n, from, base, tab, t, keep);
     __syncthreads();
     for (u32 q = base; q < end; q += Group) {
         const u32 p = q + t;
-        const Probe s = tileProbe<Far>(src, n, base, p, f, tab, map, keep);
-        __syncthreads();   // every read of the table is done, and the warp whole for skipHint
-        u32 hint = s.hint;
+        const Probe s = tableProbe<false>(src, n, from, p, tab, keep);
+        __syncthreads();   // every read of the table is done
+        if (p < end) cand[p] = tableHint(s);
+        if (!(t & 1)) tilePublish(tab, s);
+        __syncthreads();
+    }
+}
+template<bool Far, bool Odd>
+static __global__ void k_proof(Batch b) {
+    const u32 i = blockIdx.y, t = threadIdx.x;
+    if (!b.valid(i) || b.rawOnly(i)) return;
+    const u32 n = u32(b.sizes[i]);
+    const u8 *src = b.src(i);
+    const Fast f = b.fast[i];
+    const u32 *map = (const u32 *)b.layout.slot(b.temp, i);
+    u32 *cand = b.layout.candidates(b.temp, i);
+    for (u32 j = 0; j < 4; ++j) {
+        const u32 p = (4 * blockIdx.x + j) * blockDim.x + t;
+        u32 hint = p < n ? tileProof<Far>(src, n, p, cand[p], map, f) : 0;
+        syncWarp();
         if (Odd) {
-            const u32 next = __shfl_sync(~0u, s.hint, (t + 1) % 32);
+            const u32 next = __shfl_sync(~0u, hint, (t + 1) % 32);
             if (oddLane(t)) hint = oddHint(src, p, hint, next);
             syncWarp();
         }
         hint = skipHint(hint, t % Lanes);
-        if (p < end) cand[p] = hint;
-        tilePublish(tab, s);
-        __syncthreads();
+        if (p < n) cand[p] = hint;
     }
 }
 static __global__ void k_encode(Batch b) {
@@ -1370,11 +1387,13 @@ static cudaError_t submit(const void *const *in, const size_t *sizes, size_t max
                 if ((err = cudaGetLastError()) != cudaSuccess) return err;
             }
             GZENC_MARK(Index);
+            k_tile<<<dim3(ceilDiv(searchBytes, Span), count), Group, 0, stream>>>(b);
+            if ((err = cudaGetLastError()) != cudaSuccess) return err;
             GZENC_MARK(Near);
-            dim3 tiles(ceilDiv(searchBytes, Span), count);
-            if (clearWords)     k_tile<true, false><<<tiles, Group, 0, stream>>>(b);
-            else if (level > 0) k_tile<false, false><<<tiles, Group, 0, stream>>>(b);
-            else                k_tile<false, true><<<tiles, Group, 0, stream>>>(b);
+            dim3 proofs(ceilDiv(searchBytes, 256 * 4), count);
+            if (clearWords)     k_proof<true, false><<<proofs, 256, 0, stream>>>(b);
+            else if (level > 0) k_proof<false, false><<<proofs, 256, 0, stream>>>(b);
+            else                k_proof<false, true><<<proofs, 256, 0, stream>>>(b);
             if ((err = cudaGetLastError()) != cudaSuccess) return err;
         } else {
             size_t bytes = mapWords(n) * sizeof(u32);
