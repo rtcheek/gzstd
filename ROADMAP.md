@@ -1395,8 +1395,8 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     | 5 | greedy | 21 | slog 3, tlen 2 | gzlv lazy family |
     | 6, 7 | lazy | 21 | slog 3-4, tlen 4-8 | gzlv lazy family |
     | 8-12 | lazy2 | 21-22 | slog 4-6, tlen 16-32 | gzlv lazy family |
-    | 13-15 | btlazy2 | 22 | slog 4-6 | gzlv lazy family |
-    | 16, 17 | btopt | 22-23 | tlen 48-64 | gzlv optimal family (k_parse since v0.19.16) |
+    | 13-15 | btlazy2 | 22 | slog 4-6 | gzlv_parse.h, one way a position (since v0.19.19) |
+    | 16, 17 | btopt | 22-23 | tlen 48-64 | gzlv optimal family (gzlv_parse.h since v0.19.27, up to eight ways a position) |
     | 18 | btultra | 23 | tlen 64 | gzlv optimal family |
     | 19-22 | btultra2 | 23-24 | slog 7-9, tlen 256-999 | gzlv optimal family; 20-22 in 16 MiB frames |
     **DONE v0.19.4 (gzlv.cu), -4 to -22.**  The cards find the matches and parse each frame; the host writes
@@ -1408,8 +1408,8 @@ read and wrote on one thread), now faster than zstd both ways. What is still ope
     1.3-1.4 / 3.3-3.4 / 1.1-1.3 s, -12 3.0-3.5 / 3.5-3.6 / 2.9-3.0, -16 7.8-8.1 / 5.4 / 5.2, -19 15.2-15.9 /
     6.1-6.3 / 6.1-6.3.  --ultra -22 on 768 MiB: 3.4-3.8 s against 66.8, 5% larger (its window is the 16 MiB
     frame).  Byte-exact through zstd and gzstd at every level; the bytes do not depend on the card, stream or
-    batch.  A card parses ~3 GB/s at -6 (and delivers it, with six streams), 0.5 at -16, 0.38 at -19, 0.29
-    at -22: from -16 the cards' kernels are the limit (per 100 MB, -19: match finding 105 ms, DP passes 38 and
+    batch.  A card parses ~3 GB/s at -6 (and delivers it), 0.57 at -16, 0.34 at -19, 0.23
+    at -22 (v0.19.27, frames written on the card): from -16 the cards' kernels are the limit (per 100 MB, -19: match finding 105 ms, DP passes 38 and
     111).  Levels 1, 2 and --fast=N: a search of their own since v0.19.5, and v0.19.20's in shared memory, 11-25 GB/s a card.
     **The cards write the frames too since v0.19.11** (gzlv_encode.h): the host's 4-5 core-seconds a GB of
     entropy coding are gone at every level, for at most 0.05% in size (CHANGELOG).  **Frames of

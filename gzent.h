@@ -69,6 +69,46 @@ HD void bump(u32 *p) {
     ++*p;
 #endif
 }
+// What the lanes of a warp have between them, all of them asking; one lane has only its own.
+HD u32 lanesWith(bool mine) {
+#ifdef __CUDA_ARCH__
+    return __popc(__ballot_sync(~0u, mine));
+#else
+    return mine;
+#endif
+}
+HD u32 maxOfLanes(u32 v) {
+#ifdef __CUDA_ARCH__
+#pragma unroll
+    for (u32 d = 16; d; d >>= 1) { const u32 x = __shfl_xor_sync(~0u, v, d); if (x > v) v = x; }
+    v = __shfl_sync(~0u, v, 0);      // (the same in all already: for scripts/check-warp-sync.py to know)
+#endif
+    return v;
+}
+HD u32 fromNextLane(u32 v) { // the last lane: its own
+#ifdef __CUDA_ARCH__
+    return __shfl_down_sync(~0u, v, 1);
+#else
+    return v;
+#endif
+}
+// Of the lanes with the same `v`, of so many bits: how many there are, and how many below.
+HD u32 lanesAlike(u32 v, u32 bits, u32 &below) {
+#ifdef __CUDA_ARCH__
+    u32 same = ~0u;
+    for (u32 b = 0; b < bits; ++b) {
+        const bool set = v >> b & 1;
+        const u32 with = __ballot_sync(~0u, set);
+        same &= set ? with : ~with;
+    }
+    below = __popc(same & ((1u << (tid() % Lanes)) - 1));
+    return __popc(same);
+#else
+    (void)v; (void)bits;
+    below = 0;
+    return 1;
+#endif
+}
 HD void copyBytes(u8 *dst, const u8 *src, u32 n) {
     for (u32 i = tid(); i < n; i += Workers) dst[i] = src[i];
 }
@@ -96,15 +136,17 @@ HD int predefined(u32 which, u32 i) {
     return i >= 32 ? -1 : i == 0 ? 4 : (i == 1 || i == 25) ? 3 :
            (i <= 12 || (i >= 16 && i <= 26)) ? 2 : 1;
 }
-struct Fse {
-    int norm[53];
-    u32 start[53], cursor[53], log, last;
-    u8 spread[512];
-    u16 next[512];
+// Built by a warp: its first lane plans, all of them lay the cells out.
+template<u32 Symbols, u32 Cells>
+struct FseOf {
+    int norm[Symbols];
+    u32 start[Symbols], cursor[Symbols], code[Symbols], log, last;
+    u8 spread[Cells];
+    u16 next[Cells];
 
     // Give rare symbols a cell first. Distribute the remaining cells in
     // proportion to remaining occurrences, reserving one per later symbol.
-    HD void normalize(const u32 *hist, u32 n, u32 alphabet, u32 bits) {
+    HD void normalize(const u32 *hist, u32 n, u32 alphabet, u32 bits) { // one lane's
         log = bits;
         u32 left = 1u << log, total = n, live = 0;
         for (u32 s = 0; s < alphabet; ++s) {
@@ -146,164 +188,82 @@ struct Fse {
         }
         return b.finish();
     }
-    HD void build(u32 alphabet) {
-        u32 size = 1u << log, limit = size;
-        for (u32 s = 0; s < alphabet; ++s)
-            if (norm[s] < 0) spread[--limit] = u8(s);
-        u32 pos = 0, base = 0, step = size / 2 + size / 8 + 3;
-        for (u32 s = 0; s < alphabet; ++s) {
-            start[s] = cursor[s] = base;
-            if (norm[s] < 0) { norm[s] = 1; ++base; continue; }
-            base += norm[s];
-            for (int i = 0; i < norm[s]; ++i) {
-                spread[pos] = u8(s);
-                do { pos = (pos + step) & (size - 1); } while (pos >= limit);
+    // The whole warp's.  fixed: the format's own table, whose rarest symbols (-1) have the last cells.
+    HD void build(u32 alphabet, bool fixed) {
+        const u32 lane = tid() % Lanes, size = 1u << log, step = size / 2 + size / 8 + 3;
+        if (!lane) {
+            u32 limit = size, pos = 0, base = 0;
+            if (fixed)
+                for (u32 s = 0; s < alphabet; ++s) if (norm[s] < 0) spread[--limit] = u8(s);
+            for (u32 s = 0; s < alphabet; ++s) {
+                const int f = norm[s];
+                start[s] = cursor[s] = base;
+                if (f < 0) norm[s] = 1;
+                base += f < 0 ? 1 : f;
+                if (fixed)
+                    for (int i = 0; i < f; ++i) {
+                        spread[pos] = u8(s);
+                        do { pos = (pos + step) & (size - 1); } while (pos >= limit);
+                    }
             }
         }
-        for (u32 i = 0; i < size; ++i) next[cursor[spread[i]]++] = u16(size + i);
+        syncWarp();
+        for (u32 s = 0; s < alphabet; ++s) {
+            const u32 f = norm[s], base = start[s];
+            if (!fixed) for (u32 i = lane; i < f; i += Lanes) spread[(base + i) * step & (size - 1)] = u8(s);
+            // Cells of a symbol leave width bits of the state behind, or one fewer (encode).
+            if (s % Lanes == lane && f) {
+                const u32 width = log - high(f);
+                code[s] = ((width << 10) - (f << width)) << 16 | ((base - f) & 0xffff);
+            }
+        }
+        syncWarp();
+        // A symbol's states in order, from start on.
+        for (u32 first = 0; first < size; first += Lanes) {
+            const u32 i = first + lane, s = i < size ? spread[i] : 63;
+            u32 before, at = 0;
+            const u32 all = lanesAlike(s, 6, before);
+            if (i < size) { at = cursor[s] + before; next[at] = u16(size + i); }
+            syncWarp();
+            if (i < size && before + 1 == all) cursor[s] = at + 1;
+            syncWarp();
+        }
     }
     // States are biased by table size. The first state in a symbol's
     // contiguous range initializes the terminal symbol without emitting bits.
     HD u32 init(u32 s) const { return next[start[s]]; }
-    HD u16 encode(u32 &state, u32 s) const {
-        u32 f = norm[s], width = log - high(f);
-        width -= state < (f << width);
-        u16 bits = u16(((state & mask(width)) << 4) | width);
-        state = next[start[s] + (state >> width) - f];
+    // One step of the state, by code[symbol]: the bits it leaves, and in the low four how many.
+    HD u16 encode(u32 &state, u32 code) const {
+        const u32 width = u32(int(state) + (int(code) >> 16)) >> 10;
+        const u16 bits = u16(((state & mask(width)) << 4) | width);
+        state = next[int(state >> width) + int(int16_t(code))];
         return bits;
     }
-    HD u32 setupSeq(u32 which, const u32 *hist, u32 n, u8 *dst, u32 &bytes) {
-        u32 alphabet = which == LL ? 36 : which == ML ? 53 : 29;
+    // One lane's: how the table is sent (0: the format's; 1: one symbol; 2: its own), and its header.
+    HD u32 plan(u32 which, const u32 *hist, u32 n, u8 *dst, u32 &bytes) {
+        const u32 alphabet = symbols(which);
         bytes = 0;
         for (u32 s = 0; s < alphabet; ++s) {
             if (n > 2 && hist[s] == n) {
                 log = 0;
-                start[s] = 0; norm[s] = 1; next[0] = 1;
+                for (u32 j = 0; j < alphabet; ++j) norm[j] = j == s;
                 dst[0] = u8(s); bytes = 1;
-                return 1; // RLE
+                return 1;
             }
         }
         if (n < (which == OF ? 32u : 64u)) {
             log = which == OF ? 5 : 6;
             for (u32 s = 0; s < alphabet; ++s) norm[s] = predefined(which, s);
-            build(alphabet);
             return 0;
         }
         u32 bits = (n >= 1024 ? 9 : n >= 256 ? 8 : 7) - (which == OF);
         normalize(hist, n, alphabet, bits);
         bytes = describe(dst);
-        build(alphabet);
         return 2;
     }
+    HD static u32 symbols(u32 which) { return which == LL ? 36 : which == ML ? 53 : 29; }
 };
-
-// ---- Huffman. Sort leaf keys by frequency then byte. Merge two sorted
-// queues, record parents, and visit parents before children for depths.
-struct Huffman {
-    u32 keys[256], nodes[512], parent[512], count[HufLog + 1], first[HufLog + 1];
-    u32 code[256], weights[HufLog + 1];
-    u8 weight[256];
-
-    HD void sift(u32 i, u32 n) {
-        u32 x = keys[i];
-        while (i * 2 + 1 < n) {
-            u32 j = i * 2 + 1;
-            if (j + 1 < n && keys[j + 1] > keys[j]) ++j;
-            if (x >= keys[j]) break;
-            keys[i] = keys[j]; i = j;
-        }
-        keys[i] = x;
-    }
-    HD u32 make(const u32 *hist) { // at least two live bytes
-        u32 n = 0, last = 0;
-        for (u32 i = 0; i < 256; ++i) {
-            code[i] = 0; weight[i] = 0;
-            if (hist[i]) { keys[n++] = (hist[i] << 8) | i; last = i; }
-        }
-        for (u32 i = n / 2; i; ) sift(--i, n);
-        for (u32 i = n - 1; i; --i) {
-            u32 x = keys[0]; keys[0] = keys[i]; keys[i] = x;
-            sift(0, i);
-        }
-        for (u32 i = 0; i < n; ++i) nodes[i] = keys[i] >> 8;
-        u32 leaf = 0, inner = n, root = 2 * n - 2;
-        for (u32 k = n; k <= root; ++k) {
-            u32 sum = 0;
-            for (u32 child = 0; child < 2; ++child) {
-                u32 j = leaf < n && (inner == k || nodes[leaf] <= nodes[inner]) ? leaf++ : inner++;
-                parent[j] = k;
-                sum += nodes[j];
-            }
-            nodes[k] = sum;
-        }
-        for (u32 i = 0; i <= HufLog; ++i) count[i] = 0;
-        u32 used = 0;
-        nodes[root] = 0;
-        for (u32 j = root; j; ) {
-            --j;
-            nodes[j] = nodes[parent[j]] + 1;
-            if (j >= n) continue;
-            u32 len = smaller(nodes[j], HufLog);
-            ++count[len];
-            used += 1u << (HufLog - len);
-        }
-        // Clamping deep leaves overfills the tree. Split one shorter leaf
-        // and remove one longest leaf per excess unit of Kraft space.
-        while (used > (1u << HufLog)) {
-            u32 k = HufLog - 1;
-            while (!count[k]) --k;
-            --count[k]; count[k + 1] += 2; --count[HufLog]; --used;
-        }
-        u32 depth = HufLog;
-        while (!count[depth]) --depth;
-        u32 rank = 0, prefix = 0;
-        for (u32 len = depth; len; --len) {
-            first[len] = prefix;
-            prefix = (prefix + count[len]) >> 1;
-            for (u32 j = 0; j < count[len]; ++j) code[keys[rank++] & 255] = len;
-        }
-        for (u32 s = 0; s <= last; ++s) {
-            u32 len = code[s];
-            if (!len) continue;
-            weight[s] = u8(depth + 1 - len);
-            code[s] = (first[len]++ << 4) | len;
-        }
-        return last; // the highest symbol's weight is implicit
-    }
-    HD u32 header(u8 *dst, u32 last, Fse &f) {
-        // At most 255 weights x 6 bits plus the NCount and stop bit.
-        for (u32 i = 0; i <= HufLog; ++i) weights[i] = 0;
-        for (u32 i = 0; i < last; ++i) ++weights[weight[i]];
-        if (last > 2 && weights[weight[0]] != last) {
-            f.normalize(weights, last, HufLog + 1, 6);
-            u32 h = f.describe(dst + 1);
-            f.build(HufLog + 1);
-            HeaderBits bits{dst + 1 + h, 0, 0, 0};
-            u32 states[2];
-            for (u32 i = last; i; ) {
-                --i;
-                u32 &state = states[i & 1];
-                if (i + 2 >= last) state = f.init(weight[i]);
-                else {
-                    u16 v = f.encode(state, weight[i]);
-                    bits.put(v >> 4, v & 15);
-                }
-            }
-            bits.put(states[1], f.log); bits.put(states[0], f.log);
-            bits.put(1, 1);
-            h += bits.finish();
-            if (h < 128 && (last > 128 || h < (last + 1) / 2)) {
-                dst[0] = u8(h);
-                return h + 1;
-            }
-        }
-        if (last > 128) return 0; // unrepresentable, send raw literals
-        dst[0] = u8(127 + last);
-        for (u32 i = 0; i < last; i += 2)
-            dst[1 + i / 2] = u8(weight[i] << 4 | (i + 1 < last ? weight[i + 1] : 0));
-        return 1 + (last + 1) / 2;
-    }
-};
+using Fse = FseOf<53, 512>;
 
 // ---- Parallel backward-readable bitstreams. A warp visits a group in
 // reverse source order. The scan gives each lane its disjoint bit interval.
@@ -327,7 +287,7 @@ HD void putAt(u32 *dst, u32 pos, u64 value, u32 width) {
 struct WarpBits {
     u32 *dst;
     u32 cap, pos; // bits
-    HD void append(u32 a, u32 na, u64 b = 0, u32 nb = 0) {
+    HD void append(u64 a, u32 na, u64 b = 0, u32 nb = 0) { // na < 64 where nb
         u32 width = na + nb, scan = width;
 #ifdef __CUDA_ARCH__
         for (u32 step = 1; step < 32; step *= 2) {
@@ -339,26 +299,226 @@ struct WarpBits {
         u32 total = scan;
 #endif
         if (pos + total <= cap) {
-            u32 start = pos + scan - width;
-            putAt(dst, start, a, na);
-            putAt(dst, start + na, b, nb);
+            const u32 start = pos + scan - width;
+            const bool both = width <= 64;       // nearly always: one value
+            putAt(dst, start, both && nb ? a | b << na : a, both ? width : na);
+            if (!both) putAt(dst, start + na, b, nb);
         }
         pos += total;
     }
-    HD u32 close(u32 value = 0, u32 width = 0) const {
+    HD u32 close(u32 value, u32 width, bool writes) const {
         if (pos + width + 1 > cap) return Block + 1; // force raw block
-        if (tid() % Lanes == 0) putAt(dst, pos, value | (1u << width), width + 1);
+        if (writes) putAt(dst, pos, value | (1u << width), width + 1);
         return (pos + width + 8) / 8;
     }
 };
+// ---- Huffman. Leaf keys in order of frequency, then byte: every thread places its own.
+// Then one warp's: its first lane merges two sorted queues and records parents, and all of
+// them take the depths.
+struct Huffman {
+    u32 keys[256], nodes[512], parent[512], count[Lanes > HufLog ? Lanes : HufLog + 1], first[HufLog + 1];
+    u32 code[256];
+    u8 weight[256];
+    FseOf<HufLog + 1, 64> fse;       // of the weights
+
+    // Every thread of the block.  The bytes that do not come at all are first, code 0.
+    HD void sort(const u32 *hist) {
+#ifdef __CUDA_ARCH__
+        static_assert(2 * Workers == 256);
+        const u32 a = tid(), b = a + Workers, ka = hist[a] << 8 | a, kb = hist[b] << 8 | b;
+        u32 ra = 0, rb = 0;
+        for (u32 j = 0; j < 256; j += 4) {
+            const uint4 h = *(const uint4 *)(hist + j);
+            const u32 x = h.x << 8 | j, y = h.y << 8 | (j + 1), z = h.z << 8 | (j + 2), w = h.w << 8 | (j + 3);
+            ra += (x < ka) + (y < ka) + (z < ka) + (w < ka);
+            rb += (x < kb) + (y < kb) + (z < kb) + (w < kb);
+        }
+        keys[ra] = ka; keys[rb] = kb;
+        code[a] = code[b] = 0;
+#else
+        for (u32 i = 0; i < 256; ++i) { keys[i] = hist[i] << 8 | i; code[i] = 0; }
+        for (u32 i = 128; i; ) sift(--i, 256);
+        for (u32 i = 255; i; --i) {
+            u32 x = keys[0]; keys[0] = keys[i]; keys[i] = x;
+            sift(0, i);
+        }
+#endif
+    }
+    HD void sift(u32 i, u32 n) {
+        u32 x = keys[i];
+        while (i * 2 + 1 < n) {
+            u32 j = i * 2 + 1;
+            if (j + 1 < n && keys[j + 1] > keys[j]) ++j;
+            if (x >= keys[j]) break;
+            keys[i] = keys[j]; i = j;
+        }
+        keys[i] = x;
+    }
+    // A warp's, at least two live bytes: the codes, and how many leaves have each length
+    // (count).  Returns the highest live byte.
+    HD u32 make(u32 &longest) {
+        const u32 lane = tid() % Lanes;
+        u32 dead = 0;
+        for (u32 bit = 128; bit; bit >>= 1) if (keys[dead + bit - 1] < 256) dead += bit;
+        const u32 n = 256 - dead, root = 2 * n - 2, *leaves = keys + dead;
+        u32 last = 0;
+        for (u32 i = lane; i < n; i += Lanes) {
+            const u32 k = leaves[i];
+            nodes[i] = k >> 8;
+            if ((k & 255) > last) last = k & 255;
+        }
+        last = maxOfLanes(last);
+        syncWarp();
+        if (!lane) {
+            constexpr u32 None = ~0u;
+            u32 leaf = 0, inner = n, a = nodes[0], b = None;
+            for (u32 k = n; k <= root; ++k) {
+                u32 sum = 0;
+                for (u32 child = 0; child < 2; ++child) {
+                    if (a <= b) { parent[leaf++] = k; sum += a; a = leaf < n ? nodes[leaf] : None; }
+                    else { parent[inner++] = k; sum += b; b = inner < k ? nodes[inner] : None; }
+                }
+                nodes[k] = sum;
+                if (inner == k) b = sum;
+            }
+            nodes[root] = 0;
+            for (u32 j = root; j-- > n; ) nodes[j] = nodes[parent[j]] + 1;
+        }
+        syncWarp();
+        u32 held = 0;                 // lane l counts the leaves of length l
+        for (u32 at = 0; at < n; at += Lanes) {
+            const u32 i = at + lane, len = i < n ? smaller(nodes[parent[i]] + 1, HufLog) : 0;
+            for (u32 l = 1; l <= HufLog; ++l) {
+                const u32 c = lanesWith(len == l);
+                if (Lanes == 1) count[l] = (at ? count[l] : 0) + c;
+                else if (l == lane) held += c;
+            }
+        }
+        if (Lanes > 1) count[lane] = held;
+        else count[0] = 0;
+        syncWarp();
+        if (!lane) {
+            u32 used = 0;
+            for (u32 l = 1; l <= HufLog; ++l) used += count[l] << (HufLog - l);
+            // Clamping deep leaves overfills the tree. Split one shorter leaf
+            // and remove one longest leaf per excess unit of Kraft space.
+            while (used > (1u << HufLog)) {
+                u32 k = HufLog - 1;
+                while (!count[k]) --k;
+                --count[k]; count[k + 1] += 2; --count[HufLog]; --used;
+            }
+        }
+        syncWarp();
+        u32 over[HufLog + 1], depth = 1;     // over[l]: the leaves longer than l, the rarest
+        over[HufLog] = 0;
+#ifdef __CUDA_ARCH__
+#pragma unroll
+#endif
+        for (u32 l = HufLog; l; --l) {
+            const u32 c = count[l];
+            if (c && l > depth) depth = l;
+            over[l - 1] = over[l] + c;
+        }
+        longest = depth;
+        if (!lane) {
+            u32 prefix = 0;
+            for (u32 l = depth; l; --l) { first[l] = prefix; prefix = (prefix + count[l]) >> 1; }
+        }
+        for (u32 i = lane; i < n; i += Lanes) {
+            u32 len = 1;
+#ifdef __CUDA_ARCH__
+#pragma unroll
+#endif
+            for (u32 l = 1; l < HufLog; ++l) len += i < over[l];
+            code[leaves[i] & 255] = len;
+        }
+        syncWarp();
+        for (u32 at = 0; at < 256; at += Lanes) {      // codes of a length go up with the bytes
+            const u32 s = at + lane, len = code[s];
+            u32 before;
+            const u32 all = lanesAlike(len, 4, before), value = first[len] + before;
+            weight[s] = u8(len ? depth + 1 - len : 0);
+            if (len) code[s] = value << 4 | len;
+            syncWarp();
+            if (len && before + 1 == all) first[len] = value + 1;
+            syncWarp();
+        }
+        return last; // the highest symbol's weight is implicit
+    }
+    // A warp's: the tree's description, at most 128 bytes, and their number.
+    HD u32 header(u8 *dst, u32 last, u32 depth) {
+        const u32 lane = tid() % Lanes, live = 256 - absent(), top = weight[last];
+        u32 *const weights = nodes, *const words = parent;     // how many bytes have each; the bits
+        u16 *const steps = (u16 *)(nodes + 64);
+        for (u32 w = lane; w <= HufLog; w += Lanes)
+            weights[w] = !w ? last + 1 - live : w > depth ? 0 : count[depth + 1 - w] - (w == top);
+        for (u32 i = lane; i < 64; i += Lanes) words[i] = 0;
+        syncWarp();
+        u32 size = 0;
+        if (last > 2 && weights[weight[0]] != last) {
+            if (!lane) {
+                fse.normalize(weights, last, HufLog + 1, 6);
+                fse.cursor[0] = fse.describe(dst + 1);
+            }
+            syncWarp();
+            const u32 h = fse.cursor[0];
+            syncWarp();
+            fse.build(HufLog + 1, false);
+            syncWarp();
+            // Two states, for the even bytes and the odd; at most 255 weights x 6 bits.
+            for (u32 which = lane; which < 2; which += Lanes) {
+                u32 i = last - 1 - ((last - 1 - which) & 1);
+                u32 state = fse.init(weight[i]);
+                steps[i] = 0;
+                while (i >= 2) { i -= 2; steps[i] = fse.encode(state, fse.code[weight[i]]); }
+                fse.cursor[which] = state;
+            }
+            syncWarp();
+            WarpBits bits{words, 64 * 32, 0};
+            for (u32 at = 0; at < last; at += Lanes) {
+                const u32 j = at + lane, v = j < last ? steps[last - 1 - j] : 0;
+                bits.append(v >> 4, v & 15);
+            }
+            const u32 states = (fse.cursor[1] & mask(fse.log)) | (fse.cursor[0] & mask(fse.log)) << fse.log;
+            const u32 all = h + bits.close(states, 2 * fse.log, !lane);
+            syncWarp();
+            if (all < 128 && (last > 128 || all < (last + 1) / 2)) {
+                for (u32 i = lane; i < all - h; i += Lanes) dst[1 + h + i] = u8(words[i / 4] >> (8 * (i % 4)));
+                if (!lane) dst[0] = u8(all);
+                size = all + 1;
+            }
+        }
+        if (size || last > 128) return size; // 0: unrepresentable, send raw literals
+        if (!lane) dst[0] = u8(127 + last);
+        for (u32 i = 2 * lane; i < last; i += 2 * Lanes)
+            dst[1 + i / 2] = u8(weight[i] << 4 | (i + 1 < last ? weight[i + 1] : 0));
+        return 1 + (last + 1) / 2;
+    }
+    HD u32 absent() const {
+        u32 dead = 0;
+        for (u32 bit = 128; bit; bit >>= 1) if (keys[dead + bit - 1] < 256) dead += bit;
+        return dead;
+    }
+};
+
+// Four literals a lane at a time, the last first: at most 44 bits.
 HD u32 packLiterals(u32 *dst, u32 cap, const u8 *lit, u32 n, const u32 *code) {
     WarpBits bits{dst, cap, 0};
-    for (u32 i = 0; i < n; i += Lanes) {
-        u32 j = i + tid() % Lanes;
-        u32 v = j < n ? code[lit[n - 1 - j]] : 0;
-        bits.append(v >> 4, v & 15);
+    for (u32 i = 0; i < n; i += 4 * Lanes) {
+        const u32 j = i + 4 * (tid() % Lanes);
+        u64 v = 0;
+        u32 width = 0;
+#ifdef __CUDA_ARCH__
+#pragma unroll
+#endif
+        for (u32 k = 0; k < 4; ++k) {
+            const u32 c = j + k < n ? code[lit[n - 1 - j - k]] : 0;
+            v |= u64(c >> 4) << width;
+            width += c & 15;
+        }
+        bits.append(v, width);
     }
-    return bits.close();
+    return bits.close(0, 0, tid() % Lanes == 0);
 }
 
 // The low 'bits' of LL, ML-3 or Offset_Value are exactly the extra bits. This
@@ -379,46 +539,83 @@ HD u32 lengthSymbol(u32 v, bool match) {
     u32 b = high(v);
     return symbol((match ? 36 : 19) + b, b, v);
 }
-// A warp coalesces global accesses around the one serial recurrence.
-// No state resets at tile boundaries.
-constexpr u32 Tile = 256;
-struct FseTile { u8 code[Tile]; u16 emitted[Tile]; };
-// code(i) is sequence i's symbol for this table.
+// A table's states, from the last sequence to the first: each leaves bits, and the next depends
+// on it.  EVERY LANE TAKES A STRETCH OF THEM: it starts a little past it from a state that need
+// not be the right one, and by its own stretch has mostly fallen in with the states of the whole
+// (two states that emit the same symbol end in one, or in neighbours).  Where the lane above
+// ended elsewhere than this one began, it goes over its stretch again as far as the two part,
+// until all agree.  step holds sequence i's symbol for this table, and then what it leaves;
+// code(i) is that symbol, for those gone over.
 template<class Codes>
-HD void chain(Fse &f, const Codes &code, u16 *step, u32 n, FseTile &tile) {
-    u32 lane = tid() % Lanes, state = 0;
-    for (u32 end = n; end; ) {
-        u32 len = smaller(end, Tile), start = end - len;
-        for (u32 j = lane; j < len; j += Lanes) tile.code[j] = u8(code(start + j));
-        syncWarp();
-        if (!lane) {
-            u32 j = len;
-            if (end == n) {
-                state = f.init(tile.code[--j]);
-                tile.emitted[j] = 0;
-            }
-            while (j) {
-                --j;
-                tile.emitted[j] = f.encode(state, tile.code[j]);
-            }
+HD void chain(Fse &f, const Codes &code, u16 *step, u32 n) {
+    constexpr u32 Ahead = 24;
+    const u32 lane = tid() % Lanes, each = ceilDiv(n, Lanes), lo = smaller(n, lane * each), hi = smaller(n, lo + each);
+    u32 state = 0;
+    if (lo < hi && hi < n) {
+        u32 j = smaller(hi + Ahead, n) - 1;
+        state = f.init(step[j]);
+        while (j > hi) f.encode(state, f.code[step[--j]]);
+    }
+    syncWarp();
+    u32 in = state;                   // the state its stretch begins with; and `state`, ends with
+    if (lo < hi) {
+        u32 j = hi;
+        if (hi == n) { state = f.init(step[--j]); step[j] = 0; }
+        u32 ahead = j > lo ? f.code[step[j - 1]] : 0;         // asked for before it is needed
+        while (j > lo) {
+            const u32 c = ahead;
+            --j;
+            if (j > lo) ahead = f.code[step[j - 1]];
+            step[j] = f.encode(state, c);
         }
-        syncWarp();
-        for (u32 j = lane; j < len; j += Lanes) step[start + j] = tile.emitted[j];
-        end = start;
+    }
+    for (;;) {
+        const u32 above = fromNextLane(state);
+        const bool todo = lo < hi && hi < n && above != in;
+        if (!lanesWith(todo)) break;
+        if (todo) {
+            u32 now = above, was = in, j = hi;
+            while (j > lo && now != was) {
+                const u32 c = f.code[code(--j)];
+                f.encode(was, c);
+                step[j] = f.encode(now, c);
+            }
+            if (now != was) state = now;     // else it ends as it did
+            in = above;
+        }
     }
     if (!lane) f.last = state & mask(f.log);
 }
 // One sequence as the bitstream takes it: each table's state bits and their
 // width (Fse::encode), each code's extra bits and theirs.
 struct Fields { u32 step[3], extra[3], width[3]; };
+// The whole block's: a warp takes a stretch of the sequences, from the last on, once each knows
+// how many bits come before it (before: Workers / Lanes and one more, of shared memory).
+// Returns the bytes, to every thread.
 template<class Seqs>
-HD u32 packSequences(u32 *dst, u32 cap, const Seqs &s, u32 n, const Fse *f) {
-    WarpBits bits{dst, cap, 0};
-    for (u32 k = 0; k < n; k += Lanes) {
-        u32 j = k + tid() % Lanes;
+HD u32 packSequences(u32 *dst, u32 cap, const Seqs &s, u32 n, const Fse *f, u32 *before) {
+    constexpr u32 Warps = Workers / Lanes;
+    const u32 lane = tid() % Lanes, own = tid() / Lanes;
+    const u32 each = ceilDiv(ceilDiv(n, Warps), Lanes) * Lanes, lo = smaller(n, own * each), hi = smaller(n, lo + each);
+    if (Warps > 1) {
+        u32 width = 0;
+        for (u32 j = lo + lane; j < hi; j += Lanes) width += s.width(n - 1 - j);
+#ifdef __CUDA_ARCH__
+#pragma unroll
+        for (u32 d = 16; d; d >>= 1) width += __shfl_xor_sync(~0u, width, d);
+#endif
+        if (!lane) before[own + 1] = width;
+        if (!tid()) before[0] = 0;
+        barrier();
+        if (!tid()) for (u32 w = 1; w <= Warps; ++w) before[w] += before[w - 1];
+        barrier();
+    }
+    WarpBits bits{dst, cap, Warps > 1 ? before[own] : 0};
+    for (u32 k = lo; k < hi; k += Lanes) {
+        const u32 j = k + lane;
         u32 a = 0, na = 0, nb = 0;
         u64 b = 0;
-        if (j < n) {
+        if (j < hi) {
             const Fields q = s.get(n - 1 - j);
             u32 of = q.step[OF], ml = q.step[ML], ll = q.step[LL];
             a = (of >> 4) | ((ml >> 4) << (of & 15)) |
@@ -430,24 +627,46 @@ HD u32 packSequences(u32 *dst, u32 cap, const Seqs &s, u32 n, const Fse *f) {
         }
         bits.append(a, na, b, nb);
     }
+    if (Warps > 1) bits.pos = before[Warps];
     u32 shift = f[ML].log + f[OF].log;
     u32 v = f[ML].last | (f[OF].last << f[ML].log) | (f[LL].last << shift);
-    return bits.close(v, shift + f[LL].log);
+    return bits.close(v, shift + f[LL].log, !tid());
 }
 
 // Out is a block's record: gzenc.cu's Encoded, gzlv_encode.h's Coded. Shared is
 // its shared memory. Both name the fields used here alike.
-template<class Out, class Shared>
-HD void planLiterals(Out &out, Shared &s) {
-    out.streams = out.treeSize = 0;
-    if (s.nlit < 32) return;
-    u32 largest = 0;
-    for (u32 i = 0; i < 256; ++i)
-        if (s.litHist[i] > largest) largest = s.litHist[i];
-    if (largest == s.nlit) return;
-    u32 last = s.huf.make(s.litHist);
-    out.treeSize = s.huf.header(out.tree, last, s.table[0]);
-    if (out.treeSize) out.streams = s.nlit < 256 ? 1 : 4;
+// Every thread of the block, once its symbols are counted: a warp a table, with its states,
+// and one the literals' code.
+template<class Out, class Shared, class Codes>
+HD void planBlock(Out &out, Shared &s, bool huffman, const Codes &codes, u16 *const *step) {
+    const u32 lane = tid() % Lanes;
+    if (huffman) s.huf.sort(s.litHist);
+    barrier();
+    const bool tree = huffman && s.nlit >= 32 && s.huf.keys[255] >> 8 != s.nlit;
+    u32 last = 0, depth = 0;
+    for (u32 c = tid() / Lanes; c < 4; c += Workers / Lanes) {
+        if (c == 3) { if (tree) last = s.huf.make(depth); }
+        else if (!lane) {
+            out.fseSize[c] = 0;
+            if (s.nseq) s.mode[c] = s.table[c].plan(c, s.hist[c], s.nseq, out.fseHeader[c], out.fseSize[c]);
+        }
+    }
+    // THE WARP MUST BE WHOLE BEFORE build() AND chain().  Without this barrier the compiler joined
+    // the two tests of nseq, and lane 0 met the others only after the chain: Volta and later wait
+    // at its __syncwarp, but on Pascal that is no instruction, and 31 lanes copied out states lane 0
+    // had not computed.  v0.19.11 and .12 wrote corrupt frames there, at -4 to -22, exit 0
+    // (scripts/check-warp-sync.py looks for this shape in every kernel).
+    barrier();
+    for (u32 c = tid() / Lanes; c < 4; c += Workers / Lanes) {
+        if (c == 3) {
+            const u32 size = tree ? s.huf.header(out.tree, last, depth) : 0;
+            if (!lane) { out.treeSize = size; out.streams = !size ? 0 : s.nlit < 256 ? 1 : 4; }
+        } else if (s.nseq) {
+            s.table[c].build(Fse::symbols(c), s.mode[c] == 0);
+            chain(s.table[c], codes(c), step[c], s.nseq);
+        }
+    }
+    barrier();
 }
 template<class Out, class Shared>
 HD u32 literalHeader(Out &out, const Shared &s, const u8 *literals) {

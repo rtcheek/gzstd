@@ -58,7 +58,7 @@ def run(tool, args):
 def ptx_of(path, include):
     if path.endswith('.cu'):
         # As CMake compiles the kernels, as far as their control flow goes.
-        stream = ['--default-stream=per-thread'] if Path(path).name == 'gzlv.cu' else []
+        stream = ['--default-stream=per-thread', '-DGZLV_ONE_BODY'] if Path(path).name == 'gzlv.cu' else []
         return run('nvcc', ['-ptx', '-O3', '-DNDEBUG', '-std=c++17', '-w', '-arch=compute_61', path,
                             '-o', '/dev/stdout'] + stream + ['-I' + d for d in include])
     with open(path, 'rb') as f:

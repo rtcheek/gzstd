@@ -88,6 +88,11 @@ struct SymbolFields {
         }
         return f;
     }
+    HD u32 width(u32 i) const { // all its bits
+        u32 n = 0;
+        for (u32 c = 0; c < 3; ++c) n += (s.step[c][i] & 15) + ((s.value[c][i] >> 6) & 31);
+        return n;
+    }
 };
 struct Encoded {
     u8 literals[Block];
@@ -145,6 +150,32 @@ HD u64 word(const u8 *s, u32 p, u32 n) {
 #endif
     return load8(s + p);
 }
+// The words that hold the bytes from p on, and the byte of the first where p is.  Asking is
+// apart from using: a shift waits for its word, and with it every read asked for after it.
+// A word is read if a byte of it is the input's.  It is then inside the caller's allocation, and
+// its other bytes, up to three before or after, may be anyone's, written meanwhile: they are
+// shifted out or lie past n.  Byte reads at the edges instead took 3 ms a GiB more on an H100.
+struct Words { u32 a, b, c, k; };
+template<u32 Count>
+HD Words wordsAt(const u8 *s, u32 p, u32 n) {
+    Words x{0, 0, 0, 0};
+#ifdef __CUDA_ARCH__
+    const u32 *w = (const u32 *)(uintptr_t(s + p) & ~uintptr_t(3));
+    x.k = u32(uintptr_t(s + p) & 3);
+    x.a = w[0];
+    if ((const u8 *)(w + 1) < s + n) x.b = w[1];
+    if (Count > 2 && (const u8 *)(w + 2) < s + n) x.c = w[2];
+#else
+    for (u32 i = 0; i < 4 * Count && p + i < n; ++i)
+        (i < 4 ? x.a : i < 8 ? x.b : x.c) |= u32(s[p + i]) << (i % 4 * 8);
+#endif
+    return x;
+}
+// Of two words five bytes at least, all that a hash of the table takes; of three words the
+// eight bytes at p and the eight at p + 1.  From n on they are anything.
+HD u64 fiveBytes(Words x) { return (x.a | (u64(x.b) << 32)) >> (x.k * 8); }
+HD u64 bytesAt(Words x) { return fiveBytes(x) | ((u64(x.c) << 1) << (63 - x.k * 8)); }
+HD u64 bytesAfter(Words x) { return ((x.a | (u64(x.b) << 32)) >> 8 >> (x.k * 8)) | (u64(x.c) << (56 - x.k * 8)); }
 HD u32 hash4(u64 x) { return u32(x) * 0x9e3779b1u; }
 // Sample the same 8-byte keys at both ends of a copy regardless of alignment: two in
 // three, those with an end's four-byte hash below the middle's. (Two in five until
@@ -212,8 +243,13 @@ struct History {
     }
 };
 
-// Bits 8..31 carry the distance. A zero distance means the low byte counts
-// positions to skip, up to the next hit or the end of the warp group.
+// Bits 8..30 carry the distance, the low byte the length, up to eight bytes compared by the
+// second pass; bit 31 marks the one candidate nothing has compared, the far index's at level 3.
+// A zero distance means the low byte counts positions to skip, up to the next hit or the end
+// of the warp group.
+constexpr u32 Unproven = 1u << 31;
+static_assert(Window < 1u << 23, "a distance in 23 bits");
+HD u32 hintDistance(u32 hint) { return (hint >> 8) & mask(23); }
 HD u32 skipHint(u32 hint, u32 lane) {
 #ifdef __CUDA_ARCH__
     u32 remaining = __ballot_sync(~0u, hint != 0) >> lane;
@@ -270,11 +306,17 @@ struct Reps {
 // likely to have used as well, and link can write that in short.  MEASURED at 512 bytes,
 // size over zstd's: lines of hexdump 1.84 -> 1.59, JSON 1.062 -> 1.047; 4 ms a GiB.
 constexpr u32 Lead = 512;
+// One loop and one place where it reads: a turn is a position visited or eight more bytes of a
+// match compared.  With a loop inside for the match, the 32 lanes of a warp waited at every turn
+// for the longest match among them: counted on system files at -1, 3,134 rounds of comparing a
+// warp where a lane needs 258 (v0.19.27).  Every turn moves p, len or rl forward.
 HD void parseSegment(const u8 *src, u32 n, u32 base, const u32 *cand, Parse &out, u32 lead) {
     const u32 stop = smaller(base + Segment, n);
     u32 anchor = base - smaller(lead, base), p = anchor, end = p < base ? base : stop;
     u32 count = 0, lits = 0, known = 0;
     Reps rep{0, 0, 0};
+    enum { Visit, Extend, ExtendRepeat };
+    u32 state = Visit, d = 0, len = 0, rl = 0, after = 0;
     for (;;) {
         if (p + 4 > end) {
             if (end == stop) break;
@@ -283,29 +325,37 @@ HD void parseSegment(const u8 *src, u32 n, u32 base, const u32 *cand, Parse &out
             count = lits = known = 0;
             continue;
         }
-        u32 hit = cand[p], d = hit >> 8, len = hit & 255;
         // Like double-fast, try the previous distance after literals and
         // the second distance immediately after a match.
-        u32 r = p == anchor && count ? rep.b : rep.a;
-        // Preserve the two cheapest repeat opportunities. Then cross
-        // a run of missing hints with one dependent candidate load.
-        if (!d && (!rep.a || p >= anchor + 2)) { p += hit; continue; }
-        // No hint length is trusted. Schedule the first words for the
-        // hint and the independent repeat together, sharing the target.
-        if (!(d | r)) { ++p; continue; }
-        u32 rl = 0;
-        if (p + 8 <= end) {
-            u64 target = word(src, p, n);
-            u64 repeat = r ? word(src, p - r, n) : 0;
-            u64 source = d ? word(src, p - d, n) : 0;
-            len = d ? equalBytes(target ^ source) : 0;
-            rl = r ? equalBytes(target ^ repeat) : 0;
-            if (len == 8) len = extend(src, p, d, end, 8);
-            if (rl == 8 && r != d && len < 16) rl = extend(src, p, r, end, 8);
+        const u32 r = p == anchor && count ? rep.b : rep.a;
+        const u32 at = p + (state == Visit ? 0 : state == Extend ? len : rl), back = state == Extend ? d : r;
+        // All that a turn may need is asked for together, before the hint is known.
+        const u32 hit = cand[p], one = cand[p + 1], two = cand[p + 2];
+        const Words x = wordsAt<3>(src, at, n), y = wordsAt<3>(src, at - back, n);
+        const u32 same = back ? smaller(equalBytes(bytesAt(x) ^ bytesAt(y)), end - at) : 0;
+        if (state == Visit) {
+            d = hintDistance(hit);
+            // Preserve the two cheapest repeat opportunities. Then cross
+            // a run of missing hints with one dependent candidate load.
+            if (!d && (!rep.a || p >= anchor + 2)) { p += hit; continue; }
+            if (!(d | r)) { ++p; continue; }
+            rl = same;
+            // The repeat one byte on, from the same words; 9: another distance was read.
+            after = r == rep.a ? equalBytes(bytesAfter(x) ^ bytesAfter(y)) : 9;
+            len = !d || (hit & Unproven) ? 0 : smaller(hit & 255, end - p);
+            if (d && ((hit & Unproven) || len == 8) && p + len < end) { state = Extend; continue; }
+        } else if (state == Extend) {
+            len += same;
+            if (same == 8 && p + len < end) continue;
         } else {
-            len = d ? extend(src, p, d, end, 0) : 0;
-            if (r) rl = extend(src, p, r, end, 0);
+            rl += same;
+            if (same == 8 && p + rl < end) continue;
         }
+        if (state != ExtendRepeat && rl == 8 && r != d && len < 16 && p + rl < end) {
+            state = ExtendRepeat;
+            continue;
+        }
+        state = Visit;
         if (len < 4 || (len == 4 && d > 4096 && d != r)) len = 0;
         // A repeat costs next to nothing, a new distance its bits: a byte of match for four.
         if (r != d && len < 16 && rl >= 4 && rl + 1 + high(d | 1) / 4 >= len) { len = rl; d = r; }
@@ -315,18 +365,16 @@ HD void parseSegment(const u8 *src, u32 n, u32 base, const u32 *cand, Parse &out
         // rows with two counters (index,3*index,ok): 1.33, 1.73, 3.28 -> 1.08, 0.88, 1.18;
         // system files 0.1 to 0.4% smaller; 2 ms a GiB.
         if (len < 16 && d != r && d != rep.a && rep.a && p + 9 <= end) {
-            u32 ahead = equalBytes(word(src, p + 1, n) ^ word(src, p + 1 - rep.a, n));
+            u32 ahead = after < 9 ? after : equalBytes(word(src, p + 1, n) ^ word(src, p + 1 - rep.a, n));
             if (ahead == 8 && len > 8) ahead = extend(src, p + 1, rep.a, smaller(end, p + 25), 8);
             if (ahead >= 4 && ahead >= len) { ++p; continue; }
         }
         // Look through one or two bytes to recover sampled starts, but not past a repeat
         // (v0.19.23: rows of 20 bytes 1.47 -> 1.19 of zstd's size, system files 0.2% smaller).
-        // An unverified hint can only defer a match. On the next loop
-        // the parser verifies from byte zero before emitting anything.
+        // An unproven hint can only defer a match: its own visit compares it from byte zero.
         if (len < 16 && d != r) {
-            u32 one = cand[p + 1], two = cand[p + 2];
-            u32 jump = (one & 255) == 8 && (one >> 8) && (one >> 8) != d ? 1 : 2;
-            u32 look = jump == 1 ? one : two, next = look >> 8;
+            u32 jump = (one & 255) == 8 && hintDistance(one) && hintDistance(one) != d ? 1 : 2;
+            u32 look = jump == 1 ? one : two, next = hintDistance(look);
             if ((look & 255) == 8 && next && next != d &&
                 (len <= 6 || (len <= 14 && p + jump + 16 <= end &&
                  equalBytes(word(src, p + jump + 8, n) ^
@@ -459,10 +507,10 @@ HD u32 tileKey(u32 h, bool keep) {
 HD u32 tileEntry(u32 p, u32 from, u32 h) { return ((p - from + 1) << TileTag) | (h & mask(TileTag)); }
 HD u32 tileFrom(u32 base) { return base > Prime ? base - Prime : 0; }
 template<bool Near>
-HD Probe tableProbe(const u8 *src, u32 n, u32 from, u32 p, const u32 *tab, bool keep) {
+HD Probe tableProbe(Words x, u32 n, u32 from, u32 p, const u32 *tab, bool keep) {   // x: two at p
     Probe s{0, 0, 0};
     if (p + 8 > n) return s;
-    const u32 h = tileHash<Near>(word(src, p, n));
+    const u32 h = tileHash<Near>(fiveBytes(x));
     s.key = tileKey(h, keep);
     s.entry = tileEntry(p, from, h);
     s.hint = tab[s.key];
@@ -480,7 +528,7 @@ HD void tilePublish(u32 *tab, Probe s) {
 template<bool Near = false>
 HD void tileWarm(const u8 *src, u32 n, u32 from, u32 base, u32 *tab, u32 t, bool keep) {
     for (u32 p = from + 2 * t; p < base && p + 8 <= n; p += 2 * Group) {
-        u32 h = tileHash<Near>(word(src, p, n));
+        u32 h = tileHash<Near>(fiveBytes(wordsAt<2>(src, p, n)));
         seedSlot(tab + tileKey(h, keep), tileEntry(p, from, h));
     }
 }
@@ -537,7 +585,7 @@ HD u32 oddHint(const u8 *src, u32 p, u32 hint, u32 next) {
 constexpr u32 NearSpan = 128u << 10, NearPrime = 32u << 10;
 HD u32 nearFrom(u32 base) { return base > NearPrime ? base - NearPrime : 0; }
 // The second pass, in no order: the near match's length, and where that is under eight
-// bytes a longer one from the index of the whole window (by its tag: the parse verifies).
+// bytes a longer one from the index of the whole window (by its tag alone: Unproven).
 HD u32 farHint(const u8 *src, u32 n, u32 p, u32 hint, const u32 *map) {
     if (p + 8 > n) return 0;
     const u64 x = word(src, p, n);
@@ -549,7 +597,7 @@ HD u32 farHint(const u8 *src, u32 n, u32 p, u32 hint, const u32 *map) {
     if (!selectedKey(x)) return hint;
     u32 best = 0;
     History::lookup(map, hash8(x), p, best);
-    return best ? ((p - (best & 0xffffff)) << 8) | 8 : hint;
+    return best ? Unproven | ((p - (best & 0xffffff)) << 8) | 8 : hint;
 }
 HD void seedFar(const u8 *src, u32 n, u32 p, Fast f, u32 *map) {
     if (p + 8 <= n) seedPrefix(map, f, p, farHash(word(src, p, n)));
@@ -836,10 +884,9 @@ HD bool keepRecord(const Parse &part, u32 records, u32 parts, Seed &seed) {
 }
 
 struct Scratch {
-    u32 litHist[256], hist[3][53], mode[3];
+    alignas(16) u32 litHist[256], hist[3][53], mode[3];
     u32 seqStart[Parts], litStart[Parts], carry[Parts], skip[Parts], nseq, nlit;
     Fse table[3];
-    FseTile tile[3];
     Huffman huf;
 };
 static_assert(sizeof(Scratch) <= 32768, "keep within Volta shared memory budget");
@@ -911,7 +958,7 @@ HD void gather(const u8 *src, u32 n, Work &work, Symbols &sym, Scratch &s) {
             sym.value[LL][i] = lengthSymbol(ll, false);
             sym.value[ML][i] = lengthSymbol(m.len - 3, true);
             sym.value[OF][i] = symbol(of, of, m.off);
-            for (u32 c = 0; c < 3; ++c) bump(&s.hist[c][sym.value[c][i] & 63]);
+            for (u32 c = 0; c < 3; ++c) { const u32 code = sym.value[c][i] & 63; sym.step[c][i] = u16(code); bump(&s.hist[c][code]); }
         }
         u32 len = smaller(Segment, n - k * Segment);
         for (u32 j = lane; j < part.tail; j += Lanes)
@@ -948,22 +995,8 @@ HD void encodeBlock(const u8 *src, u32 n, Work &work, Symbols &sym, Scratch &s,
     if (huffman)
         for (u32 i = tid(); i < s.nlit; i += Workers) bump(&s.litHist[out.literals[i]]);
     barrier();
-    if (tid() == 0) {
-        if (huffman) planLiterals(out, s);
-        else out.streams = out.treeSize = 0;
-    }
-    barrier();
-    // The Huffman weight writer has relinquished table[0].
-    for (u32 c = tid() / Lanes; c < 3; c += Workers / Lanes)
-        if (tid() % Lanes == 0) {
-            out.fseSize[c] = 0;
-            if (s.nseq)
-                s.mode[c] = s.table[c].setupSeq(c, s.hist[c], s.nseq, out.fseHeader[c], out.fseSize[c]);
-        }
-    // The warp must be whole before chain(): see gzlv_encode.h, k_encode.
-    barrier();
-    for (u32 c = tid() / Lanes; c < 3; c += Workers / Lanes)
-        if (s.nseq) chain(s.table[c], SymbolCodes{sym.value[c]}, sym.step[c], s.nseq, s.tile[c]);
+    u16 *const step[3] = {sym.step[0], sym.step[1], sym.step[2]};
+    planBlock(out, s, huffman, [&](u32 c) { return SymbolCodes{sym.value[c]}; }, step);
     for (u32 i = tid(); i < out.streams * StreamWords; i += Workers)
         out.stream[i / StreamWords][i % StreamWords] = 0;
     if (s.nseq)
@@ -975,10 +1008,8 @@ HD void encodeBlock(const u8 *src, u32 n, Work &work, Symbols &sym, Scratch &s,
         u32 size = packLiterals(out.stream[k], StreamWords * 32, out.literals + k * split, len, s.huf.code);
         if (tid() % Lanes == 0) out.streamSize[k] = size;
     }
-    if (tid() / Lanes == 0) {
-        u32 size = s.nseq ? packSequences(out.seq, Block * 8, SymbolFields{sym}, s.nseq, s.table) : 0;
-        if (tid() == 0) out.seqSize = size;
-    }
+    const u32 size = s.nseq ? packSequences(out.seq, Block * 8, SymbolFields{sym}, s.nseq, s.table, s.huf.count) : 0;
+    if (tid() == 0) out.seqSize = size;
     barrier();
     if (tid() == 0) {
         u32 payload = literalHeader(out, s, out.literals) + sequenceHeader(out, s);
@@ -1061,7 +1092,7 @@ extern "C" size_t gzenc_compress_reference(const void *input, size_t bytes, void
                 Probe s[Group];
                 u32 hint[Group];
                 for (u32 t = 0; t < Group; ++t) {
-                    s[t] = tableProbe<false>(src, n, tileFrom(base), q + t, tab, !f.rowLog);
+                    s[t] = tableProbe<false>(wordsAt<2>(src, q + t, n), n, tileFrom(base), q + t, tab, !f.rowLog);
                     hint[t] = tileProof<true>(src, n, q + t, tableHint(s[t]), map, f);
                 }
                 for (u32 t = 0; t < Group; ++t) {
@@ -1086,8 +1117,8 @@ extern "C" size_t gzenc_compress_reference(const void *input, size_t bytes, void
             for (u32 q = base; q < end; q += Group) {
                 Probe s[Group];
                 for (u32 t = 0; t < Group; ++t) {
-                    s[t] = tableProbe<true>(src, n, from, q + t, tab, false);
-                    for (u32 j = t & ~31u; j < t; ++j)      // nearForward
+                    s[t] = tableProbe<true>(wordsAt<2>(src, q + t, n), n, from, q + t, tab, false);
+                    for (u32 j = t & ~31u; j < t; ++j)      // earlierPeers
                         if (s[t].entry && s[j].entry && s[j].key == s[t].key) s[t].hint = s[j].entry;
                 }
                 for (u32 t = 0; t < Group; ++t) {
@@ -1140,6 +1171,7 @@ struct Batch {
     Layout layout;
     u32 maxBytes;
     int level;
+    u32 split;             // parseSplit
     Fast fast[WaveMax];
     __device__ bool valid(u32 i) const {
         return sizes[i] <= maxBytes && (in[i] || !sizes[i]) && out[i];
@@ -1166,24 +1198,34 @@ static __global__ void k_anchors(Batch b) {
         if (selectedKey(x)) History::add(map, p, hash8(x));
     }
 }
-// The latest earlier lane of the warp with this lane's key, or the slot's own entry. Two
-// lanes of different hashes can share a key: the tag then tells, as it does for the slot.
-static __device__ u32 nearForward(Probe s, u32 lane) {
+// The lanes before this one in its warp with its key.  `have`: this lane has a key.
+static __device__ u32 earlierPeers(u32 key, bool have, u32 lane) {
 #if __CUDA_ARCH__ >= 700
-    u32 peers = __match_any_sync(~0u, s.entry ? s.key : ~lane);
+    const u32 peers = __match_any_sync(~0u, have ? key : ~lane);
 #else
     // Pascal has no match instruction: a vote for each bit of the key.
-    u32 peers = votes(s.entry != 0);
+    u32 peers = votes(have);
     for (u32 bit = 1; bit < TileSlots; bit <<= 1) {
-        const u32 set = votes((s.key & bit) != 0);
-        peers &= (s.key & bit) ? set : ~set;
+        const u32 set = votes((key & bit) != 0);
+        peers &= (key & bit) ? set : ~set;
     }
-    if (!s.entry) peers = 0;
+    if (!have) return 0;
 #endif
-    peers &= (1u << lane) - 1;
-    const u32 entry = __shfl_sync(~0u, s.entry, high(peers | 1));
-    return peers ? entry : s.hint;
+    return peers & mask(lane);
 }
+// The walk asks for the bytes of EARLY steps at once and keeps them in the thread's registers.
+// A step used to ask for its own, and all 128 threads then waited for the card's memory, with too
+// few blocks on a processor to fill the time.  MEASURED on an H100, the walk alone, ms a GiB,
+// 1 / 4 / 8 steps: -1 12.3 / 8.1 / 7.5, -3 8.3 / 5.3 / 4.8.  A window in shared memory gives no
+// more and takes the room of a table on cards with 96 KiB of it.
+constexpr u32 Early = 8;
+struct EarlyWords {
+    Words at[Early];
+    __device__ EarlyWords(const u8 *src, u32 n, u32 p) {
+#pragma unroll
+        for (u32 k = 0; k < Early; ++k, p += Group) at[k] = p < n ? wordsAt<2>(src, p, n) : Words{0, 0, 0, 0};
+    }
+};
 static __global__ void k_near(Batch b) {
     __shared__ u32 tab[TileSlots];
     const u32 i = blockIdx.y, base = blockIdx.x * NearSpan, t = threadIdx.x;
@@ -1195,16 +1237,30 @@ static __global__ void k_near(Batch b) {
     __syncthreads();
     tileWarm<true>(src, n, from, base, tab, t, false);
     __syncthreads();
-    for (u32 q = base; q < end; q += Group) {
-        const u32 p = q + t;
-        Probe s = tableProbe<true>(src, n, from, p, tab, false);
-        __syncthreads();   // every read of the table is done, and the warp whole for the votes
-        s.hint = nearForward(s, t % 32);
-        if (p < end) cand[p] = tableHint(s);
-        tilePublish(tab, s);
-        __syncthreads();
+    for (u32 o = base; o < end; o += Early * Group) {
+        const EarlyWords x(src, n, o + t);
+#pragma unroll
+        for (u32 k = 0; k < Early && o + k * Group < end; ++k) {
+            const u32 p = o + k * Group + t;
+            Probe s = tableProbe<true>(x.at[k], n, from, p, tab, false);
+            __syncthreads();   // every read of the table is done, and the warp whole for the votes
+#if __CUDA_ARCH__ < 700
+            const u32 peers = earlierPeers(s.key, s.entry != 0, t % 32);
+            const u32 entry = __shfl_sync(~0u, s.entry, high(peers | 1));
+            if (peers) s.hint = entry;
+#endif
+            if (p < end) cand[p] = tableHint(s);
+            tilePublish(tab, s);
+            __syncthreads();
+        }
     }
 }
+// A position sees the ones before it in its warp, which the table did not hold yet.  That changes
+// nothing in the table, so it need not hold up the walk (k_near) where a match instruction makes
+// it cheap: here the latest lane with the same key stands in for what the slot held.  Its tag is
+// not compared: under another tag the first four bytes differ, and farHint finds no match.
+// MEASURED on an H100, both passes, ms a GiB: 19.9 like this; with votes for the match, 24.3
+// there and 25.5 here.
 static __global__ void k_far(Batch b) {
     const u32 i = blockIdx.y;
     if (!b.valid(i)) return;
@@ -1214,7 +1270,14 @@ static __global__ void k_far(Batch b) {
     u32 *cand = b.layout.candidates(b.temp, i);
     for (u32 j = 0; j < 4; ++j) {
         const u32 p = (4 * blockIdx.x + j) * blockDim.x + threadIdx.x;
-        u32 hint = p < n ? farHint(src, n, p, cand[p], map) : 0;
+        u32 hint = p < n ? cand[p] : 0;
+#if __CUDA_ARCH__ >= 700
+        const u32 lane = threadIdx.x % Lanes;
+        const bool have = p + 8 <= n;
+        const u32 key = have ? tileKey(tileHash<true>(fiveBytes(wordsAt<2>(src, p, n))), false) : 0;
+        if (const u32 peers = earlierPeers(key, have, lane)) hint = (lane - high(peers)) << 8;
+#endif
+        hint = p < n ? farHint(src, n, p, hint, map) : 0;
         syncWarp();
         hint = skipHint(hint, threadIdx.x % Lanes);
         if (p < n) cand[p] = hint;
@@ -1230,14 +1293,17 @@ static __global__ void k_records(Batch b) {
 template<bool Accelerated>
 static __global__ void k_parse(Batch b) {
     static_assert(Parts == 32 && Threads % Parts == 0, "one warp votes on one block");
-    u32 i = blockIdx.y, k = blockIdx.x * blockDim.x + threadIdx.x;
+    // `split` warps to a block, every one of which counts its records and then walks the segments of its own lanes.
+    const u32 warp = blockIdx.x * Warps + threadIdx.x / 32, lane = threadIdx.x % 32;
+    const u32 i = blockIdx.y, k = warp / b.split * Parts + lane;
     if (!b.valid(i) || b.rawOnly(i)) return;
-    u32 n = u32(b.sizes[i]), p = k * Segment;
-    bool active = p < n;
+    const u32 n = u32(b.sizes[i]), p = k * Segment;
+    const bool active = p < n;
     Work *w = b.layout.work(b.temp, i);
-    bool record = active && w[k / Parts].part[k % Parts].count;
-    u32 records = bitsSet(votes(record)), parts = bitsSet(votes(active));
-    if (!active) return;
+    const bool record = active && w[k / Parts].part[k % Parts].count;
+    const u32 records = bitsSet(votes(record)), parts = bitsSet(votes(active));
+    if (b.split > 1) __syncthreads();   // the other warps of the block have counted before a segment is written
+    if (!active || lane % b.split != warp % b.split) return;
     Parse &part = w[k / Parts].part[k % Parts];
     Seed seed{};
     if (keepRecord(part, records, parts, seed)) return;
@@ -1267,13 +1333,17 @@ static __global__ void k_tile(Batch b) {
     __syncthreads();
     tileWarm(src, n, from, base, tab, t, keep);
     __syncthreads();
-    for (u32 q = base; q < end; q += Group) {
-        const u32 p = q + t;
-        const Probe s = tableProbe<false>(src, n, from, p, tab, keep);
-        __syncthreads();   // every read of the table is done
-        if (p < end) cand[p] = tableHint(s);
-        if (!(t & 1)) tilePublish(tab, s);
-        __syncthreads();
+    for (u32 o = base; o < end; o += Early * Group) {
+        const EarlyWords x(src, n, o + t);
+#pragma unroll
+        for (u32 k = 0; k < Early && o + k * Group < end; ++k) {
+            const u32 p = o + k * Group + t;
+            const Probe s = tableProbe<false>(x.at[k], n, from, p, tab, keep);
+            __syncthreads();   // every read of the table is done
+            if (p < end) cand[p] = tableHint(s);
+            if (!(t & 1)) tilePublish(tab, s);
+            __syncthreads();
+        }
     }
 }
 template<bool Far, bool Odd>
@@ -1340,6 +1410,20 @@ enum Stage { Clear, Index, Near, Find, Records, ParseStage, Encode, Assemble, St
 #else
 #define GZENC_MARK(stage) ((void)0)
 #endif
+// The warps that share a block's 32 segments in the parse.  A warp waits for its slowest lane, so
+// fewer segments a warp take less time where the card has room for more warps, and more where it
+// has not: one processor's registers hold about 36 of them.  MEASURED on an H100 (132
+// processors), the parse of -3, ms a GiB at one, two and four warps: 2,048 blocks 22.0, 19.7
+// and 27.8; 1,024 blocks 38, 33 and 32; 512 blocks 72, 59 and 51.
+static cudaError_t parseSplit(u32 blocks, u32 &split) {
+    int device = 0, processors = 0;
+    cudaError_t err = cudaGetDevice(&device);
+    if (err == cudaSuccess) err = cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device);
+    if (err != cudaSuccess) { cudaGetLastError(); return err; }
+    split = 1;
+    while (split < Warps && u64(blocks) * split * 2 <= u64(processors) * 40) split *= 2;
+    return cudaSuccess;
+}
 static cudaError_t submit(const void *const *in, const size_t *sizes, size_t maxBytes,
                           size_t batch, void *temp, size_t tempBytes, void *const *out,
                           size_t *written, int *statuses, cudaStream_t stream,
@@ -1356,7 +1440,7 @@ static cudaError_t submit(const void *const *in, const size_t *sizes, size_t max
         const size_t left = batch - first;
         const u32 count = left < perWave ? u32(left) : perWave;
         Batch b{in + first, sizes + first, out + first, written + first,
-                statuses + first, temp, l, n, level, {}};
+                statuses + first, temp, l, n, level, 1, {}};
         cudaError_t err;
         u32 searchBytes = n, clearWords = 0;
         if (level < 3) {
@@ -1374,6 +1458,7 @@ static cudaError_t submit(const void *const *in, const size_t *sizes, size_t max
             }
         }
         const bool search = searchBytes != 0;
+        if (search && (err = parseSplit(ceilDiv(searchBytes, Block) * count, b.split)) != cudaSuccess) return err;
         if (!search) {
             for (int i = Clear; i <= ParseStage; ++i) GZENC_MARK(i);
         } else if (level < 3) {
@@ -1417,7 +1502,7 @@ static cudaError_t submit(const void *const *in, const size_t *sizes, size_t max
             k_records<<<dim3(ceilDiv(searchBytes, Segment * Warps), count), Threads, 0, stream>>>(b);
             if ((err = cudaGetLastError()) != cudaSuccess) return err;
             GZENC_MARK(Records);
-            dim3 grid(ceilDiv(searchBytes, Segment * Threads), count);
+            dim3 grid(ceilDiv(ceilDiv(searchBytes, Block) * b.split, Warps), count);
             if (level < 0)
                 k_parse<true><<<grid, Threads, 0, stream>>>(b);
             else

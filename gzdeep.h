@@ -67,9 +67,12 @@ struct Stats {
   void zero() { std::memset(this, 0, sizeof *this); }
   void add(const Stats & o, double w = 1) { double * a = lit; const double * b = o.lit; for (int i = 0; i < N; ++i) a[i] += b[i] * w; }
 };
-struct Prices { i32 lit[256], ll[36], ml[53], of[32]; };
+struct Prices {
+  i32 lit[256], ll[36], ml[53], of[32];
+  i32 soon[36];                                  // what may still come off: ll less the least of it and those after
+};
 
-struct State { i32 cost; u32 rep[3]; u32 ll, ml, off; u32 from; };   // from: the state it came from, at p-1 or p-ml
+struct State { i32 cost, rank; u32 rep[3]; u32 ll, ml, off; u32 from; };   // from: the state it came from, at p-1 or p-ml
 
 // log2 and pow of a double have a new version in glibc 2.29, and the release has to start on
 // 2.28 (RHEL 8): scripts/build-portable.sh refused v0.19.16 for these two.  The float ones'
@@ -94,11 +97,17 @@ inline double entropy(const double * c, int n, i32 * out, double extraCap = 1e9)
   }
   return b;
 }
+// Ways to one position are compared without what a longer run of literals would take off the price of
+// the one they have: a length that never occurs has no price but a guess (gzlv_parse.h, price_growth).
+// MEASURED, 11 kinds of data, 2 to 8 MiB each: none larger, records and CSV 0.3 to 0.4% smaller, a
+// column of numbers 39%, system files 0.1%.  Of rows some are (parse, below).
+inline void price_growth(Prices & r) { i32 low = r.ll[35]; for (int k = 36; k-- > 0; ) { low = std::min(low, r.ll[k]); r.soon[k] = r.ll[k] - low; } }
 inline void extra_bits(Prices & r)
 {
   for (int k = 0; k < 36; ++k) r.ll[k] += LLbits[k] * BIT;
   for (int k = 0; k < 53; ++k) r.ml[k] += MLbits[k] * BIT;
   for (int k = 0; k < 32; ++k) r.of[k] += k * BIT;
+  price_growth(r);
 }
 // What a block with these counts takes, its header with it: its literals raw, all one or
 // Huffman coded, at a bit each or more; each kind of code all one, by a table of its own, or at
@@ -178,6 +187,7 @@ struct Work {
   std::vector<Stats> atoms; std::vector<u32> atomEnd, atomSeq;
   Stats all;                                     // the tile's
   std::vector<Pick> pick;                        // how each CELL is best copied by rows (regular)
+  bool plain = false;                            // compare ways by cost alone, without price_growth
   Baseline baseline;                            // the best parse before the regular start, if replaced
 };
 
@@ -221,17 +231,19 @@ static void pass(const u8 * s, u32 n, size_t hist, u32 window, const Lists & L, 
   State * const S = w.st.data(); u8 * const C = w.cnt.data(); u32 * const T = w.tail.data();
   // A way back: the match's length (16 bits, 0 a literal), its distance (32), the state before it.
   auto back = [](const State & a) { return (u64)a.off << 32 | (u64)a.from << 16 | a.ml; };
-  S[0] = State{ 0, { 0, 0, 0 }, 0, 0, 0, 0 }; C[0] = 1;
+  S[0] = State{ 0, 0, { 0, 0, 0 }, 0, 0, 0, 0 }; C[0] = 1;
+  const Prices * R = &pr[0];
   auto put = [&](u32 q, i32 cost, const u32 rep[3], u32 ll, u32 ml, u32 off, u32 from) {
     q &= M;
     State * t = S + (size_t)q * K; u32 c = C[q];
+    const i32 rank = cost - R->soon[ll_code(ll)];
     if constexpr (K == 1) {
-      if (c && cost >= t[0].cost) return;
-      C[q] = 1; t[0] = State{ cost, { rep[0], rep[1], rep[2] }, ll, ml, off, from };
+      if (c && rank >= t[0].rank) return;
+      C[q] = 1; t[0] = State{ cost, rank, { rep[0], rep[1], rep[2] }, ll, ml, off, from };
     } else {
-      if (c == K && cost >= t[K - 1].cost) return;
+      if (c == K && rank >= t[K - 1].rank) return;
       u32 i = 0;
-      while (i < c && t[i].cost <= cost) {
+      while (i < c && t[i].rank <= rank) {
         if (t[i].rep[0] == rep[0] && t[i].rep[1] == rep[1] && t[i].rep[2] == rep[2]) return;   // as good already
         ++i;
       }
@@ -239,22 +251,21 @@ static void pass(const u8 * s, u32 n, size_t hist, u32 window, const Lists & L, 
       while (e < c && !(t[e].rep[0] == rep[0] && t[e].rep[1] == rep[1] && t[e].rep[2] == rep[2])) ++e;
       if (e == c) { if (c < K) C[q] = (u8)(c + 1); else e = K - 1; }
       for (u32 j = e; j > i; --j) t[j] = t[j - 1];
-      t[i] = State{ cost, { rep[0], rep[1], rep[2] }, ll, ml, off, from };
+      t[i] = State{ cost, rank, { rep[0], rep[1], rep[2] }, ll, ml, off, from };
     }
   };
   size_t b = 0;
-  const Prices * R = &pr[0];
   for (u32 p = 0; p < n; ++p) {
     while (b + 1 < cut.size() && p >= cut[b]) { ++b; R = &pr[std::min(b, pr.size() - 1)]; }
     if (!(p & 0xffff) && p) {                    // keep the sums small
       const i32 m = S[(size_t)(p & M) * K].cost;
       const u32 e = (u32)std::min<u64>(n, (u64)p + LONGEST);
-      for (u32 q = p; q <= e; ++q) for (u32 k = 0; k < C[q & M]; ++k) S[(size_t)(q & M) * K + k].cost -= m;
+      for (u32 q = p; q <= e; ++q) for (u32 k = 0; k < C[q & M]; ++k) { State & x = S[(size_t)(q & M) * K + k]; x.cost -= m; x.rank -= m; }
     }
     const State * at = S + (size_t)(p & M) * K;
     // States past what a repeat offset can win back go no further.
     u32 have = C[p & M];
-    while (have > 1 && at[have - 1].cost > at[0].cost + P.slack * BIT) --have;
+    while (have > 1 && at[have - 1].rank > at[0].rank + P.slack * BIT) --have;
     T[p] = (u32)w.trace.size();
     for (u32 k = 0; k < have; ++k) w.trace.push_back(back(at[k]));
     const u32 room = std::min(n - p, LONGEST);
@@ -701,9 +712,8 @@ static bool regular(const u8 * s, u32 n, size_t hist, u32 window, Work & w)
 struct Start { double lit, rep, dist; int sharp; };
 constexpr Start STARTS[] = { { 0, 4.5, 4.5, 0 }, { 8, 4.5, 4.5, 2 }, { 3.5, 1.5, 4.5, 0 }, { 2, 1, 7, 0 } };
 
-// Parse s[0..n), with `hist` bytes readable before it.  size() measures a parse as written.
 template<class Size>
-static size_t parse(const u8 * s, u32 n, size_t hist, u32 window, const Lists & L, const Params & P, Work & w, Size size, std::vector<size_t> * log = nullptr)
+static size_t parse_once(const u8 * s, u32 n, size_t hist, u32 window, const Lists & L, const Params & P, Work & w, Size size, std::vector<size_t> * log, bool & rows)
 {
   size_t best = ~(size_t)0;
   bool saveBaseline = false;
@@ -725,7 +735,8 @@ static size_t parse(const u8 * s, u32 n, size_t hist, u32 window, const Lists & 
     return bits;
   };
   const auto run = [&](int states, u32 atom) {
-    const std::vector<Prices> pr = w.pr; const std::vector<u32> cut = w.cut;
+    std::vector<Prices> pr = w.pr; const std::vector<u32> cut = w.cut;
+    if (w.plain) for (Prices & x : pr) std::fill(x.soon, x.soon + 36, 0);
     switch (states) {
       case 1:  pass<1>(s, n, hist, window, L, P, pr, cut, w); break;
       case 8:  pass<8>(s, n, hist, window, L, P, pr, cut, w); break;
@@ -747,6 +758,7 @@ static size_t parse(const u8 * s, u32 n, size_t hist, u32 window, const Lists & 
     for (int k = 0; k < 36; ++k) r.ll[k] = (LLbits[k] + (k < 2 ? 3 : 5)) * BIT;
     for (int k = 0; k < 53; ++k) r.ml[k] = (MLbits[k] * 2 + (k < 8 ? 7 : 11)) * BIT / 2;
     for (int k = 0; k < 32; ++k) r.of[k] = (i32)(((k < 2 ? from.rep : from.dist) + k) * BIT);
+    price_growth(r);
     w.pr.assign(1, r); w.cut.assign(1, n);
     for (int it = 0; it < P.starts; ++it) {
       const double bits = run(1, P.atom * 4);
@@ -768,7 +780,8 @@ static size_t parse(const u8 * s, u32 n, size_t hist, u32 window, const Lists & 
   // cheaper start leads to the larger end, the other's is kept.  Not where it is less than 0.1%
   // below what the wide passes reached, as a few rows in a program are: MEASURED, 4 MiB of
   // programs, 0.09% for 1.6 times the time.
-  if (regular(s, n, hist, window, w)) {
+  rows = regular(s, n, hist, window, w);
+  if (rows) {
     saveBaseline = best != ~(size_t)0;
     low = 1e300;
     double bits = weigh(P.atom);
@@ -780,5 +793,30 @@ static size_t parse(const u8 * s, u32 n, size_t hist, u32 window, const Lists & 
     if (low < reached * 0.999) wide();
   }
   return best;
+}
+
+// Parse s[0..n), with `hist` bytes readable before it.  size() measures a parse as written.
+// REGULAR DATA IS PARSED TWICE (v0.19.27), its ways compared with price_growth and without, each from
+// the start, and the smaller kept: few prices settle such data, and either may lead to the better
+// ones.  MEASURED, --hybrid --max, 4 MiB each, bytes with it / without / of the two: 20-byte rows
+// 138,686 / 132,365 / 132,365, hexadecimal counters 1,764 / 1,589 / 1,551, 32-bit counters 4,683 /
+// 8,400 / 4,683.  The second time takes as long as the first.
+template<class Size>
+static size_t parse(const u8 * s, u32 n, size_t hist, u32 window, const Lists & L, const Params & P, Work & w, Size size, std::vector<size_t> * log = nullptr)
+{
+  bool rows = false;
+  w.plain = false;
+  const size_t one = parse_once(s, n, hist, window, L, P, w, size, log, rows);
+  if (!rows) return one;
+  std::vector<Seq> best = std::move(w.best);
+  std::vector<u32> cut = std::move(w.bestCut), cutSeq = std::move(w.bestCutSeq);
+  Baseline baseline = std::move(w.baseline);
+  w.plain = true;
+  const size_t two = parse_once(s, n, hist, window, L, P, w, size, log, rows);
+  w.plain = false;
+  if (two < one) return two;
+  w.best = std::move(best); w.bestCut = std::move(cut); w.bestCutSeq = std::move(cutSeq);
+  w.baseline = std::move(baseline);
+  return one;
 }
 }  // namespace gzdeep

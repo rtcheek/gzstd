@@ -223,7 +223,7 @@ docker run --rm \
     umask 022
     for f in gzenc gzlv gzdec gpuverify; do
       stream=()
-      if [[ "$f" == gzlv ]]; then stream=(--default-stream=per-thread); fi
+      if [[ "$f" == gzlv ]]; then stream=(--default-stream=per-thread -DGZLV_ONE_BODY); fi
       "$NVCC" -ptx -O3 -DNDEBUG -std=c++17 "${stream[@]}" -w -arch=compute_61 \
         -I/tmp/zstd/lib "$f.cu" -o "/ptx61/$f.ptx"
     done

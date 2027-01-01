@@ -92,7 +92,7 @@ CPU threads, from `--stats-json`) and flags one that did not run as its label as
 
 ## Architecture
 
-**Single-file monolith**: the host side is ~76,800 lines in `gzstd.cpp`; the GPU code is in `gzenc.cu`, `gzlv.cu`, `gzdec.cu` and `gpuverify.cu`. Read the architecture comment at the top of the file first.
+**Single-file monolith**: the host side is ~76,900 lines in `gzstd.cpp`; the GPU code is in `gzenc.cu`, `gzlv.cu` (with `gzlv_parse.h`, the parsers from -13; `gzlv_encode.h`, the blocks; `gzlv_rows.h`, regular records), `gzent.h` (the entropy coder of both), `gzdec.cu` and `gpuverify.cu`. Read the architecture comment at the top of the file first.
 
 ### Data flow
 

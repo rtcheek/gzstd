@@ -945,11 +945,11 @@ __global__ void k_states(Args a, int pass)
 
 // ---------------------------------------------------------------- a block's sections
 struct Shared {
-  u32 litHist[256], hist[3][53], mode[3], nseq, nlit;
+  alignas(16) u32 litHist[256];
+  u32 hist[3][53], mode[3], nseq, nlit;
   Fse table[3];
-  FseTile tile[3];
   Huffman huf;
-  u32 own[Threads][3];
+  u32 own[Threads / 32][3];
 };
 static_assert(sizeof(Shared) <= 32768, "keep within Volta shared memory budget");
 struct Codes {
@@ -973,26 +973,42 @@ struct SeqFields {
     f.extra[OF] = o & mask(w); f.width[OF] = w;
     return f;
   }
+  __device__ u32 width(u32 i) const                  // all its bits
+  {
+    const u64 q = v[i];
+    return (step[0][i] & 15) + (step[1][i] & 15) + (step[2][i] & 15) + high(seq_value(q))
+           + ((lengthSymbol(seq_ll(q), false) >> 6) & 31) + ((lengthSymbol(seq_ml3(q), true) >> 6) & 31);
+  }
 };
+// What the stretches before a thread's own used last, and then `before`: each thread gives its
+// own (last_three) and gets the three its stretch starts from.  own: shared, a place a warp.
+__device__ __forceinline__ void offsets_before(u32 (&mine)[3], const u32 (&before)[3], u32 (*own)[3])
+{
+  const u32 lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+#pragma unroll
+  for (u32 d = 1; d < 32; d *= 2) {
+    u32 x[3];
+#pragma unroll
+    for (u32 j = 0; j < 3; ++j) x[j] = __shfl_up_sync(~0u, mine[j], d);
+    if (lane >= d) { advance(mine, x); for (u32 j = 0; j < 3; ++j) mine[j] = x[j]; }
+  }
+  if (lane == 31) for (u32 j = 0; j < 3; ++j) own[warp][j] = mine[j];
+  __syncthreads();
+  u32 at[3] = { before[0], before[1], before[2] };
+  for (u32 w = 0; w < warp; ++w) { const u32 x[3] = { own[w][0], own[w][1], own[w][2] }; advance(x, at); }
+#pragma unroll
+  for (u32 j = 0; j < 3; ++j) { const u32 x = __shfl_up_sync(~0u, mine[j], 1); mine[j] = lane ? x : 0; }
+  advance(mine, at);
+  for (u32 j = 0; j < 3; ++j) mine[j] = at[j];
+}
 // Each thread codes its own stretch of the block's sequences against the repeat offsets
-// before it (the last three distinct, see the top), and counts the symbols.
-__device__ void resolve(u64 * seq, u32 nseq, const u32 (&reps)[3], Shared & s)
+// before it (the last three distinct, see the top), counts the symbols, and leaves them in step.
+__device__ void resolve(u64 * seq, u32 nseq, const u32 (&reps)[3], Shared & s, u16 * const * step)
 {
   const u32 t = threadIdx.x, each = ceilDiv(nseq, Threads), lo = smaller(nseq, t * each), hi = smaller(nseq, lo + each);
   u32 r[3];
   last_three(seq, lo, hi, r);
-  for (u32 j = 0; j < 3; ++j) s.own[t][j] = r[j];
-  __syncthreads();
-  if (!t) {
-    u32 cur[3] = { reps[0], reps[1], reps[2] };
-    for (u32 k = 0; k < Threads; ++k) {
-      u32 own[3];
-      for (u32 j = 0; j < 3; ++j) { own[j] = s.own[k][j]; s.own[k][j] = cur[j]; }
-      advance(own, cur);
-    }
-  }
-  __syncthreads();
-  for (u32 j = 0; j < 3; ++j) r[j] = s.own[t][j];
+  offsets_before(r, reps, s.own);
   for (u32 i = lo; i < hi; ++i) {
     const u64 q = seq[i] & ~(3ull << 62);
     const u32 d = seq_off(q);
@@ -1005,9 +1021,9 @@ __device__ void resolve(u64 * seq, u32 nseq, const u32 (&reps)[3], Shared & s)
     }
     const u64 v = q | (u64(code) << 62);
     seq[i] = v;
-    bump(&s.hist[LL][lengthSymbol(seq_ll(v), false) & 63]);
-    bump(&s.hist[ML][lengthSymbol(seq_ml3(v), true) & 63]);
-    bump(&s.hist[OF][high(seq_value(v))]);
+    const u32 l = lengthSymbol(seq_ll(v), false) & 63, m = lengthSymbol(seq_ml3(v), true) & 63, o = high(seq_value(v));
+    bump(&s.hist[LL][l]); bump(&s.hist[ML][m]); bump(&s.hist[OF][o]);
+    step[LL][i] = u16(l); step[ML][i] = u16(m); step[OF][i] = u16(o);
   }
 }
 __global__ void k_encode(Args a, u32 margin)
@@ -1032,23 +1048,12 @@ __global__ void k_encode(Args a, u32 margin)
     c.stuck = nseq && !seq_ll(seq[0]) && seq_off(seq[0]) == reps[0];
   }
   __syncthreads();
-  if (nseq) resolve(seq, nseq, reps, s);
+  u16 * const step[3] = { a.step(i, 0) + c.seqAt, a.step(i, 1) + c.seqAt, a.step(i, 2) + c.seqAt };
+  if (nseq) resolve(seq, nseq, reps, s, step);
   for (u32 j = t; j < nlit; j += Threads) bump(&s.litHist[lit[j]]);
   __syncthreads();
-  if (!t) planLiterals(c, s);
-  __syncthreads();
-  const u32 streams = c.streams, own = t / 32;       // own: the table this warp codes
-  if (!lane && own < 3) {
-    c.fseSize[own] = 0;
-    if (nseq) s.mode[own] = s.table[own].setupSeq(own, s.hist[own], nseq, c.fseHeader[own], c.fseSize[own]);
-  }
-  // THE WARP MUST BE WHOLE BEFORE chain().  Without this barrier the compiler joined the two
-  // tests of nseq, and lane 0 met the others only after the chain: Volta and later wait at its
-  // __syncwarp, but on Pascal that is no instruction, and 31 lanes copied out states lane 0
-  // had not computed.  v0.19.11 and .12 wrote corrupt frames there, at -4 to -22, exit 0
-  // (scripts/check-warp-sync.py looks for this shape in every kernel).
-  __syncthreads();
-  if (nseq && own < 3) chain(s.table[own], Codes{ seq, own }, a.step(i, own) + c.seqAt, nseq, s.tile[own]);
+  planBlock(c, s, true, [&](u32 which) { return Codes{ seq, which }; }, step);
+  const u32 streams = c.streams;
   // The streams' words, zeroed: the writers merge into them.
   u32 * stream = a.stream(i) + (size_t)c.slot * 4 * StreamSlot;
   // One stream can hold all the literals of a small block.
@@ -1064,9 +1069,9 @@ __global__ void k_encode(Args a, u32 margin)
     const u32 size = packLiterals(stream + k * each, cap * 32, lit + k * split, smaller(split, nlit - split * k), s.huf.code);
     if (!lane) c.streamSize[k] = size;
   }
-  if (t < 32) {
-    const SeqFields fields{ seq, { a.step(i, 0) + c.seqAt, a.step(i, 1) + c.seqAt, a.step(i, 2) + c.seqAt } };
-    const u32 size = nseq ? packSequences(bits, words * 32, fields, nseq, s.table) : 0;
+  {
+    const SeqFields fields{ seq, { step[0], step[1], step[2] } };
+    const u32 size = nseq ? packSequences(bits, words * 32, fields, nseq, s.table, s.huf.count) : 0;
     if (!t) c.seqSize = size;
   }
   __syncthreads();

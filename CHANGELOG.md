@@ -1,6 +1,6 @@
 # gzstd Optimization Changelog
 
-**Covers:** v0.9.50 → v0.19.26
+**Covers:** v0.9.50 → v0.19.27
 **Test machines:**
 - **Server:** 256-core CPU, 8× NVIDIA H100 (95 GiB VRAM each), NVMe ~3 GiB/s write
 - **Workstation:** 256 GiB RAM, 24-core CPU, 2× NVIDIA RTX 2080 Ti (10 GiB VRAM each), NVMe ~1.8 GiB/s write
@@ -8,6 +8,79 @@
 - **Workstation 3 (from v0.19.8):** 6-core CPU, 4× NVIDIA GTX 1080 Ti (11 GiB VRAM each), archives on a 5400 rpm laptop hard drive (~109 MiB/s sequential)
 
 ---
+
+## v0.19.27 — every level on the GPUs takes less work: -3 and below about a quarter off an H100's, -4 to -12 a fifth off the whole run, -13 to -22 a quarter to a third
+
+- **MEASURED on one H100 (older cards not yet), system files, --gpu-only, output discarded, the whole of gzstd, wall s.**
+  -4 to -12 on 6 GiB, three rounds; -13 to -22 on 2 GiB, two rounds; the sizes are of 512 MiB.
+
+  | level | v0.19.26 | v0.19.27 | | bytes, v0.19.26 | v0.19.27 |
+  |---|---|---|---|---|---|
+  | -4 | 3.49-3.54 | 2.75-2.77 | -21% | 157,534,317 | 157,533,463 |
+  | -6 | 3.54-3.60 | 2.76-2.78 | -23% | 155,215,102 | 155,217,376 |
+  | -9 | 3.82-3.85 | 2.89-2.95 | -24% | 153,033,108 | 153,035,771 |
+  | -12 | 4.42-4.48 | 3.50-3.56 | -21% | 152,190,972 | 152,193,707 |
+  | -13 | 4.90-5.02 | 3.09 | -38% | 143,337,130 | 143,205,918 |
+  | -15 | 5.10-5.12 | 3.25-3.30 | -36% | 142,980,284 | 142,856,150 |
+  | -16 | 6.84-6.85 | 4.47-4.61 | -34% | 141,872,028 | 141,728,868 |
+  | -18 | 7.72-7.75 | 5.50-5.52 | -29% | 139,597,333 | 139,472,840 |
+  | -19 | 9.50-9.55 | 7.01-7.02 | -26% | 138,969,788 | 138,886,094 |
+  | -20 | 9.00-9.18 | 6.73-6.76 | -26% | 137,588,648 | 137,509,989 |
+  | -22 | 12.75-12.81 | 10.1 | -21% | 135,523,691 | 135,450,478 |
+
+  To -3 the archives are the same bytes, and the encoder alone takes, ms a GiB:
+
+  | level | v0.19.26 | v0.19.27 | |
+  |---|---|---|---|
+  | -3 | 93.0 | 71.8 | -23% |
+  | -2 | 77.3 | 58.6 | -24% |
+  | -1 | 67.5 | 48.7 | -28% |
+  | --fast=1 | 60.7 | 46.7 | -23% |
+
+  The whole of gzstd gains less there, because start-up and copying are most of it: 12 GiB took 1.97-2.20 s at -3 and
+  now takes 1.88-1.94; -2 1.68-1.72 and 1.64-1.65, -1 1.62-1.68 and 1.56-1.78, --fast=1 1.53-1.60 and 1.51-1.55.
+- **-13 to -22: two parsers for the one (gzlv_parse.h).**  -13 to -15 keep one way to reach a position, and -16 to -22
+  keep up to eight; one kernel did both, and paid for eight at -13.  Both now settle several positions a step, since no
+  match is shorter than three bytes, and carry a way in one or two words, so that more of the parses are on the card at
+  once: the registers a parse holds decide that.
+- **-13 to -22: ways to one position are compared by what they can still come to.**  A run of literals is priced by its
+  length, and where a file's matches all follow four of them, one, two and three have no price but a guess: by it a
+  match a byte too early beat the right one, and was itself the dearer two literals later.  The comparison now leaves
+  out what a longer run would take off the price again.  Of 43 kinds of files, all together 0.46% smaller than v0.19.26
+  at -13, 0.33% at -16, 0.26% at -19 and 0.43% at -22; 32-bit multiples of 4,096 33% at -13, a column of six-digit
+  numbers 12% at -16.
+- **--max compares them both ways**, because neither is the better one on all data.  With the CPUs in it (--max, or with
+  --hybrid) data in rows is parsed twice, once each way, and the smaller kept.  Of 43 kinds, 4 MiB each, none comes
+  out more than 0.02% larger: 32-bit counters 44% smaller, a column of six-digit numbers 39%, a hex dump 10%, 16-byte
+  timestamps 1.6%, telemetry records 0.4%.  256 MiB of system files: 0.03% smaller, in 166 s for 144 with 48 threads.
+  --max --gpu-only makes 15 passes for 11, the middle four compared as above, and each 128 KiB keeps the best of them:
+  512 MiB of system files 133,754,485 -> 133,709,557 bytes, in 70.4 s for 50.4; records 0.4% smaller, a sales CSV 0.3%.
+- **-4 to -12: the search compares 16 bytes before it follows a match**, beside the positions it has at hand, and only
+  the candidates that agree in all of them are read further, a longer one only where it could win.
+- **Records written again from their rows (gzlv_rows.h, -4 to -22)**: fewer rows are priced (those near the best of a
+  first look), and the pricing is in functions of its own.  In one body, the compiler put 20 YIELDs in the kernel, one
+  for every loop inside a loop with a shared atomic, from Volta on; each lets a warp's threads run apart, and they did
+  not come back together: 150 -> 98 ms a GiB at -4 without them.
+- **The writer of the blocks, at every level (gzent.h)**: Huffman and FSE bits are put together a warp at a time.
+- **-1, -2, -3 and --fast: three waits taken out.**  The table walk asks for eight steps of the input at once, where its
+  128 threads waited for the card's memory at every step.  At -3 the look at a position's nearest neighbours is in the
+  second pass, where nothing waits for it (cards before Volta keep it in the first).  The parse is one loop with one
+  place where it reads, so that a long match no longer holds up 31 other segments: 3,134 rounds of comparing where a
+  segment needs 258; and a block's segments are shared out among more groups when the card has room for them.
+- **Streams and batches at -4 and up**: three streams of eight frames at -4 to -12 (six of four), two of six at -13 to
+  -18 and two of four from -19 (two of four from -13).  VRAM on one H100: -4 to -12 9.1 -> 7.3 GiB, -13 to -18
+  11.3 -> 13.1, -19 13.3 -> 11.4, -22 41.4 -> 35.5.  A card with less free takes fewer, as before.
+- **The archives from -4 up are not v0.19.26's bytes**: larger by at most 0.002% to -12, smaller by 0.05 to
+  0.1% from -13, on system files.  Of the 43 kinds the most that one is larger by is 2.6% (a column of hexadecimal
+  numbers, at -16), then 1.6% (six-digit numbers, at -13) and 1.1% (a ramp of floats, from -19).  They are the same on
+  every card: code for Pascal, Volta and Hopper cards gave the same bytes on an H100.
+- **Checked**: 43 kinds of files at every level, 980 files of damaged rows at three to six levels each, options and
+  free memory in combination, all decoded by zstd and compared; to -3, 23,000 random frames against the scalar
+  references of both versions. Codex's review of the new parsers found five bugs, all fixed here: a read past a tile's
+  candidates, two words written by several threads at once, a comparison of costs that could wrap, and a launch of no
+  blocks. Of the new way of comparing it named four places that can still keep a dearer way; each was built and
+  measured, and left as it is: three change a file by less than 0.01%, the fourth made columns of numbers 12% larger.
+  Its review of the levels to -3 found one: an error of the driver, asked for the card's size, was passed over.
 
 ## v0.19.26 — -2 on the GPUs searches in two passes: an H100's own work takes a fifth less time, for the same archives
 

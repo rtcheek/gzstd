@@ -27,6 +27,16 @@
 // PRICES ARE INTEGERS, so that every card finds the same and writes the same bytes.
 namespace gzle {
 
+// A part of k_find that stays a function in the machine code, too.  From Volta on, ptxas puts a YIELD
+// into every loop inside a loop that updates shared memory, so that no lane can wait for ever for
+// another; each lets a warp's lanes drift apart, and all of k_find is loops in such loops.  A call
+// ends the nest.  MEASURED, one H100, -4 and -9: 98 and 82 ms a GiB so, 116 and 95 in one body.
+#ifdef GZLV_ONE_BODY          // (scripts/check-warp-sync.py follows no calls)
+#define GZLV_CALLED __forceinline__
+#else
+#define GZLV_CALLED __noinline__
+#endif
+
 constexpr u32 Cell = 16u << 10, Unit = Block, UnitCells = Unit / Cell, RowMax = 512;
 constexpr u32 Widths = 4, Dists = 16, Tops = 3, Parts = 12;
 constexpr u32 RowShare = 1024;                             // a frame is written again to save one byte in this many
@@ -67,7 +77,7 @@ __device__ __forceinline__ u32 top_bit(u64 v) { return 63 - (u32)__clzll((long l
 
 // The copies of a cell from one distance: wherever it is right for 3 bytes.  All threads.
 struct Single { u64 right[CellWords + 2], copied[CellWords]; };       // a bit a byte; right: from [1]
-__device__ u32 price_one(const u64 * w, u32 a, u32 n, u32 d, Single & s, Counts & c, Totals & z)
+__device__ GZLV_CALLED u32 price_one(const u64 * w, u32 a, u32 n, u32 d, Single & s, Counts & c, Totals & z)
 {
   const u32 t = threadIdx.x;
   __syncthreads();
@@ -117,7 +127,7 @@ __device__ __forceinline__ int way_in(const Costs & q, u32 x)
   return min(min(q.c[1 - x] * 4, (q.c[2 + x] + AFTER) * 4 + 1), (q.c[3 - x] + AFTER + SWAP) * 4 + 2);
 }
 template<bool Trace>
-__device__ u32 row_turns(const u64 * w, u32 a, u32 n, u32 d0, u32 d1, u32 m, bool rare, Costs * ring, u16 * trace, u32 & last)
+__device__ GZLV_CALLED u32 row_turns(const u64 * w, u32 a, u32 n, u32 d0, u32 d1, u32 m, bool rare, Costs * ring, u16 * trace, u32 & last)
 {
   constexpr int SAME = 1, FAR = 1 << 27;
   const int OTHER = rare ? 40 : 24, LIT = rare ? 8 : 24;
@@ -188,7 +198,7 @@ __device__ __forceinline__ u32 both_limit(u32 n, u32 width) { return n / width /
 
 // ---------------------------------------------------------------- the parse, in a cell
 struct Parsed { Span span[Cell / 4096 + 1]; u32 from, to; };
-__device__ u32 price_parse(const Args & a, u32 i, u32 f, u32 a0, u32 n, Parsed & s, Counts & c, Totals & z)
+__device__ GZLV_CALLED u32 price_parse(const Args & a, u32 i, u32 f, u32 a0, u32 n, Parsed & s, Counts & c, Totals & z)
 {
   const u32 t = threadIdx.x, h0 = a.nh[f], g0 = (a0 - h0) / a.S, segs = ceilDiv(n, a.S);
   __syncthreads();
@@ -244,9 +254,10 @@ __device__ u32 price_parse(const Args & a, u32 i, u32 f, u32 a0, u32 n, Parsed &
 struct Pair { u32 both; u8 x, y; };
 struct Job { u16 ring; u8 pair, m; };
 struct Finder {
-  u16 same[RowMax + 1];
+  u32 same[RowMax + 1];
+  u16 list[RowMax + 1];
   u32 most, nw, nd, jobs, got, stop;
-  u32 width[Widths], d[Dists], seen[RowMax], both[Dists * (Dists - 1) / 2];
+  u32 width[Widths], d[Dists], seen[RowMax], fresh[RowMax / 32 + 1], both[Dists * (Dists - 1) / 2];
   Pair top[Tops];
   Job job[Tops * Parts];
   u32 flat[Tops * Parts], pairFlat;
@@ -257,21 +268,80 @@ struct Finder {
   Costs ring[RingRoom];
 };
 static_assert(sizeof(Finder) <= 32768, "keep within Volta shared memory budget");
-// The widths of the rows in a cell, likeliest first.
+// The widths of the rows in a cell, likeliest first.  [a, a + n) begins at a whole word, and has
+// nothing before it or more than a row.
+__device__ __forceinline__ u32 wrong_bytes(u32 x) { return ((((x & 0x7f7f7f7fu) + 0x7f7f7f7fu) | x) >> 7) & 0x01010101u; }       // 1 in each that is not 0
 __device__ void find_widths(const u64 * w, u32 a, u32 n, u32 reach, Finder & s)
 {
-  const u32 t = threadIdx.x, look = smaller(n, 4096) & ~7u;
-  for (u32 v = t; v <= RowMax; v += Threads) {
-    u32 c = 0;
-    const auto same = [&](u32 p) { return 8 - __popc(byte_mask(gzo::ld64a(w, a + p) ^ gzo::ld64a(w, a + p - v))); };
-    if (v >= 3 && v <= reach) {                            // a word in eight first: is it a third or more?
-      for (u32 g = 0; g < look / 64; ++g) c += same(g * 64 + (g * 5 & 7) * 8);
-      if (c * 24 < look) c = 0;
-      else { c = 0; for (u32 p = 0; p < look; p += 8) c += same(p); }
+  constexpr u32 Each = RowMax / 32;                        // widths a lane, next to each other
+  const u32 t = threadIdx.x, look = smaller(n, 4096) & ~7u, words = look / 8;
+  const u64 * const at = w + a / 8;
+  if (!t) { s.nw = 0; s.jobs = 0; s.most = 0; }
+  if (t <= RowMax / 32) s.fresh[t] = 0;
+  for (u32 v = t; v <= RowMax; v += Threads) s.same[v] = 0;
+  __syncthreads();
+  if (reach < RowMax + Each) return;
+  // A word in eight first, each warp's a quarter of them: is a third the same?
+  {
+    static_assert(Each == 16);
+    const u32 first = 1 + t % 32 * Each;                   // it, and those after it
+    u32 wrong[Each] = {};                                  // four counts in each: of bytes 0 and 4, 1 and 5, ...
+    for (u32 g = t / 32; g < look / 64; g += Threads / 32) {
+      const u32 p = g * 8 + (g * 5 & 7);
+      const u64 * const q = at + p - (first + Each - 1) / 8;       // bytes from Each - 1 further back than `first`
+      const u64 v = __ldg(at + p), x = __ldg(q), y = __ldg(q + 1), z = __ldg(q + 2);
+      const u32 h[6] = { (u32)x, (u32)(x >> 32), (u32)y, (u32)(y >> 32), (u32)z, (u32)(z >> 32) };
+      u32 from[Each + 4];
+#pragma unroll
+      for (u32 k = 0; k < Each + 4; ++k) from[k] = __funnelshift_r(h[k / 4], h[k / 4 + 1], 8 * (k % 4));
+#pragma unroll
+      for (u32 k = 0; k < Each; ++k) wrong[k] += wrong_bytes(from[Each - 1 - k] ^ (u32)v) + wrong_bytes(from[Each + 3 - k] ^ (u32)(v >> 32));
     }
-    s.same[v] = (u16)c;
+    const u32 mine = (look / 64 + Threads / 32 - 1 - t / 32) / (Threads / 32) * 8;     // bytes it looked at
+#pragma unroll
+    for (u32 k = 0; k < Each; ++k) atomicAdd(&s.same[first + k], mine - (wrong[k] * 0x01010101u >> 24));
   }
-  if (!t) s.nw = 0;
+  __syncthreads();
+  for (u32 v = t; v <= RowMax; v += Threads)
+    if (v >= 3 && s.same[v] * 24 >= look) { atomicAdd(&s.jobs, 1u); atomicMax(&s.most, s.same[v]); }
+  __syncthreads();
+  // Of many (in a cell of mostly zeros, all of them) only the narrowest of those near the best.
+  constexpr u32 Few = 64;
+  const u32 least = s.jobs > Few ? max(ceilDiv(look, 24), s.most - look / 64) : ceilDiv(look, 24);
+  for (u32 v = t; v <= RowMax; v += Threads) if (v >= 3 && s.same[v] >= least) atomicOr(&s.fresh[v / 32], 1u << v % 32);
+  __syncthreads();
+  u32 likely = 0;
+  for (u32 k = 0; k <= RowMax / 32; ++k) {
+    const u32 bits = s.fresh[k];
+    if (k == t / 32 && bits >> t % 32 & 1) s.list[likely + __popc(bits & (1u << t % 32) - 1)] = (u16)t;
+    if (Threads < RowMax) for (u32 v = t + Threads; v <= RowMax; v += Threads)
+      if (k == v / 32 && bits >> v % 32 & 1) s.list[likely + __popc(bits & (1u << v % 32) - 1)] = (u16)v;
+    likely += __popc(bits);
+  }
+  likely = smaller(likely, Few);
+  for (u32 v = t; v <= RowMax; v += Threads) s.same[v] = 0;
+  __syncthreads();
+  // All the words, for those: every thread some, of each width.
+  constexpr u32 Mine = 4096 / 8 / Threads;
+  u64 own[Mine];
+  const auto word = [&](u32 k) { return smaller(t + k * Threads, words - 1); };        // (a short cell: no further than it goes)
+#pragma unroll
+  for (u32 k = 0; k < Mine; ++k) own[k] = __ldg(at + word(k));
+  for (u32 r = 0; r < likely; ++r) {
+    const u32 v = s.list[r], sh = 8 * (8 - v % 8 & 7);
+    const u64 * const q = at - ceilDiv(v, 8);
+    u32 same = 0;
+    u64 x[Mine], y[Mine];
+#pragma unroll
+    for (u32 k = 0; k < Mine; ++k) { x[k] = __ldg(q + word(k)); y[k] = __ldg(q + word(k) + 1); }
+#pragma unroll
+    for (u32 k = 0; k < Mine; ++k)
+      if (t + k * Threads < words) {
+        const u64 z = own[k] ^ (sh ? x[k] >> sh | y[k] << (64 - sh) : x[k]);
+        same += 8 - ((wrong_bytes((u32)z) + wrong_bytes((u32)(z >> 32))) * 0x01010101u >> 24);
+      }
+    if (same) atomicAdd(&s.same[v], same);
+  }
   __syncthreads();
   // Of those at which the most repeats, to 1/32, the narrowest.  A row twice over has to be better for it.
   for (u32 got = 0; got < Widths; ++got) {
@@ -296,7 +366,7 @@ __device__ void find_widths(const u64 * w, u32 a, u32 n, u32 reach, Finder & s)
 // The line above, wider than any row here (a picture's, a table's): how far back the 16 bytes
 // around the cell's first change last were, or 0.
 constexpr u32 LineMax = 128u << 10;
-__device__ u32 find_line(const u64 * w, u32 a, u32 n, u32 v, u32 reach, u32 & first)
+__device__ GZLV_CALLED u32 find_line(const u64 * w, u32 a, u32 n, u32 v, u32 reach, u32 & first)
 {
   const u32 t = threadIdx.x;
   __syncthreads();
@@ -312,9 +382,30 @@ __device__ u32 find_line(const u64 * w, u32 a, u32 n, u32 v, u32 reach, u32 & fi
   __syncthreads();
   const u64 x = gzo::ld64a(w, a + p - 8), y = gzo::ld64a(w, a + p);
   const u32 last = smaller(reach, LineMax);
-  for (u32 d = 1 + t; d <= last; d += Threads) {
-    if (gzo::ld64a(w, a + p - d) == y && gzo::ld64a(w, a + p - 8 - d) == x) { atomicMin(&first, d); break; }
+  // Each looks at Each distances in a row at once, by the first four of the later eight bytes.
+  constexpr u32 Each = 16;
+  for (u32 d = 1 + t * Each; d <= last; d += Threads * Each) {
     if (*(volatile u32 *)&first < d) break;
+    u32 like = (1u << Each) - 1;
+    if (d + Each + 8 <= last) {
+      const u32 q = a + p - d - (Each - 1), sh = 8 * (q % 4);
+      const u32 * const h = (const u32 *)w + q / 4;
+      u32 z[6], v = __ldg(h);
+#pragma unroll
+      for (u32 k = 0; k < 6; ++k) z[k] = __ldg(h + k + 1);
+#pragma unroll
+      for (u32 k = 0; k < 6; ++k) { const u32 u = z[k]; z[k] = __funnelshift_r(v, u, sh); v = u; }
+      like = 0;
+#pragma unroll
+      for (u32 k = 0; k < Each; ++k) like |= u32(__funnelshift_r(z[(Each - 1 - k) / 4], z[(Each - 1 - k) / 4 + 1], 8 * ((Each - 1 - k) % 4)) == (u32)y) << k;
+    }
+    bool found = false;
+    for (; like && !found; like &= like - 1) {
+      const u32 e = d + __ffs(like) - 1;
+      found = e <= last && gzo::ld64a(w, a + p - e) == y && gzo::ld64a(w, a + p - 8 - e) == x;
+      if (found) atomicMin(&first, e);
+    }
+    if (found) break;
   }
   __syncthreads();
   const u32 d = first;
@@ -331,46 +422,73 @@ __device__ void find_distances(const u8 * p0, u32 n, u32 v, u32 line, u32 reach,
   __syncthreads();
   if (rows < 4) return;
   const auto row = [&](u32 r, u32 c) { return p0 + (u32)((u64)r * rows / Looks) * v + c; };
-  for (u32 i = 0; ; ++i) {
+  // The columns of a few distances at a time, a thread or more for each: what they find comes after
+  // those, in their order.
+  for (u32 i = 0;;) {
     __syncthreads();
     const u32 nd = s.nd;
     if (i >= nd || nd >= most) break;
-    const u32 d = s.d[i];
+    const u32 many = smaller(nd - i, max(1u, RowMax / v)), tasks = many * v, team = max(1u, Threads / tasks);
+    for (u32 k = t; k < tasks; k += Threads) s.seen[k] = ~0u;
+    if (t < 16) s.fresh[t] = 0;
     __syncthreads();
-    for (u32 c = t; c < v; c += Threads) {
+    for (u32 k = t; k < tasks * team; k += Threads) {
+      const u32 task = k % tasks, member = k / tasks, c = task % v, d = s.d[i + task / v];
       // A column that never changes over a row needs nothing; of another, a row where it does
       // and two more are looked at first, eight distances at a time: loads that far apart are
       // slow, and none waits for another.  Then all the rows.
-      u32 found = 0, moves = 0;
-      for (u32 r = 0; r < Looks; ++r) { const u8 * q = row(r, c); moves |= u32(*q != *(q - d)) << r; }
-      if (moves) {
-        const u32 r0 = __ffs(moves) - 1, r1 = (r0 + Looks / 3) % Looks, r2 = (r0 + 2 * Looks / 3) % Looks;
-        const u8 * q0 = row(r0, c), * q1 = row(r1, c), * q2 = row(r2, c);
-        const u32 v0 = *q0, v1 = *q1, v2 = *q2, last = smaller(256, reach / d);
-        for (u32 k = 2, tries = 0; k <= last && !found && tries < 8; k += 8) {
-          u32 like = 0;
-          for (u32 j = 0; j < 8; ++j) {
-            const size_t back = (size_t)(k + j) * d;
-            if (k + j <= last) like |= u32(((*(q0 - back) ^ v0) | (*(q1 - back) ^ v1) | (*(q2 - back) ^ v2)) == 0) << j;
-          }
-          for (; like && !found; like &= like - 1, ++tries) {
-            const size_t back = (size_t)(k + __ffs(like) - 1) * d;
-            u32 bad = 0;
-            for (u32 r = 0; r < Looks; ++r) { const u8 * q = row(r, c); bad |= *q ^ *(q - back); }
-            if (!bad) found = (u32)back;
-          }
+      u32 moves = 0;
+      for (u32 r = 0; r < Looks && !moves; r += 8) {
+        u32 x = 0;
+#pragma unroll
+        for (u32 j = 0; j < 8; ++j) { const u8 * q = row(r + j, c); x |= u32(*q != *(q - d)) << (r + j); }
+        moves = x;
+      }
+      if (!moves) continue;
+      const u32 r0 = __ffs(moves) - 1, r1 = (r0 + Looks / 3) % Looks, r2 = (r0 + 2 * Looks / 3) % Looks;
+      const u8 * q0 = row(r0, c), * q1 = row(r1, c), * q2 = row(r2, c);
+      const u32 v0 = *q0, v1 = *q1, v2 = *q2, last = smaller(256, reach / d);
+      bool found = false;
+      for (u32 b = 2 + 8 * member, tries = 0; b <= last && !found && tries < 8; b += 8 * team) {
+        if (*(volatile u32 *)&s.seen[task] < b) break;     // (another of its team, nearer)
+        u32 like = 0;
+#pragma unroll
+        for (u32 j = 0; j < 8; ++j) {
+          const size_t back = (size_t)(b + j <= last ? b + j : 2) * d;
+          like |= u32(b + j <= last && ((*(q0 - back) ^ v0) | (*(q1 - back) ^ v1) | (*(q2 - back) ^ v2)) == 0) << j;
+        }
+        for (; like && !found; like &= like - 1, ++tries) {
+          const u32 e = b + __ffs(like) - 1;
+          const size_t back = (size_t)e * d;
+          u32 bad = 0;
+          for (u32 r = 0; r < Looks && !bad; r += 8)
+#pragma unroll
+            for (u32 j = 0; j < 8; ++j) { const u8 * q = row(r + j, c); bad |= *q ^ *(q - back); }
+          found = !bad;
+          if (found) atomicMin(&s.seen[task], e);
         }
       }
-      s.seen[c] = found;
+    }
+    __syncthreads();
+    for (u32 k = t; k < tasks; k += Threads) {             // those that are new
+      const u32 e = s.seen[k];
+      if (e == ~0u) continue;
+      const u32 x = e * s.d[i + k / v];
+      bool old = false;
+      for (u32 j = 0; j < nd; ++j) old |= s.d[j] == x;
+      s.seen[k] = x;
+      if (!old) atomicOr(&s.fresh[k / 32], 1u << k % 32);
     }
     __syncthreads();
     if (!t)
-      for (u32 c = 0; c < v && s.nd < most; ++c) {
-        const u32 x = s.seen[c];
-        bool old = !x;
-        for (u32 j = 0; j < s.nd && !old; ++j) old = s.d[j] == x;
-        if (!old) s.d[s.nd++] = x;
-      }
+      for (u32 k = 0; k < ceilDiv(tasks, 32); ++k)
+        for (u32 bits = s.fresh[k]; bits && s.nd < most; bits &= bits - 1) {
+          const u32 x = s.seen[k * 32 + __ffs(bits) - 1];
+          bool old = false;
+          for (u32 j = nd; j < s.nd; ++j) old |= s.d[j] == x;
+          if (!old) s.d[s.nd++] = x;
+        }
+    i += many;
   }
 }
 // screen: a cell in four, for whether the frame is worth it at all, and not every shape there;

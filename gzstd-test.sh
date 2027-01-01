@@ -9956,7 +9956,7 @@ PYEOF_GM_MASK
 2G|3p|--gpu-only -3|4 cards
 2G|3|--gpu-only -3|2 cards
 512M|3|--gpu-only -3|1 cards
-2G|3p|--gpu-only -9|6 cards
+2G|3p|--gpu-only -9|5 cards
 2G|3|--gpu-only -9|2 cards
 256M|3|--gpu-only -19|2 cards
 2G|5|--gpu-only -9|1 of [0-9]+ for .*about the square root
@@ -9970,7 +9970,7 @@ PYEOF_GM_MASK
 512M|3p|--hybrid -3 -T8|1 cards
 2G|3p|--hybrid -3 -T8 --cpu-share=0|4 cards
 2G|3p|--hybrid -3 -T8 --cpu-share=0.5|3 cards
-2G|3p|--hybrid -9 -T2|6 cards
+2G|3p|--hybrid -9 -T2|5 cards
 2G|3|--hybrid -9 -T2|2 cards
 64G|5|--hybrid -1|1 of [0-9]+ for a regular-file hybrid compress
 65G|5|--hybrid -1|2 of [0-9]+ for a regular-file hybrid compress
@@ -10002,7 +10002,7 @@ DL
   fl_t="a card too full for one frame is ranked after every card with room"
   if ! $EXTENSIVE; then :
   elif [[ "${GPU_ALL_DEVICES:-}" == *,* && "${GPU_ALL_DEVICES:-}" == "${GPU_HOST_UUIDS:-}" ]] && (( ${#mg_cards[@]} >= 2 )); then
-    fl_why=""
+    fl_why="" fl_filled='bringup failed|insufficient VRAM for even 1 stream'
     IFS=, read -r -a fl_host <<< "$GPU_HOST_UUIDS"
     head -c 100000 "$TMPDIR/large.bin" > "$TMPDIR/fl.bin"
     while read -r fl_mib fl_want fl_l; do
@@ -10011,7 +10011,7 @@ DL
       for fl_try in 1 2 3; do       # a driver busy for 0.5 s leaves the cards unranked: no table
         env -u CUDA_VISIBLE_DEVICES GZSTD_DEBUG_HOOKS_ACK=1 GZSTD_DEBUG_GPU_RANK=1 GZSTD_DEBUG_GPU_LOAD=$fl_load \
           timeout --foreground -k 10 60 "$GZSTD" -v --stats-json="$TMPDIR/fl.json" --no-profile --gpu-only --gpu-devices=1 $fl_l -c "$TMPDIR/fl.bin" \
-          2>"$TMPDIR/fl.err" >/dev/null || { fl_rc=$?; grep -qa 'bringup failed' "$TMPDIR/fl.err" || fl_why+=" [$fl_l: exit $fl_rc]"; }
+          2>"$TMPDIR/fl.err" >/dev/null || { fl_rc=$?; grep -qaE "$fl_filled" "$TMPDIR/fl.err" || fl_why+=" [$fl_l: exit $fl_rc]"; }
         ! grep -qa '^\[RANK\]' "$TMPDIR/fl.err" || break
       done
       if grep -qaF "older than this build supports" "$TMPDIR/fl.err"; then fl_why=older; break; fi
@@ -10021,12 +10021,13 @@ DL
         room)  [[ -n $fl_o && $fl_o != *"0 " && $fl_o != *F* ]] || fl_why+=" [$fl_mib MiB $fl_l: order ${fl_o:-none}]" ;;
       esac
       # The card chosen is the table's first, and it is the one that ran.  (A card another job
-      # has really filled cannot run, whatever the hook says of it.)
+      # has really filled cannot run, whatever the hook says of it: its bringup fails, or its
+      # memory is found too small for a stream.)
       fl_c=$(tr '\r' '\n' < "$TMPDIR/fl.err" | sed -n 's/^\[GPU\] selected \(GPU-[0-9a-f-]*\).*/\1/p' | head -1)
       read -r -a fl_names <<< "$(sed -n 's/^\[RANK\] cards: //p' "$TMPDIR/fl.err" | head -1)"
       fl_first=${fl_o%% *}; fl_first=${fl_first%F}
       [[ -n $fl_c && $fl_c == "${fl_names[${fl_first:-0}]:-}" ]] || fl_why+=" [$fl_mib MiB $fl_l: chose ${fl_c:-no card}, not row ${fl_first:-?}]"
-      grep -qaE "\"uuid\": *\"${fl_c:-none}\"" "$TMPDIR/fl.json" || grep -qa 'bringup failed' "$TMPDIR/fl.err" || fl_why+=" [$fl_mib MiB $fl_l: another card ran]"
+      grep -qaE "\"uuid\": *\"${fl_c:-none}\"" "$TMPDIR/fl.json" || grep -qaE "$fl_filled" "$TMPDIR/fl.err" || fl_why+=" [$fl_mib MiB $fl_l: another card ran]"
     done <<'FL'
 26 last -3
 1500 room -3
@@ -20187,7 +20188,7 @@ if [[ $la_level_backend == hybrid ]] && has_gpu 2>/dev/null; then
     awk -v core="$2" -v workers="$3" -v cards="${4:-0}" -v gen="${GZSTD_DEBUG_LINK_GEN:-5}" '
       { if (NF != 3 || $2 < 1 || $3 < 1 || $3 > workers || (cards > 0 && $2 != cards)) exit 1   # fewer CPUs than -T: those
         pool = $3*core*1.048576e-3
-        want = gen < 4 ? 0.7 + 0.5*$2 + 0.5 * pool*0.6 / ($2*2.0*0.45) : 1.95 + 0.4*$2 + 0.9 * pool / ($2*2.0)
+        want = gen < 4 ? 0.7 + 0.5*$2 + 0.5 * pool*0.6 / ($2*2.4*0.45) : 1.95 + 0.4*$2 + 0.9 * pool / ($2*2.4)
         d = $1 - want; exit !(d < 0.00501 && d > -0.00501) }' <<< "${lp_guard:-none}" \
       || lp_why+=" [-$1 with $3 CPU workers: wrong price or counts: ${lp_guard:-none printed}]"
   }
@@ -20854,7 +20855,7 @@ PYEOF
   # Without --ultra, half the window: 8 MiB, which 10 MiB repeats mostly escape.
   sw_hist "-9, no --ultra" 28000000 11000000 'copies from up to 8 MiB before it' -- -9
   sw_hist "-9, none" 99999999 28000000 'one frame of the GPU' GZSTD_DEBUG_SW_HISTORY_MIB=0 -- -9 --ultra
-  sw_hist "-9, 5300 MiB free" 10600000 10485760 'stream(s), not 6: more would' GZSTD_DEBUG_GPU_FREE_MIB=5300 -- -9 --ultra
+  sw_hist "-9, 3000 MiB free" 10600000 10485760 'stream(s), not 3: more would' GZSTD_DEBUG_GPU_FREE_MIB=3000 -- -9 --ultra
   sw_hist "-19, 1500 MiB free" 42000000 10485760 'a piece copies from' GZSTD_DEBUG_GPU_FREE_MIB=1500 -- -19 --ultra
   sw_hist "-19, no VRAM" 42000000 10485760 'no GPU could take the one frame' GZSTD_DEBUG_GPU_FREE_MIB=100 -- -19
   # The GPUs picked by the default, not by --gpu-only, and --verify: the frame is decoded
